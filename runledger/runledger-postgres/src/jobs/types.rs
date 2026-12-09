@@ -30,9 +30,9 @@ pub use self::events::{
 )]
 pub use self::lifecycle::{
     JobCompletionUpdate, JobContinuationOutcome, JobContinuationUpdate,
-    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobOrdinaryProgressUpdate, JobProgressUpdate, JobRunningUpdate,
-    JobSuccessCompletionOutcome,
+    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureRetry,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate,
+    JobProgressUpdate, JobRunningUpdate, JobSuccessCompletionOutcome,
 };
 pub use self::reaper::{
     ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,

@@ -1,8 +1,6 @@
-//! Routers built outside `GuardedRouter`, admitted through a declared route inventory.
-
 use super::{
     ProbePath,
-    pattern::{self, Segment},
+    pattern::{self, Index, Segment},
 };
 use axum::{
     Router,
@@ -24,9 +22,8 @@ use std::{
 };
 use tower::{Service, ServiceExt, layer::layer_fn};
 
-/// Capture and wildcard filler for inventory witnesses. Route literals contain
-/// braces only when escaped, so an ordinary literal route cannot take priority
-/// over the declared pattern for such a path.
+// Filler for inventory witnesses: ordinary literal routes only contain braces
+// when escaped, so no literal route can out-prioritize a pattern on this path.
 const FILLER: &str = "{}";
 
 /// The route patterns a router built outside [`GuardedRouter`] may serve.
@@ -113,7 +110,6 @@ impl fmt::Display for RouteInventoryError {
 
 impl Error for RouteInventoryError {}
 
-/// A router built outside `GuardedRouter` with the patterns it may serve.
 pub(super) struct DeclaredRouter<S> {
     pub(super) router: Router<S>,
     pub(super) patterns: Vec<String>,
@@ -130,7 +126,6 @@ where
         }
     }
 
-    /// Nest under `path`, prefixing every declared pattern as Axum prefixes its route.
     pub(super) fn nest(self, path: &str) -> Self {
         Self {
             // The guarded router's own nest has already validated `path`; keep
@@ -144,7 +139,6 @@ where
         }
     }
 
-    /// Transform the router while keeping its declared patterns.
     pub(super) fn map_router<S2>(
         self,
         map: impl FnOnce(Router<S>) -> Router<S2>,
@@ -156,7 +150,6 @@ where
     }
 }
 
-/// Join a nesting prefix and a nested route pattern exactly as Axum's `nest` does.
 pub(super) fn nested_pattern(prefix: &str, nested: &str) -> String {
     if prefix.ends_with('/') {
         format!("{prefix}{}", nested.trim_start_matches('/'))
@@ -167,11 +160,9 @@ pub(super) fn nested_pattern(prefix: &str, nested: &str) -> String {
     }
 }
 
-/// Response extension naming the explicit route an inspected request reached.
 #[derive(Clone)]
 struct ExplicitRoute(Option<MatchedPath>);
 
-/// Library-owned endpoint that reports the match and drops the service it replaced.
 #[derive(Clone, Copy)]
 struct Report {
     explicit: bool,
@@ -196,17 +187,6 @@ impl Service<Request> for Report {
     }
 }
 
-/// A copy of an admitted router whose every endpoint only reports what matched.
-///
-/// Axum's `Router::layer` replaces every path route including its method
-/// fallback, every fallback route and the catch-all fallback; `route_layer`
-/// then replaces the path routes again, outermost. Axum still matches the path
-/// and records `MatchedPath`, but no application handler, fallback or
-/// middleware service is called or polled. The copy is prepared once, so
-/// routing through it never rebuilds the layers it replaced. Preparing it, like
-/// Axum's preparation of a served router, runs the constructors of application
-/// layers that Axum applies lazily to handlers, once, even if assembly then
-/// fails.
 #[derive(Clone)]
 pub(super) struct Inspection(Router);
 
@@ -223,7 +203,6 @@ impl Inspection {
         Self(reporting.with_state(()))
     }
 
-    /// The explicit route reached by `uri`, or `None` when only a fallback matches.
     async fn reached(&self, uri: Uri) -> Option<Option<MatchedPath>> {
         let mut request = Request::new(Body::empty());
         *request.uri_mut() = uri;
@@ -239,7 +218,6 @@ impl Inspection {
             .map(|route| route.0.clone())
     }
 
-    /// Whether any route of the router, declared or not, matches a probe path.
     pub(super) async fn claims_probe(&self, probes: &[ProbePath]) -> bool {
         for probe in probes {
             if self
@@ -253,8 +231,6 @@ impl Inspection {
         false
     }
 
-    /// Whether a path of every declared pattern reaches the route registered
-    /// with exactly that pattern.
     pub(super) async fn serves_inventory(&self, patterns: &[String]) -> bool {
         for pattern in patterns {
             if !self.serves_pattern(pattern).await {
@@ -264,8 +240,6 @@ impl Inspection {
         true
     }
 
-    /// Fail closed when the witness cannot travel verbatim in a request URI:
-    /// no request can then reach the pattern's own route.
     async fn serves_pattern(&self, pattern: &str) -> bool {
         let Some(witness) = witness(pattern) else {
             return false;
@@ -282,12 +256,6 @@ impl Inspection {
     }
 }
 
-/// A path that `pattern` itself matches, with every capture and wildcard
-/// remainder filled by [`FILLER`].
-///
-/// matchit 0.8.4 refuses a capture beside a wildcard in the same position, so
-/// only a literal or a capture prefix containing braces, which a route can
-/// spell only with `{{` or `}}`, could take such a path from the pattern.
 fn witness(pattern: &str) -> Option<String> {
     let mut path = Vec::new();
     for segment in pattern::parse(pattern)? {
@@ -303,7 +271,6 @@ fn witness(pattern: &str) -> Option<String> {
     String::from_utf8(path).ok()
 }
 
-/// An admitted router served inside its group's policy and the observer.
 pub(super) struct Admitted {
     inspection: Inspection,
     patterns: HashSet<String>,
@@ -311,8 +278,6 @@ pub(super) struct Admitted {
 }
 
 impl Admitted {
-    /// Prepare `served` once, as Axum prepares a router it serves, so each
-    /// request reuses the layers built here instead of rebuilding them.
     pub(super) fn new(inspection: Inspection, patterns: Vec<String>, served: Router) -> Self {
         Self {
             inspection,
@@ -321,7 +286,6 @@ impl Admitted {
         }
     }
 
-    /// Whether the admitted router would route `uri` to a declared pattern.
     async fn serves(&self, uri: &Uri) -> bool {
         match self.inspection.reached(uri.clone()).await {
             Some(Some(matched)) => self.patterns.contains(matched.as_str()),
@@ -330,25 +294,25 @@ impl Admitted {
     }
 }
 
-/// The root fallback of a boundary with admitted routers.
-///
-/// A request arrives here only when no native route matched it, through the
-/// capture-free root fallback routes, so it carries no path parameters or
-/// matched path. It goes unchanged to the admitted router that routes it to a
-/// declared pattern, if one does, and otherwise to the default group's
-/// fallbacks. Those sit behind this service because a nested fallback matched
-/// first would add its path captures to the request.
 #[derive(Clone)]
 pub(super) struct Dispatch {
-    admitted: Arc<[Admitted]>,
+    admitted: Arc<Indexed>,
     fallbacks: Router,
 }
 
+struct Indexed {
+    routers: Box<[Admitted]>,
+    index: Index,
+}
+
 impl Dispatch {
-    /// Prepare `fallbacks` once, like the admitted routers.
     pub(super) fn new(admitted: Vec<Admitted>, fallbacks: Router) -> Self {
+        let index = Index::new(admitted.iter().map(|router| &router.patterns));
         Self {
-            admitted: admitted.into(),
+            admitted: Arc::new(Indexed {
+                routers: admitted.into(),
+                index,
+            }),
             fallbacks: fallbacks.with_state(()),
         }
     }
@@ -369,10 +333,13 @@ impl Service<Request> for Dispatch {
             fallbacks,
         } = self.clone();
         Box::pin(async move {
-            for router in admitted.iter() {
+            let mut from = 0;
+            while let Some(position) = admitted.index.candidate(request.uri().path(), from) {
+                let router = &admitted.routers[position];
                 if router.serves(request.uri()).await {
                     return router.served.clone().oneshot(request).await;
                 }
+                from = position + 1;
             }
             fallbacks.oneshot(request).await
         })

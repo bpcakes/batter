@@ -44,6 +44,8 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--signal", choices=("SIGTERM", "SIGINT"), default="SIGTERM")
     args = parser.parse_args()
+    if "PGHOSTADDR" in os.environ:
+        parser.error("unset PGHOSTADDR before running PostgreSQL lifecycle smoke checks.")
     if not os.environ.get("DATABASE_URL"):
         parser.error("DATABASE_URL is required; no database was provisioned or test skipped.")
     binary = args.binary.resolve()

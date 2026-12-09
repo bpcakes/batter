@@ -29,6 +29,8 @@ class GraphTests(unittest.TestCase):
             nodes.append(dict(id=name, deps=[]))
         self.metadata = dict(packages=packages, workspace_members=names,
                              resolve=dict(nodes=nodes))
+        self.runtime = next(p for p in packages if p["name"] == "runledger-runtime")
+        self.runtime["targets"] = [dict(name=name, kind=["example"]) for name in ("producer", "worker")]
         self.edge("runledger-postgres", "batter-sqlx")
         self.edge("batter-sqlx", "batter-core")
 
@@ -38,6 +40,11 @@ class GraphTests(unittest.TestCase):
 
     def test_local_graph_passes_without_a_git_repository(self):
         validate_graph(self.metadata, self.root)
+
+    def test_quick_start_targets_must_be_runnable_as_examples(self):
+        self.runtime["targets"][0]["kind"] = ["test"]
+        with self.assertRaisesRegex(ValueError, "runnable producer and worker"):
+            validate_graph(self.metadata, self.root)
 
     def test_remote_or_sibling_foundation_is_rejected(self):
         for field, value in [("source", "git+https://example.invalid/foundation"),

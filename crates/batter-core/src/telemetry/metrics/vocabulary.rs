@@ -1,5 +1,3 @@
-//! Closed label vocabularies, each defined once with `closed_domain!`.
-
 use super::{AdmissionKind, CleanupHook, Coalesce, End, NameDomain};
 use crate::{
     admission::AdmissionError,
@@ -10,7 +8,6 @@ use crate::{
     telemetry::{OUTCOME_LABELS, Outcome, outcome_label},
 };
 
-/// Metric-only outcome for an operation destroyed while its thread unwinds.
 const PANICKED: &str = "panicked";
 
 const OUTCOME_VALUES: usize = OUTCOME_LABELS.len() + 1;
@@ -28,7 +25,8 @@ pub const OUTCOMES: [&str; OUTCOME_VALUES] = {
     values
 };
 
-pub(super) const fn outcome(value: Outcome, unwinding: bool) -> &'static str {
+pub(super) const fn outcome(value: Outcome, unwinding: ThreadState) -> &'static str {
+    let unwinding = matches!(unwinding, ThreadState::Unwinding);
     match (value, unwinding) {
         (Outcome::Dropped, true) => PANICKED,
         (value, _) => outcome_label(value),
@@ -62,7 +60,10 @@ closed_domain! {
 
 closed_domain! {
     /// `decision` values for `admission="bulkhead"`. `dropped` and `panicked`
-    /// are polled `enter` futures destroyed before their decision.
+    /// are polled `run`, `run_resolved` or `run_blocking` futures destroyed before their
+    /// decision. For `run_blocking`, `admitted` is recorded after its context
+    /// recheck, immediately before the closure is handed to Tokio, and
+    /// `cancelled`/`deadline_exceeded` include that recheck.
     pub BULKHEAD_DECISIONS, fn bulkhead(value: End<Result<(), &AdmissionError>>) {
         End::Finished(Ok(())) => "admitted",
         End::Finished(Err(AdmissionError::Overloaded)) => "overloaded",
@@ -174,4 +175,10 @@ closed_domain! {
         Coalesce::Invalid => "invalid",
         Coalesce::Capacity => "capacity",
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ThreadState {
+    Unwinding,
+    Running,
 }

@@ -1,11 +1,3 @@
-//! The canonical assembled boundary served over an application-owned listener.
-//!
-//! These cases repeat the TCP serving contract across a real rustls listener:
-//! transferred listener ownership, startup acknowledgement before readiness,
-//! the listener's own peer metadata, complete graceful draining of a connection
-//! that is still open when drain begins, and destruction of an accept that
-//! never produced a connection.
-
 use super::support::{self, Accepting, TlsListener, WAIT};
 use axum::{
     body::{Body, Bytes},
@@ -51,7 +43,6 @@ fn request_context() -> batter_core::operation::OperationContext {
         .into_context()
 }
 
-/// A response body the test releases, so a connection stays busy across drain.
 struct HeldBody {
     sent_first: bool,
     sent_last: bool,
@@ -87,8 +78,6 @@ impl http_body::Body for HeldBody {
     }
 }
 
-/// The canonical library-owned composition: one probe outside admission and
-/// guarded routes inside it.
 async fn boundary(handle: &ShutdownHandle, held: Option<HeldBody>) -> AssembledHttp {
     let held = Arc::new(Mutex::new(held));
     let guarded = GuardedRouter::new()
@@ -111,7 +100,8 @@ async fn boundary(handle: &ShutdownHandle, held: Option<HeldBody>) -> AssembledH
     .unwrap()
 }
 
-fn request(path: &str, close: bool) -> Vec<u8> {
+fn request(path: &str, close: ConnectionLifetime) -> Vec<u8> {
+    let close = close == ConnectionLifetime::Close;
     let connection = if close { "close" } else { "keep-alive" };
     format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: {connection}\r\n\
@@ -121,10 +111,12 @@ fn request(path: &str, close: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A probe outside admission answers over the same TLS listener.
 async fn assert_probe(client_config: &rustls::ClientConfig, address: SocketAddr) {
     let mut probe = support::connect(client_config, address).await;
-    probe.write_all(&request("/live", true)).await.unwrap();
+    probe
+        .write_all(&request("/live", ConnectionLifetime::Close))
+        .await
+        .unwrap();
     let mut live = String::new();
     timeout(WAIT, probe.read_to_string(&mut live))
         .await
@@ -133,12 +125,13 @@ async fn assert_probe(client_config: &rustls::ClientConfig, address: SocketAddr)
     assert!(live.starts_with("HTTP/1.1 200 "), "{live}");
 }
 
-/// A completed guarded request carries the listener's own transport peer.
-/// The expected address and port come from the client, never from the server.
 async fn assert_peer(client_config: &rustls::ClientConfig, address: SocketAddr) {
     let mut client = support::connect(client_config, address).await;
     let expected = support::client_address(&client);
-    client.write_all(&request("/peer", true)).await.unwrap();
+    client
+        .write_all(&request("/peer", ConnectionLifetime::Close))
+        .await
+        .unwrap();
     let mut answered = String::new();
     timeout(WAIT, client.read_to_string(&mut answered))
         .await
@@ -158,7 +151,7 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
     let (address_tx, address_rx) = oneshot::channel();
     let (cleanup_tx, mut cleanup_rx) = oneshot::channel();
     let (release_tx, release) = oneshot::channel();
-    let mut starting = Startup::scoped(
+    let starting = Startup::scoped(
         supervisor,
         request_context(),
         cleanup_budget(),
@@ -171,7 +164,6 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
                     .reserve_cleanup("dependency")
                     .unwrap()
                     .register(move || async move {
-                        // Cleanup follows release of the serving listener.
                         let rebound = TcpListener::bind(address).await?;
                         cleanup_tx.send(()).unwrap();
                         drop(rebound);
@@ -192,7 +184,7 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
         },
     )
     .start();
-    let running = timeout(WAIT, starting.wait()).await.unwrap().unwrap();
+    let running = timeout(WAIT, starting.finish()).await.unwrap().unwrap();
     timeout(WAIT, handle.status().wait_ready())
         .await
         .unwrap()
@@ -202,9 +194,10 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
     assert_probe(&client_config, address).await;
     assert_peer(&client_config, address).await;
 
-    // A further connection is still serving a response when drain begins.
     let mut open = support::connect(&client_config, address).await;
-    open.write_all(&request("/stream", false)).await.unwrap();
+    open.write_all(&request("/stream", ConnectionLifetime::KeepAlive))
+        .await
+        .unwrap();
     let mut streamed = Vec::new();
     timeout(WAIT, async {
         while !streamed.windows(5).any(|chunk| chunk == b"first") {
@@ -215,7 +208,6 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
     .unwrap();
 
     handle.request();
-    // The listener is released before connection completion is awaited.
     timeout(WAIT, async {
         while TcpStream::connect(address).await.is_ok() {
             tokio::task::yield_now().await;
@@ -274,8 +266,6 @@ async fn drain_releases_an_accept_parked_in_its_handshake_and_still_stops_cleanl
         .unwrap()
         .unwrap();
 
-    // A transport connection that never sends a client hello parks the
-    // application's own handshake inside `accept`.
     let parked = TcpStream::connect(address).await.unwrap();
     assert_eq!(
         timeout(WAIT, observations.recv()).await.unwrap(),
@@ -321,4 +311,86 @@ async fn canonical_registration_releases_rejected_and_abandoned_custom_listeners
     assert_eq!(supervisor.status().readiness(), Readiness::Starting);
     drop(supervisor);
     drop(TcpListener::bind(accepted_address).await.unwrap());
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectionLifetime {
+    Close,
+    KeepAlive,
+}
+
+#[tokio::test]
+async fn pending_body_over_tls_is_closed_within_the_cancel_allowance_and_cleanup_runs() {
+    const DRAIN: std::time::Duration = std::time::Duration::from_millis(50);
+    const CANCEL: std::time::Duration = std::time::Duration::from_millis(400);
+    let (server_config, client_config) = support::certificates();
+    let supervisor =
+        Supervisor::new(ShutdownBudget::new(DRAIN, CANCEL, WAIT, cleanup_budget()).unwrap());
+    let handle = supervisor.handle();
+    let assembling = handle.clone();
+    let (address_tx, address_rx) = oneshot::channel();
+    let (cleanup_tx, cleanup_rx) = oneshot::channel();
+    let (_release_tx, release) = oneshot::channel();
+    let starting = Startup::scoped(
+        supervisor,
+        request_context(),
+        cleanup_budget(),
+        move |scope| {
+            Box::pin(async move {
+                scope.stage("bind").unwrap();
+                let (listener, _observations) = TlsListener::bind(server_config).await;
+                let address = listener.address();
+                scope
+                    .reserve_cleanup("dependency")
+                    .unwrap()
+                    .register(move || async move {
+                        cleanup_tx.send(()).unwrap();
+                        Ok(())
+                    });
+                let held = HeldBody {
+                    sent_first: false,
+                    sent_last: false,
+                    release,
+                };
+                boundary(&assembling, Some(held))
+                    .await
+                    .register_with_connect_info_in(scope, "http", listener)
+                    .unwrap();
+                address_tx.send(address).unwrap();
+                Ok::<_, std::io::Error>(())
+            })
+        },
+    )
+    .start();
+    let running = timeout(WAIT, starting.finish()).await.unwrap().unwrap();
+    timeout(WAIT, handle.status().wait_ready())
+        .await
+        .unwrap()
+        .unwrap();
+    let address = address_rx.await.unwrap();
+    let mut open = support::connect(&client_config, address).await;
+    open.write_all(&request("/stream", ConnectionLifetime::Close))
+        .await
+        .unwrap();
+    let mut streamed = Vec::new();
+    timeout(WAIT, async {
+        while !streamed.windows(5).any(|chunk| chunk == b"first") {
+            assert_ne!(open.read_buf(&mut streamed).await.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+
+    handle.request();
+    let report = timeout(WAIT, running.wait()).await.unwrap().unwrap();
+    assert!(report.is_success(), "{report:?}");
+    assert!(report.forced_cancellation);
+    assert!(report.abort_requested.is_empty());
+    assert!(report.all_direct_tasks_joined());
+    assert!(report.cleanup.skipped.is_empty());
+    timeout(WAIT, cleanup_rx).await.unwrap().unwrap();
+    let _ = timeout(WAIT, open.read_to_end(&mut streamed))
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&streamed).contains("last"));
 }

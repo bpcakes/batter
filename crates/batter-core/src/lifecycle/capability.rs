@@ -1,5 +1,10 @@
-use super::state::{PendingComponentStart, Shared};
-use std::sync::Arc;
+use super::state::{PendingComponentStart, PeriodicAdmission as Decision, Shared};
+use super::state::{PeriodicRole, Supervision};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+mod stop_clock;
 
 /// Process admission state, not an automatic dependency-health assessment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,14 @@ pub struct ShutdownHandle {
 }
 
 impl ShutdownHandle {
+    pub(crate) fn readiness_deadline(&self, deadline: tokio::time::Instant) {
+        self.shared.set_readiness_deadline(deadline);
+    }
+
+    pub(crate) fn expire_readiness(&self) {
+        self.shared.expire_readiness();
+    }
+
     /// Create an independent lifecycle that deliberately has no readiness
     /// approval capability and therefore remains Starting until shutdown.
     ///
@@ -63,7 +76,7 @@ impl ShutdownHandle {
     /// [`Self::new_with_readiness_approval`] whenever admission may become Ready.
     pub fn new_unapproved() -> Self {
         Self {
-            shared: Arc::new(Shared::new(false)),
+            shared: Arc::new(Shared::new(Supervision::Standalone)),
         }
     }
 
@@ -82,7 +95,7 @@ impl ShutdownHandle {
     /// assert_eq!(control.status().readiness(), Readiness::Ready);
     /// ```
     pub fn new_with_readiness_approval() -> (Self, ReadinessApproval) {
-        let (coordinator, approval) = LifecycleCoordinator::new(false);
+        let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Standalone);
         (coordinator.shutdown_handle(), approval)
     }
 
@@ -112,9 +125,7 @@ impl ShutdownHandle {
     /// component must obtain its running observer by consuming the
     /// [`ComponentStartup`] supplied to its factory.
     pub fn signal(&self) -> ShutdownSignal {
-        ShutdownSignal {
-            shared: self.shared.clone(),
-        }
+        ShutdownSignal::observing(self.shared.clone())
     }
 }
 
@@ -158,6 +169,14 @@ pub struct LifecycleStatus {
 }
 
 impl LifecycleStatus {
+    pub(crate) fn startup_progress(&self) -> super::ReadinessProgress {
+        self.shared.startup_progress()
+    }
+
+    pub(crate) async fn wait_startup(&self) -> super::ReadinessProgress {
+        self.shared.wait_startup().await
+    }
+
     /// Current process readiness state.
     pub fn readiness(&self) -> Readiness {
         self.shared.readiness()
@@ -228,7 +247,27 @@ impl OperationAdmission {
     /// A past deadline is accepted and will fail at the operation boundary, as
     /// with [`crate::operation::RootDeadline::at`]. The returned error is the
     /// observed non-ready lifecycle state and carries no application cause.
+    ///
+    /// Migration: replaces the removed `admit(deadline)`, which returned a context
+    /// that could cancel itself. The returned [`crate::operation::OperationOwner`]
+    /// now holds that authority; call `into_context()` to hand work a context
+    /// without it, and build the deadline with
+    /// [`crate::operation::RootDeadline::after`] or `at`.
     pub fn admit_root(
+        &self,
+        deadline: crate::operation::RootDeadline,
+    ) -> Result<crate::operation::OperationOwner, Readiness> {
+        self.admit(deadline)
+    }
+
+    pub(super) fn admit_with_state(
+        &self,
+        deadline: crate::operation::RootDeadline,
+    ) -> Result<(crate::operation::OperationOwner, Arc<Shared>), Readiness> {
+        Ok((self.admit(deadline)?, self.shared.clone()))
+    }
+
+    fn admit(
         &self,
         deadline: crate::operation::RootDeadline,
     ) -> Result<crate::operation::OperationOwner, Readiness> {
@@ -239,7 +278,6 @@ impl OperationAdmission {
         } else {
             Err(readiness)
         };
-        // Recorder code runs only after the admission decision is complete.
         crate::telemetry::record::root(readiness);
         admitted
     }
@@ -284,6 +322,10 @@ pub struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
+    pub(super) fn observing(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+
     /// Wait until admission closes and draining begins.
     pub async fn draining(&self) {
         self.shared.draining().await;
@@ -308,14 +350,13 @@ impl ShutdownSignal {
     }
 }
 
-/// Private ownership of coordinator-only transitions and clocks.
 #[derive(Clone)]
 pub(super) struct LifecycleCoordinator {
     pub(super) shared: Arc<Shared>,
 }
 
 impl LifecycleCoordinator {
-    pub(super) fn new(supervised: bool) -> (Self, ReadinessApproval) {
+    pub(super) fn new(supervised: Supervision) -> (Self, ReadinessApproval) {
         let shared = Arc::new(Shared::new(supervised));
         (
             Self {
@@ -332,9 +373,7 @@ impl LifecycleCoordinator {
     }
 
     pub(super) fn signal(&self) -> ShutdownSignal {
-        ShutdownSignal {
-            shared: self.shared.clone(),
-        }
+        ShutdownSignal::observing(self.shared.clone())
     }
 
     pub(super) fn is_draining(&self) -> bool {
@@ -342,6 +381,64 @@ impl LifecycleCoordinator {
             self.shared.readiness(),
             Readiness::Draining | Readiness::Stopped
         )
+    }
+
+    pub(super) fn periodic_admission(
+        &self,
+        support: PeriodicRole,
+        graceful: Duration,
+    ) -> PeriodicAdmission {
+        PeriodicAdmission {
+            shared: self.shared.clone(),
+            support,
+            graceful,
+        }
+    }
+}
+
+pub(crate) struct PeriodicGrant {
+    pub(crate) forced_at: Option<Instant>,
+}
+
+pub(crate) struct PeriodicAdmission {
+    shared: Arc<Shared>,
+    support: PeriodicRole,
+    graceful: Duration,
+}
+
+impl PeriodicAdmission {
+    pub(crate) fn admit(&self, phase: StartupPhase) -> Option<PeriodicGrant> {
+        let role = match phase {
+            StartupPhase::Initializing => PeriodicRole::Ordinary,
+            StartupPhase::Running => self.support,
+        };
+        match self.shared.admit_periodic(role, self.graceful) {
+            Decision::Admitted { forced_at } => Some(PeriodicGrant { forced_at }),
+            Decision::Stopped => None,
+        }
+    }
+
+    pub(crate) async fn stopping(&self) {
+        if self.support == PeriodicRole::Support {
+            self.shared.support_stopping().await;
+        } else {
+            self.shared.draining().await;
+        }
+    }
+
+    pub(crate) async fn draining(&self) {
+        self.shared.draining().await;
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        matches!(
+            self.shared.readiness(),
+            Readiness::Draining | Readiness::Stopped
+        )
+    }
+
+    pub(crate) fn operation_token(&self) -> CancellationToken {
+        self.shared.operation_token()
     }
 }
 
@@ -397,7 +494,6 @@ impl ReadinessApproval {
 pub struct ComponentExit(());
 
 impl ComponentExit {
-    /// Exit proof for library-owned managed components.
     pub(super) fn managed() -> Self {
         Self(())
     }
@@ -454,6 +550,34 @@ impl RunningComponent {
     /// Whether forced cooperative cancellation has already been requested.
     pub fn is_cancelled(&self) -> bool {
         self.shutdown.is_cancelled()
+    }
+
+    /// When the owning supervisor requests abort of unfinished direct tasks;
+    /// see [`ShutdownSignal::abort_deadline`] for its limits.
+    ///
+    /// ```
+    /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), batter_core::BoxError> {
+    /// let second = std::time::Duration::from_secs(1);
+    /// let cleanup = CleanupBudget::new(second, second, second)?;
+    /// let mut supervisor = Supervisor::new(ShutdownBudget::new(second, second, second, cleanup)?);
+    /// supervisor.register("worker", |startup| async move {
+    ///     let running = startup.acknowledge_started();
+    ///     assert!(running.abort_deadline().is_none());
+    ///     running.draining().await;
+    ///     // Descendants ended before this instant leave the component joined.
+    ///     assert!(running.abort_deadline().expect("drained") > tokio::time::Instant::now());
+    ///     Ok(running.stopped())
+    /// })?;
+    /// let (handle, process) = (supervisor.handle(), supervisor.start());
+    /// handle.status().wait_ready().await.expect("the worker acknowledged");
+    /// handle.request();
+    /// assert!(process.wait().await.expect("the report is published").is_success());
+    /// # Ok(()) }
+    /// ```
+    pub fn abort_deadline(&self) -> Option<tokio::time::Instant> {
+        self.shutdown.abort_deadline()
     }
 
     /// Produce the exit proof once the component's running work has finished.
@@ -557,4 +681,10 @@ impl ComponentStartup {
     pub(super) fn into_parts(self) -> (ShutdownSignal, PendingComponentStart) {
         (self.shutdown, self.pending)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupPhase {
+    Initializing,
+    Running,
 }

@@ -1,16 +1,13 @@
-//! Application expectations retain the complete unexpected native quota outcome.
-
 use super::Outcome;
 use batter::runlimit::{
-    RunResult,
-    native::{Denial, QuotaDenial},
+    Admission, RunResult,
+    native::{Allowance, Denial, QuotaDenial},
     postgres::BatchCheckError,
 };
 use std::{convert::Infallible, error::Error, fmt};
 
 type QuotaOutcome = RunResult<(), Infallible, BatchCheckError>;
 
-/// The result is inspectable explicitly, but never printed by this report.
 pub(super) struct UnexpectedQuotaOutcome {
     expected: &'static str,
     pub(super) result: QuotaOutcome,
@@ -43,14 +40,19 @@ impl Error for UnexpectedQuotaOutcome {
     }
 }
 
-pub(super) fn expect_admission(result: QuotaOutcome) -> Outcome {
-    match result {
-        RunResult::Admitted { work: Ok(()), .. } => Ok(()),
-        result => Err(Box::new(UnexpectedQuotaOutcome {
-            expected: "first check must admit",
-            result,
-        })),
+pub(super) fn expect_admission(result: QuotaOutcome) -> Outcome<Allowance> {
+    if let RunResult::Admitted {
+        admission: Admission::Allowed { allowances },
+        work: Ok(()),
+    } = &result
+        && let [allowance] = allowances.iter().collect::<Vec<_>>()[..]
+    {
+        return Ok(allowance);
     }
+    Err(Box::new(UnexpectedQuotaOutcome {
+        expected: "first check must admit with one allowance",
+        result,
+    }))
 }
 
 pub(super) fn expect_exhaustion(result: QuotaOutcome) -> Outcome<QuotaDenial> {

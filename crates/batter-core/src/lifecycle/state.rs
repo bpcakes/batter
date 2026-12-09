@@ -1,11 +1,8 @@
-//! The only owner of lifecycle state transitions and admission decisions.
-//!
-//! All transitions share one mutex. An atomic snapshot keeps readiness reads
-//! available while admission is held; publishing it requires that same guard.
-//! Callers cannot write readiness or startup/shutdown flags.
-
 #[cfg(test)]
 mod tests;
+
+mod readiness;
+pub(crate) use readiness::ReadinessProgress;
 
 use super::{ProcessAdmissionError, Readiness};
 use std::sync::{
@@ -19,15 +16,11 @@ pub(super) struct Shared {
     admission: Mutex<AdmissionState>,
     published_readiness: AtomicU8,
     drain: CancellationToken,
+    support_stop: CancellationToken,
     cancel: CancellationToken,
     changed: Notify,
 }
 
-/// One pending component-start acknowledgement paired with its lifecycle.
-///
-/// The token is created only while registering a component, cannot be cloned,
-/// and consumes itself when acknowledging. Dropping it deliberately leaves the
-/// component pending; only actual initialization may remove that readiness gate.
 pub(super) struct PendingComponentStart {
     shared: Arc<Shared>,
 }
@@ -40,30 +33,91 @@ impl PendingComponentStart {
 
 struct AdmissionState {
     readiness: Readiness,
-    supervised: bool,
+    progress: ReadinessProgress,
+    supervision: Supervision,
     driver_started: bool,
     ready_requested: bool,
     pending_startups: usize,
     finite_active: usize,
-    forced: bool,
     failed: bool,
-    stop_started: Option<Instant>,
+    support_closed: bool,
+    clock: StopClock,
+}
+
+#[derive(Clone, Copy)]
+enum StopClock {
+    Running,
+    Draining {
+        started: Instant,
+    },
+    Forced {
+        started: Instant,
+        cancelled: Instant,
+    },
+}
+
+impl StopClock {
+    fn started(self) -> Option<Instant> {
+        match self {
+            Self::Running => None,
+            Self::Draining { started } | Self::Forced { started, .. } => Some(started),
+        }
+    }
+
+    fn cancelled(self) -> Option<Instant> {
+        match self {
+            Self::Forced { cancelled, .. } => Some(cancelled),
+            Self::Running | Self::Draining { .. } => None,
+        }
+    }
+
+    fn drain(&mut self, since: Instant) {
+        let since = since.min(Instant::now());
+        match self {
+            Self::Running => *self = Self::Draining { started: since },
+            Self::Draining { started } | Self::Forced { started, .. } => {
+                *started = (*started).min(since)
+            }
+        }
+    }
+
+    fn force(&mut self, now: Instant) {
+        match *self {
+            Self::Running => {
+                *self = Self::Forced {
+                    started: now,
+                    cancelled: now,
+                }
+            }
+            Self::Draining { started } => {
+                *self = Self::Forced {
+                    started,
+                    cancelled: now,
+                }
+            }
+            Self::Forced { .. } => {}
+        }
+    }
 }
 
 impl AdmissionState {
     fn publish_ready(&mut self) {
         if self.readiness == Readiness::Starting
             && self.ready_requested
-            && (!self.supervised || self.driver_started)
+            && (self.supervision == Supervision::Standalone || self.driver_started)
             && self.pending_startups == 0
         {
+            if !self.progress.may_become_ready() {
+                return;
+            }
             self.readiness = Readiness::Ready;
+            self.progress = ReadinessProgress::Ready;
         }
     }
 
     fn request_drain(&mut self, started: Instant) {
-        let started = started.min(Instant::now());
-        self.stop_started = Some(self.stop_started.map_or(started, |old| old.min(started)));
+        self.progress.stop();
+        self.clock.drain(started);
         if self.readiness != Readiness::Stopped {
             self.readiness = Readiness::Draining;
         }
@@ -71,24 +125,34 @@ impl AdmissionState {
 }
 
 impl Shared {
-    pub(super) fn new(supervised: bool) -> Self {
+    pub(super) fn new(supervision: Supervision) -> Self {
         Self {
             admission: Mutex::new(AdmissionState {
                 readiness: Readiness::Starting,
-                supervised,
+                progress: ReadinessProgress::Pending(None),
+                supervision,
                 driver_started: false,
                 ready_requested: false,
                 pending_startups: 0,
                 finite_active: 0,
-                forced: false,
                 failed: false,
-                stop_started: None,
+                support_closed: false,
+                clock: StopClock::Running,
             }),
             published_readiness: AtomicU8::new(Readiness::Starting as u8),
             drain: CancellationToken::new(),
+            support_stop: CancellationToken::new(),
             cancel: CancellationToken::new(),
             changed: Notify::new(),
         }
+    }
+
+    pub(super) fn abort_deadline(&self) -> Option<Instant> {
+        let state = self.lock();
+        let Supervision::Driven(allowance) = state.supervision else {
+            return None;
+        };
+        state.clock.started()?.checked_add(allowance)
     }
 
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
@@ -113,7 +177,6 @@ impl Shared {
         }
     }
 
-    // The only snapshot writer. Its argument retains the transition lock.
     fn publish_readiness(&self, state: &MutexGuard<'_, AdmissionState>) {
         self.published_readiness
             .store(state.readiness as u8, Ordering::Release);
@@ -169,6 +232,7 @@ impl Shared {
         {
             let mut state = self.lock();
             state.readiness = Readiness::Stopped;
+            state.progress.stop();
             self.publish_readiness(&state);
         }
         self.changed.notify_waiters();
@@ -190,16 +254,30 @@ impl Shared {
     }
 
     pub(super) fn stop_started(&self) -> Option<Instant> {
-        self.lock().stop_started
+        self.lock().clock.started()
+    }
+
+    pub(super) fn cancelled_at(&self) -> Option<Instant> {
+        self.lock().clock.cancelled()
     }
 
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
+        self.earlier_than(known, Self::stop_started).await
+    }
+
+    pub(super) async fn abort_before(&self, known: Instant) -> Instant {
+        self.earlier_than(known, Self::abort_deadline).await
+    }
+
+    // Enable notification before each read so changes between read and wait are
+    // never missed.
+    async fn earlier_than(&self, known: Instant, read: fn(&Self) -> Option<Instant>) -> Instant {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(started) = self.stop_started().filter(|started| *started < known) {
-                return started;
+            if let Some(instant) = read(self).filter(|instant| *instant < known) {
+                return instant;
             }
             changed.await;
         }
@@ -220,13 +298,63 @@ impl Shared {
     pub(super) fn force_cancel(&self) {
         {
             let mut state = self.lock();
-            state.request_drain(Instant::now());
-            state.forced = true;
+            let now = Instant::now();
+            state.request_drain(now);
+            // Recorded before the token fires, so whoever observes the
+            // cancellation finds when it began.
+            state.clock.force(now);
+            state.support_closed = true;
             self.publish_readiness(&state);
         }
         self.drain.cancel();
+        self.support_stop.cancel();
         self.cancel.cancel();
         self.changed.notify_waiters();
+    }
+
+    // Set the flag under the transition mutex before cancelling the token so no
+    // grant follows an observed stop; wake support futures outside the mutex.
+    pub(super) fn close_support(&self) {
+        {
+            let mut state = self.lock();
+            state.support_closed = true;
+        }
+        self.support_stop.cancel();
+        self.changed.notify_waiters();
+    }
+
+    pub(super) async fn support_stopping(&self) {
+        self.support_stop.cancelled().await;
+    }
+
+    pub(super) fn is_support_stopping(&self) -> bool {
+        self.support_stop.is_cancelled()
+    }
+
+    pub(super) fn admit_periodic(
+        &self,
+        support: PeriodicRole,
+        graceful: std::time::Duration,
+    ) -> PeriodicAdmission {
+        let support = support == PeriodicRole::Support;
+        let state = self.lock();
+        if state.clock.cancelled().is_some() || !state.driver_started {
+            return PeriodicAdmission::Stopped;
+        }
+        let draining = matches!(state.readiness, Readiness::Draining | Readiness::Stopped);
+        if support {
+            if state.support_closed {
+                return PeriodicAdmission::Stopped;
+            }
+        } else if draining || state.failed {
+            return PeriodicAdmission::Stopped;
+        }
+        PeriodicAdmission::Admitted {
+            forced_at: draining.then(|| {
+                let started = state.clock.started().unwrap_or_else(Instant::now);
+                started.checked_add(graceful).unwrap_or(started)
+            }),
+        }
     }
 
     pub(super) fn fail_task(&self) {
@@ -276,19 +404,17 @@ impl Shared {
     }
 }
 
-/// Retains the transition lock through the actual bounded enqueue. There is no
-/// mutable access to state outside this module. Native enqueue may wake its
-/// receiver under this guard; readiness snapshots therefore remain lock-free.
 pub(super) struct Admission<'a>(MutexGuard<'a, AdmissionState>);
 
 impl Admission<'_> {
     pub(super) fn check(
         &self,
         ancestor: Option<&AtomicBool>,
-        queue_closed: bool,
+        queue_closed: QueueState,
     ) -> Result<(), ProcessAdmissionError> {
+        let queue_closed = queue_closed == QueueState::Closed;
         let state = &self.0;
-        if state.forced
+        if state.clock.cancelled().is_some()
             || state.failed
             || queue_closed
             || ancestor.is_some_and(|active| !active.load(Ordering::Acquire))
@@ -309,4 +435,28 @@ impl Admission<'_> {
     pub(super) fn admit_finite(&mut self) {
         self.0.finite_active += 1;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeriodicAdmission {
+    Admitted { forced_at: Option<Instant> },
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Supervision {
+    Driven(std::time::Duration),
+    Standalone,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeriodicRole {
+    Support,
+    Ordinary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueueState {
+    Closed,
+    Open,
 }

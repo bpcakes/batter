@@ -1,5 +1,3 @@
-//! Final export ordering against real supervisor, startup and cleanup outcomes.
-
 use super::{super::Schedule, Harness, QUIET, collector::Behavior, counter, find, series};
 use crate::diagnostics::{Closure, DiagnosticClosure, ExportFailure, ExportOutcome, FinalCoverage};
 use batter_core::{
@@ -56,8 +54,6 @@ fn final_export_follows_cleanup_and_the_shutdown_metric_after_stopped() {
         let service = async move { running.shutdown_checked().await.map(|_| ()) };
         let control = async {
             cleanup_started.await.unwrap();
-            // Drain, readiness loss and cleanup are all in progress: none of
-            // them can begin finalization.
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(collector.requests().is_empty());
             release.send(()).unwrap();
@@ -104,7 +100,7 @@ fn startup_failure_cleanup_is_exported_without_a_shutdown() {
         let context = batter_core::operation::OperationOwner::new(Duration::from_secs(5))
             .unwrap()
             .into_context();
-        let mut starting = Startup::scoped(supervisor(), context, cleanup_budget(), |scope| {
+        let starting = Startup::scoped(supervisor(), context, cleanup_budget(), |scope| {
             Box::pin(async move {
                 scope
                     .stage("resource.acquire")
@@ -117,7 +113,7 @@ fn startup_failure_cleanup_is_exported_without_a_shutdown() {
             })
         })
         .start();
-        let service = async move { starting.wait().await.map(|_| ()) };
+        let service = async move { starting.finish().await.map(|_| ()) };
         session.around(service, |_| FinalCoverage::Reported).await
     });
     assert_eq!(report.final_export, ExportOutcome::Acknowledged);
@@ -193,7 +189,6 @@ fn in_flight_periodic_export_settles_before_the_final_snapshot() {
     let collector = harness.collector();
     let (_, report) = harness.run(&recorder, async {
         let service = async {
-            // Ends while the second periodic attempt is stalled in flight.
             tokio::time::sleep(Duration::from_millis(350)).await;
             collector.set(Behavior::Accept);
         };
@@ -206,7 +201,6 @@ fn in_flight_periodic_export_settles_before_the_final_snapshot() {
     assert_eq!(periodic.last_failure, Some(ExportFailure::HeadersTimedOut));
     assert!(periodic.coalesced_intervals >= 1, "{periodic:?}");
     assert_eq!(report.final_export, ExportOutcome::Acknowledged);
-    // Every periodic attempt settled once, then exactly one final request.
     assert_eq!(
         collector.requests().len() as u64,
         periodic.attempts + 1,

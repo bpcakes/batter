@@ -82,8 +82,6 @@ fn startup_report_and_cleanup_tracing_hide_retained_secret_bearing_causes() {
             .build()
             .unwrap()
             .block_on(async {
-                // Feed an actual native parser error into the startup report boundary.
-                // This is a diagnostic fixture, not a root acquiring on invalid config.
                 let error = crate::load(&[(
                     "DATABASE_URL",
                     "postgres://user:secret-marker%2540@host/db?sslmode=secret-marker",
@@ -93,7 +91,7 @@ fn startup_report_and_cleanup_tracing_hide_retained_secret_bearing_causes() {
                 let cleanup = CleanupBudget::new(second, second, second).unwrap();
                 let supervisor =
                     Supervisor::new(ShutdownBudget::new(second, second, second, cleanup).unwrap());
-                let mut starting = Startup::new(
+                let starting = Startup::new(
                     supervisor,
                     batter::operation::OperationOwner::new(second)
                         .unwrap()
@@ -113,7 +111,7 @@ fn startup_report_and_cleanup_tracing_hide_retained_secret_bearing_causes() {
                     },
                 )
                 .start();
-                let Err(StartupError::Failed(report)) = starting.wait().await else {
+                let Err(StartupError::Failed(report)) = starting.finish().await else {
                     panic!("expected retained startup failure");
                 };
                 tracing::error!(report = %report, alternate = ?report, "startup rejected");

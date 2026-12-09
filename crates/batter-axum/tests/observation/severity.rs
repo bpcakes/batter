@@ -13,10 +13,11 @@ use axum::{
     routing::get,
 };
 use batter_axum::{
-    HttpObservationLevel, RequestPolicy, ResponseConstructionBudget, observe_http, readiness,
+    HttpObservationLevel, ReadinessPolicy, RequestPolicy, ResponseConstructionBudget,
+    low_level::{dependency_readiness, operational_http},
 };
 use batter_core::lifecycle::ShutdownHandle;
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 use tower::ServiceExt;
 use tracing::{Level, instrument::WithSubscriber};
 
@@ -32,7 +33,7 @@ fn assert_level(capture: &Capture, level: Level) {
 
 #[test]
 fn explicit_response_levels_preserve_status_fields_identity_and_response() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         for level in [
             Level::ERROR,
             Level::WARN,
@@ -91,7 +92,7 @@ fn explicit_response_levels_preserve_status_fields_identity_and_response() {
 
 #[test]
 fn defaults_ignore_request_extensions_and_client_level_headers() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         for (status, outcome, level) in [
             (StatusCode::OK, "completed", Level::INFO),
             (StatusCode::FOUND, "completed", Level::INFO),
@@ -152,20 +153,14 @@ fn readiness_policy_is_explicit_and_does_not_demote_other_unguarded_failures() {
                 let router = Router::new()
                     .route(
                         "/ready",
-                        get(|state| async move {
-                            // This application treats its lifecycle probe as informational.
-                            (
-                                Extension(HttpObservationLevel(Level::INFO)),
-                                readiness(state).await,
-                            )
-                        }),
+                        get(dependency_readiness::<Infallible>)
+                            .with_state(ReadinessPolicy::lifecycle_only(handle.status())),
                     )
                     .route(
                         "/failure",
                         get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
                     )
-                    .with_state(handle.status())
-                    .layer(middleware::from_fn(observe_http));
+                    .layer(middleware::from_fn(operational_http));
                 let response = router.oneshot(request("GET", path)).await.unwrap();
                 let status = if path == "/ready" && phase == "ready" {
                     200
@@ -193,63 +188,62 @@ fn readiness_policy_is_explicit_and_does_not_demote_other_unguarded_failures() {
 
 #[tokio::test(start_paused = true)]
 async fn failure_renderers_select_severity_for_admission_and_deadline_responses() {
-    for mode in [Boundary::Split, Boundary::Combined] {
-        for phase in ["starting", "draining", "deadline"] {
-            let capture = Capture::new();
-            let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
-            if phase != "starting" {
-                approval.approve();
-            }
-            if phase == "draining" {
-                handle.request();
-            }
-            let policy = RequestPolicy::new(
-                handle.operation_admission(),
-                ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-            )
-            .with_failure_renderer(|failure, _parts| {
-                (
-                    failure.status(),
-                    Extension(HttpObservationLevel(Level::INFO)),
-                    [("x-failure-code", failure.code())],
-                    "secret-renderer-body",
-                )
-                    .into_response()
-            });
-            let router = mode.apply(
-                Router::new().route(
-                    "/work",
-                    get(move || async move {
-                        assert_eq!(
-                            phase, "deadline",
-                            "admission must reject before the handler"
-                        );
-                        std::future::pending::<StatusCode>().await
-                    }),
-                ),
-                policy,
-            );
-            let response = router
-                .oneshot(request("GET", "/work"))
-                .with_subscriber(capture.dispatch.clone())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                response.headers()["x-failure-code"],
-                if phase == "deadline" {
-                    "deadline_exceeded"
-                } else {
-                    "service_unavailable"
-                }
-            );
-            assert_eq!(
-                to_bytes(response.into_body(), 4096).await.unwrap(),
-                "secret-renderer-body"
-            );
-            assert_completion(&capture.text(), 503, "server_error", "/work", "GET");
-            assert_level(&capture, Level::INFO);
+    let mode = Boundary::Split;
+    for phase in ["starting", "draining", "deadline"] {
+        let capture = Capture::new();
+        let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+        if phase != "starting" {
+            approval.approve();
         }
+        if phase == "draining" {
+            handle.request();
+        }
+        let policy = RequestPolicy::new(
+            handle.operation_admission(),
+            ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
+        )
+        .with_failure_renderer(|failure, _parts| {
+            (
+                failure.status(),
+                Extension(HttpObservationLevel(Level::INFO)),
+                [("x-failure-code", failure.code())],
+                "secret-renderer-body",
+            )
+                .into_response()
+        });
+        let router = mode.apply(
+            Router::new().route(
+                "/work",
+                get(move || async move {
+                    assert_eq!(
+                        phase, "deadline",
+                        "admission must reject before the handler"
+                    );
+                    std::future::pending::<StatusCode>().await
+                }),
+            ),
+            policy,
+        );
+        let response = router
+            .oneshot(request("GET", "/work"))
+            .with_subscriber(capture.dispatch.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["x-failure-code"],
+            if phase == "deadline" {
+                "deadline_exceeded"
+            } else {
+                "service_unavailable"
+            }
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap(),
+            "secret-renderer-body"
+        );
+        assert_completion(&capture.text(), 503, "server_error", "/work", "GET");
+        assert_level(&capture, Level::INFO);
     }
 }
 
@@ -285,7 +279,7 @@ fn inner_response_middleware_can_replace_or_remove_an_override() {
                 router = router.layer(middleware::from_fn(remove_level));
             }
             let response = router
-                .layer(middleware::from_fn(observe_http))
+                .layer(middleware::from_fn(operational_http))
                 .oneshot(request("GET", "/work"))
                 .await
                 .unwrap();

@@ -89,41 +89,14 @@
 //! cargo test -p runlimit-postgres --test postgres -- --ignored
 //! ```
 
-use std::{
-    fmt,
-    future::Future,
-    sync::Arc,
-    time::{Duration, Instant as WallClockInstant},
-};
+use std::{fmt, future::Future, sync::Arc};
 
-use runlimit_core::{
-    AdmissionObservation, BatchDecision, Check, CleanupObservation, CleanupOutcome, Decision,
-    FixedWindowPolicy, Limiter, Observation, Observer, observe_safely, validate_batch,
-};
-use sqlx::{
-    PgPool, Postgres,
-    migrate::{MigrateError, Migrator},
-    pool::PoolConnection,
-};
-use tokio::time::Instant;
-
-#[derive(Debug)]
-pub(crate) enum ConnectionOutcome<T> {
-    Reusable(T),
-    MustClose(T),
-}
-
-impl<T> ConnectionOutcome<T> {
-    fn map<U>(self, map: impl FnOnce(T) -> U) -> ConnectionOutcome<U> {
-        match self {
-            Self::Reusable(value) => ConnectionOutcome::Reusable(map(value)),
-            Self::MustClose(value) => ConnectionOutcome::MustClose(map(value)),
-        }
-    }
-}
+use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, Observer};
+use sqlx::{PgPool, migrate::Migrator};
 
 mod admission;
 pub mod attempts;
+mod base;
 mod gcra;
 pub use gcra::{
     CREATE_RUNLIMIT_GCRA_SQL, GCRA_MIGRATOR, INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL,
@@ -132,31 +105,38 @@ pub use gcra::{
 mod config;
 mod errors;
 mod maintenance;
+mod pending;
 mod protocol;
+mod schema;
+mod statements;
+mod transaction;
 
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, StorageInvariantError,
+    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
+    StorageInvariantError,
 };
 pub use protocol::{CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD};
+pub use schema::{PostgresSchema, PostgresSchemaError, SchemaPolicyError};
 
-use admission::{
-    Admission, BatchSqlInput, acquire_check_connection, batch_decision, run_check_transaction,
-    single_decision,
-};
-use maintenance::{acquire_maintenance_connection, run_cleanup_transaction};
+use admission::{Admission, BatchSqlInput, batch_decision, run_check_transaction, single_decision};
+use base::{BundledHistory, PgLimiterBase};
+use maintenance::run_cleanup_transaction;
 
 #[cfg(test)]
-use admission::{
-    PendingAllowance, PendingDenial, PendingQuotaDenial, database_integer,
-    finish_denied_transaction,
-};
+use admission::interval;
 #[cfg(test)]
-use protocol::{
-    BATCH_PREFLIGHT_SQL, BATCH_UPSERT_SQL, CLEANUP_SQL, advisory_lock_id, capacity_shard,
-};
+use pending::PendingAllowance;
+#[cfg(test)]
+use protocol::{advisory_lock_id, capacity_shard};
 #[cfg(test)]
 use sqlx::postgres::types::PgInterval;
+#[cfg(test)]
+use statements::fixed_window::CLEANUP_SQL;
+#[cfg(test)]
+use tokio::time::Instant;
+#[cfg(test)]
+use transaction::{ConnectionOutcome, finish_denied_transaction};
 
 /// SQL for the immutable `20260723000000_create_runlimit_fixed_windows`
 /// migration.
@@ -165,6 +145,12 @@ use sqlx::postgres::types::PgInterval;
 /// migration stream instead of running [`MIGRATOR`] against a shared
 /// `_sqlx_migrations` history. Apply it before
 /// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
     include_str!("../migrations/20260723000000_create_runlimit_fixed_windows.sql");
 
@@ -174,7 +160,8 @@ pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
 /// Strict host migrators can copy this SQL into their application-owned
 /// migration stream after [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`]. The
 /// application remains responsible for assigning versions that fit its own
-/// migration history.
+/// migration history. Run it under the same `search_path` as
+/// [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
     include_str!("../migrations/20260725000000_set_runlimit_fixed_windows_fillfactor.sql");
 
@@ -183,7 +170,8 @@ pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
 ///
 /// This migration assigns every persisted counter to one of 256 stable
 /// capacity shards and installs a trigger-maintained row-count ledger. Apply it
-/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`], under the same
+/// `search_path` as [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
     include_str!("../migrations/20260726000000_bound_runlimit_fixed_window_cardinality.sql");
 
@@ -194,6 +182,16 @@ pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
 /// pooled application that shares `_sqlx_migrations`, prefer
 /// [`PostgresLimiter::migrate`] and configure every other participating
 /// [`Migrator`] to set [`Migrator::set_ignore_missing`] to `true`.
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
+#[expect(
+    clippy::disallowed_types,
+    reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
+)]
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// A replica-safe rate limiter backed by a `PostgreSQL` pool.
@@ -202,39 +200,37 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// counted.
 #[derive(Clone)]
 pub struct PostgresLimiter {
-    pool: PgPool,
-    config: PostgresConfig,
-    observer: Option<Arc<dyn Observer>>,
+    base: PgLimiterBase<dyn Observer>,
 }
 
 impl fmt::Debug for PostgresLimiter {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PostgresLimiter")
-            .field("pool", &self.pool)
-            .field("config", &self.config)
-            .field("has_observer", &self.observer.is_some())
-            .finish_non_exhaustive()
+        self.base.fmt_debug("PostgresLimiter", formatter)
     }
 }
 
 impl PostgresLimiter {
-    /// Creates a limiter using `pool` and the default [`PostgresConfig`].
+    /// Creates a limiter using `pool`, the tables in `schema` and the default
+    /// [`PostgresConfig`].
     ///
     /// Call [`Self::migrate`] during application startup before admitting
-    /// requests.
-    pub const fn new(pool: PgPool) -> Self {
+    /// requests. Every operation runs under a `search_path` pinned to
+    /// `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresLimiter::new(pool)` became `PostgresLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            pool,
-            config: PostgresConfig::new(),
-            observer: None,
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
     /// Returns this limiter with an explicit runtime configuration.
     #[must_use]
     pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.config = config;
+        self.base.set_config(config);
         self
     }
 
@@ -245,18 +241,18 @@ impl PostgresLimiter {
     /// cleanup results.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.observer = Some(observer);
+        self.base.set_observer(observer);
         self
     }
 
     /// Returns the underlying connection pool.
     pub const fn pool(&self) -> &PgPool {
-        &self.pool
+        self.base.pool()
     }
 
     /// Returns the backend runtime configuration.
     pub const fn config(&self) -> PostgresConfig {
-        self.config
+        self.base.config()
     }
 
     /// Applies the bundled Runlimit database migrations.
@@ -268,27 +264,22 @@ impl PostgresLimiter {
     /// Applications that keep a strict host migrator should instead vendor the
     /// bundled SQL into their application-owned migration stream.
     ///
-    /// Migration locking is session scoped. An acquired connection is returned
-    /// to the pool only after a successful run and unlock; an error or
-    /// cancellation closes it instead.
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection whose session `search_path` names only that schema, so the
+    /// tables and the `_sqlx_migrations` history are created there. That
+    /// connection is always closed afterwards, never returned to the pool.
     ///
     /// # Errors
     ///
-    /// Returns an error if migration metadata cannot be read or `PostgreSQL`
-    /// rejects a migration.
+    /// Returns [`MigrateError::InvalidSchema`] when the schema is missing,
+    /// lacks `USAGE` or lets `PUBLIC` create in it, and
+    /// [`MigrateError::Migration`] when migration metadata cannot be read or
+    /// `PostgreSQL` rejects a migration.
+    ///
+    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
+    /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        let connection = self.pool.acquire().await?;
-        let mut guarded_connection = ConnectionCancellationGuard::new(connection);
-        let mut migrator = sqlx::migrate!("./migrations");
-        migrator.set_ignore_missing(true);
-
-        let result = migrator
-            .run_direct(None, &mut **guarded_connection.connection(), false)
-            .await;
-        if result.is_ok() {
-            guarded_connection.reuse();
-        }
-        result
+        self.base.migrate(BundledHistory::FixedWindow).await
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
@@ -304,12 +295,11 @@ impl PostgresLimiter {
     /// commit are [`CheckError::DefinitelyNotConsumed`]. Any commit error is
     /// conservatively classified as [`CheckError::CommitOutcomeUnknown`].
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
-        let started = WallClockInstant::now();
-        let result = self
-            .run_checks(std::slice::from_ref(check), single_decision)
-            .await;
-        self.observe_single_admission(check, &result, started.elapsed());
-        result
+        self.base
+            .observed_check(check, || {
+                self.run_checks(std::slice::from_ref(check), single_decision)
+            })
+            .await
     }
 
     /// Atomically checks and consumes every quota in the nonempty `checks`.
@@ -338,53 +328,29 @@ impl PostgresLimiter {
     /// consume nothing. Database failures are [`BatchCheckError::Check`] with
     /// the same classification as [`Self::check`].
     pub async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, BatchCheckError> {
-        let started = WallClockInstant::now();
-        let result = self.check_all_unobserved(checks).await;
-        self.observe_batch_admission(checks, &result, started.elapsed());
-        result
-    }
-
-    async fn check_all_unobserved(
-        &self,
-        checks: &[Check<'_>],
-    ) -> Result<BatchDecision, BatchCheckError> {
-        validate_batch(checks, self.config.max_batch_size())?;
-        let batch_size = checks.len();
-        Ok(self
-            .run_checks(checks, move |admission| {
-                batch_decision(batch_size, admission)
+        self.base
+            .observed_batch(checks, || {
+                self.run_checks(checks, |admission| batch_decision(checks.len(), admission))
             })
-            .await?)
+            .await
     }
 
-    /// Runs one admission transaction for a validated, nonempty slice of
-    /// checks and shapes its outcome with `build`.
     async fn run_checks<D>(
         &self,
         checks: &[Check<'_>],
         build: impl FnOnce(Admission) -> Result<D, CheckError>,
     ) -> Result<D, CheckError> {
-        // Materialize every SQL array and both lock orders before reserving a
-        // pool slot. Every database phase then consumes the exact same key
-        // arrays, preventing identity drift between locking and mutation.
         let input = BatchSqlInput::from_checks(checks);
-        let connection =
-            acquire_check_connection(&self.pool, self.config.pool_acquire_timeout()).await?;
-        // Pool contention does not consume the database-work budget. A
-        // survivor receives a fresh deadline for begin, statements, locks,
-        // rollback, and commit.
-        let deadline = Instant::now() + self.config.operation_timeout();
-        let mut guarded_connection = ConnectionCancellationGuard::new(connection);
-        let outcome = run_check_transaction(
-            guarded_connection.connection(),
+        let mut connection = self.base.check_connection().await?;
+        let result = run_check_transaction(
+            &mut connection,
             &input,
             checks,
-            self.config.maximum_rows_per_shard(),
-            deadline,
+            self.base.config().maximum_rows_per_shard(),
             build,
         )
         .await;
-        guarded_connection.finish(outcome)
+        connection.finish(result)
     }
 
     /// Deletes at most `maximum_rows` expired windows and releases their
@@ -403,85 +369,9 @@ impl PostgresLimiter {
     /// [`MaintenanceError::may_have_removed_rows`]. Cleanup only targets
     /// already-expired rows and never consumes quota.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
-        let started = WallClockInstant::now();
-        let result = self.cleanup_expired_unobserved(maximum_rows).await;
-        self.observe_cleanup(maximum_rows, &result, started.elapsed());
-        result
-    }
-
-    async fn cleanup_expired_unobserved(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
-        if maximum_rows == 0 {
-            return Ok(0);
-        }
-
-        let connection =
-            acquire_maintenance_connection(&self.pool, self.config.pool_acquire_timeout()).await?;
-        let deadline = Instant::now() + self.config.operation_timeout();
-        let mut guarded_connection = ConnectionCancellationGuard::new(connection);
-        let outcome =
-            run_cleanup_transaction(guarded_connection.connection(), maximum_rows, deadline).await;
-        guarded_connection.finish(outcome)
-    }
-
-    fn observe_single_admission(
-        &self,
-        check: &Check<'_>,
-        result: &Result<Decision, CheckError>,
-        elapsed: Duration,
-    ) {
-        match result {
-            Ok(decision) => self
-                .observe_admission(|| AdmissionObservation::from_check(check, decision, elapsed)),
-            Err(error) => self.observe_admission(|| {
-                AdmissionObservation::failed_check(check, error.consumption(), elapsed)
-            }),
-        }
-    }
-
-    fn observe_batch_admission(
-        &self,
-        checks: &[Check<'_>],
-        result: &Result<BatchDecision, BatchCheckError>,
-        elapsed: Duration,
-    ) {
-        match result {
-            Ok(decision) => self
-                .observe_admission(|| AdmissionObservation::from_batch(checks, decision, elapsed)),
-            Err(error) => {
-                self.observe_admission(|| {
-                    AdmissionObservation::failed_batch(checks, error.consumption(), elapsed)
-                });
-            }
-        }
-    }
-
-    fn observe_admission<'a>(&self, build_observation: impl FnOnce() -> AdmissionObservation<'a>) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-        let admission = build_observation();
-        observe_safely(observer.as_ref(), &Observation::Admission(admission));
-    }
-
-    fn observe_cleanup(
-        &self,
-        requested: u32,
-        result: &Result<u64, MaintenanceError>,
-        elapsed: Duration,
-    ) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-        let requested = usize::try_from(requested).unwrap_or(usize::MAX);
-        let outcome = match result {
-            Ok(removed) => CleanupOutcome::Confirmed { removed: *removed },
-            Err(error) if error.may_have_removed_rows() => CleanupOutcome::Unknown,
-            Err(_) => CleanupOutcome::NoEffect,
-        };
-        observe_safely(
-            observer.as_ref(),
-            &Observation::Cleanup(CleanupObservation::new(requested, outcome, elapsed)),
-        );
+        self.base
+            .observed_cleanup(maximum_rows, run_cleanup_transaction)
+            .await
     }
 }
 
@@ -505,50 +395,6 @@ impl Limiter for PostgresLimiter {
     }
 }
 
-struct ConnectionCancellationGuard {
-    connection: PoolConnection<Postgres>,
-    armed: bool,
-}
-
-impl ConnectionCancellationGuard {
-    const fn new(connection: PoolConnection<Postgres>) -> Self {
-        Self {
-            connection,
-            armed: true,
-        }
-    }
-
-    const fn connection(&mut self) -> &mut PoolConnection<Postgres> {
-        &mut self.connection
-    }
-
-    const fn reuse(&mut self) {
-        self.armed = false;
-    }
-
-    fn finish<T, E>(mut self, outcome: ConnectionOutcome<Result<T, E>>) -> Result<T, E> {
-        match outcome {
-            ConnectionOutcome::Reusable(result) => {
-                self.reuse();
-                result
-            }
-            ConnectionOutcome::MustClose(result) => result,
-        }
-    }
-}
-
-impl Drop for ConnectionCancellationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            // Dropping an SQLx query future does not send a PostgreSQL cancel
-            // request. Close the socket instead of returning a potentially
-            // busy connection to the pool when either Runlimit's deadline or
-            // cancellation of the outer limiter future wins the race.
-            self.connection.close_on_drop();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -560,8 +406,9 @@ mod tests {
     use super::*;
     use runlimit_core::{
         AdmissionOperation, AdmissionOutcome, Allowance, BatchDecisionView, BatchError, Capacity,
-        ConsumptionStatus, DecisionView, Denial, FixedWindowPolicy, MAX_LIMIT, MAX_WINDOW,
-        MAX_WINDOW_MILLIS, PolicyId, QuotaDenial, QuotaMode, ScopeId, SubjectKey,
+        CleanupOutcome, ConsumptionStatus, DecisionView, Denial, FixedWindowPolicy, MAX_LIMIT,
+        MAX_WINDOW, MAX_WINDOW_MILLIS, Observation, PolicyId, QuotaDenial, QuotaMode, ScopeId,
+        SubjectKey,
     };
 
     fn capacity(value: u64) -> Capacity {
@@ -604,7 +451,6 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((cleanup.requested(), cleanup.outcome())),
-                // The PostgreSQL backend has no local capacity to report.
                 Observation::Capacity(_) => {}
             }
         }
@@ -671,13 +517,17 @@ mod tests {
             .with_cost(MAX_LIMIT)
             .unwrap();
 
-        assert_eq!(database_integer(policy.limit().get()), i64::MAX);
-        assert_eq!(database_integer(check.cost()), i64::MAX);
-        let interval = PgInterval::try_from(policy.window().duration()).unwrap();
-        assert_eq!(interval.months, 0);
-        assert_eq!(interval.days, 0);
+        assert_eq!(policy.limit().get_i64(), i64::MAX);
+        assert_eq!(check.cost_i64(), i64::MAX);
+        let window = interval(policy.window());
         assert_eq!(
-            interval.microseconds,
+            window,
+            PgInterval::try_from(policy.window().duration()).unwrap()
+        );
+        assert_eq!(window.months, 0);
+        assert_eq!(window.days, 0);
+        assert_eq!(
+            window.microseconds,
             i64::try_from(MAX_WINDOW_MILLIS * 1_000).unwrap()
         );
     }
@@ -729,7 +579,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool.clone()).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
 
         assert!(matches!(
             limiter.check_all(&[]).await,
@@ -745,7 +596,8 @@ mod tests {
             [(0, CleanupOutcome::Confirmed { removed: 0 })]
         );
 
-        let panicking = PostgresLimiter::new(pool).with_observer(Arc::new(PanickingObserver));
+        let panicking = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(Arc::new(PanickingObserver));
         assert!(matches!(
             panicking.check_all(&[]).await,
             Err(BatchCheckError::InvalidBatch(BatchError::EmptyBatch))
@@ -759,20 +611,23 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(AdmissionMetadataObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let first_policy = policy("observed.failure.first", "client");
         let second_policy = policy("observed.failure.second", "client");
         let first = Check::new(key(1).bind(&first_policy));
         let second = Check::new(key(2).bind(&second_policy));
         let elapsed = Duration::from_millis(5);
 
-        limiter.observe_single_admission(&first, &Err(CheckError::CommitTimedOut), elapsed);
-        limiter.observe_batch_admission(
+        limiter
+            .base
+            .observe_check(&first, &Err(CheckError::CommitTimedOut), elapsed);
+        limiter.base.observe_batch(
             &[first],
             &Err(BatchCheckError::Check(CheckError::CommitTimedOut)),
             elapsed,
         );
-        limiter.observe_batch_admission(
+        limiter.base.observe_batch(
             &[first, second],
             &Err(BatchCheckError::Check(CheckError::CommitTimedOut)),
             elapsed,
@@ -809,30 +664,33 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let elapsed = Duration::from_millis(5);
 
-        limiter.observe_cleanup(7, &Ok(3), elapsed);
-        limiter.observe_cleanup(
+        limiter.base.observe_cleanup(7, &Ok(3), elapsed);
+        limiter.base.observe_cleanup(
             7,
             &Err(MaintenanceError::Database(sqlx::Error::RowNotFound)),
             elapsed,
         );
-        limiter.observe_cleanup(
+        limiter.base.observe_cleanup(
             7,
             &Err(MaintenanceError::TimedOutBeforeCommit {
                 phase: CleanupPhase::DeletingExpiredWindows,
             }),
             elapsed,
         );
-        limiter.observe_cleanup(
+        limiter.base.observe_cleanup(
             7,
             &Err(MaintenanceError::CommitOutcomeUnknown(
                 sqlx::Error::RowNotFound,
             )),
             elapsed,
         );
-        limiter.observe_cleanup(7, &Err(MaintenanceError::CommitTimedOut), elapsed);
+        limiter
+            .base
+            .observe_cleanup(7, &Err(MaintenanceError::CommitTimedOut), elapsed);
 
         assert_eq!(
             observer.cleanups.lock().unwrap().as_slice(),
@@ -843,27 +701,6 @@ mod tests {
                 (7, CleanupOutcome::Unknown),
                 (7, CleanupOutcome::Unknown),
             ]
-        );
-    }
-
-    #[test]
-    fn response_metadata_subtracts_only_authoritative_elapsed_time() {
-        let allowed = PendingAllowance::new(capacity(10), 6, Duration::from_millis(250))
-            .unwrap()
-            .finish(Duration::from_millis(80));
-        let denied = PendingDenial::Quota(PendingQuotaDenial {
-            limit: capacity(10),
-            retry_from_sample: Duration::from_millis(150),
-        })
-        .finish(Duration::from_millis(80));
-
-        assert_eq!(
-            allowed,
-            Allowance::new(capacity(10), 4, Duration::from_millis(170)).unwrap()
-        );
-        assert_eq!(
-            denied,
-            Denial::QuotaExceeded(QuotaDenial::new(capacity(10), Duration::from_millis(70)))
         );
     }
 
@@ -986,6 +823,8 @@ mod tests {
 
     #[test]
     fn batch_decisions_are_shaped_against_the_submitted_batch() {
+        const BATCH_MISMATCH: &str = "batch decision did not match the submitted batch";
+
         let allowance = Allowance::new(capacity(10), 4, Duration::from_secs(1)).unwrap();
         let quota = QuotaDenial::new(capacity(10), Duration::from_secs(1));
 
@@ -1027,7 +866,22 @@ mod tests {
             },
         )
         .expect_err("a denial outside the batch is a failure");
-        assert!(matches!(out_of_range, CheckError::StorageInvariant(_)));
+        assert!(
+            matches!(&out_of_range, CheckError::StorageInvariant(error) if error.detail() == BATCH_MISMATCH),
+            "{out_of_range:?}"
+        );
+        let shadow_out_of_range = batch_decision(
+            2,
+            Admission::ShadowDenied {
+                index: 2,
+                denial: quota,
+            },
+        )
+        .expect_err("a shadow denial outside the batch is a failure");
+        assert!(
+            matches!(&shadow_out_of_range, CheckError::StorageInvariant(error) if error.detail() == BATCH_MISMATCH),
+            "{shadow_out_of_range:?}"
+        );
     }
 
     #[test]
@@ -1089,7 +943,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)
@@ -1119,7 +973,8 @@ mod tests {
         let config = PostgresConfig::new()
             .with_max_batch_size(1)
             .expect("one is a valid batch limit");
-        let limiter = PostgresLimiter::new(pool).with_config(config);
+        let limiter =
+            PostgresLimiter::new(pool, crate::schema::unit_test_schema()).with_config(config);
 
         let error = limiter
             .check_all(&checks)
@@ -1146,7 +1001,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)
@@ -1223,30 +1078,30 @@ mod tests {
     #[test]
     fn cleanup_query_is_bounded_and_nonblocking() {
         assert_eq!(
-            CLEANUP_SQL.matches("pg_catalog.clock_timestamp()").count(),
+            CLEANUP_SQL
+                .sql()
+                .matches("pg_catalog.clock_timestamp()")
+                .count(),
             1
         );
-        assert!(CLEANUP_SQL.contains("AS MATERIALIZED"));
-        assert!(CLEANUP_SQL.contains("SELECT sampled_at\n        FROM authoritative_time"));
-        assert!(!CLEANUP_SQL.contains("window_expires_at <= pg_catalog.clock_timestamp()"));
-        assert!(CLEANUP_SQL.contains("LIMIT $1"));
-        assert!(CLEANUP_SQL.contains("FOR UPDATE SKIP LOCKED"));
-        assert!(CLEANUP_SQL.contains("ORDER BY capacity.capacity_shard"));
-        assert!(CLEANUP_SQL.contains("FOR UPDATE OF capacity"));
-    }
-
-    #[test]
-    fn every_production_clock_call_is_catalog_qualified() {
-        for (name, sql) in [
-            ("batch preflight", BATCH_PREFLIGHT_SQL),
-            ("batch upsert", BATCH_UPSERT_SQL),
-            ("cleanup", CLEANUP_SQL),
-        ] {
-            let without_qualified_calls = sql.replace("pg_catalog.clock_timestamp()", "");
-            assert!(
-                !without_qualified_calls.contains("clock_timestamp()"),
-                "{name} contains a search_path-resolved clock_timestamp() call"
-            );
-        }
+        assert!(CLEANUP_SQL.sql().contains("AS MATERIALIZED"));
+        assert!(
+            CLEANUP_SQL
+                .sql()
+                .contains("SELECT sampled_at\n        FROM authoritative_time")
+        );
+        assert!(
+            !CLEANUP_SQL
+                .sql()
+                .contains("window_expires_at <= pg_catalog.clock_timestamp()")
+        );
+        assert!(CLEANUP_SQL.sql().contains("LIMIT $1"));
+        assert!(CLEANUP_SQL.sql().contains("FOR UPDATE SKIP LOCKED"));
+        assert!(
+            CLEANUP_SQL
+                .sql()
+                .contains("ORDER BY capacity.capacity_shard")
+        );
+        assert!(CLEANUP_SQL.sql().contains("FOR UPDATE OF capacity"));
     }
 }

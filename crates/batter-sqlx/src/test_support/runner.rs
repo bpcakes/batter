@@ -5,9 +5,15 @@ use postgres_test_harness::{DatabaseLease, DatabaseTemplate, PostgresHarness, Te
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
-use super::acquisition::{Registered, Resources, join_producers, produce};
+use super::acquisition::{
+    Registered, Resources, join_producers, produce, record_configuration_failure,
+};
+use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
+
+#[cfg(test)]
+mod tests;
 
 /// A body borrowing its allocation scope; the scope cannot escape into a task.
 pub type FixtureBody<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -17,12 +23,21 @@ pub type FixtureBody<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Sen
 pub struct FixtureDatabase {
     pools: Vec<PgPool>,
     name: String,
+    plan: u64,
 }
 
 impl FixtureDatabase {
-    /// Native pools in declaration order.
+    /// Native pools in declaration order, for inspection such as close checks.
+    /// Indexes are unambiguous only for `ConnectionPlan::new`, where every pool
+    /// uses the lease login; for a `ConnectionPlan::declare` plan select pools
+    /// with [`Self::pool`], since an index can reach the owner pool by mistake.
     pub fn pools(&self) -> &[PgPool] {
         &self.pools
+    }
+    /// The pool a [`PoolKey`] declared; `None` for a key from another plan.
+    /// See `ConnectionPlan::declare` for issuing keys.
+    pub fn pool(&self, key: PoolKey) -> Option<&PgPool> {
+        lookup(&self.pools, self.plan, key)
     }
     /// Database identity for independent catalog observations.
     pub fn database_name(&self) -> &str {
@@ -34,7 +49,10 @@ impl FixtureDatabase {
 ///
 /// Native acquisition producers register with the independent driver before
 /// their delivery waiter can be cancelled. Producers publish leases/templates
-/// before delivery; pools register before initialization. Body exit cannot skip
+/// before delivery; every declared pool registers, in declaration order and with
+/// no await in between, before the first connectivity check. An eager
+/// `min_connections` pool's background `after_connect` may already run during
+/// construction. Body exit cannot skip
 /// joining those producers and cleaning their leases. A run retains leases until body exit and rejects batches
 /// exceeding the harness simultaneous-lease limit rather than waiting on its own
 /// held permits. Shared harness owners must release their native capacity for
@@ -76,14 +94,14 @@ impl FixtureScope {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let harness = self.harness.clone();
         let resources = self.resources.clone();
         produce(&self.resources, async move {
             let template = harness
                 .template(spec, move |url| async move {
-                    // Native template Drop can retain an initializing database. Turn
-                    // initializer panic into its returned-error path so upstream
-                    // awaits abort and preserves any independent abort failure.
                     tokio::spawn(with_current_dispatch(async move { initializer(url).await }))
                         .await
                         .map_err(|error| Box::new(error) as postgres_test_harness::BoxError)?
@@ -102,8 +120,10 @@ impl FixtureScope {
         .await
     }
 
-    /// Register an empty database and each lazy pool before its first acquisition.
-    /// This checks connectivity; SQLx owns background minimum-connection maintenance.
+    /// Register an empty database, then every declared lazy pool, before the first
+    /// connectivity check. Cancelling during the checks leaves the database and
+    /// all its pools registered. SQLx owns background minimum-connection
+    /// maintenance; an eager `min_connections` pool may connect as soon as it exists.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<FixtureDatabase, FixtureError> {
         let harness = self.harness.clone();
         self.acquire(plan, async move { harness.empty_database().await })
@@ -139,12 +159,16 @@ impl FixtureScope {
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let capacity = self
             .capacity
             .clone()
             .try_acquire_owned()
             .map_err(|_| FixtureError::BatchCapacity)?;
         let resources = self.resources.clone();
+        let plan_id = plan.id();
         let index = produce(&self.resources, async move {
             let lease = work.await?;
             let mut registered = resources.lock().unwrap_or_else(|error| error.into_inner());
@@ -153,8 +177,9 @@ impl FixtureScope {
                 pools: Vec::new(),
                 lease,
                 pool_failures: Vec::new(),
+                plan: plan_id,
             });
-            capacity.forget(); // Held until the driver cleans this registered lease.
+            capacity.forget();
             Ok(index)
         })
         .await?;
@@ -188,29 +213,26 @@ impl FixtureScope {
                 lease.database_url().to_owned(),
             )
         };
-        let mut pools = Vec::new();
-        for options in &plan.pools {
-            let pool = options
-                .clone()
-                .connect_lazy(&url)
-                .map_err(|error| self.pool_failed(index, error))?;
-            self.resources
+        let resolved = plan
+            .resolve(&url, &name)
+            .map_err(|error| self.pool_failed(index, error))?;
+        let pools = construct(
+            resolved,
+            &mut self
+                .resources
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .fixtures[index]
-                .pools
-                .push(pool.clone());
-            // Unlike connect().await, the pool is retained before this explicit
-            // acquisition polls after_connect. SQLx may also maintain minimum
-            // connections in its own background task.
-            let connection = pool
-                .acquire()
-                .await
-                .map_err(|error| self.pool_failed(index, error))?;
-            drop(connection);
-            pools.push(pool);
-        }
-        Ok(FixtureDatabase { pools, name })
+                .pools,
+        );
+        check(&pools)
+            .await
+            .map_err(|error| self.pool_failed(index, error))?;
+        Ok(FixtureDatabase {
+            pools,
+            name,
+            plan: plan.id(),
+        })
     }
 }
 
@@ -221,9 +243,13 @@ impl FixtureScope {
 /// destruction or internal driver failure has no cleanup-completion guarantee.
 #[must_use = "await the fixture report to observe body and cleanup failures"]
 pub struct FixtureRun<T, E> {
-    driver: Option<JoinHandle<FixtureReport<T, E>>>,
-    result: Option<Result<FixtureReport<T, E>, tokio::task::JoinError>>,
+    state: RunState<T, E>,
     progress: super::sessions::Progress,
+}
+
+enum RunState<T, E> {
+    Running(JoinHandle<FixtureReport<T, E>>),
+    Completed(Result<FixtureReport<T, E>, tokio::task::JoinError>),
 }
 
 impl<T, E> FixtureRun<T, E> {
@@ -254,27 +280,25 @@ impl<T, E> FixtureRun<T, E> {
 
     /// Observe the same driver repeatedly, including after a cancelled wait.
     pub async fn wait(&mut self) -> Result<FixtureReportRef<'_, T, E>, &tokio::task::JoinError> {
-        if self.result.is_none() {
-            let result = self
-                .driver
-                .as_mut()
-                .expect("unobserved driver exists")
-                .await;
-            self.result = Some(result);
-            self.driver = None;
+        loop {
+            match self.state {
+                RunState::Running(ref mut driver) => {
+                    self.state = RunState::Completed(driver.await);
+                }
+                RunState::Completed(ref result) => {
+                    return result.as_ref().map(FixtureReportRef);
+                }
+            }
         }
-        self.result
-            .as_ref()
-            .expect("driver result was recorded")
-            .as_ref()
-            .map(FixtureReportRef)
     }
 
     /// Consume the waiter and return the actual report. Cancelling this convenience
     /// future loses the waiter; use `wait` when observation must be resumable.
-    pub async fn into_report(mut self) -> Result<FixtureReport<T, E>, tokio::task::JoinError> {
-        let _ = self.wait().await;
-        self.result.take().expect("driver result was recorded")
+    pub async fn into_report(self) -> Result<FixtureReport<T, E>, tokio::task::JoinError> {
+        match self.state {
+            RunState::Running(driver) => driver.await,
+            RunState::Completed(result) => result,
+        }
     }
 }
 
@@ -368,8 +392,7 @@ impl FixtureSuite {
             }
         }));
         FixtureRun {
-            driver: Some(driver),
-            result: None,
+            state: RunState::Running(driver),
             progress,
         }
     }

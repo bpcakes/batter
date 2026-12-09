@@ -1,5 +1,11 @@
+//! Finite process tasks: observation before abort, retained failures and reports.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "process_ownership/error_sources.rs"]
 mod error_sources;
+
+#[path = "process_ownership/bounded_refresh.rs"]
+mod bounded_refresh;
 
 #[path = "process_ownership/report_usage.rs"]
 mod report_usage;
@@ -83,12 +89,10 @@ async fn completed_work_is_observed_before_abort_after_coordinator_delay() {
     poll_driver_once(driver.as_mut()).await;
     handle.request();
     poll_driver_once(driver.as_mut()).await;
-    // Enter cancellation at its absolute boundary; completion still precedes abort.
     tokio::time::advance(Duration::from_secs(1)).await;
     poll_driver_once(driver.as_mut()).await;
     finish.send(()).unwrap();
     receipt.wait().await.unwrap();
-    // Work finished during the allowance; its coordinator resumes afterward.
     tokio::time::advance(Duration::from_secs(2)).await;
     let report = driver.await;
     assert_eq!(report.completed_process_tasks, 1);
@@ -104,7 +108,7 @@ async fn only_unfinished_work_is_aborted_and_real_abort_still_skips_cleanup() {
     supervisor
         .on_cleanup("resource", || async {
             panic!("genuine abort must keep dependency cleanup conservative");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             Ok(())
         })
         .unwrap();
@@ -126,12 +130,10 @@ async fn only_unfinished_work_is_aborted_and_real_abort_still_skips_cleanup() {
     poll_driver_once(driver.as_mut()).await;
     handle.request();
     poll_driver_once(driver.as_mut()).await;
-    // Enter cancellation at its absolute boundary; completion still precedes abort.
     tokio::time::advance(Duration::from_secs(1)).await;
     poll_driver_once(driver.as_mut()).await;
     finish.send(()).unwrap();
     receipt.wait().await.unwrap();
-    // Resume after cancellation expired, with observation time left for actual aborts.
     tokio::time::advance(Duration::from_millis(1500)).await;
     let report = driver.await;
     assert_eq!(report.completed_process_tasks, 1);
@@ -248,7 +250,6 @@ async fn completed_critical_stop_is_observed_after_deadline_without_false_abort(
     handle.status().wait_ready().await.unwrap();
     handle.request();
     poll_driver_once(driver.as_mut()).await;
-    // Enter cancellation at its absolute boundary; completion still precedes abort.
     tokio::time::advance(Duration::from_secs(1)).await;
     poll_driver_once(driver.as_mut()).await;
     finish.send(()).unwrap();
@@ -387,45 +388,12 @@ async fn normal_business_denial_is_a_typed_value_and_does_not_stop_process() {
 }
 
 #[tokio::test]
-async fn unobserved_task_failure_initiates_drain_and_retains_original_source() {
-    let supervisor = finite_supervisor(1);
-    let process = supervisor.process_handle().unwrap();
-    let running = supervisor.start();
-    running.status().wait_ready().await.unwrap();
-    let receipt = process
-        .try_spawn("failed-task", |_| async {
-            Err::<(), _>(Fatal(std::io::Error::other("private failure cause")))
-        })
-        .unwrap();
-    drop(receipt);
-    let report = running.wait().await.unwrap();
-    assert_eq!(report.cause, ShutdownCause::FiniteTaskExit("failed-task"));
-    assert!(!report.is_success());
-    assert_eq!(report.tasks[0].outcome, TaskOutcome::Failed);
-    let source = report.tasks[0]
-        .error
-        .as_ref()
-        .unwrap()
-        .source()
-        .unwrap()
-        .downcast_ref::<std::io::Error>()
-        .unwrap();
-    assert_eq!(source.to_string(), "private failure cause");
-    assert!(matches!(
-        process.try_spawn("after-failure", |_| async {
-            Ok::<_, Fatal<Infallible>>(())
-        }),
-        Err(ProcessAdmissionError::Closed)
-    ));
-}
-
-#[tokio::test]
 async fn finite_factory_panic_is_observed_and_skips_dependent_cleanup() {
     let mut supervisor = finite_supervisor(1);
     supervisor
         .on_cleanup("dependency", || async {
             panic!("must skip dependency");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             Ok(())
         })
         .unwrap();

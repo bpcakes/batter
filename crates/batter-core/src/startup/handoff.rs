@@ -55,7 +55,9 @@ impl<E> StartupObserver<E> {
 /// Drop requests drain; the startup coordinator continues through cleanup on
 /// the live runtime. Observers never keep this owner or a running owner alive.
 /// `R` is [`RunningSupervisor`] for default startup and
-/// [`UnapprovedSupervisor`] after selecting deferred readiness approval.
+/// [`UnapprovedSupervisor`] after selecting deferred readiness approval. `T` is
+/// the initializer's typed output, delivered only with that owner by
+/// [`Self::finish_with_output`]; observers never receive it.
 ///
 /// Discarding the started owner requests drain before initialization can
 /// hand off, so the owner must be retained:
@@ -70,23 +72,73 @@ impl<E> StartupObserver<E> {
 ///     })).start();
 /// }
 /// ```
+///
+/// Typed output cannot be skipped by waiting for the owner alone:
+///
+/// ```compile_fail,E0599
+/// use batter_core::{cleanup::CleanupBudget, lifecycle::Supervisor, operation::OperationContext,
+///     startup::Startup};
+/// async fn skipped(supervisor: Supervisor, context: OperationContext, cleanup: CleanupBudget) {
+///     let starting = Startup::protected(supervisor, context, cleanup, async |_scope| {
+///         Ok::<_, std::io::Error>(8080_u16)
+///     }).start();
+///     let _running = starting.finish().await;
+/// }
+/// ```
 #[must_use = "retain the startup owner; dropping it requests drain"]
-pub struct StartingSupervisor<E, R = RunningSupervisor> {
+pub struct StartingSupervisor<E, R = RunningSupervisor, T = ()> {
     handle: Option<ShutdownHandle>,
-    receiver: oneshot::Receiver<Result<R, StartupError<E>>>,
+    receiver: oneshot::Receiver<Result<(R, T), StartupError<E>>>,
     observer: StartupObserver<E>,
 }
 
-impl<E, R> StartingSupervisor<E, R> {
+impl<E, R, T> StartingSupervisor<E, R, T> {
     /// Clone a startup observer without prolonging service ownership.
     pub fn observer(&self) -> StartupObserver<E> {
         self.observer.clone()
     }
 
-    /// Borrow the handoff waiter. Cancellation leaves this owner and receiver
-    /// intact. Call only until its first completed result; a second completed
-    /// wait panics, as with the underlying one-shot receiver.
-    pub async fn wait(&mut self) -> Result<R, StartupError<E>> {
+    /// Consume startup ownership and receive the owner with the initializer's
+    /// typed output. A failed startup never yields output: output from an
+    /// initializer that startup then rejected was destroyed before cleanup.
+    /// The returned future owns the handoff, even before its first poll.
+    /// Dropping it requests drain and destroys any queued owner and output.
+    /// Retain and pin that future to resume after cancelling a borrowed wait;
+    /// like any future, it must not be polled again after completion.
+    ///
+    /// Migration: `StartingSupervisor::wait_with_output(&mut self)` is replaced
+    /// by this consuming method. A deprecated borrowed shim is omitted because
+    /// it would restore the repeatable-completed-handoff trap. To resume after
+    /// a timeout, keep one pinned future instead of calling the method again:
+    ///
+    /// ```no_run
+    /// # use batter_core::startup::StartingSupervisor;
+    /// # async fn example(starting: StartingSupervisor<std::io::Error,
+    /// #     batter_core::lifecycle::RunningSupervisor, u16>) {
+    /// let finish = starting.finish_with_output();
+    /// tokio::pin!(finish);
+    /// let result = match tokio::time::timeout(
+    ///     std::time::Duration::from_secs(1), &mut finish,
+    /// ).await {
+    ///     Ok(result) => result,
+    ///     Err(_) => finish.await,
+    /// };
+    /// let (running, port) = result.unwrap();
+    /// # let _ = (running, port);
+    /// # }
+    /// ```
+    ///
+    /// One startup cannot deliver its output twice:
+    ///
+    /// ```compile_fail,E0382
+    /// # use batter_core::startup::StartingSupervisor;
+    /// async fn twice(starting: StartingSupervisor<std::io::Error,
+    ///     batter_core::lifecycle::RunningSupervisor, u16>) {
+    ///     let _ = starting.finish_with_output().await;
+    ///     let _ = starting.finish_with_output().await;
+    /// }
+    /// ```
+    pub async fn finish_with_output(mut self) -> Result<(R, T), StartupError<E>> {
         let result = (&mut self.receiver)
             .await
             .expect("owned startup monitor retains handoff");
@@ -95,13 +147,45 @@ impl<E, R> StartingSupervisor<E, R> {
     }
 }
 
-impl<E, R> Drop for StartingSupervisor<E, R> {
+impl<E, R> StartingSupervisor<E, R> {
+    /// Consume startup ownership and receive the running or unapproved owner.
+    /// Available only for unit initializer output; otherwise use
+    /// [`Self::finish_with_output`]. The returned future owns the handoff:
+    /// dropping it requests drain, including before its first poll. Retain and
+    /// pin it when cancelling and resuming a borrowed wait.
+    ///
+    /// Migration: `StartingSupervisor::wait(&mut self)` is replaced by
+    /// `finish(self)`. No deprecated borrowed shim is retained: it would permit
+    /// a second completed handoff. Obtain any observer before consuming `self`.
+    ///
+    /// ```no_run
+    /// # use batter_core::startup::StartingSupervisor;
+    /// # async fn example(starting: StartingSupervisor<std::io::Error>) {
+    /// let observer = starting.observer();
+    /// let running = starting.finish().await.unwrap();
+    /// let report = running.shutdown().await.unwrap();
+    /// assert!(report.is_success());
+    /// # let _ = observer;
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0382
+    /// # use batter_core::startup::StartingSupervisor;
+    /// async fn twice(starting: StartingSupervisor<std::io::Error>) {
+    ///     let _ = starting.finish().await;
+    ///     let _ = starting.finish().await;
+    /// }
+    /// ```
+    pub async fn finish(self) -> Result<R, StartupError<E>> {
+        self.finish_with_output().await.map(|(running, ())| running)
+    }
+}
+
+impl<E, R, T> Drop for StartingSupervisor<E, R, T> {
     fn drop(&mut self) {
         if let Some(handle) = &self.handle {
             handle.request();
         }
-        // A running owner already queued in receiver is dropped after this
-        // method and requests drain too; the native owned driver remains alive.
     }
 }
 
@@ -121,13 +205,14 @@ impl StartupHandoff for UnapprovedSupervisor {
     }
 }
 
-pub(super) fn start_driver<E, R>(
+pub(super) fn start_driver<E, R, T>(
     handle: ShutdownHandle,
-    drive: impl Future<Output = Result<R, StartupFailure<E>>> + Send + 'static,
-) -> StartingSupervisor<E, R>
+    drive: impl Future<Output = Result<(R, T), StartupFailure<E>>> + Send + 'static,
+) -> StartingSupervisor<E, R, T>
 where
     E: Send + Sync + 'static,
     R: StartupHandoff + Send + 'static,
+    T: Send + 'static,
 {
     let (handoff, receiver) = oneshot::channel();
     let (publication, completion) = watch::channel(None);
@@ -138,11 +223,10 @@ where
             Err(error) => Err(StartupError::Coordinator(Arc::new(error))),
         };
         let observation = match &result {
-            Ok(running) => StartupOutcome::Running(running.observer()),
+            Ok((running, _)) => StartupOutcome::Running(running.observer()),
             Err(error) => StartupOutcome::Failed(error.clone()),
         };
         publication.send_replace(Some(observation));
-        // Failed delivery drops the driver owner and requests native drain.
         drop(handoff.send(result));
     };
     drop(tokio::spawn(scoped_dispatch::scope(

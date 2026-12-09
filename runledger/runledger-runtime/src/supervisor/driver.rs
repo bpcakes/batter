@@ -57,9 +57,6 @@ impl RuntimeShutdownDriver {
 
     #[cfg(test)]
     fn drop_and_retain_report_for_tests(mut self) -> oneshot::Receiver<UnobservedReport> {
-        // Preserve the owner's original delivery only so a test can inspect it
-        // after exercising the driver's real Drop implementation. Ordinary
-        // abandonment diagnostics are covered separately.
         let (_sender, replacement) = oneshot::channel();
         let report = std::mem::replace(&mut self.report, replacement);
         drop(self);
@@ -75,8 +72,6 @@ impl Future for RuntimeShutdownDriver {
         match Pin::new(&mut driver.report).poll(cx) {
             Poll::Ready(Ok(report)) => Poll::Ready(report.observe()),
             Poll::Ready(Err(_)) => {
-                // Even an internal failure while constructing the interruption
-                // report cannot turn missing evidence into successful cleanup.
                 driver.shutdown.request();
                 Poll::Ready(RuntimeShutdownReport::unavailable(&driver.shutdown))
             }
@@ -91,7 +86,6 @@ impl Drop for RuntimeShutdownDriver {
     }
 }
 
-/// Owns the obligation to produce a report independently of async polling.
 struct SettlementOwner {
     supervisor: Supervisor,
     sender: Option<oneshot::Sender<UnobservedReport>>,
@@ -109,8 +103,6 @@ impl SettlementOwner {
 
     fn deliver(&mut self, report: RuntimeShutdownReport) {
         if let Some(sender) = self.sender.take() {
-            // A failed send drops the envelope; a successful send transfers the
-            // same obligation to the receiver. Sending alone is not observation.
             let _ = sender.send(UnobservedReport(Some(report)));
         }
     }
@@ -128,8 +120,6 @@ impl Drop for SettlementOwner {
     }
 }
 
-/// Linear delivery: consuming the value acknowledges observation; every other
-/// destruction path owns exactly one diagnostic.
 struct UnobservedReport(Option<RuntimeShutdownReport>);
 
 impl UnobservedReport {

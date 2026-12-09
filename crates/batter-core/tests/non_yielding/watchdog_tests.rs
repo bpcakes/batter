@@ -12,8 +12,6 @@ fn unlaunched_child() -> FixtureChild {
 fn startup_polled_after_the_child_panic_reaches_final_validation() {
     let mut child = FixtureChild::spawn("blocked-request-failure").unwrap();
     let limit = WaitPolicy::for_scenario(&child.scenario).maximum_wait();
-    // Synchronize on actual capture, not an assumed delay. Both drain and the
-    // deliberate panic must be buffered before the first startup-policy poll.
     while !child
         .capture
         .snapshot()
@@ -43,8 +41,6 @@ fn blocked_runtime_wait_uses_the_captured_drain_deadline() {
         let started = child.started;
         let run = child.wait_for_scenario().unwrap();
         let drain = run.output.observed("drain-requested").unwrap();
-        // Inspect the deadline actually passed to wait(), independently of the
-        // policy calculation. Fast startup must not hide a fixed-deadline reset.
         assert_eq!(
             started + run.deadline_after_start,
             drain + OBSERVATION_LIMIT,
@@ -56,8 +52,6 @@ fn blocked_runtime_wait_uses_the_captured_drain_deadline() {
                 .is_some_and(|at| at >= run.deadline_after_start),
             "{run:?}"
         );
-        // A correct recorded deadline must not hide waiting for a later bound.
-        // This allowance tolerates scheduling delay; it is not an OS guarantee.
         assert!(
             run.kill_requested_at.unwrap() < run.deadline_after_start + OBSERVATION_LIMIT,
             "watchdog kill was late: {run:?}"
@@ -90,20 +84,23 @@ fn parent_unwind_kills_reaps_and_joins_capture_reader() {
     let pid = child.child.id();
     let started = child.started;
     child.wait_for_event("fixture-entered");
+    let unwind_started = Instant::now();
     let failure = std::thread::spawn(move || {
         let _child = child;
         panic!("deliberate parent assertion failure");
     })
     .join();
     assert!(failure.is_err());
-    // Include startup in the five-second bound: waiting for the ten-second
-    // child emergency exit must fail even if unwinding starts late.
-    let elapsed = started.elapsed();
+    let unwind = unwind_started.elapsed();
     assert!(
-        elapsed < EXIT_LIMIT,
-        "unwind cleanup took {elapsed:?}; expected completion before {EXIT_LIMIT:?}"
+        unwind < EXIT_LIMIT,
+        "unwind cleanup took {unwind:?}; expected completion before {EXIT_LIMIT:?}"
     );
-    // Linux /proc retains zombies: absence proves both termination and reap.
+    let total = started.elapsed();
+    assert!(
+        total < launch::EMERGENCY_LIMIT,
+        "spawn to cleanup took {total:?}; the child emergency exit may have ended it"
+    );
     #[cfg(target_os = "linux")]
     assert!(!std::path::PathBuf::from(format!("/proc/{pid}")).exists());
     #[cfg(not(target_os = "linux"))]
@@ -115,8 +112,9 @@ fn parent_pipe_closure_ends_blocked_runtime_without_cleanup() {
     let mut child = FixtureChild::spawn("non-yielding").unwrap();
     child.wait_for_event("runtime-drop-started");
     drop(child.parent_pipe.take());
+    let limit = child.started.elapsed() + EXIT_LIMIT;
     child
-        .wait(EXIT_LIMIT)
+        .wait(limit)
         .unwrap()
         .validate(
             ExpectedExit::Code(launch::PARENT_GONE),
@@ -128,12 +126,21 @@ fn parent_pipe_closure_ends_blocked_runtime_without_cleanup() {
 
 #[test]
 fn emergency_deadline_covers_blocked_work_and_incomplete_launch() {
-    // Start together so the two independent ten-second bounds overlap.
     let mut blocked = FixtureChild::spawn("stuck-before-runtime").unwrap();
     let mut unlaunched = unlaunched_child();
     blocked.wait_for_event("fixture-entered");
-    for child in [&mut blocked, &mut unlaunched] {
-        let run = child.wait(launch::EMERGENCY_LIMIT + EXIT_LIMIT).unwrap();
+    let entered = blocked
+        .capture
+        .snapshot()
+        .observed("fixture-entered")
+        .unwrap();
+    let exit_after_arming = launch::EMERGENCY_LIMIT + EXIT_LIMIT;
+    let guards = [
+        entered.duration_since(blocked.started) + exit_after_arming,
+        super::super::timing::STARTUP_LIMIT + exit_after_arming,
+    ];
+    for (child, guard) in [&mut blocked, &mut unlaunched].into_iter().zip(guards) {
+        let run = child.wait(guard).unwrap();
         run.validate(ExpectedExit::Code(launch::EMERGENCY_DEADLINE), &[], &[])
             .unwrap();
         assert!(run.elapsed >= launch::EMERGENCY_LIMIT, "{run:?}");
@@ -215,10 +222,20 @@ fn natural_exits_remain_distinct_after_a_later_kill_request() {
 fn watchdog_rejects_a_kill_before_its_deadline() {
     let mut child = FixtureChild::spawn("stuck-before-runtime").unwrap();
     child.wait_for_event("fixture-entered");
+    let before_kill = child.started.elapsed();
     child.kill_and_reap().unwrap();
-    let run = child.wait(EXIT_LIMIT).unwrap();
+    let after_kill = child.started.elapsed();
+    let requested = child.kill_requested_at.unwrap();
     assert!(
-        killed_status(run.status) && run.elapsed < EXIT_LIMIT,
+        before_kill <= requested && requested <= after_kill,
+        "{requested:?}"
+    );
+    // Anchor the deadline to that request, so neither slow startup nor parent
+    // scheduling can turn this early kill into a timely one.
+    let deadline = requested + EXIT_LIMIT;
+    let run = child.wait(deadline).unwrap();
+    assert!(
+        killed_status(run.status) && run.elapsed < deadline,
         "{run:?}"
     );
     assert!(run.validate(ExpectedExit::WatchdogKill, &[], &[]).is_err());
@@ -259,8 +276,6 @@ fn delayed_capture_cannot_make_an_early_kill_look_timely() {
 
 #[test]
 fn timely_kill_requests_do_not_turn_other_exit_statuses_into_sigkill() {
-    // Unix wait statuses: ordinary exits plus SIGTERM, SIGALRM and SIGABRT.
-    // Real natural-exit/kill races are covered above; this isolates classification.
     for raw in [0, 7 << 8, 15, 14, 6] {
         let run = ChildRun {
             status: ExitStatus::from_raw(raw),
@@ -328,8 +343,6 @@ fn capture_overflow_cannot_hide_late_forbidden_evidence() {
 #[test]
 fn event_overflow_keeps_draining_and_preserves_its_cause() {
     let run = ChildRun::run("event-overflow");
-    // The fixture fills the pipe after exceeding the event bound. Only a reader
-    // that keeps draining allows an ordinary exit rather than a watchdog kill.
     assert!(run.status.success() && !run.kill_requested(), "{run:?}");
     let error = run
         .validate(
@@ -355,12 +368,12 @@ fn event_wait_accepts_final_output_from_an_exited_child() {
 
 #[test]
 fn event_wait_rejects_an_exited_child_without_the_event() {
-    reject_missing_final_event(false);
+    reject_missing_final_event(DeadlineState::Active);
 }
 
 #[test]
 fn exited_child_rejection_precedes_an_expired_startup_deadline() {
-    reject_missing_final_event(true);
+    reject_missing_final_event(DeadlineState::Expired);
 }
 
 #[test]
@@ -382,7 +395,8 @@ fn final_capture_failures_are_not_masked_by_missing_startup() {
     }
 }
 
-fn reject_missing_final_event(expired: bool) {
+fn reject_missing_final_event(expired: DeadlineState) {
+    let expired = expired == DeadlineState::Expired;
     let mut child = FixtureChild::spawn("exit-success").unwrap();
     child.child.wait().unwrap();
     let failure = std::thread::spawn(move || {
@@ -445,9 +459,6 @@ fn optimized_parent_death_probe_rejects_invalid_child_evidence() {
             "forbidden orphan event",
         ),
     ] {
-        // Supply the real launch/EOF protocol, but deliberately violate the
-        // termination contract after the probe kills the owner. Keep a separate
-        // bound even if a regression prevents the probe from closing stdin.
         let script = format!(
             "import signal, sys\nsignal.alarm(6)\nsys.stdin.readline()\n\
              print('batter-fixture:report-unjoined-cleanup-skipped', flush=True)\n\
@@ -464,4 +475,10 @@ fn optimized_parent_death_probe_rejects_invalid_child_evidence() {
             .unwrap();
         assert!(run.output.text().contains(diagnostic), "{run:?}");
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeadlineState {
+    Expired,
+    Active,
 }

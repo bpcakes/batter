@@ -87,7 +87,6 @@ pub async fn probe(pool: PgPool) -> ProbeResult {
     )?;
     let running = process.start();
     let witnessed = tokio::time::timeout(Duration::from_secs(20), receiver.recv()).await;
-    // The witness proves durable test execution, never production initialization.
     batter::lifecycle::check_shutdown(running.shutdown().await)?;
     assert!(
         matches!(witnessed, Ok(Some(id)) if id == job.job_id),

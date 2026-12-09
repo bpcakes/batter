@@ -10,7 +10,7 @@ use crate::{
     request::{TrustedRequestMetadata, install_trusted_request_metadata},
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{StatusCode, header},
@@ -20,21 +20,21 @@ use axum::{
 };
 use batter::axum::{
     AdmittedRequest, AssembledHttp, BoundaryAssemblyError, GuardedRouter, HttpBoundary,
-    HttpFailure, ProbePath, ReadinessPolicy, RequestPolicy, render_infrastructure_failure,
+    HttpFailure, InProcessClient, ProbePath, ReadinessPolicy, RequestPolicy,
+    render_infrastructure_failure,
 };
 use batter::{
     RegistrationError,
-    admission::{Admission, AdmissionError, Bulkhead, BulkheadCapacity},
+    admission::{Admission, AdmissionError, Bulkhead, BulkheadCapacity, BulkheadError},
     health::HealthReader,
     lifecycle::{LifecycleStatus, OperationAdmission},
-    operation::{Interruption, OperationContext},
+    operation::{Interruption, OperationContext, OperationError},
     registration::RegistrationTarget,
 };
 use runledger_postgres::RunledgerDatabase;
 use serde::Serialize;
 use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 const REQUEST_BODY_MAX_BYTES: usize = crate::delivery::PAYLOAD_MAX_BYTES + 2 * 1024;
@@ -130,9 +130,10 @@ where
 
 /// In-process request client that always supplies an explicitly selected peer.
 ///
-/// This application-local test seam deliberately does not implement Tower's
-/// `Service` traits and does not expose its inner [`Router`], so it cannot be
-/// passed to [`axum::serve()`] or Batter's HTTP registration operations. Use
+/// This application-local test seam wraps the adapter's own opaque
+/// [`InProcessClient`]. It deliberately does not implement Tower's `Service`
+/// traits and exposes no [`Router`](axum::Router), so it cannot be passed to
+/// [`axum::serve()`] or Batter's HTTP registration operations. Use
 /// [`register_in`] for production serving.
 ///
 /// ```compile_fail,E0308
@@ -142,9 +143,20 @@ where
 ///     let _: axum::Router = client;
 /// }
 /// ```
+///
+/// The wrapped adapter client cannot be taken out of it either, so no caller
+/// can reach the assembly without this application's peer policy:
+///
+/// ```compile_fail,E0616
+/// use batter_example_reference_service::http::InProcessRequestClient;
+///
+/// fn cannot_take_the_adapter_client(client: InProcessRequestClient) {
+///     let _ = client.application;
+/// }
+/// ```
 #[derive(Clone)]
 pub struct InProcessRequestClient {
-    application: Router,
+    application: InProcessClient,
 }
 
 impl InProcessRequestClient {
@@ -152,14 +164,20 @@ impl InProcessRequestClient {
     ///
     /// Any existing `ConnectInfo<SocketAddr>` value is replaced. The caller is
     /// responsible for choosing a peer that represents the intended scenario.
+    /// A synthetic peer is not evidence of a remote client: production serving
+    /// takes the accepted socket's own address through [`register_in`].
+    ///
+    /// The request must be arrival-shaped, as the adapter client this
+    /// delegates to requires: one whose extensions came from an earlier
+    /// dispatch, such as a whole map cloned inside a handler, is refused
+    /// before any route runs, with the sanitized internal failure carrying
+    /// `batter::axum::InProcessRefusal`. Build a fresh request and copy
+    /// application extensions by type instead.
     pub async fn request(&self, mut request: Request<Body>, peer: SocketAddr) -> Response {
         request
             .extensions_mut()
             .insert(ConnectInfo::<SocketAddr>(peer));
-        match self.application.clone().oneshot(request).await {
-            Ok(response) => response,
-            Err(error) => match error {},
-        }
+        self.application.request(request).await
     }
 }
 
@@ -234,10 +252,8 @@ pub async fn in_process_client<E: Send + Sync + 'static>(
     health: HealthReader<E>,
 ) -> Result<InProcessRequestClient, BoundaryAssemblyError> {
     let assembled = assemble(prepared, lifecycle, admission, pool, health).await?;
-    // The adapter has no request-only client yet; this type keeps the
-    // assembled router private and unservable.
     Ok(InProcessRequestClient {
-        application: assembled.into_router(),
+        application: assembled.in_process(),
     })
 }
 
@@ -272,13 +288,6 @@ fn delivery_routes(pool: RunledgerDatabase, bulkhead_capacity: BulkheadCapacity)
         })
 }
 
-/// Install the application's layers around `routes` and assemble the boundary.
-///
-/// The boundary adds correlation and the observer outermost, keeps the probes
-/// outside admission and admits every guarded route and the fallback with the
-/// request deadline. Route layers added later run outside earlier ones, so an
-/// admitted request installs trusted metadata, then authenticates, then reaches
-/// the handler under the body limit.
 async fn assemble_routes<E: Send + Sync + 'static>(
     routes: GuardedRouter,
     prepared: PreparedHttp,
@@ -391,10 +400,6 @@ async fn submit_delivery(
     Json(request): Json<SubmitDelivery>,
 ) -> Response {
     let context = admitted.context();
-    let _permit = match state.database.enter(context, Admission::Reject).await {
-        Ok(permit) => permit,
-        Err(error) => return admission_failure(error, &metadata),
-    };
     let command_context = match command_context(context) {
         Ok(context) => context,
         Err(interruption) => {
@@ -407,11 +412,17 @@ async fn submit_delivery(
     let key = request.idempotency_key.clone();
     match state
         .deliveries
-        .submit(&command_context, owner, record_id, request)
+        .submit_admitted(&command_context, &state.database, owner, record_id, request)
         .await
     {
         Ok(result) => accepted(result, &metadata),
-        Err(error) => submit_failure(error, &key, &metadata),
+        Err(BulkheadError::NotAdmitted(error)) => admission_failure(error, &metadata),
+        Err(BulkheadError::Operation(OperationError::Failed(error))) => {
+            submit_failure(error, &key, &metadata)
+        }
+        Err(BulkheadError::Operation(OperationError::Interrupted(reason))) => {
+            submit_failure(SubmitError::Interrupted(reason), &key, &metadata)
+        }
     }
 }
 
@@ -542,18 +553,16 @@ async fn get_delivery(
     Path(delivery_id): Path<Uuid>,
 ) -> Response {
     let context = admitted.context();
-    let _permit = match state.database.enter(context, Admission::Reject).await {
-        Ok(permit) => permit,
-        Err(error) => return admission_failure(error, &metadata),
-    };
-    query_response(
-        state
-            .deliveries
-            .get_by_id(context, owner, delivery_id)
-            .await,
-        false,
-        &metadata,
-    )
+    let result = state
+        .database
+        .run(
+            context,
+            Admission::Reject,
+            "delivery.read",
+            |scope| async move { state.deliveries.get_by_id(&scope, owner, delivery_id).await },
+        )
+        .await;
+    admitted_query_response(result, QueryProjection::Status, &metadata)
 }
 
 async fn get_delivery_by_key(
@@ -564,18 +573,41 @@ async fn get_delivery_by_key(
     Path(idempotency_key): Path<String>,
 ) -> Response {
     let context = admitted.context();
-    let _permit = match state.database.enter(context, Admission::Reject).await {
-        Ok(permit) => permit,
-        Err(error) => return admission_failure(error, &metadata),
-    };
-    query_response(
-        state
-            .deliveries
-            .get_by_key(context, owner, &idempotency_key)
-            .await,
-        true,
-        &metadata,
-    )
+    let result = state
+        .database
+        .run(
+            context,
+            Admission::Reject,
+            "delivery.reconcile",
+            |scope| async move {
+                state
+                    .deliveries
+                    .get_by_key(&scope, owner, &idempotency_key)
+                    .await
+            },
+        )
+        .await;
+    admitted_query_response(result, QueryProjection::Reconciliation, &metadata)
+}
+
+fn admitted_query_response(
+    result: Result<Option<Delivery>, BulkheadError<QueryError>>,
+    projection: QueryProjection,
+    metadata: &TrustedRequestMetadata,
+) -> Response {
+    match result {
+        Ok(value) => query_response(Ok(value), projection, metadata),
+        Err(BulkheadError::NotAdmitted(error)) => admission_failure(error, metadata),
+        Err(BulkheadError::Operation(OperationError::Failed(error))) => {
+            query_response(Err(error), projection, metadata)
+        }
+        Err(BulkheadError::Operation(OperationError::Interrupted(reason))) => {
+            render_infrastructure_failure(
+                interruption_failure(reason),
+                Some(metadata.correlation_id()),
+            )
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -594,9 +626,10 @@ struct NotObservedResponse<'a> {
 
 fn query_response(
     result: Result<Option<Delivery>, QueryError>,
-    reconciliation: bool,
+    reconciliation: QueryProjection,
     metadata: &TrustedRequestMetadata,
 ) -> Response {
+    let reconciliation = reconciliation == QueryProjection::Reconciliation;
     match result {
         Ok(Some(delivery)) => (
             StatusCode::OK,
@@ -659,3 +692,9 @@ const fn interruption_failure(interruption: Interruption) -> HttpFailure {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueryProjection {
+    Reconciliation,
+    Status,
+}

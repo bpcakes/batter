@@ -2,7 +2,6 @@ use serde::Serialize;
 
 use super::JobFailure;
 
-/// Why a job stopped retrying and was dead-lettered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobDeadLetterReason {
@@ -48,12 +47,29 @@ pub enum JobDeadLetterOrigin {
     Reaper,
 }
 
+/// A terminal job failure and the component delivering its dead-letter hook.
+///
+/// Migration: `JobDeadLetterInfo` struct literals now require `origin`;
+/// exhaustive patterns must bind it or use `..`. Choose the actual hook-delivery
+/// component, not a value inferred from the failure reason or worker identity.
+/// ```
+/// use runledger_core::jobs::{
+///     JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason, JobFailure,
+/// };
+/// let info = JobDeadLetterInfo {
+///     failure: JobFailure::lease_expired("job.lease_expired", "lease expired"),
+///     reason: JobDeadLetterReason::LeaseExpired,
+///     max_attempts: Some(3),
+///     origin: JobDeadLetterOrigin::Reaper,
+/// };
+/// let JobDeadLetterInfo { failure, reason, max_attempts, origin } = info;
+/// assert_eq!(origin, JobDeadLetterOrigin::Reaper);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobDeadLetterInfo {
     pub failure: JobFailure,
     pub reason: JobDeadLetterReason,
     pub max_attempts: Option<i32>,
-    /// Component that dead-lettered the job and is invoking the hook.
     pub origin: JobDeadLetterOrigin,
 }
 

@@ -40,8 +40,6 @@ impl<'a> DeclaredPolicies<'a> {
     }
 }
 
-/// Catalog-resolved policy used only for ACL evaluation. The original compiled
-/// policy remains the source of requested-object and required-privilege findings.
 #[derive(Debug)]
 pub(super) struct CatalogAuthorityPolicy(AuthorityPolicy);
 
@@ -131,8 +129,6 @@ fn add_public(
     );
 }
 
-/// Resolve defaults into ordinary exact policies once. The existing ACL
-/// evaluator then visits every discovered object, including unlisted objects.
 pub(super) async fn expand(
     evaluation: &mut Evaluation,
     snapshot: &CatalogSnapshot,
@@ -219,8 +215,6 @@ pub(super) async fn expand(
                 routine: name.clone(),
                 privileges: defaults.privileges.clone(),
                 allow_owner: defaults.allow_owner,
-                // Default definer authority remains limited by the explicit
-                // definer EXECUTE/owner/PUBLIC allowances above.
                 allow_security_definer: true,
             });
         }
@@ -291,7 +285,7 @@ mod tests {
 
         let mut missing_draft = AuthorityPolicyBuilder::new(DiscoveryScope::UserSchemas);
         missing_draft.defaults.columns.privileges =
-            vec![AllowedPrivilege::new(ObjectPrivilege::Select, false)];
+            vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)];
         missing_draft.required_privileges.push(RequiredPrivilege {
             object: column("missing"),
             privilege: ObjectPrivilege::Select,
@@ -312,7 +306,7 @@ mod tests {
             RoutineSignature::new("service", "perform", std::iter::empty::<RoutineType>()).unwrap();
         let mut routine_draft = AuthorityPolicyBuilder::new(DiscoveryScope::UserSchemas);
         routine_draft.defaults.invoker_routines.privileges =
-            vec![AllowedPrivilege::new(ObjectPrivilege::Execute, false)];
+            vec![AllowedPrivilege::privilege(ObjectPrivilege::Execute)];
         routine_draft.required_privileges.push(RequiredPrivilege {
             object: PublicObject::Routine(routine),
             privilege: ObjectPrivilege::Execute,
@@ -417,7 +411,7 @@ mod tests {
             .defaults
             .relations
             .privileges
-            .push(AllowedPrivilege::new(ObjectPrivilege::Select, false));
+            .push(AllowedPrivilege::privilege(ObjectPrivilege::Select));
         assert!(check(&policy).is_empty());
         policy.relations.push(RelationPolicy {
             relation: QualifiedName::new("service", "records").unwrap(),
@@ -454,7 +448,7 @@ mod tests {
             .defaults
             .relations
             .public_privileges
-            .push(AllowedPrivilege::new(ObjectPrivilege::Select, false));
+            .push(AllowedPrivilege::privilege(ObjectPrivilege::Select));
         let mut findings = Vec::new();
         crate::verification::authority::evaluation::tests::run(inspect_relations(
             &mut crate::verification::authority::evaluation::Evaluation::new(),
@@ -513,7 +507,7 @@ mod tests {
             .unwrap();
             let mut defaults = DiscoveryDefaults::default();
             defaults.relations.public_privileges =
-                vec![AllowedPrivilege::new(ObjectPrivilege::Select, false)];
+                vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)];
             manifest.set_discovery_defaults(defaults).unwrap();
             manifest
                 .add_relations(
@@ -524,7 +518,7 @@ mod tests {
                     )
                     .unwrap()
                     .public_delivery(delivery)
-                    .allow_row_type_public_usage(true),
+                    .row_type_public_usage(crate::verification::AuthorityAllowance::Allow),
                 )
                 .unwrap();
             let compiled = manifest.compile().unwrap();
@@ -580,7 +574,7 @@ mod tests {
             .unwrap();
             let mut defaults = DiscoveryDefaults::default();
             defaults.types.public_privileges =
-                vec![AllowedPrivilege::new(ObjectPrivilege::Usage, false)];
+                vec![AllowedPrivilege::privilege(ObjectPrivilege::Usage)];
             manifest.set_discovery_defaults(defaults).unwrap();
             manifest
                 .add_relations(
@@ -590,7 +584,11 @@ mod tests {
                         DeclarationPurpose::AllowedOnly,
                     )
                     .unwrap()
-                    .allow_row_type_public_usage(allow_row_type_public_usage),
+                    .row_type_public_usage(if allow_row_type_public_usage {
+                        crate::verification::AuthorityAllowance::Allow
+                    } else {
+                        crate::verification::AuthorityAllowance::Deny
+                    }),
                 )
                 .unwrap();
             let compiled = manifest.compile().unwrap();

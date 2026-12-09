@@ -1,0 +1,260 @@
+use super::{
+    reused_routing::{Fixture, Label, assert_refusal, get_request, raw_params, reusing},
+    support::{body_text, count},
+};
+use axum::{
+    Router,
+    body::Body,
+    extract::{MatchedPath, NestedPath, OriginalUri, Request, rejection::RawPathParamsRejection},
+    http::{Extensions, Method, StatusCode, Version},
+    middleware::from_fn,
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use batter_axum::{CorrelationId, InProcessRefusal, RequestInterruptionResponder, low_level};
+use std::{
+    convert::Infallible,
+    future::{Ready, ready},
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+use tower::{Layer, Service, ServiceExt};
+
+async fn assert_no_routing_record(extensions: &Extensions) {
+    assert!(extensions.get::<MatchedPath>().is_none());
+    assert!(extensions.get::<NestedPath>().is_none());
+    assert!(extensions.get::<OriginalUri>().is_none());
+    assert!(matches!(
+        raw_params(extensions).await,
+        Err(RawPathParamsRejection::MissingPathParams(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_map_with_only_batter_records_is_refused() {
+    let fixture = Fixture::new().await;
+    let asterisk = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("*")
+        .body(Body::empty())
+        .unwrap();
+    let mut captured = fixture.captured(asterisk).await;
+    assert!(captured.remove::<OriginalUri>().is_some());
+    // Remove admission's interruption responder too, so only private records
+    // remain to trigger the refusal.
+    assert!(captured.remove::<RequestInterruptionResponder>().is_some());
+    assert_no_routing_record(&captured).await;
+    assert!(captured.get::<CorrelationId>().is_some());
+
+    fixture.assert_refused(reusing("/view/9", captured)).await;
+    assert_eq!(count(&fixture.views), 0);
+}
+
+#[derive(Clone, Default)]
+pub struct Recorder(Arc<Mutex<Option<Extensions>>>);
+
+impl Service<Request> for Recorder {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Ready<Result<Response, Infallible>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        *self.0.lock().unwrap() = Some(request.extensions().clone());
+        ready(Ok(StatusCode::OK.into_response()))
+    }
+}
+
+pub async fn captured_behind<S>(wrap: impl FnOnce(Recorder) -> S) -> Extensions
+where
+    S: Service<Request, Response = Response, Error = Infallible>,
+{
+    let recorder = Recorder::default();
+    through(wrap(recorder.clone()), get_request("/anything")).await;
+    let captured = recorder.0.lock().unwrap().take().unwrap();
+    assert_no_routing_record(&captured).await;
+    captured
+}
+
+#[tokio::test]
+async fn a_map_captured_behind_a_low_level_wrapper_is_refused() {
+    let fixture = Fixture::new().await;
+
+    let captured = [
+        captured_behind(|service| from_fn(low_level::operational_http).layer(service)).await,
+        captured_behind(|service| from_fn(low_level::operational_http_with_quota).layer(service))
+            .await,
+    ];
+    assert!(captured[0].get::<CorrelationId>().is_some());
+    assert!(captured[1].get::<CorrelationId>().is_some());
+
+    for map in captured {
+        assert!(map.get::<RequestInterruptionResponder>().is_none());
+        fixture.assert_refused(reusing("/view/9", map)).await;
+    }
+    assert_eq!(count(&fixture.views), 0);
+}
+
+#[tokio::test]
+async fn a_public_correlation_copied_by_type_is_replaced_not_refused() {
+    let fixture = Fixture::new().await;
+    let captured = fixture.captured_at("/source/7").await;
+    let earlier = captured.get::<CorrelationId>().cloned().unwrap();
+
+    let mut fresh = get_request("/view/9");
+    fresh.extensions_mut().insert(earlier.clone());
+    let response = fixture.client.request(fresh).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.extensions().get::<InProcessRefusal>().is_none());
+    let generated = response.headers()["x-request-id"].to_str().unwrap();
+    assert_ne!(generated, earlier.as_str());
+    assert_eq!(count(&fixture.views), 1);
+}
+
+pub fn rebuild(arrival: Request) -> Request {
+    let (parts, body) = arrival.into_parts();
+    let mut request = Request::builder()
+        .method(parts.method)
+        .version(parts.version)
+        .uri(parts.uri)
+        .body(body)
+        .unwrap();
+    *request.headers_mut() = parts.headers;
+    if let Some(label) = parts.extensions.get::<Label>() {
+        request.extensions_mut().insert(label.clone());
+    }
+    request
+}
+
+fn arrival(path: &str) -> Request {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .version(Version::HTTP_2)
+        .uri(path)
+        .header("x-scenario", "forwarded")
+        .body(Body::from("payload"))
+        .unwrap();
+    request.extensions_mut().insert(Label("carried"));
+    request
+}
+
+#[tokio::test]
+async fn a_live_request_forwarded_by_an_outer_router_is_refused_and_a_rebuilt_one_is_served() {
+    let fixture = Fixture::new().await;
+    let (forwarding, rebuilding, nested, mounted) = (
+        fixture.client.clone(),
+        fixture.client.clone(),
+        fixture.client.clone(),
+        fixture.client.clone(),
+    );
+    let outer = Router::new()
+        .route(
+            "/echo",
+            any(move |request: Request| {
+                let client = rebuilding.clone();
+                async move { client.request(rebuild(request)).await }
+            }),
+        )
+        .nest(
+            "/nested",
+            Router::new().route(
+                "/echo",
+                any(move |request: Request| {
+                    let client = nested.clone();
+                    async move { client.request(rebuild(request)).await }
+                }),
+            ),
+        )
+        .nest_service(
+            "/mounted",
+            tower::service_fn(move |request: Request| {
+                let client = mounted.clone();
+                async move { Ok::<_, Infallible>(client.request(rebuild(request)).await) }
+            }),
+        )
+        .fallback(move |request: Request| {
+            let client = forwarding.clone();
+            async move { client.request(request).await }
+        });
+
+    let entered = fixture.entered();
+    let refused = outer.clone().oneshot(get_request("/view/9")).await.unwrap();
+    assert_refusal(refused).await;
+    assert_eq!(fixture.entered(), entered, "an application layer ran");
+    assert_eq!(count(&fixture.views), 0);
+
+    let served = outer.clone().oneshot(arrival("/echo")).await.unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(
+        body_text(served).await,
+        r#"POST HTTP/2.0 /echo scenario=Some("forwarded") label=Some("carried") body=payload"#
+    );
+
+    for path in ["/nested/echo", "/mounted/echo"] {
+        let served = outer.clone().oneshot(arrival(path)).await.unwrap();
+        assert_eq!(served.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            body_text(served).await,
+            r#"POST HTTP/2.0 /echo scenario=Some("forwarded") label=Some("carried") body=payload"#,
+            "{path}"
+        );
+    }
+}
+
+pub async fn through<S>(wrapper: S, request: Request) -> Response
+where
+    S: tower::Service<Request, Response = Response, Error = Infallible>,
+{
+    wrapper.oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_live_request_forwarded_from_inside_a_low_level_wrapper_is_refused() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client.clone();
+    let forward = tower::service_fn(move |request: Request| {
+        let client = client.clone();
+        async move { Ok::<_, Infallible>(client.request(request).await) }
+    });
+    let entered = fixture.entered();
+
+    let refused = [
+        through(
+            from_fn(low_level::operational_http).layer(forward.clone()),
+            get_request("/view/9"),
+        )
+        .await,
+        through(
+            from_fn(low_level::operational_http_with_quota).layer(forward.clone()),
+            get_request("/view/9"),
+        )
+        .await,
+    ];
+    for (index, response) in refused.into_iter().enumerate() {
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{index}"
+        );
+        assert!(
+            response.extensions().get::<InProcessRefusal>().is_some(),
+            "{index}"
+        );
+    }
+    assert_eq!(fixture.entered(), entered, "an application layer ran");
+    assert_eq!(count(&fixture.views), 0);
+
+    let observed = from_fn(low_level::operational_http).layer(tower::service_fn({
+        let client = fixture.client.clone();
+        move |request: Request| {
+            let client = client.clone();
+            async move { Ok::<_, Infallible>(client.request(rebuild(request)).await) }
+        }
+    }));
+    let served = through(observed, get_request("/view/9")).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(count(&fixture.views), 1);
+}

@@ -1,28 +1,48 @@
 use super::*;
 
 pub(super) async fn ordering(worker: &DeliveryWorker) -> Result<(), BoxError> {
-    replacement_first(worker, false).await?;
-    replacement_first(worker, true).await?;
+    replacement_first(worker, Expiry::Active).await?;
+    replacement_first(worker, Expiry::Expired).await?;
     confirmation_first(worker).await
 }
 
 async fn prepared(worker: &DeliveryWorker) -> Result<(JobContext, DeliveryJobPayload), BoxError> {
     let (context, payload) = claimed(&worker.pool).await?;
-    let services = Services(Instant::now() + Duration::from_secs(10));
-    assert!(
-        worker
-            .mark_dispatch_possible(
-                JobExecution::new(&context, &services),
-                &payload,
-                ProviderEffectState::AwaitingAttempt,
-            )
-            .await
-            .unwrap()
-    );
+    let marked = in_invocation(PROBE_BUDGET, context.clone(), {
+        let (worker, payload) = (worker.clone(), payload.clone());
+        move |execution| {
+            Box::pin(async move {
+                worker
+                    .mark_dispatch_possible(
+                        execution,
+                        &payload,
+                        ProviderEffectState::AwaitingAttempt,
+                    )
+                    .await
+            })
+        }
+    })
+    .await;
+    assert!(marked.unwrap());
     Ok((context, payload))
 }
 
-/// Return the actual blocked backend, not a timing-only inference.
+async fn confirm(
+    worker: &DeliveryWorker,
+    context: &JobContext,
+    payload: &DeliveryJobPayload,
+) -> Result<JobCompletion, JobFailure> {
+    let (worker, payload) = (worker.clone(), payload.clone());
+    in_invocation(PROBE_BUDGET, context.clone(), move |execution| {
+        Box::pin(async move {
+            worker
+                .confirm(execution, &payload, "fixture-accepted".into())
+                .await
+        })
+    })
+    .await
+}
+
 async fn waiter(pool: &PgPool, blocker: i32) -> Result<i32, BoxError> {
     Ok(tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -42,13 +62,13 @@ async fn waiter(pool: &PgPool, blocker: i32) -> Result<i32, BoxError> {
     .await??)
 }
 
-async fn replacement_first(worker: &DeliveryWorker, expire: bool) -> Result<(), BoxError> {
+async fn replacement_first(worker: &DeliveryWorker, expire: Expiry) -> Result<(), BoxError> {
+    let expire = expire == Expiry::Expired;
     let (context, payload) = prepared(worker).await?;
     if expire {
         sqlx::query("UPDATE job_queue SET lease_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1")
             .bind(context.job_id).execute(&worker.pool).await?;
     }
-    let services = Services(Instant::now() + Duration::from_secs(10));
     let mut replacement = worker.pool.begin().await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *replacement)
@@ -57,17 +77,10 @@ async fn replacement_first(worker: &DeliveryWorker, expire: bool) -> Result<(), 
         .bind(payload.record_id)
         .execute(&mut *replacement)
         .await?;
-    let confirmation = tokio::time::timeout(
-        Duration::from_secs(8),
-        worker.confirm(
-            JobExecution::new(&context, &services),
-            &payload,
-            "fixture-accepted".into(),
-        ),
-    );
+    let confirmation =
+        tokio::time::timeout(Duration::from_secs(8), confirm(worker, &context, &payload));
     let release = async {
         waiter(&worker.pool, pid).await?;
-        // The record wait must not starve native lease maintenance.
         let mut heartbeat = worker.pool.begin().await?;
         sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE NOWAIT")
             .bind(context.job_id)
@@ -116,7 +129,6 @@ async fn replacement_first(worker: &DeliveryWorker, expire: bool) -> Result<(), 
 
 async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
     let (context, payload) = prepared(worker).await?;
-    let services = Services(Instant::now() + Duration::from_secs(10));
     let mut effect_blocker = worker.pool.begin().await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *effect_blocker)
@@ -127,14 +139,8 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
     .bind(payload.delivery_id)
     .execute(&mut *effect_blocker)
     .await?;
-    let confirmation = tokio::time::timeout(
-        Duration::from_secs(8),
-        worker.confirm(
-            JobExecution::new(&context, &services),
-            &payload,
-            "fixture-accepted".into(),
-        ),
-    );
+    let confirmation =
+        tokio::time::timeout(Duration::from_secs(8), confirm(worker, &context, &payload));
     let replace = async {
         let confirming_pid = waiter(&worker.pool, pid).await?;
         let replacement = tokio::time::timeout(Duration::from_secs(5), async {
@@ -143,8 +149,6 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
                 .bind(payload.record_id)
                 .execute(&mut *transaction)
                 .await?;
-            // Once replacement owns the record, confirmation must be committed,
-            // not merely finished evaluating its statement-snapshot predicate.
             let state: String = sqlx::query_scalar(
                 "SELECT state FROM reference_delivery_effects WHERE delivery_id = $1",
             )
@@ -177,4 +181,10 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
     .await?;
     assert_eq!((state.as_str(), generation), ("CONFIRMED", 2));
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expiry {
+    Expired,
+    Active,
 }

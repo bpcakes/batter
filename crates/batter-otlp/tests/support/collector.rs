@@ -1,9 +1,3 @@
-//! Loopback OTLP/HTTP metrics collector with scripted responses.
-//!
-//! Self-contained so library unit tests, the metrics integration target and
-//! the live suite share one fixture. Requests are decoded with the upstream
-//! generated OTLP types; stalled responses end when released or closed.
-
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -27,41 +21,25 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot, watch};
 
-/// Scripted collector response for every following request.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
-    /// 200 with an empty protobuf response.
     Accept,
-    /// 200 with OTLP partial success rejecting the given points.
     PartialReject(i64),
-    /// A status with a body that must not be retained.
     Status(u16),
-    /// A status with a valid Protobuf response, including an empty body.
     ProtobufStatus(u16),
-    /// 200 declaring protobuf with undecodable bytes.
     Malformed,
-    /// 200 with a non-empty body that is not protobuf.
     WrongContentType,
-    /// 200 with an empty body and a non-protobuf content type.
     EmptyWrongContentType,
-    /// 200 with a protobuf-prefix lookalike content type.
     PrefixContentType,
-    /// 200 with a valid protobuf content type parameter.
     ParameterizedContentType,
-    /// 200 declaring a body above any reasonable response ceiling.
     DeclaredOversized,
-    /// 200 streaming a body above the response ceiling without a length.
     StreamedOversized,
-    /// Read the request, then send no response headers until released.
     StallHeaders,
-    /// Acknowledge after a controlled delay in response headers.
     DelayHeaders(Duration),
-    /// Send headers and part of the body, then stall until released.
     StallBody,
 }
 
-/// Collector-controlled marker that must never reach retained diagnostics.
 pub const BODY_MARKER: &str = "collector-body-marker";
 const OVERSIZED: usize = 1024 * 1024;
 
@@ -78,7 +56,6 @@ impl Shared {
     }
 }
 
-/// A running loopback collector.
 pub struct Collector {
     address: SocketAddr,
     shared: Arc<Shared>,
@@ -123,7 +100,7 @@ impl Collector {
         format!("http://{}/v1/metrics", self.address)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "shared; not every test crate uses this item")]
     pub fn set(&self, behavior: Behavior) {
         *self
             .shared
@@ -132,7 +109,6 @@ impl Collector {
             .unwrap_or_else(PoisonError::into_inner) = behavior;
     }
 
-    /// Every decoded request, in arrival order, including stalled ones.
     pub fn requests(&self) -> Vec<ExportMetricsServiceRequest> {
         self.shared
             .requests
@@ -141,8 +117,7 @@ impl Collector {
             .clone()
     }
 
-    /// Wait until at least `count` requests arrived.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "shared; not every test crate uses this item")]
     pub async fn wait_requests(
         &self,
         count: usize,
@@ -162,14 +137,11 @@ impl Collector {
         .map_err(|_| format!("collector did not receive {count} request(s)"))
     }
 
-    /// End stalled responses: stalled headers become 503, stalled bodies end
-    /// short of their declared length. The server keeps serving.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "shared; not every test crate uses this item")]
     pub fn release(&self) {
         self.closing.send_replace(true);
     }
 
-    /// Release stalled responses and stop serving.
     pub async fn close(mut self) -> std::io::Result<()> {
         self.closing.send_replace(true);
         if let Some(shutdown) = self.shutdown.take() {
@@ -288,8 +260,7 @@ async fn export(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     }
 }
 
-/// One exported series flattened from an OTLP request.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub name: String,
@@ -299,7 +270,7 @@ pub struct Series {
     pub value: Value,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Sum {
@@ -321,8 +292,7 @@ fn text(value: Option<&AnyValue>) -> String {
     }
 }
 
-/// Flatten every data point in one request.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 pub fn series(request: &ExportMetricsServiceRequest) -> Vec<Series> {
     let mut flattened = Vec::new();
     for resource in &request.resource_metrics {
@@ -378,8 +348,7 @@ pub fn series(request: &ExportMetricsServiceRequest) -> Vec<Series> {
     flattened
 }
 
-/// The single series with `name` whose labels contain every `wanted` pair.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 pub fn find<'a>(series: &'a [Series], name: &str, wanted: &[(&str, &str)]) -> Option<&'a Series> {
     series.iter().find(|series| {
         series.name == name
@@ -392,8 +361,7 @@ pub fn find<'a>(series: &'a [Series], name: &str, wanted: &[(&str, &str)]) -> Op
     })
 }
 
-/// The monotonic counter value of the matching series, if present.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 pub fn counter(series: &[Series], name: &str, wanted: &[(&str, &str)]) -> Option<i64> {
     match find(series, name, wanted)?.value {
         Value::Sum {
@@ -404,8 +372,7 @@ pub fn counter(series: &[Series], name: &str, wanted: &[(&str, &str)]) -> Option
     }
 }
 
-/// Resource attributes of the first resource in a request.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared; not every test crate uses this item")]
 pub fn resource(request: &ExportMetricsServiceRequest) -> Vec<(String, String)> {
     request
         .resource_metrics

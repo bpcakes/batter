@@ -4,12 +4,23 @@ use axum::{
 };
 use batter_core::{
     RegistrationError,
-    lifecycle::Supervisor,
     registration::{Registration, RegistrationTarget},
 };
-use std::fmt::Debug;
+use std::{fmt::Debug, future::IntoFuture, sync::Arc};
 
-/// Register an already-bound native Axum server as a supervised critical task.
+mod completion;
+mod forced_close;
+
+pub use forced_close::ForcedCloseIo;
+
+/// Register an already-bound native Axum server as a supervised critical task
+/// through constrained registration authority.
+///
+/// This is the companion to [`batter_core::startup::Startup::scoped`]: it
+/// prevents the adapter from receiving process-start or cleanup-extraction
+/// authority. A direct [`Supervisor`](batter_core::lifecycle::Supervisor) is
+/// also a registration target. The listener type is inferred, preserving
+/// explicit target arguments such as `register_http_in::<Supervisor>(...)`.
 ///
 /// `listener` is any bound [`axum::serve::Listener`]: [`tokio::net::TcpListener`],
 /// [`tokio::net::UnixListener`], or an application-owned listener such as one
@@ -32,9 +43,50 @@ use std::fmt::Debug;
 /// [`batter_core::lifecycle::RunningSupervisor::wait_checked`] to propagate an
 /// unsuccessful process report; registration alone proves no clean shutdown.
 ///
-/// Axum internally spawns connection and graceful-signal tasks. A graceful return
-/// waits for native connections, but abortion/panic of the direct wrapper does
-/// not prove its descendants stopped; the supervisor conservatively skips cleanup.
+/// The task prepares the router once when it starts serving, through Axum's
+/// make-service conversion, and every connection serves a clone of that
+/// prepared router. Axum builds a [`Router::layer`] layer separately for each
+/// route and method, so state a layer creates when built, such as a
+/// `ConcurrencyLimitLayer` semaphore, is shared by all connections for that
+/// route and method; it is neither rebuilt per connection nor one server-wide
+/// value.
+///
+/// Axum internally spawns connection and graceful-signal tasks, and its graceful
+/// return waits for every connection. A connection can outlast drain without
+/// limit: a response body that stays pending, a peer that stops reading a large
+/// response, or a request head that never completes. The registered task
+/// therefore wraps the listener, so every accepted connection's reads and
+/// writes fail once forced cancellation is halfway to the supervisor's
+/// [abort deadline](batter_core::lifecycle::ShutdownSignal::abort_deadline).
+/// The first half of the cancel allowance lets cancelled handlers write their
+/// interruption responses. In the second, Hyper ends each remaining connection
+/// in that connection's own task. Axum's graceful wait returns before that task
+/// destroys the handler future or response body the connection still holds, so
+/// the registered task also waits until every accepted connection's service,
+/// response futures and response bodies are destroyed: the wrapper is then
+/// joined, not aborted, and dependent cleanup runs with `forced_cancellation`
+/// reported, never beside such a destructor. One still running at the abort
+/// deadline leaves the wrapper to be aborted and cleanup skipped. The peer sees a truncated
+/// message or a closed connection; an HTTP/1.0 peer receiving a body without a
+/// declared length cannot tell that close from the message's end.
+///
+/// A zero cancel allowance leaves no such interval, so the I/O is never closed,
+/// and a connection task that never yields cannot be ended this way. In both
+/// cases the wrapper is aborted, which does not prove its descendants stopped,
+/// and the supervisor conservatively skips cleanup. A connection upgraded
+/// over HTTP/1 leaves Axum's connection accounting at the upgrade, and Hyper
+/// destroys its service and response body there, so the completion wait does
+/// not include it either (the cause is read from Hyper's source; a joined
+/// shutdown beside a live upgraded connection is exercised): the task
+/// that holds it belongs to the application and is never joined here, and its
+/// I/O fails only if this server is still running when the close happens,
+/// which that connection itself does not prolong.
+/// The I/O inside an HTTP/1 upgrade is the listener's wrapped in
+/// [`ForcedCloseIo`], which is the type to name when recovering it by
+/// downcast, and which returns the listener's own. None of this is claimed
+/// for an HTTP/2 upgrade, which is one stream of a connection the server
+/// keeps driving and has no socket of its own (read from Hyper's source;
+/// HTTP/2 is not exercised).
 /// Request deadlines/observations do not bound streaming bodies or WebSockets.
 /// The native server retries accept errors; it does not report them as task exits.
 /// No bind policy, signals, budgets, subscriber or runtime are installed here.
@@ -53,36 +105,15 @@ use std::fmt::Debug;
 /// [`register_http_with_connect_info_in`] when middleware or handlers need the
 /// listener's own peer address.
 /// See the runnable `http_service` example for owned startup and signal composition.
-/// Prefer [`register_http_in`] inside canonical protected startup; this signature
-/// remains for lower-level direct-supervisor composition.
-pub fn register_http(
-    supervisor: &mut Supervisor,
-    name: &'static str,
-    listener: impl Listener<Addr: Debug>,
-    application: Router,
-) -> Result<(), RegistrationError> {
-    register_http_impl(supervisor.registration(), name, listener, application)
-}
-
-/// Register an already-bound Axum server through constrained registration authority.
-///
-/// This is the canonical companion to [`batter_core::startup::Startup::scoped`]. It
-/// has the same runtime, listener and native descendant limits as
-/// [`register_http`], while preventing the adapter from receiving process-start
-/// or cleanup-extraction authority.
-/// It does not install connection metadata; use [`register_http_with_connect_info_in`]
-/// for the listener's peer address.
-/// The listener type is inferred, preserving existing explicit target arguments
-/// such as `register_http_in::<Supervisor>(...)`.
 ///
 /// ```no_run
 /// use axum::{Router, routing::get};
 /// use batter_core::startup::ProtectedStartupScope;
-/// use batter_axum::register_http_in;
+/// use batter_axum::low_level::register_http_in;
 ///
 /// async fn register(scope: &mut ProtectedStartupScope) -> Result<(), batter_core::BoxError> {
 ///     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-///     let app = Router::new().route("/live", get(batter_axum::liveness));
+///     let app = Router::new().route("/live", get(|| async { "live" }));
 ///     register_http_in::<ProtectedStartupScope>(scope, "http", listener, app)?;
 ///     Ok(())
 /// }
@@ -102,7 +133,7 @@ pub fn register_http(
 /// ```no_run
 /// use axum::{Router, routing::get, serve::Listener};
 /// use batter_core::registration::RegistrationTarget;
-/// use batter_axum::register_http_in;
+/// use batter_axum::low_level::register_http_in;
 /// use std::fmt::Debug;
 ///
 /// // `listener` may be a TcpListener, a UnixListener, or an application-owned
@@ -113,11 +144,18 @@ pub fn register_http(
 ///     L: Listener,
 ///     L::Addr: Debug,
 /// {
-///     let app = Router::new().route("/live", get(batter_axum::liveness));
+///     let app = Router::new().route("/live", get(|| async { "live" }));
 ///     register_http_in(scope, "http", listener, app)?;
 ///     Ok(())
 /// }
 /// ```
+///
+/// Migration: `batter_axum::register_http_in` moved to
+/// `batter_axum::low_level::register_http_in` with the same caller obligations.
+///
+/// Migration: `batter_axum::low_level::register_http`, the direct-supervisor
+/// signature of this helper, is removed. Pass the same `&mut Supervisor` here;
+/// the contract is unchanged.
 pub fn register_http_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     name: &'static str,
@@ -131,7 +169,8 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 ///
 /// This opt-in companion to [`register_http_in`] installs
 /// [`axum::extract::ConnectInfo<L::Addr>`](axum::extract::ConnectInfo) using
-/// Axum's native make-service conversion. For a [`tokio::net::TcpListener`] the
+/// Axum's native make-service conversion, which prepares the router once exactly
+/// as [`register_http_in`] describes. For a [`tokio::net::TcpListener`] the
 /// extension stays `ConnectInfo<SocketAddr>`: middleware and handlers receive
 /// the accepted socket's remote address, including its port. For another
 /// listener it carries whatever that listener reports as the accepted peer, so
@@ -148,14 +187,14 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 /// their own, and the extra address bounds are Axum's `Connected` requirements.
 ///
 /// Listener transfer, startup acknowledgement, graceful drain, released pending
-/// accepts and conservative cleanup after wrapper abortion have the same
-/// contract as [`register_http`]. No custom connection-info type or
+/// accepts, forced connection close and conservative cleanup after wrapper
+/// abortion have the same contract as [`register_http_in`]. No custom connection-info type or
 /// make-service is accepted.
 ///
 /// ```no_run
 /// use axum::{Router, extract::ConnectInfo, routing::get};
 /// use batter_core::registration::RegistrationTarget;
-/// use batter_axum::register_http_with_connect_info_in;
+/// use batter_axum::low_level::register_http_with_connect_info_in;
 /// use std::net::SocketAddr;
 ///
 /// // Call from Startup::scoped after application resources are initialized.
@@ -177,7 +216,7 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 /// ```no_run
 /// use axum::{Router, extract::ConnectInfo, routing::get, serve::Listener};
 /// use batter_core::registration::RegistrationTarget;
-/// use batter_axum::register_http_with_connect_info_in;
+/// use batter_axum::low_level::register_http_with_connect_info_in;
 /// use std::net::SocketAddr;
 ///
 /// fn register<T, L>(scope: &mut T, listener: L) -> Result<(), batter_core::BoxError>
@@ -192,6 +231,9 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 ///     Ok(())
 /// }
 /// ```
+///
+/// Migration: `batter_axum::register_http_with_connect_info_in` moved to
+/// `batter_axum::low_level::register_http_with_connect_info_in` with the same caller obligations.
 pub fn register_http_with_connect_info_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     name: &'static str,
@@ -202,7 +244,7 @@ pub fn register_http_with_connect_info_in<T: RegistrationTarget + ?Sized>(
 }
 
 fn register_http_impl<L>(
-    mut registration: Registration<'_>,
+    registration: Registration<'_>,
     name: &'static str,
     listener: L,
     application: Router,
@@ -211,19 +253,20 @@ where
     L: Listener,
     L::Addr: Debug,
 {
-    registration.register(name, move |startup| async move {
-        let running = startup.acknowledge_started();
-        let signal = running.signal();
-        let draining = async move { signal.draining().await };
-        axum::serve(listener, application)
-            .with_graceful_shutdown(draining)
-            .await?;
-        Ok(running.stopped())
+    register_gated(registration, name, move |gate, connections, draining| {
+        // Serving a bare `Router` makes pinned Axum 0.8.9 clone and re-prepare
+        // it, reapplying every lazily mapped layer, for each accepted
+        // connection. The make-service prepares it once, as the peer path does.
+        axum::serve(
+            gate.listener(listener),
+            connections.track(application.into_make_service()),
+        )
+        .with_graceful_shutdown(draining)
     })
 }
 
 fn register_peer_http_impl<L>(
-    mut registration: Registration<'_>,
+    registration: Registration<'_>,
     name: &'static str,
     listener: L,
     application: Router,
@@ -232,16 +275,39 @@ where
     L: Listener,
     L::Addr: Clone + Debug + Sync + 'static,
 {
+    register_gated(registration, name, move |gate, connections, draining| {
+        axum::serve(
+            gate.listener(listener)
+                .tap_io(|_: &mut ForcedCloseIo<L::Io>| {}),
+            connections.track(application.into_make_service_with_connect_info::<L::Addr>()),
+        )
+        .with_graceful_shutdown(draining)
+    })
+}
+
+fn register_gated<S, F>(
+    mut registration: Registration<'_>,
+    name: &'static str,
+    serve: S,
+) -> Result<(), RegistrationError>
+where
+    S: FnOnce(&Arc<forced_close::Gate>, &completion::Connections, Draining) -> F + Send + 'static,
+    F: IntoFuture<Output = std::io::Result<()>> + Send,
+    F::IntoFuture: Send,
+{
     registration.register(name, move |startup| async move {
         let running = startup.acknowledge_started();
         let signal = running.signal();
-        let draining = async move { signal.draining().await };
-        axum::serve(
-            listener.tap_io(|_: &mut L::Io| {}),
-            application.into_make_service_with_connect_info::<L::Addr>(),
-        )
-        .with_graceful_shutdown(draining)
-        .await?;
+        let gate = forced_close::Gate::new();
+        let connections = completion::Connections::new();
+        let draining: Draining = Box::pin({
+            let signal = signal.clone();
+            async move { signal.draining().await }
+        });
+        let serving = serve(&gate, &connections, draining);
+        forced_close::serve(connections.after(serving), signal, gate).await?;
         Ok(running.stopped())
     })
 }
+
+type Draining = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;

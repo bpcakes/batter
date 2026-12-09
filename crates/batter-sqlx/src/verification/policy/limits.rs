@@ -1,7 +1,7 @@
 use super::{AuthorityPolicyBuilder, DiscoveryScope, PolicyError, PublicObject};
 
-/// Bound validation and default expansion before either walks caller data.
-/// The entry budget includes nested columns, arguments and allowance entries.
+// Bound validation and default expansion before either walks caller data.
+// The entry budget includes nested columns, arguments and allowance entries.
 pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), PolicyError> {
     let mut remaining = 10_000usize;
     let mut charge = |count: usize| {
@@ -87,8 +87,6 @@ pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), Po
                 .flat_map(|entry| [&entry.privileges, &entry.public_privileges]),
         )
     {
-        // There are only fourteen privilege kinds. This also prevents a repeated
-        // allowance list from multiplying into every discovered object's policy.
         if privileges.len() > 32 {
             return Err(PolicyError::AuthorityCapacity);
         }

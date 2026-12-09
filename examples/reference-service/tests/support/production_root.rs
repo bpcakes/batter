@@ -21,8 +21,6 @@ const SUBMISSION_LIMIT: Duration = Duration::from_secs(5);
 const FIXTURE_HEADROOM: Duration = Duration::from_secs(30);
 const SIGNALS: [Signal; 2] = [Signal::Term, Signal::Int];
 
-// The scenario owns fixture selection: its serial phases exceed the generic
-// fixture's 30-second observation budget even before process settlement.
 pub async fn production_readiness() {
     super::with_database_bound(completion_bound(), readiness_body).await;
 }
@@ -34,8 +32,6 @@ fn completion_bound() -> Duration {
         + HTTP_RESPONSE_LIMIT * 2
         + SUBMISSION_LIMIT
         + ExecutableChild::lifecycle_observation_budget();
-    // Headroom covers fixture setup, SQL observations and settlement. This is a
-    // diagnostic wait bound, not a proof that arbitrary database I/O terminates.
     per_signal * SIGNALS.len() as u32
         + startup_process::announcement_failure_budget()
         + FIXTURE_HEADROOM
@@ -81,7 +77,6 @@ async fn served_until(
         &format!("production-readiness-{signal:?}"),
     )?;
     let address = child.listener();
-    // Join the assertion body before signalling the process, including on panic.
     let observed = tokio::spawn(async move {
         tokio::time::timeout(INITIAL_OBSERVATION_LIMIT, async {
             loop {
@@ -101,7 +96,6 @@ async fn served_until(
             }
         })
         .await?;
-        // Admission precedes authentication, so only a ready process authenticates.
         let response = response(address, "/delivery-commands/transport-probe").await?;
         assert_eq!(
             response.status, 401,
@@ -138,16 +132,12 @@ async fn served_until(
             }
         })
         .await??;
-        // Longer than the three-second health freshness limit: a monitor that
-        // stops after its first successful observation cannot pass this check.
         tokio::time::sleep(FRESHNESS_WITNESS_WAIT).await;
         assert_eq!(status(address, "/ready").await?, 200);
         readiness_recovers_after_database_outage(&observer, address).await?;
         Ok::<_, batter::BoxError>(())
     })
     .await;
-    // The child reports success only after run's checked shutdown: joined native
-    // work and the successful application-owned postgres.pool record.
     let shutdown = tokio::task::spawn_blocking(move || {
         let forbidden = startup_process::provider_forbidden_values(&endpoint, &provider_url);
         child.stop(signal, &forbidden)
@@ -242,7 +232,6 @@ async fn wait_for_readiness(address: SocketAddr, expected: u16) -> ProbeResult {
 }
 
 pub(super) fn process_contracts() {
-    // Independent minimum: both cases may legitimately use every phase limit.
     let serial_phases = Duration::from_millis(68_400);
     assert!(serial_phases > Duration::from_secs(30));
     assert!(

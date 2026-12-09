@@ -1,3 +1,6 @@
+//! Dependency health sampling, publication and writer ownership.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::{
     ConfigurationError, RegistrationError,
     cleanup::CleanupBudget,
@@ -98,7 +101,7 @@ fn rejected_registration_drops_the_inert_writer_without_invoking_its_probe() {
 #[tokio::test]
 async fn protected_registration_owns_readiness_sampling_and_reader_shutdown() {
     let (reader_tx, reader_rx) = oneshot::channel();
-    let mut starting = Startup::scoped(
+    let starting = Startup::scoped(
         supervisor(),
         batter_core::operation::OperationOwner::new(Duration::from_secs(2))
             .unwrap()
@@ -120,7 +123,7 @@ async fn protected_registration_owns_readiness_sampling_and_reader_shutdown() {
     )
     .start();
 
-    let running = starting.wait().await.unwrap();
+    let running = starting.finish().await.unwrap();
     let reader = reader_rx.await.unwrap();
     running.status().wait_ready().await.unwrap();
     wait_status(&reader, HealthStatus::Healthy).await;
@@ -237,7 +240,6 @@ async fn a_stalled_owner_expires_at_the_boundary_and_never_catches_up() {
         first.last_probe().unwrap().completed_at()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // One late observation of the elapsed delay permits exactly one new probe.
     assert!(poll_once(run.as_mut()).await.is_pending());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(reader.is_healthy());
@@ -285,9 +287,9 @@ async fn timeout_covers_acquisition_plus_query_and_probes_never_overlap() {
             let queries = queries.clone();
             async move {
                 let _guard = guard;
-                tokio::time::sleep(Duration::from_millis(1500)).await; // acquisition
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 queries.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(1500)).await; // query
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 Ok::<_, Infallible>(())
             }
         }

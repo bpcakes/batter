@@ -1,3 +1,6 @@
+//! Operation telemetry records outcomes without application error text.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "telemetry/filtered.rs"]
 mod filtered;
 
@@ -428,7 +431,6 @@ async fn finite_work_keeps_submitter_telemetry_after_receipt_drop_without_repare
             })
             .unwrap()
     });
-    // Its submitting span/subscriber and result waiter end before work resumes.
     drop(receipt);
     release.send(()).unwrap();
     let report = running.shutdown().await.unwrap();

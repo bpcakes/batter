@@ -1,8 +1,4 @@
-//! A thread-local test recorder that retains every sample it accepts.
-//!
-//! `limit` models a saturated or unavailable collector: samples beyond it are
-//! discarded by the recorder and counted, never reported back to Batter.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared support; this crate uses part of it")]
 
 use super::catalog::{self, MetricKind};
 use metrics::{
@@ -57,7 +53,6 @@ impl Capture {
             .collect()
     }
 
-    /// Sum of counter increments whose labels include every `(key, value)`.
     pub fn count(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
         self.samples(name)
             .into_iter()
@@ -70,8 +65,6 @@ impl Capture {
             .sum()
     }
 
-    /// Position of the first accepted sample of `name` with every label, in
-    /// recording order across all metrics.
     pub fn first(&self, name: &str, labels: &[(&str, &str)]) -> Option<usize> {
         let store = self.store.lock().unwrap();
         store.samples.iter().position(|sample| {
@@ -82,7 +75,6 @@ impl Capture {
         })
     }
 
-    /// Distinct `(name, labels)` series the recorder was asked to register.
     pub fn series(&self) -> BTreeSet<(String, Vec<(String, String)>)> {
         let store = self.store.lock().unwrap();
         store
@@ -96,7 +88,6 @@ impl Capture {
         self.store.lock().unwrap().discarded
     }
 
-    /// Metric names the recorder received descriptions for, in order.
     pub fn described(&self) -> Vec<String> {
         self.store.lock().unwrap().described.clone()
     }
@@ -109,7 +100,6 @@ impl Capture {
             .push(key.as_str().to_owned());
     }
 
-    /// Every registration, including those whose sample was discarded.
     pub fn registrations(&self) -> usize {
         self.store.lock().unwrap().registrations
     }
@@ -118,7 +108,6 @@ impl Capture {
         let shape =
             catalog::shape(key.name()).expect("foundation metric belongs to the shared catalog");
         assert!(shape.kind() == kind, "wrong metric kind for {key:?}");
-        // Check the original order before normalizing labels for sample lookup.
         assert!(shape.accepts(key), "catalog rejected emitted key: {key:?}");
         self.store.lock().unwrap().registrations += 1;
         let mut labels: Vec<_> = key

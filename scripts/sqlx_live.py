@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Require and execute every external PostgreSQL adapter contract."""
+"""Require and execute every external PostgreSQL adapter contract.
+
+This covers the owned-PostgreSQL adapter targets and the facade's cross-adapter
+exact-role grant composition suite. Every case is named here, so a renamed,
+deleted or silently ignored case fails the run instead of reducing the evidence.
+"""
 
 import os
 from pathlib import Path
@@ -10,10 +15,30 @@ from parallel_process import render_outcomes, run_parallel
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = {
+    # Mutates a built-in function ACL in the dedicated admin database; keep
+    # this target separate from other live sessions and restore the ACL.
+    "profile_privileges_live": {
+        "function_acl_restore_survives_fixture_drop_failure",
+        "profiles_use_effective_role_function_permissions",
+    },
     "atomic_live": {
         "pooled_query_helpers_preserve_macros_reuse_and_error_mapping",
         "pooled_query_acquisition_and_blocked_query_cancellation_preserve_ownership",
         "pooled_query_observed_output_survives_cleanup_cancellation",
+        "decision_read_retires_after_success_failure_and_completion_poll_cancellation",
+        "decision_read_runs_under_the_verified_profile_and_retires",
+        "decision_read_interruptions_report_their_stage_and_retire",
+        "decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows",
+        "decision_read_rechecks_target_rows_at_read_committed",
+        "decision_read_requires_one_matching_field_for_a_named_decision",
+        "mapped_decision_checks_the_requested_field_type_and_exact_database_label",
+        "decision_read_refuses_two_commands_and_runs_neither",
+        "decision_read_reports_a_text_without_a_command",
+        "decision_read_runs_custom_result_types_on_new_connections",
+        "decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection",
+        "decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows",
+        "decision_read_checked_macros_run_live_and_preserve_retirement_and_cardinality",
+        "checked_comparison_preserves_citext_operator_selection",
         "native_query_macros_preserve_scope_modes_and_statement_counts",
         "native_query_helpers_preserve_mapper_errors_and_refuse_closed_work",
         "fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellation",
@@ -40,12 +65,19 @@ TARGETS = {
         "profiled_schema_lookup_remains_index_eligible",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",
         "transaction_profiles_cover_pool_hooks_atomic_and_snapshot_work",
+        "batched_profiles_preserve_large_declarations_and_statement_count",
+        "profile_timeout_display_units_preserve_exact_milliseconds",
+        "profiled_pool_rejects_idle_set_role_revocation",
+        "profiled_pool_rejects_idle_schema_usage_revocation",
+        "profiled_pool_rejects_idle_parameter_set_revocation",
+        "idle_acquisition_statement_count_is_bounded_with_custom_settings",
         "transaction_timeout_drift_poison_retains_cause_and_retires",
         "snapshot_timeout_drift_rejects_success_and_preserves_recovered_errors",
         "declared_idle_timeout_releases_server_locks_but_not_held_lease",
         "declared_transaction_timeout_bounds_multiple_short_statements",
         "owned_pool_replaces_hooks_and_restores_fast_acquisition_and_atomic_policy",
         "profile_setup_errors_redact_setting_and_role_values",
+        "profiles_reject_declared_login_mismatch_before_application_work",
         "profile_after_connect_logging_redacts_setting_values",
         "profile_before_acquire_logging_redacts_setting_values",
         "mixed_case_profile_settings_preserve_values",
@@ -75,6 +107,61 @@ TARGETS = {
         "migration_preserves_native_history_and_retires_checksum_failure",
         "interrupted_migration_retires_without_waiting_for_server_lock",
     },
+    # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
+    "managed_objects_live": {
+        "managed_release_refuses_downgrades_and_revision_conflicts",
+        "managed_release_waiting_older_writer_cannot_revert_newer_commit",
+        "managed_release_legacy_adoption_requires_matching_baseline_and_is_atomic",
+        "managed_release_missing_or_invalid_metadata_cannot_reset_the_fence",
+        "managed_application_sql_publishes_owner_and_grants_atomically",
+        "managed_application_refusal_rolls_back_objects_ledger_and_grants",
+        "managed_application_cannot_change_definitions_ledger_or_public_policy",
+        "managed_application_transaction_escape_is_unconfirmed",
+        "managed_application_cancellation_retires_and_preserves_old_state",
+        "managed_objects_apply_after_migrations_and_verify_within_policy",
+        "managed_objects_reapply_is_idempotent_and_executes_no_ddl",
+        "managed_objects_retire_signatures_with_dependent_triggers",
+        "managed_objects_retirement_blocked_by_a_declared_trigger_changes_nothing",
+        "managed_objects_public_execute_policy_is_applied_and_verified",
+        "managed_objects_out_of_band_drift_is_reported_and_repaired",
+        "managed_objects_missing_ledger_is_a_finding",
+        "managed_objects_reject_undeclared_identities_and_foreign_ledgers",
+        "managed_objects_disabled_trigger_is_drift_and_reenabled",
+        "managed_objects_public_execute_from_another_grantor_fails_apply",
+        "managed_objects_retirement_of_another_kind_is_left_alone",
+        "managed_verifier_waits_for_apply_before_snapshot",
+        "managed_verifier_holds_apply_until_inspection_ends",
+        "managed_verifier_rejects_ledger_created_after_lock_attempt",
+        "managed_verifier_rejects_misshapen_row_secured_and_inherited_ledgers",
+        "managed_constraint_trigger_bootstraps_with_its_new_function",
+        "managed_constraint_trigger_reapply_executes_no_ddl",
+        "managed_constraint_trigger_source_change_recreates_it",
+        "managed_constraint_trigger_from_a_migration_is_adopted",
+        "managed_constraint_trigger_drift_is_reported_and_repaired",
+        "managed_constraint_trigger_retires_before_its_routine",
+        "managed_trigger_retirements_leave_the_other_trigger_kind_alone",
+        "managed_trigger_kind_changes_converge_in_both_directions",
+        "managed_constraint_trigger_and_its_new_body_commit_together",
+        "managed_constraint_trigger_replaces_a_retired_parent_clone_in_one_apply",
+        "managed_constraint_trigger_retirement_spares_a_concurrent_plain_replacement",
+        "managed_trigger_retirement_spares_a_concurrent_constraint_replacement",
+        "managed_triggers_converge_over_any_concurrent_holder",
+        "managed_trigger_retirement_refuses_a_view_replaced_during_its_drop",
+        "managed_trigger_retirement_refuses_a_foreign_table_replaced_during_its_drop",
+        "managed_trigger_drops_precede_replacements_on_one_table",
+        "managed_trigger_drops_precede_replacements_across_a_partition",
+        "managed_trigger_drops_lock_partitioned_tables_before_their_partitions",
+        "managed_trigger_retirements_lock_partitioned_tables_before_their_partitions",
+        "managed_trigger_drops_wait_for_one_partition_at_a_time",
+        "managed_trigger_retirements_wait_for_one_partition_at_a_time",
+        "managed_trigger_lock_set_follows_a_partition_attached_during_its_wait",
+        "managed_mixed_partition_trigger_changes_let_a_routed_writer_finish",
+        "managed_trigger_lock_wait_honours_the_session_lock_timeout",
+        "managed_trigger_locks_need_a_lock_privilege_on_a_delegated_table",
+        "managed_trigger_locks_need_a_lock_privilege_on_a_separately_owned_partition",
+        "managed_trigger_retirement_refuses_new_work_on_an_unlocked_table",
+        "managed_trigger_retirement_refuses_new_work_needing_a_stronger_lock",
+    },
     "postgres_live": {
         "blocked_cancellation_releases_capacity",
         "blocked_deadline_releases_capacity",
@@ -103,6 +190,21 @@ TARGETS = {
         "held_checkout_timeout_is_not_success",
         "work_and_cleanup_failures_are_both_retained",
         "ownership_oracles_reject_missing_and_premature_cleanup",
+    },
+    "grants_live": {
+        "excessive_table_update_grant_options_and_shadow_schemas_are_rejected",
+        "one_login_composes_both_adapters_with_its_own_application_objects",
+        "native_public_delivery_is_accepted_only_where_the_application_permits_it",
+        "removing_a_required_privilege_fails_the_native_operation_and_the_verifier",
+        "authentication_attempts_admit_settle_and_clean_up_under_one_selection",
+        "fixed_window_and_gcra_families_admit_deny_and_delete_only_their_own_stores",
+        "intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_scopes",
+        "the_full_schema_snapshot_is_never_a_prerequisite_of_intent_submission",
+        "scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload",
+        "promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_selections",
+        "the_direct_job_worker_runs_every_selected_lifecycle_path",
+        "maintained_limiters_clean_expired_rows_under_their_selections_until_drain",
+        "maintenance_without_its_cleanup_selection_never_becomes_ready",
     },
     "verification_live": {
         "verification_temporary_namespace_requests_are_incomplete",
@@ -145,8 +247,13 @@ TARGETS = {
 }
 
 
+# Targets outside the owned-PostgreSQL adapter and the exact features they need.
+PACKAGES = {"grants_live": ("batter", ["--features", "runledger,runlimit-postgres"])}
+
+
 def command(target):
-    command = ["cargo", "test", "-p", "batter-sqlx"]
+    package, features = PACKAGES.get(target, ("batter-sqlx", []))
+    command = ["cargo", "test", "-p", package, *features]
     if target == "verification_live":
         command += ["--features", "test-support"]
     return command + ["--test", target, "--locked", "--"]
@@ -172,6 +279,9 @@ def complete_execution(output, cases):
 
 
 def main():
+    if "PGHOSTADDR" in os.environ:
+        print("unset PGHOSTADDR before running live PostgreSQL suites", file=sys.stderr)
+        return 1
     missing = [name for name in ("DATABASE_URL", "BATTER_SQLX_AUTH_ACCEPT_URL",
                                  "BATTER_SQLX_ADMIN_URL")
                if not os.environ.get(name)]

@@ -8,9 +8,6 @@ use std::future::Future;
 use tokio::time::Instant;
 use tracing::Span;
 
-/// Define a closed label vocabulary once: an exhaustive `const fn` mapping and
-/// its published value list are generated from the same arms, so a new enum
-/// variant cannot compile without a label that is also in the list.
 macro_rules! closed_domain {
     (
         $(#[$attr:meta])*
@@ -85,7 +82,10 @@ pub enum Outcome {
 }
 
 closed_domain! {
-    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(dead_code, reason = "only metric recording reads outcome labels")
+    )]
     pub(crate) OUTCOME_LABELS, fn outcome_label(value: Outcome) {
         Outcome::Succeeded => "succeeded",
         Outcome::Failed => "failed",
@@ -102,14 +102,9 @@ impl Outcome {
     }
 }
 
-/// Whether a finished operation boundary is an application operation for
-/// metrics. Tracing observes both kinds identically.
 #[derive(Clone, Copy)]
 pub(crate) enum Boundary {
-    /// An application operation.
     Operation,
-    /// A foundation-owned wait (admission, backoff) or a retry attempt, whose
-    /// owning boundary records its own metric.
     Internal,
 }
 
@@ -125,7 +120,10 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(unused_variables, reason = "only metric recording reads the boundary")
+    )]
     pub(crate) fn new(operation: &'static str, boundary: Boundary) -> Self {
         let span = tracing::info_span!(
             target: "batter",

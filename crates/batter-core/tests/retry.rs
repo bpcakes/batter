@@ -1,9 +1,16 @@
+//! Retry policy validation, replay authorization and backoff budgets.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+use batter_core as bulkhead_foundation;
+#[path = "support/bulkhead.rs"]
+mod bulkhead_testing;
 use batter_core::{
     admission::{Admission, AdmissionError, Bulkhead},
     operation::{Interruption, OperationContext, OperationOwner},
     retry::{self, ReplaySafety, RetryDecision, RetryError, RetryPolicy, StopReason},
 };
 use batter_test_support::Script;
+use bulkhead_testing::BulkheadTestExt;
 use std::{
     sync::{
         Arc,
@@ -152,6 +159,51 @@ async fn provider_delay_is_a_lower_bound() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shorter_provider_delay_does_not_shorten_backoff() {
+    let script = Script::new([Err("busy"), Ok(())]);
+    let started = Instant::now();
+    retry::execute(
+        &context(),
+        "provider",
+        ReplaySafety::Deduplicated,
+        &policy(2),
+        |_| {
+            let script = script.clone();
+            async move { script.next() }
+        },
+        |_| RetryDecision::RetryAfter(Duration::from_millis(10)),
+    )
+    .await
+    .unwrap();
+    assert_elapsed(started.elapsed(), Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delay_equal_to_the_remaining_budget_is_refused() {
+    let context = batter_core::operation::OperationOwner::new(Duration::from_millis(100))
+        .unwrap()
+        .into_context();
+    let result: Result<(), _> = retry::execute(
+        &context,
+        "budget",
+        ReplaySafety::Idempotent,
+        &policy(2),
+        |_| async { Err("busy") },
+        |_| RetryDecision::Retry,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(RetryError::Stopped {
+            attempts: 1,
+            reason: StopReason::InsufficientBudget,
+            error: "busy"
+        })
+    ));
+    assert!(context.check().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn too_long_provider_delay_does_not_get_shortened() {
     let context = batter_core::operation::OperationOwner::new(Duration::from_millis(50))
         .unwrap()
@@ -173,7 +225,7 @@ async fn too_long_provider_delay_does_not_get_shortened() {
             error: "busy"
         })
     ));
-    assert!(context.check().is_ok()); // Not falsely reported as an elapsed deadline.
+    assert!(context.check().is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -399,7 +451,6 @@ async fn jittered_schedule(mut seed: u64) -> Vec<Duration> {
         ReplaySafety::Idempotent,
         &policy(5),
         move || {
-            // An explicitly seeded test stream; production supplies its own RNG.
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             seed
         },
@@ -512,7 +563,7 @@ async fn retry_and_admission_share_work_budget_and_preserve_finalization() {
         .unwrap();
     let work_deadline = phases.work().deadline();
     let bulkhead = Bulkhead::new(batter_core::admission::BulkheadCapacity::new(1).unwrap());
-    let _occupied = bulkhead.enter(&parent, Admission::Reject).await.unwrap();
+    let _occupied = bulkhead.hold(&parent, Admission::Reject).await.unwrap();
     let result: Result<(), _> = retry::execute_with_jitter(
         phases.work(),
         "jitter.reserved",
@@ -526,7 +577,7 @@ async fn retry_and_admission_share_work_budget_and_preserve_finalization() {
                     return Err("first");
                 }
                 assert_eq!(attempt.context.deadline(), work_deadline);
-                match bulkhead.enter(&attempt.context, Admission::Wait).await {
+                match bulkhead.hold(&attempt.context, Admission::Wait).await {
                     Err(AdmissionError::Interrupted(_)) => Err("admission interrupted"),
                     other => panic!("unexpected admission: {other:?}"),
                 }

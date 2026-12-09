@@ -41,7 +41,6 @@ impl Drop for Dropped {
     }
 }
 
-/// mode: 0 drain, 1 forced cooperative stop, 2 panic, 3 actual unfinished abort.
 pub async fn outcomes(
     case: Case,
     mode: usize,
@@ -91,18 +90,29 @@ pub async fn outcomes(
     assert!(report.unjoined.is_empty());
     assert!(!report.abort_requested.contains(&"completed"));
     if mode < 2 && result.is_ok() {
-        successful_exit(&report, mode == 1);
+        successful_exit(
+            &report,
+            if mode == 1 {
+                StopPhase::Forced
+            } else {
+                StopPhase::Graceful
+            },
+        );
         assert_eq!(
             finalized.load(Ordering::SeqCst),
             report.abort_requested.is_empty()
         );
         case.event("cooperative-task-completed");
     } else {
-        // A live worker may miss either short phase even though its task
-        // cooperates. Exact success/phase assertions use a paused clock; live
-        // termination must still retain the actual abort and skip cleanup.
         assert!(matches!(result, Err(ProcessTaskError::Terminated)));
-        uncertain_exit(&report, mode == 2);
+        uncertain_exit(
+            &report,
+            if mode == 2 {
+                TaskFailure::Panicked
+            } else {
+                TaskFailure::Aborted
+            },
+        );
         if mode != 2 {
             assert!(report.forced_cancellation);
         }
@@ -115,7 +125,8 @@ pub async fn outcomes(
     report
 }
 
-fn successful_exit(report: &ShutdownReport, forced: bool) {
+fn successful_exit(report: &ShutdownReport, forced: StopPhase) {
+    let forced = forced == StopPhase::Forced;
     assert_eq!(report.completed_process_tasks, 2);
     assert!(report.tasks.is_empty());
     if forced || !report.abort_requested.is_empty() {
@@ -124,15 +135,14 @@ fn successful_exit(report: &ShutdownReport, forced: bool) {
     if report.abort_requested.is_empty() {
         assert!(report.is_success());
     } else {
-        // An abort request can race with a task's final poll. Preserve the
-        // successful result, but never turn that request into clean shutdown.
         assert_eq!(report.abort_requested, ["affected-task"]);
         assert!(!report.is_success());
         skipped_cleanup(report);
     }
 }
 
-fn uncertain_exit(report: &ShutdownReport, panicked: bool) {
+fn uncertain_exit(report: &ShutdownReport, panicked: TaskFailure) {
+    let panicked = panicked == TaskFailure::Panicked;
     assert!(!report.is_success());
     assert_eq!(report.completed_process_tasks, 1);
     assert_eq!(report.tasks.len(), 1);
@@ -153,7 +163,6 @@ fn uncertain_exit(report: &ShutdownReport, panicked: bool) {
         .unwrap();
     assert_eq!(error.is_panic(), panicked);
     assert_eq!(error.is_cancelled(), !panicked);
-    // A panic in the final poll can also race with an abort request.
     if !panicked || !report.abort_requested.is_empty() {
         assert_eq!(report.abort_requested, ["affected-task"]);
         assert!(report.forced_cancellation);
@@ -198,8 +207,6 @@ pub async fn coordinator_failure(case: Case) {
 
 pub async fn unjoined_finite(case: Case) {
     let mut supervisor = supervisor();
-    // The abort observation allowance is bounded, but the finite task never
-    // returns from poll. The parent process owns termination of this fixture.
     let finalized = Arc::new(AtomicBool::new(false));
     let flag = finalized.clone();
     supervisor
@@ -221,7 +228,10 @@ pub async fn unjoined_finite(case: Case) {
             loop {
                 std::thread::park();
             }
-            #[allow(unreachable_code)]
+            #[expect(
+                unreachable_code,
+                reason = "names the task's return type after the endless park loop"
+            )]
             Ok::<_, Fatal<Infallible>>(())
         })
         .unwrap();
@@ -247,4 +257,16 @@ pub async fn unjoined_finite(case: Case) {
     );
     case.event("unjoined-report-and-pending-receipt-reconciled");
     case.event("runtime-drop-after-unjoined");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopPhase {
+    Forced,
+    Graceful,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskFailure {
+    Panicked,
+    Aborted,
 }

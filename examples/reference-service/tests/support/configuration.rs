@@ -1,3 +1,6 @@
+use crate::support::configuration::configuration_report::PoolClosure;
+use crate::support::configuration::configuration_report::ReadinessObservation;
+
 #[path = "configuration_report.rs"]
 mod configuration_report;
 use super::{ProbeResult, fixture_run};
@@ -50,7 +53,6 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
     let lease = harness.empty_database().await?;
     let name = lease.database_name().to_owned();
     let body = observe_failed_startup(lease.database_url()).await;
-    // Native lease remains owned until awaited startup/pool closure is inspected.
     let cleanup = lease.cleanup().await;
     let drain = harness.drain_deferred_cleanup().await;
     let observer = super::pool(harness.admin_database_url()).await;
@@ -74,8 +76,6 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
 }
 
 fn startup_settings(database_url: &str) -> Result<MaintenanceSettings, batter::BoxError> {
-    // The fixture supplies an explicit endpoint; add its known local TLS
-    // policy only when absent, without altering another requested mode.
     let mut url = url::Url::parse(database_url)?;
     if !url.query_pairs().any(|(key, _)| key == "sslmode") {
         url.query_pairs_mut().append_pair("sslmode", "disable");
@@ -107,7 +107,7 @@ async fn observe_failed_startup(database_url: &str) -> ProbeResult {
     );
     let handle = supervisor.handle();
     let (pool_tx, pool_rx) = tokio::sync::oneshot::channel();
-    let mut starting = Startup::new(
+    let starting = Startup::new(
         supervisor,
         batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context(),
         cleanup,
@@ -147,11 +147,9 @@ async fn observe_failed_startup(database_url: &str) -> ProbeResult {
         },
     )
     .start();
-    let result = starting.wait().await;
+    let result = starting.finish().await;
     let acquired = pool_rx.await;
     let closed_before_lease = acquired.as_ref().is_ok_and(|pool| pool.is_closed());
-    // Preserve the observation before emergency cleanup. A failed test must
-    // still close a delivered pool before allowing fixture lease disposal.
     if let Ok(pool) = &acquired {
         pool.close().await;
     }
@@ -165,6 +163,19 @@ async fn observe_failed_startup(database_url: &str) -> ProbeResult {
             return Err("startup unexpectedly reached running state".into());
         }
     };
-    configuration_report::check(report, acquired.map(|_| ()), closed_before_lease, no_ready)?;
+    configuration_report::check(
+        report,
+        acquired.map(|_| ()),
+        if closed_before_lease {
+            PoolClosure::Closed
+        } else {
+            PoolClosure::Open
+        },
+        if no_ready {
+            ReadinessObservation::Unready
+        } else {
+            ReadinessObservation::Ready
+        },
+    )?;
     Ok::<_, batter::BoxError>(())
 }

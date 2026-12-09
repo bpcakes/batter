@@ -29,12 +29,17 @@ pub async fn phase<T, E>(
 
 pub async fn detached_sessions() -> ProbeResult {
     for native in [true, false] {
-        detached_case(native).await?;
+        detached_case(if native {
+            SessionKind::Native
+        } else {
+            SessionKind::Scoped
+        })
+        .await?;
     }
     Ok(())
 }
 
-async fn detached_case(native: bool) -> ProbeResult {
+async fn detached_case(native: SessionKind) -> ProbeResult {
     let harness = super::harness().await?;
     let admin = PgPoolOptions::new()
         .max_connections(1)
@@ -67,7 +72,6 @@ async fn observe_detached(
     let _ = cleanup.send(());
     operation.abort();
     let joined = operation.await;
-    // Positive local-close witness, even though retired backend is still blocked.
     close_pair(&pools).await?;
     phase(&run, CleanupPhase::AwaitingRetry).await;
     let pending = run
@@ -82,13 +86,10 @@ async fn observe_detached(
             .fetch_all(&admin)
             .await?;
     let independent = fixture_run::wait_absent(&admin, &sibling).await;
-    // Release and close before interpreting assertions; cleanup retries the same lease.
     let released = sqlx::query("SELECT pg_advisory_unlock_all()")
         .execute(&mut blocker)
         .await;
     let closed = sqlx::Connection::close(blocker).await;
-    // Backend exit is separately acknowledged before starting the bounded retry.
-    // The retry continues on its dedicated pool, never the diagnostic pool.
     let sessions_absent = wait_sessions_absent(&admin, &name).await;
     control.retry_with(session_pool.clone());
     let report =
@@ -113,7 +114,14 @@ async fn observe_detached(
     let report = batter::test_support::finish(report, observations)
         .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
     assert!(joined.is_err_and(|error| error.is_cancelled()));
-    assert_session_retention(pending, retained?, &sessions, [pid, blocker_pid]);
+    assert_session_retention(
+        SessionEvidence {
+            pending,
+            retained: retained?,
+        },
+        &sessions,
+        [pid, blocker_pid],
+    );
     assert_detached_report(&report, &name);
     Ok(())
 }
@@ -182,9 +190,6 @@ pub async fn observer_failure() -> ProbeResult {
         .0
         .downcast::<super::fixture_completion::ObservedRun<(), FixtureError>>()
         .unwrap();
-    // A replacement does not close a pool's real backend. Repair that resource
-    // explicitly through the pending owner's retained pool; no external clone
-    // survives the replacement call. Then resume the same owner.
     tokio::time::timeout(BOUND, completion.observer_pools()[1].close()).await?;
     wait_sessions_absent(&admin, &snapshot[0].database_name).await?;
     completion.retry_with(super::fixture_observation::admin().await?);
@@ -210,11 +215,10 @@ type DetachedResources = (
 
 async fn detached_body(
     scope: &mut batter::sqlx::test_support::FixtureScope,
-    native: bool,
+    native: SessionKind,
     send: oneshot::Sender<DetachedResources>,
 ) -> Result<(), FixtureError> {
-    // Two separately accounted application connections. The independent admin
-    // observer has its own one-slot suite budget, outside the closing pools.
+    let native = native == SessionKind::Native;
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1); 2], 0)?;
     let db = scope.empty(&plan).await?;
     let sibling = scope.empty(&plan).await?;
@@ -335,9 +339,14 @@ async fn close_pair(pools: &[PgPool]) -> ProbeResult {
     Ok(())
 }
 
-fn assert_session_retention(pending: bool, retained: bool, sessions: &[i32], pids: [i32; 2]) {
-    assert!(pending);
-    assert!(retained);
+struct SessionEvidence {
+    pending: bool,
+    retained: bool,
+}
+
+fn assert_session_retention(evidence: SessionEvidence, sessions: &[i32], pids: [i32; 2]) {
+    assert!(evidence.pending);
+    assert!(evidence.retained);
     for pid in pids {
         assert!(sessions.contains(&pid));
     }
@@ -370,4 +379,10 @@ fn combine_observations(results: [ProbeResult; 6]) -> Result<(), fixture_run::Pr
                 .map_err(|error| fixture_run::ProbeError::new(Box::new(error)));
     }
     combined
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionKind {
+    Native,
+    Scoped,
 }

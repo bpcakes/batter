@@ -1,5 +1,13 @@
 //! Owned initialization, explicit resource registration and running-driver handoff.
 //!
+//! [`Startup::protected`] is the canonical constructor: its initializer is an
+//! ordinary owned async closure over [`ProtectedStartupScope`] that may return
+//! typed output, delivered with the running owner by
+//! [`StartingSupervisor::finish_with_output`]. Errors stay concrete; an
+//! initializer that combines unrelated errors with `?` returns
+//! [`ApplicationError`]. Boxed [`StartupFuture`] closures through
+//! [`Startup::scoped`] remain the lower-level form.
+//!
 //! Construction is inert. [`Startup::start`] launches a coordinator that retains
 //! the supervisor while the initializer runs and through failed-startup cleanup.
 //! Borrowed waiter cancellation leaves that owner alone; dropping the startup
@@ -15,13 +23,17 @@
 //! Configuring finite-work capacity supports component-free process supervision,
 //! but does not turn this initializer into a finite-command owner.
 
+mod application;
 mod driver;
 mod handoff;
+mod initializer;
 mod report;
 mod signals;
 
 pub use crate::{PanicPayload, PanicPayloadBusy};
+pub use application::ApplicationError;
 pub use handoff::{StartingSupervisor, StartupObserver, StartupOutcome};
+pub use initializer::Initializer;
 pub use report::{InitializationError, StartupCause, StartupError, StartupFailure};
 
 use crate::{
@@ -35,6 +47,11 @@ use std::{future::Future, pin::Pin};
 
 /// A native initializer future borrowing its startup scope.
 /// One box permits that borrow across awaits without a shared resource registry.
+///
+/// This is the lower-level caller-boxed form accepted by [`Startup::new`] and
+/// [`Startup::scoped`]. Protected composition should use
+/// [`Startup::protected`], whose async closure is boxed by the library and may
+/// return typed output.
 pub type StartupFuture<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
 /// Inert startup specification. Dropping it abandons the unstarted supervisor
@@ -63,11 +80,10 @@ pub type StartupFuture<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + Sen
 /// let capacity = Arc::new(Semaphore::new(1));
 /// let acquiring = capacity.clone();
 /// let (requests, mut inbox) = mpsc::channel::<(u32, oneshot::Sender<u32>)>(1);
-/// let mut starting = Startup::scoped(supervisor, context, cleanup, move |scope| Box::pin(async move {
+/// let starting = Startup::scoped(supervisor, context, cleanup, move |scope| Box::pin(async move {
 ///     scope.stage("service.capacity")?;
 ///     let slot = scope.reserve_cleanup("service.capacity")?;
-///     let permit = acquiring.acquire_owned().await.expect("capacity remains open");
-///     slot.register(move || async move { drop(permit); Ok(()) });
+///     slot.acquire_semaphore(acquiring).await.expect("capacity remains open");
 ///     scope.registration().register("doubler", move |startup| async move {
 ///         // The initialized inbox is now owned by this task.
 ///         let shutdown = startup.acknowledge_started();
@@ -85,7 +101,7 @@ pub type StartupFuture<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + Sen
 ///     })?;
 ///     Ok::<_, batter_core::RegistrationError>(())
 /// })).with_unix_signals("signals").start();
-/// let running = starting.wait().await?;
+/// let running = starting.finish().await?;
 /// // Keep requests alive until shutdown: an early critical task exit is a failure.
 /// let response = request_context.run("service.request", |_| async {
 ///     running.status().wait_ready().await
@@ -158,7 +174,7 @@ impl<F> Startup<F> {
     ///     shutdown.draining().await;
     ///     Ok(shutdown.stopped())
     /// })?;
-    /// let mut starting = Startup::new(
+    /// let starting = Startup::new(
     ///     supervisor,
     ///     batter_core::operation::OperationOwner::new(second)?.into_context(),
     ///     cleanup,
@@ -166,7 +182,7 @@ impl<F> Startup<F> {
     /// )
     /// .without_readiness_approval()
     /// .start();
-    /// let pending = starting.wait().await?;
+    /// let pending = starting.finish().await?;
     /// assert_eq!(pending.status().readiness(), Readiness::Starting);
     /// let running = pending.approve_readiness();
     /// running.status().wait_ready().await.unwrap();
@@ -211,13 +227,81 @@ impl<F> DeferredStartup<F> {
 }
 
 impl Startup<()> {
-    /// Construct the canonical registration-constrained startup specification.
+    /// Construct the canonical protected startup specification from an owned
+    /// async closure.
     ///
-    /// The callback receives no supervisor or operation-context accessor. It can
-    /// set stage metadata, reserve finalization before acquisition, and lend
-    /// sealed registration authority to supported adapters. Construction is
-    /// inert; [`ScopedStartup::start`] uses the same owned coordinator as legacy
-    /// [`Startup::start`].
+    /// The initializer receives a [`ProtectedStartupScope`], with no supervisor
+    /// or operation-context accessor. It can set stage metadata, reserve
+    /// finalization before acquisition and lend sealed registration authority
+    /// to supported adapters, borrowing the scope across awaits. The library
+    /// boxes its future. Its `Ok` value is delivered with the running owner by
+    /// [`StartingSupervisor::finish_with_output`], never to observers; a failed
+    /// startup never yields it. `E` stays concrete: use a concrete error type,
+    /// or [`ApplicationError`] when `?` combines unrelated errors. Construction
+    /// is inert; [`ScopedStartup::start`] uses the owned coordinator shared with
+    /// [`Startup::scoped`], including its cleanup, signal and approval policies.
+    ///
+    /// ```
+    /// use batter_core::{
+    ///     BoxError, cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor},
+    ///     operation::OperationOwner, startup::{ApplicationError, Startup},
+    /// };
+    /// use std::time::Duration;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), BoxError> {
+    /// let second = Duration::from_secs(1);
+    /// let cleanup = CleanupBudget::new(second, second, second)?;
+    /// let process = Supervisor::new(ShutdownBudget::new(second, second, second, cleanup)?);
+    /// let context = OperationOwner::new(second)?.into_context();
+    /// let starting = Startup::protected(process, context, cleanup, async |scope| {
+    ///     scope.stage("listener.bind")?;
+    ///     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    ///     let address = listener.local_addr()?;
+    ///     scope.registration().register("accept", move |startup| async move {
+    ///         let shutdown = startup.acknowledge_started();
+    ///         loop {
+    ///             tokio::select! {
+    ///                 biased;
+    ///                 _ = shutdown.draining() => break,
+    ///                 accepted = listener.accept() => drop(accepted),
+    ///             }
+    ///         }
+    ///         Ok(shutdown.stopped())
+    ///     })?;
+    ///     Ok::<_, ApplicationError>(address)
+    /// })
+    /// .start();
+    /// // Startup failure propagates with `?`; the address arrives with the owner.
+    /// let (running, address) = starting.finish_with_output().await?;
+    /// assert!(address.ip().is_loopback());
+    /// running.status().wait_ready().await.unwrap();
+    /// running.shutdown_checked().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn protected<F, T, E>(
+        supervisor: Supervisor,
+        context: OperationContext,
+        cleanup: CleanupBudget,
+        initialize: F,
+    ) -> ScopedStartup<F>
+    where
+        F: AsyncFnOnce(&mut ProtectedStartupScope) -> Result<T, E> + Initializer<E, Output = T>,
+    {
+        ScopedStartup {
+            supervisor,
+            context,
+            cleanup,
+            signals: signals::SignalPolicy::default(),
+            initialize,
+        }
+    }
+
+    /// Construct a protected startup specification from a caller-boxed
+    /// [`StartupFuture`] closure.
+    ///
+    /// This lower-level form predates [`Self::protected`] and remains for
+    /// existing callers. It has the same protected scope, coordinator and
+    /// policies, but no typed output and requires `Box::pin` at the call site.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget,
@@ -229,7 +313,7 @@ impl Startup<()> {
     /// let second = Duration::from_secs(1);
     /// let cleanup = CleanupBudget::new(second, second, second)?;
     /// let process = Supervisor::new(ShutdownBudget::new(second, second, second, cleanup)?);
-    /// let mut starting = Startup::scoped(process, batter_core::operation::OperationOwner::new(second)?.into_context(), cleanup,
+    /// let starting = Startup::scoped(process, batter_core::operation::OperationOwner::new(second)?.into_context(), cleanup,
     ///     |scope| Box::pin(async move {
     ///         scope.reserve_cleanup("dependency")?.register(|| async { Ok(()) });
     ///         scope.registration().register("worker", |startup| async move {
@@ -239,7 +323,7 @@ impl Startup<()> {
     ///         })?;
     ///         Ok::<_, batter_core::RegistrationError>(())
     ///     })).start();
-    /// let running = starting.wait().await?;
+    /// let running = starting.finish().await?;
     /// running.status().wait_ready().await.unwrap();
     /// running.shutdown_checked().await?;
     /// # Ok(()) }
@@ -263,7 +347,8 @@ impl Startup<()> {
     }
 }
 
-/// Inert protected startup specification returned by [`Startup::scoped`].
+/// Inert protected startup specification returned by [`Startup::protected`]
+/// and [`Startup::scoped`].
 pub struct ScopedStartup<F> {
     supervisor: Supervisor,
     context: OperationContext,
@@ -291,7 +376,9 @@ impl<F> ScopedStartup<F> {
     /// [`InitializationError::SignalPolicyAlreadySelected`] during started
     /// cleanup; it is never last-wins. Dropping the unstarted specification
     /// installs nothing. Tokio's process-wide signal disposition is not restored
-    /// when listeners are dropped.
+    /// when listeners are dropped. Select signals only at an executable root,
+    /// whose `main` installs [`crate::redacting_panic_hook`] as its first
+    /// statement; startup installs no panic hook.
     ///
     /// ```no_run
     /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}, operation::OperationContext, startup::Startup};
@@ -316,9 +403,14 @@ impl<F> ScopedStartup<F> {
     ///
     /// Application failures are retained as
     /// [`InitializationError::Application`] without strengthening `E`'s bounds.
-    pub fn start<E>(self) -> StartingSupervisor<InitializationError<E>>
+    /// Typed output is delivered by [`StartingSupervisor::finish_with_output`];
+    /// a boxed [`StartupFuture`] initializer has unit output and can use
+    /// [`StartingSupervisor::finish`].
+    pub fn start<E>(
+        self,
+    ) -> StartingSupervisor<InitializationError<E>, crate::lifecycle::RunningSupervisor, F::Output>
     where
-        F: for<'a> FnOnce(&'a mut ProtectedStartupScope) -> StartupFuture<'a, E> + Send + 'static,
+        F: Initializer<E>,
         E: Send + Sync + 'static,
     {
         driver::start_scoped(self)
@@ -336,18 +428,23 @@ pub struct DeferredScopedStartup<F> {
 
 impl<F> DeferredScopedStartup<F> {
     /// Select library-owned Unix signals while retaining deferred approval.
+    ///
+    /// As with [`ScopedStartup::with_unix_signals`], select signals only at an
+    /// executable root, whose `main` installs [`crate::redacting_panic_hook`]
+    /// as its first statement.
     #[must_use = "the returned startup specification contains the selected Unix signal policy"]
     pub fn with_unix_signals(mut self, name: &'static str) -> Self {
         self.startup = self.startup.with_unix_signals(name);
         self
     }
 
-    /// Launch protected startup and return an unapproved running owner on success.
+    /// Launch protected startup and return an unapproved running owner on
+    /// success, with any typed output from [`StartingSupervisor::finish_with_output`].
     pub fn start<E>(
         self,
-    ) -> StartingSupervisor<InitializationError<E>, crate::lifecycle::UnapprovedSupervisor>
+    ) -> StartingSupervisor<InitializationError<E>, crate::lifecycle::UnapprovedSupervisor, F::Output>
     where
-        F: for<'a> FnOnce(&'a mut ProtectedStartupScope) -> StartupFuture<'a, E> + Send + 'static,
+        F: Initializer<E>,
         E: Send + Sync + 'static,
     {
         driver::start_scoped_deferred(self)
@@ -384,7 +481,7 @@ impl ProtectedStartupScope {
         Ok(())
     }
 
-    /// Reserve finalizer ownership directly so the slot can cross an acquisition await.
+    /// Reserve finalizer ownership for supported native acquisition or a lower-level handoff.
     pub fn reserve_cleanup(
         &mut self,
         name: &'static str,
@@ -422,8 +519,9 @@ impl StartupScope {
 
     /// Configure the unstarted supervisor using its existing native APIs.
     ///
-    /// Reserve cleanup names before acquisition and register immediately after
-    /// success. Resources or cleanup explicitly extracted/replaced here leave
+    /// Reserve cleanup names and use supported native acquisition methods or
+    /// adapter-owned acquisition. Manual registration is a lower-level handoff.
+    /// Resources or cleanup explicitly extracted/replaced here leave
     /// this owner's contract. Do not start a replacement driver from this borrow.
     pub fn supervisor(&mut self) -> &mut Supervisor {
         &mut self.supervisor

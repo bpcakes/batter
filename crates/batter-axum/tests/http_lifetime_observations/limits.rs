@@ -31,7 +31,6 @@ pub fn shutdown(case: &str) -> ShutdownBudget {
         .unwrap(),
     )
     .unwrap();
-    // Include cleanup and abort observation through the actual library allowance.
     assert!(budget.total_allowance() < crate::http_process::TEARDOWN);
     budget
 }

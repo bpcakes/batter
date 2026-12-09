@@ -1,25 +1,18 @@
 # Architecture decisions
 
-These decisions govern the source implementation and future work.
-
-| ADR | Decision |
-| --- | --- |
-| [001](001-native-rust.md) | Native Rust composition, not an Effect port. |
-| [002](002-lifetimes-and-cleanup.md) | Explicit lifetimes, phased shutdown, conservative cleanup. |
-| [003](003-replay-and-budgets.md) | One total budget and explicit replay authorization. |
-| [004](004-optional-adapters.md) | Optional adapters with one-way upstream dependency ownership. |
-| [005](005-errors-and-telemetry.md) | Concrete domain errors; aggregate internal reports; sanitized telemetry. |
-| [006](006-workspace-packages.md) | Virtual workspace, separate adoption packages, and a shared dispatch seam. |
-| [007](007-unix-platform-scope.md) | Unix-only platform scope; Windows is unsupported and not planned. |
-| [008](008-http-transport-ownership.md) | Observe response, body, connection and direct server lifetimes separately. |
-| [009](009-http-lifetime-observations.md) | Measured HTTP/1.1 lifetimes; preserve response-construction ownership. |
-| [010](010-agent-only-consumption.md) | Optimize the canonical integration path for coding-agent consumers. |
-
-| [011](011-native-runledger-workspace.md) | Keep native Runledger packages in the shared workspace without merging runtime ownership. |
-
-| [012](012-native-runlimit-workspace.md) | Keep native Runlimit packages local while preserving policy, storage and transport ownership. |
-
-Changes to these decisions require a new or amended ADR, corresponding contract
-tests, an update to the implemented status, and executed checks recorded in the
-owning Bead. Do not silently weaken them in the name of convenience or compiler
-compatibility.
+- [001 · Native Rust, not an Effect port](001-native-rust.md)
+- [002 · Explicit lifetimes and conservative asynchronous cleanup](002-lifetimes-and-cleanup.md)
+- [003 · One total deadline; replay must be authorized](003-replay-and-budgets.md)
+- [004 · Optional adapters and preserved upstream ownership](004-optional-adapters.md)
+- [005 · Preserve causes internally; sanitize automatic outputs](005-errors-and-telemetry.md)
+- [006 · Separate adoption packages in a virtual workspace](006-workspace-packages.md)
+- [007 · Unix-only platform scope](007-unix-platform-scope.md)
+- [008 · Observe HTTP transport lifetimes separately](008-http-transport-ownership.md)
+- [009 · Measure HTTP connection lifetimes without extending request ownership](009-http-lifetime-observations.md)
+- [010 · Optimize integration for coding-agent consumers](010-agent-only-consumption.md)
+- [011 · Native Runledger in the shared workspace](011-native-runledger-workspace.md)
+- [012 · Native Runlimit in the shared workspace](012-native-runlimit-workspace.md)
+- [013 · Managed database objects after migrations](013-managed-database-objects.md)
+- [014 · Reuse after two application consumers](014-reuse-after-two-consumers.md)
+- [015 · Outbound transport evidence](015-outbound-transport-evidence.md)
+- [016 · Workspace packages ship only as part of Batter](016-batter-internal-packages.md)

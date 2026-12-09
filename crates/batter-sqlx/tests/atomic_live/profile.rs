@@ -1,36 +1,30 @@
 use super::{
     fixture,
+    profile_hook_events::HookEvents,
     support::{Result, bounded, require},
 };
 use batter_sqlx::{
-    PgAtomicError, PgReadOnlySnapshot, PgSessionProfile, PgSnapshotError, SqlxFailure,
-    run_atomic_profiled,
+    PgAtomicError, PgReadOnlySnapshot, PgSessionProfile, PgSessionTimeouts, PgSnapshotError,
+    SqlxFailure, run_atomic_profiled,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tracing::{
-    Event, Subscriber,
-    field::{Field, Visit},
-};
-use tracing_subscriber::{Layer, layer::Context, prelude::*};
+use tracing_subscriber::prelude::*;
 
 const MARKER: &str = "profile-secret-marker-not-a-timezone";
 
 fn policy(login: &str, role: &str) -> Result<PgSessionProfile> {
-    Ok(PgSessionProfile::with_timeouts(
+    Ok(PgSessionProfile::new(
         login,
         role,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )?)
 }
 
@@ -56,7 +50,7 @@ async fn profile_setup_errors_redact_setting_and_role_values() -> Result {
                 .reset_and_apply(&mut fixture.observer)
                 .await
                 .unwrap_err();
-            require(
+            require!(
                 !format!("{error} {error:?}").contains(marker),
                 "profile setup formatting disclosed marker",
             )?;
@@ -70,15 +64,15 @@ async fn profile_setup_errors_redact_setting_and_role_values() -> Result {
                 .native()
                 .as_database_error()
                 .ok_or("native database error lost")?;
-            require(
+            require!(
                 native.code().as_deref() == Some(code),
                 "native SQLSTATE changed",
             )?;
-            require(
+            require!(
                 native.message().contains(marker),
                 "explicit native inspection lost marker",
             )?;
-            require(
+            require!(
                 std::error::Error::source(retained).is_some(),
                 "native error source lost",
             )?;
@@ -87,7 +81,7 @@ async fn profile_setup_errors_redact_setting_and_role_values() -> Result {
                 .await?;
             let error = run_atomic_profiled(&fixture.pool, &profile, async |_| {
                 panic!("failed complete profile must not invoke atomic work");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 Ok::<(), ()>(())
             })
             .await
@@ -99,7 +93,7 @@ async fn profile_setup_errors_redact_setting_and_role_values() -> Result {
                 .await?;
             let error = PgReadOnlySnapshot::inspect_profiled(&fixture.pool, &profile, async |_| {
                 panic!("failed complete profile must not invoke inspection");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 Ok::<(), ()>(())
             })
             .await
@@ -130,33 +124,14 @@ async fn mixed_case_profile_settings_preserve_values() -> Result {
         let values: (String, String, String) = sqlx::query_as(
             "SELECT current_setting('app.tenant'), current_setting('timezone'), current_setting('application_name')"
         ).fetch_one(&mut fixture.observer).await?;
-        require(values == ("Tenant-Mixed-Case".into(), "UTC".into(), "Mixed-Case-Service".into()), "profile altered setting values")?;
+        require!(values == ("Tenant-Mixed-Case".into(), "UTC".into(), "Mixed-Case-Service".into()), "profile altered setting values")?;
         Ok(())
     }.await;
     fixture.finish(body).await
 }
 
-#[derive(Clone, Default)]
-struct HookEvents(Arc<Mutex<Vec<String>>>);
-
-impl<S: Subscriber> Layer<S> for HookEvents {
-    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if event.metadata().target().contains("pool") {
-            let mut fields = Fields(String::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
-}
-struct Fields(String);
-impl Visit for Fields {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write;
-        write!(self.0, " {}={value:?}", field.name()).unwrap();
-    }
-}
-
-async fn hook_logging(before_acquire: bool) -> Result {
+async fn hook_logging(before_acquire: HookTiming) -> Result {
+    let before_acquire = before_acquire == HookTiming::BeforeAcquire;
     let fixture = fixture().await?;
     let body = async {
         let options = fixture.pool.connect_options();
@@ -186,7 +161,6 @@ async fn hook_logging(before_acquire: bool) -> Result {
             })
             .connect_lazy_with((*options).clone());
         if before_acquire {
-            // SQLx only calls before_acquire for an idle connection, not a new one.
             drop(bounded(pool.acquire()).await??);
             bounded(async {
                 while pool.num_idle() != 1 {
@@ -208,28 +182,16 @@ async fn hook_logging(before_acquire: bool) -> Result {
         };
         drop(outcome);
         bounded(pool.close()).await?;
-        require(
+        require!(
             expected_outcome,
             "SQLx hook rejection/replacement behavior changed",
         )?;
-        let observed = events.0.lock().unwrap().join("\n");
         let hook = if before_acquire {
             "error from `before_acquire`"
         } else {
             "error returned from after_connect"
         };
-        require(
-            observed.contains(hook),
-            "expected SQLx hook error was not logged",
-        )?;
-        require(
-            !observed.contains(MARKER),
-            "SQLx hook logging disclosed profile marker",
-        )?;
-        require(
-            observed.contains("PostgreSQL operation failed"),
-            "hook log omitted safe diagnostic",
-        )?;
+        events.assert_redacted(hook, &[MARKER])?;
         Ok(())
     }
     .await;
@@ -239,11 +201,17 @@ async fn hook_logging(before_acquire: bool) -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profile_after_connect_logging_redacts_setting_values() -> Result {
-    hook_logging(false).await
+    hook_logging(HookTiming::AfterConnect).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profile_before_acquire_logging_redacts_setting_values() -> Result {
-    hook_logging(true).await
+    hook_logging(HookTiming::BeforeAcquire).await
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HookTiming {
+    BeforeAcquire,
+    AfterConnect,
 }

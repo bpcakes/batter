@@ -1,4 +1,3 @@
-// Suite-local composition: shared mechanics, foundation-owned controls.
 include!("../../../../test-support/process/watchdog.rs");
 
 use super::timing::{EXIT_LIMIT, OBSERVATION_LIMIT};

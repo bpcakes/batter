@@ -40,15 +40,12 @@ async fn completion_boundary(completion: Completion) {
             let on_drop = matches!(completion, Completion::CancelInDrop)
                 .then(|| CancelOnDrop(stopping.clone()));
             let initialized = poll_fn(move |cx| {
-                // Keep this guard alive until the completed future is destroyed.
                 let _retained = &on_drop;
                 match completion {
                     Completion::CancelInPoll | Completion::FailureAndCancellation => {
                         stopping.cancel()
                     }
                     Completion::ExpireInPoll => {
-                        // Advance the test clock during this single poll without
-                        // returning Pending to the managed driver's select loop.
                         let mut advancing = Box::pin(tokio::time::advance(Duration::from_secs(11)));
                         let _ = advancing.as_mut().poll(cx);
                         assert_eq!(
@@ -92,7 +89,6 @@ async fn completion_boundary(completion: Completion) {
         .unwrap();
     let running = process.start();
     let ready = running.status().wait_ready().await;
-    // Always drain and join even when the original defect allowed readiness.
     let report = running.shutdown().await.unwrap();
     assert!(ready.is_err(), "interrupted initialization became ready");
     let outcome = &report.managed[0].outcome;
@@ -241,4 +237,62 @@ async fn native_settlement_before_initialization_has_its_own_state() {
 #[tokio::test(start_paused = true)]
 async fn process_drain_before_initialization_keeps_draining_state() {
     early_exit_before_initialization(EarlyExit::ProcessDrain).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_initializer_is_destroyed_after_native_stop_and_before_settlement() {
+    use std::sync::Mutex;
+    struct InitializationDrop(Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for InitializationDrop {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("destroyed");
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let initialization_drop = InitializationDrop(events.clone());
+    let stop_events = events.clone();
+    let settlement_events = events.clone();
+    let (entered, entering) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let mut stop = Some(stop);
+    let mut process = supervisor();
+    process
+        .register_managed("native", context(), move |_| {
+            Ok(ManagedComponent::new(
+                async move {
+                    let _retained = initialization_drop;
+                    entered.send(()).unwrap();
+                    pending().await
+                },
+                pending(),
+                move |started| {
+                    stop_events.lock().unwrap().push("stop");
+                    if let Some(stop) = stop.take() {
+                        stop.send(()).unwrap();
+                    }
+                    started
+                },
+                async move {
+                    stopped.await.unwrap();
+                    settlement_events.lock().unwrap().push("settled");
+                    NativeReport {
+                        joined: true,
+                        detail: "ordered settlement",
+                    }
+                },
+            ))
+        })
+        .unwrap();
+    let running = process.start();
+    entering.await.unwrap();
+    let report = running.shutdown().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), ["stop", "destroyed", "settled"]);
+    let outcome = &report.managed[0].outcome;
+    assert!(matches!(
+        outcome.initialization,
+        ManagedInitialization::Draining
+    ));
+    assert!(outcome.finished);
+    assert!(outcome.failures.is_empty());
+    assert!(outcome.allows_dependency_cleanup());
 }

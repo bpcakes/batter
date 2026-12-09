@@ -9,7 +9,6 @@ fn live_handoff_preserves_credentials_across_native_parsers() {
 pub(crate) fn check_credentials() {
     use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 
-    // Only fake credentials cross the native formatters; process state is cleared.
     for (userinfo, query, expected) in [
         ("user", "password=alpha+beta", "alpha beta"),
         ("user", "password=alpha%20beta", "alpha beta"),
@@ -29,7 +28,6 @@ pub(crate) fn check_credentials() {
             "postgres://{userinfo}@127.0.0.1/db?sslmode=disable&application_name=local+probe%2Btag{query}"
         );
         let (handoff, preflight) = policy::from_url_in_process(&url).unwrap();
-        // The pinned harness normalizes through Url before its AdminClient.
         let normalized = url::Url::parse(handoff.expose_secret()).unwrap();
         let harness: tokio_postgres::Config = normalized.as_str().parse().unwrap();
         assert_eq!(harness.get_password(), Some(expected.as_bytes()));
@@ -53,7 +51,6 @@ fn live_preflight_and_fixture_share_the_native_endpoint_policy() {
 }
 
 pub(crate) fn check_policy() {
-    // Child environment is empty, including PG* and HOME; no connection is made.
     assert!(policy::from_process().is_err());
     for url in [
         "postgres://user:fake@127.0.0.1/db?sslmode=disable",
@@ -80,8 +77,6 @@ pub(crate) fn check_policy() {
         let url = format!("postgres://%75ser:fake@{host}:6543/db?sslmode=disable");
         let (handoff, preflight) = policy::from_url_in_process(&url).unwrap();
         assert_eq!(preflight.get_host(), expected_host);
-        // The pinned harness parses through Url before its admin client, then
-        // clones that URL and replaces the database path for fixture pools.
         let mut normalized = url::Url::parse(handoff.expose_secret()).unwrap();
         let admin: tokio_postgres::Config = normalized.as_str().parse().unwrap();
         assert_eq!(

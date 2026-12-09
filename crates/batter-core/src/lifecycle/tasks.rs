@@ -1,18 +1,15 @@
-//! Direct-task ownership, join accounting and escalation bookkeeping.
+use crate::telemetry::record::TaskCategory;
 
 #[cfg(test)]
 mod tests;
 
 use super::{
-    Component, LifecycleCoordinator, RegisteredComponent, ShutdownCause, TaskOutcome, TaskRecord,
-    process, receive_process,
+    Component, ComponentClass, LifecycleCoordinator, RegisteredComponent, ShutdownCause,
+    TaskOutcome, TaskRecord, managed::ManagedObserver, process, receive_process,
 };
 use crate::{BoxError, scoped_dispatch};
 use std::collections::HashMap;
-use tokio::{
-    sync::mpsc,
-    task::{AbortHandle, Id, JoinError, JoinSet},
-};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tracing::Instrument;
 
 pub(super) struct TaskExit {
@@ -20,9 +17,16 @@ pub(super) struct TaskExit {
     pub(super) expected: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Component,
+    Support,
+    Finite,
+}
+
 struct TaskMetadata {
     name: &'static str,
-    finite: bool,
+    kind: TaskKind,
     abort: AbortHandle,
 }
 
@@ -34,12 +38,14 @@ pub(super) struct TaskSet {
     names: HashMap<Id, TaskMetadata>,
     records: Vec<TaskRecord>,
     completed: u64,
+    unsafe_ordinary_exit: bool,
 }
 
 impl TaskSet {
     pub(super) fn spawn_component(&mut self, component: Component) {
         let Component {
             name,
+            class,
             lifecycle:
                 RegisteredComponent {
                     startup,
@@ -48,24 +54,27 @@ impl TaskSet {
             factory,
         } = component;
         let classification = coordinator.clone();
+        let kind = match &class {
+            ComponentClass::Ordinary => TaskKind::Component,
+            ComponentClass::PeriodicSupport(_) => TaskKind::Support,
+        };
         let span = tracing::info_span!(target: "batter", "batter.task", task = name).or_current();
         let abort = self.set.spawn(scoped_dispatch::scope(
             async move {
                 let result = factory(startup, coordinator).await.map(|_exit| ());
-                // Capture the state at completion, never at delayed observation.
-                let expected = classification.is_draining();
+                let expected = match &class {
+                    ComponentClass::PeriodicSupport(obligation) => {
+                        classification.shared.is_support_stopping()
+                            || (!obligation.assumed() && classification.is_draining())
+                    }
+                    ComponentClass::Ordinary => classification.is_draining(),
+                };
                 TaskExit { result, expected }
             }
             .instrument(span),
         ));
-        self.names.insert(
-            abort.id(),
-            TaskMetadata {
-                name,
-                finite: false,
-                abort,
-            },
-        );
+        self.names
+            .insert(abort.id(), TaskMetadata { name, kind, abort });
     }
 
     pub(super) fn spawn_process(&mut self, task: process::QueuedProcess) {
@@ -77,14 +86,19 @@ impl TaskSet {
             abort.id(),
             TaskMetadata {
                 name,
-                finite: true,
+                kind: TaskKind::Finite,
                 abort,
             },
         );
     }
 
-    fn sorted_names(&self) -> Vec<&'static str> {
-        let mut values: Vec<_> = self.names.values().map(|entry| entry.name).collect();
+    fn sorted_names(&self, keep: impl Fn(&TaskMetadata) -> bool) -> Vec<&'static str> {
+        let mut values: Vec<_> = self
+            .names
+            .values()
+            .filter(|entry| keep(entry))
+            .map(|entry| entry.name)
+            .collect();
         values.sort_unstable();
         values
     }
@@ -98,8 +112,6 @@ impl TaskSet {
             || coordinator.shared.has_finite_tasks()
     }
 
-    // Membership means a result remains unobserved, not necessarily that the
-    // task is still running. Preserve uncertainty only for actual abort requests.
     pub(super) fn abort_unfinished(&self) -> Vec<&'static str> {
         let mut requested = Vec::new();
         for task in self.names.values() {
@@ -112,16 +124,20 @@ impl TaskSet {
         requested
     }
 
-    // A `None` cause means a successful finite completion or expected critical stop.
-    // Actual failures are retained and initiate shutdown before drain.
     fn record(&mut self, result: TaskResult) -> RecordedExit {
         let (id, mut outcome, error) = classify_task_result(result);
-        let TaskMetadata { name, finite, .. } = self
+        let TaskMetadata { name, kind, .. } = self
             .names
             .remove(&id)
             .expect("every owned task has metadata");
+        let finite = kind == TaskKind::Finite;
         if finite && outcome == TaskOutcome::Stopped {
             outcome = TaskOutcome::Completed;
+        }
+        if kind != TaskKind::Support
+            && matches!(outcome, TaskOutcome::Panicked | TaskOutcome::Aborted)
+        {
+            self.unsafe_ordinary_exit = true;
         }
         let exit = |cause| RecordedExit {
             cause,
@@ -159,9 +175,15 @@ impl TaskSet {
         if exit.cause.is_some() {
             coordinator.shared.fail_task();
         }
-        // Recorder code runs only after a failure has closed process admission;
-        // root admission closes when the driver requests drain.
-        crate::telemetry::record::task(exit.finite, exit.name, exit.outcome);
+        crate::telemetry::record::task(
+            if exit.finite {
+                TaskCategory::Process
+            } else {
+                TaskCategory::Component
+            },
+            exit.name,
+            exit.outcome,
+        );
         exit.cause
     }
 
@@ -176,11 +198,46 @@ impl TaskSet {
 
     pub(super) async fn collect_until(
         &mut self,
-        queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+        queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
         allowance: std::time::Duration,
     ) {
-        while self.pending(coordinator) {
+        self.collect_while(queued, coordinator, allowance, |_, _| {})
+            .await;
+    }
+
+    pub(super) async fn drain_phase(
+        &mut self,
+        queued: &mut Option<process::ProcessQueue>,
+        coordinator: &LifecycleCoordinator,
+        allowance: std::time::Duration,
+        managed: &[(&'static str, ManagedObserver)],
+    ) {
+        self.collect_while(queued, coordinator, allowance, |tasks, coordinator| {
+            if !coordinator.shared.is_support_stopping()
+                && tasks.ordinary_work_settled(coordinator)
+                && managed
+                    .iter()
+                    .all(|(_, observer)| observer.snapshot().allows_dependency_cleanup())
+            {
+                coordinator.shared.close_support();
+            }
+        })
+        .await;
+    }
+
+    async fn collect_while(
+        &mut self,
+        queued: &mut Option<process::ProcessQueue>,
+        coordinator: &LifecycleCoordinator,
+        allowance: std::time::Duration,
+        mut each: impl FnMut(&Self, &LifecycleCoordinator),
+    ) {
+        loop {
+            each(self, coordinator);
+            if !self.pending(coordinator) {
+                break;
+            }
             tokio::select! {
                 biased;
                 _ = coordinator.shared.phase_elapsed(allowance) => break,
@@ -188,17 +245,24 @@ impl TaskSet {
                 Some(task) = receive_process(queued) => self.spawn_process(task),
             }
         }
-        // Expired allowances stop waiting, not observation of results that are
-        // already available. Reconcile before escalation or final reporting.
         self.collect_ready(coordinator);
+    }
+
+    fn ordinary_work_settled(&self, coordinator: &LifecycleCoordinator) -> bool {
+        !self.unsafe_ordinary_exit
+            && !self
+                .names
+                .values()
+                .any(|task| task.kind != TaskKind::Support)
+            && !coordinator.shared.has_finite_tasks()
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.set.is_empty()
     }
 
-    /// Join and record in the same poll, before the coordinator sees a cause.
-    /// Cancelling a pending wait cannot discard a consumed task result.
+    // Join and record in the same poll, before the coordinator sees a cause.
+    // Cancelling a pending wait cannot discard a consumed task result.
     pub(super) async fn next_exit(
         &mut self,
         coordinator: &LifecycleCoordinator,
@@ -207,9 +271,12 @@ impl TaskSet {
         self.record_exit(result, coordinator)
     }
 
-    /// Release task ownership before the caller can start dependency cleanup.
     pub(super) fn finish(self) -> TaskSummary {
-        let unjoined = self.sorted_names();
+        let unjoined = self.sorted_names(|_| true);
+        // Finite labels are a separate vocabulary that may repeat and may
+        // match a registered component, so component-scoped reconciliation
+        // cannot use the combined diagnostic list.
+        let unjoined_components = self.sorted_names(|entry| entry.kind != TaskKind::Finite);
         let unsafe_exit = !unjoined.is_empty()
             || self.records.iter().any(|record| {
                 matches!(record.outcome, TaskOutcome::Panicked | TaskOutcome::Aborted)
@@ -218,6 +285,7 @@ impl TaskSet {
             records: self.records,
             completed: self.completed,
             unjoined,
+            unjoined_components,
             unsafe_exit,
         }
     }
@@ -227,6 +295,7 @@ pub(super) struct TaskSummary {
     pub(super) records: Vec<TaskRecord>,
     pub(super) completed: u64,
     pub(super) unjoined: Vec<&'static str>,
+    pub(super) unjoined_components: Vec<&'static str>,
     pub(super) unsafe_exit: bool,
 }
 
@@ -264,7 +333,6 @@ fn classify_task_result(result: TaskResult) -> (Id, TaskOutcome, Option<BoxError
     }
 }
 
-/// One observed direct-task exit and the shutdown cause it selects, if any.
 struct RecordedExit {
     cause: Option<ShutdownCause>,
     name: &'static str,

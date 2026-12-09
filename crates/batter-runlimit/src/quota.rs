@@ -1,5 +1,9 @@
 //! Admission owns entry into a work factory, preserving native results.
 
+pub(crate) mod observation;
+
+use observation::CheckObservation;
+
 use batter_core::operation::{Interruption, OperationContext, OperationError};
 use runlimit_core::{
     Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Denial, Limiter,
@@ -7,12 +11,7 @@ use runlimit_core::{
 };
 use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 
-// Native checks can own pool acquisition and transactions (PostgreSQL); erase
-// them once so their state and type depth never enter the consumer's future.
 type NativeCheck<'a, E> = Pin<Box<dyn Future<Output = Result<BatchDecision, E>> + Send + 'a>>;
-// Admitted work often nests further adapters (atomic runners, queries). Erasing
-// it once ends the caller's layout and `Send` proof at this boundary; the work
-// future's own `Send` proof is checked separately where it is created.
 type AdmittedWork<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 /// A narrow bridge; native policy, storage, and error types stay upstream.
@@ -69,17 +68,6 @@ impl<'a, P: RateLimitPolicy> Checks<'a, P> {
         }
         Ok(Self { checks })
     }
-}
-
-/// Internal observations for the retained HTTP quota recorder.
-#[derive(Clone, Debug)]
-pub(crate) enum Snapshot {
-    /// A native check started without an observed result; consumption is unknown.
-    Started,
-    /// An observed native atomic decision.
-    Decided(BatchDecision),
-    /// An observed native failure's consumption certainty.
-    Failed(ConsumptionStatus),
 }
 
 /// Progress known when quota admission was interrupted.
@@ -218,6 +206,42 @@ where
     /// once, when they start, so this future stays small and its type shallow
     /// inside handlers and tasks that compose further adapters. The work future
     /// must therefore be `Send`, as handler and spawned-task futures already are.
+    ///
+    /// Migration: `Quota::run` accepted non-`Send` work futures in 0.0.1.
+    /// Generic wrappers now need `Fut: Future<Output = Result<T, E>> + Send`.
+    /// Replace thread-local captures held by the future with owned `Send` data
+    /// or, for shared `Send + Sync` data, `Arc`. The factory itself need not be
+    /// `Send`; it may extract owned data before returning its future.
+    ///
+    /// A future retaining `Rc` is rejected:
+    ///
+    /// ```compile_fail
+    /// # use batter_core::operation::OperationContext;
+    /// # use batter_runlimit::{Checks, ConsumptionError, Quota, native::Limiter};
+    /// # async fn example<L: Limiter>(quota: &Quota<L>, context: &OperationContext,
+    /// #     checks: Checks<'_, L::Policy>) where L::CheckAllError: ConsumptionError {
+    /// let shared = std::rc::Rc::new(String::from("record"));
+    /// let _ = quota.run(context, checks, move |_| async move {
+    ///     tokio::task::yield_now().await;
+    ///     Ok::<_, std::convert::Infallible>(shared.len())
+    /// }).await;
+    /// # }
+    /// ```
+    ///
+    /// Use `Arc` when shared ownership is needed:
+    ///
+    /// ```no_run
+    /// # use batter_core::operation::OperationContext;
+    /// # use batter_runlimit::{Checks, ConsumptionError, Quota, native::Limiter};
+    /// # async fn example<L: Limiter>(quota: &Quota<L>, context: &OperationContext,
+    /// #     checks: Checks<'_, L::Policy>) where L::CheckAllError: ConsumptionError {
+    /// let shared = std::sync::Arc::new(String::from("record"));
+    /// let _ = quota.run(context, checks, move |_| async move {
+    ///     tokio::task::yield_now().await;
+    ///     Ok::<_, std::convert::Infallible>(shared.len())
+    /// }).await;
+    /// # }
+    /// ```
     pub async fn run<T, E, F, Fut>(
         &self,
         context: &OperationContext,
@@ -231,37 +255,32 @@ where
         batter_core::telemetry::with_current_dispatch(self.run_recorded(
             context,
             checks,
-            |_| {},
+            CheckObservation::Unrecorded,
             |scope| -> AdmittedWork<'_, T, E> { Box::pin(work(scope)) },
         ))
         .await
     }
 
-    /// Internal HTTP integration seam; callers do not coordinate an external recorder.
-    pub(crate) async fn run_recorded<T, E, F, Fut, Record>(
+    pub(crate) async fn run_recorded<T, E, F, Fut>(
         &self,
         context: &OperationContext,
         checks: Checks<'_, L::Policy>,
-        mut record: Record,
+        observation: CheckObservation,
         work: F,
     ) -> RunResult<T, E, L::CheckAllError>
     where
         F: FnOnce(OperationContext) -> Fut,
         Fut: Future<Output = Result<T, E>>,
-        Record: FnMut(&Snapshot),
     {
         let mut interrupted_check = InterruptedCheck::NotStarted;
         let result = context
             .run("quota.check", |_| async {
                 interrupted_check = InterruptedCheck::InFlight;
-                record(&Snapshot::Started);
+                let observation = observation.start();
                 let check: NativeCheck<'_, L::CheckAllError> =
                     Box::pin(self.limiter.check_all(checks.checks));
                 let result = check.await;
-                match &result {
-                    Ok(decision) => record(&Snapshot::Decided(decision.clone())),
-                    Err(error) => record(&Snapshot::Failed(error.consumption())),
-                }
+                observation.finish(result.as_ref().map_err(ConsumptionError::consumption));
                 result
             })
             .await;
@@ -294,8 +313,6 @@ where
                 };
                 RunResult::Admitted {
                     admission,
-                    // A new child of the same parent: no reset of the total deadline.
-                    // Preflight prevents factory invocation if admission cancelled the parent.
                     work: context.run("quota.work", work).await,
                 }
             }

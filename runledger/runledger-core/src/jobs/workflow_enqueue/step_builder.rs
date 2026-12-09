@@ -96,10 +96,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         }
     }
 
-    /// Creates a new step builder from raw identifier strings with checked validation.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when `step_key` or `job_type` is blank.
     pub fn try_new(
         step_key: &'a str,
         job_type: &'a str,
@@ -115,7 +111,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         Ok(Self::new(step_key, job_type, payload))
     }
 
-    /// Creates a new external step builder with required fields and no queue settings.
     #[must_use]
     pub fn new_external(step_key: StepKey<'a>, payload: &'a serde_json::Value) -> Self {
         Self {
@@ -134,14 +129,12 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         }
     }
 
-    /// Sets an execution-organization override for this step.
     #[must_use]
     pub fn organization_id(mut self, organization_id: Uuid) -> Self {
         self.organization_id = Some(organization_id);
         self
     }
 
-    /// Clears any previously configured execution-organization override.
     #[must_use]
     pub fn clear_organization_id(mut self) -> Self {
         self.organization_id = None;
@@ -162,17 +155,12 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears a previously configured execution resource.
     #[must_use]
     pub fn clear_execution_resource(mut self) -> Self {
         self.execution_resource_key = None;
         self
     }
 
-    /// Creates a new external step builder from a raw step key with checked validation.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when `step_key` is blank.
     pub fn try_new_external(
         step_key: &'a str,
         payload: &'a serde_json::Value,
@@ -203,7 +191,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured priority override.
     #[must_use]
     pub fn clear_priority(mut self) -> Self {
         self.priority = None;
@@ -233,7 +220,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured max-attempts override.
     #[must_use]
     pub fn clear_max_attempts(mut self) -> Self {
         self.max_attempts = None;
@@ -263,7 +249,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured timeout override.
     #[must_use]
     pub fn clear_timeout_seconds(mut self) -> Self {
         self.timeout_seconds = None;
@@ -290,7 +275,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured step stage.
     #[must_use]
     pub fn clear_stage(mut self) -> Self {
         self.stage = None;
@@ -309,14 +293,12 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Disables handler continuation after a previous opt-in.
     #[must_use]
     pub fn disallow_handler_continuation(mut self) -> Self {
         self.allow_handler_continuation = false;
         self
     }
 
-    /// Replaces all previously configured dependencies with `dependencies`.
     #[must_use]
     pub fn set_dependencies(
         mut self,
@@ -326,7 +308,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Appends one dependency specification.
     #[must_use]
     pub fn dependency(mut self, dependency: WorkflowStepDependencySpec<'a>) -> Self {
         self.dependencies.push(dependency);
@@ -455,9 +436,6 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         } = input;
         let execution = match execution_kind {
             WorkflowStepExecutionKind::Job => {
-                // Shape validation above guarantees this branch has a job type.
-                // Keep the checked fallback so this conversion remains panic-free
-                // if that validation contract changes later.
                 let Some(job_type) = job_type else {
                     return Err(WorkflowBuildError::BlankStepJobType {
                         step_key: step_key.as_str().to_owned(),

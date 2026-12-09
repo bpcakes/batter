@@ -1,6 +1,3 @@
-//! Renderer metadata can be reused as data, but cannot retain the original
-//! request's private observation, operational ownership or admission.
-
 use crate::capture::Capture;
 use axum::{
     Extension, RequestExt, Router,
@@ -13,10 +10,10 @@ use axum::{
 };
 use batter_axum::{
     AdmittedRequest, BrowserPolicy, CorrelationId, GroupPolicy, GuardedRouter, HttpBoundary,
-    ProbePath, ReadinessPolicy, RequestInterruptionResponder, RequestPolicy,
-    ResponseConstructionBudget,
+    InProcessClient, ProbeBoundary, ProbePath, ReadinessPolicy, RequestInterruptionResponder,
+    RequestPolicy, ResponseConstructionBudget,
     browser::{BrowserOrigin, MutationPolicy, PrivateResponsePolicy},
-    operational_http, operational_http_with_quota,
+    low_level::{operational_http, operational_http_with_quota, request_admission},
     quota_observation::{QuotaRecorder, QuotaTerminalFacts},
 };
 use batter_core::{
@@ -45,13 +42,15 @@ enum Surface {
     Interruption,
     Browser,
     Fallback,
+    ProbesOnlyLiveness,
+    ProbesOnlyReadiness,
 }
 
 impl Surface {
     fn status(self) -> StatusCode {
         match self {
-            Self::Liveness => StatusCode::OK,
-            Self::Readiness | Self::Admission | Self::Interruption => {
+            Self::Liveness | Self::ProbesOnlyLiveness => StatusCode::OK,
+            Self::Readiness | Self::ProbesOnlyReadiness | Self::Admission | Self::Interruption => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::Browser => StatusCode::FORBIDDEN,
@@ -60,10 +59,8 @@ impl Surface {
     }
 }
 
-/// Use only public APIs to try to affect the original observation indirectly.
-/// The in-memory service must settle in one poll: no blocking, I/O or spawning
-/// is needed to exercise a synchronous renderer's authority.
-fn redispatch(parts: &Parts, quota: bool) -> Response {
+fn redispatch(parts: &Parts, quota: QuotaRecording) -> Response {
+    let quota = quota == QuotaRecording::Enabled;
     let original_id = parts.extensions.get::<CorrelationId>().unwrap().to_string();
     assert_eq!(parts.headers["x-request-id"], original_id);
     assert_eq!(
@@ -85,7 +82,6 @@ fn redispatch(parts: &Parts, quota: bool) -> Response {
                 request.extensions().get::<ApplicationMetadata>(),
                 Some(&ApplicationMetadata("kept"))
             );
-            // The child has no admission of its own, so it must not be admitted.
             let admitted = request.extract_parts::<AdmittedRequest>().await.is_ok();
             if quota {
                 QuotaRecorder::take(&mut request)
@@ -119,7 +115,6 @@ fn redispatch(parts: &Parts, quota: bool) -> Response {
         .to_str()
         .unwrap()
         .to_owned();
-    // Assert outside the renderer, after the outer completion has also run.
     (
         [
             ("x-renderer-id", original_id),
@@ -140,8 +135,28 @@ fn redispatch(parts: &Parts, quota: bool) -> Response {
         .into_response()
 }
 
-async fn app(surface: Surface, quota: bool) -> Router {
+async fn app(surface: Surface, quota: QuotaRecording) -> InProcessClient {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+    let parent = || ProbePath::new("/parent").unwrap();
+    match surface {
+        Surface::ProbesOnlyLiveness => {
+            return ProbeBoundary::rendered_liveness(parent(), move |parts| {
+                redispatch(parts, quota)
+            })
+            .assemble()
+            .in_process();
+        }
+        Surface::ProbesOnlyReadiness => {
+            return ProbeBoundary::rendered_readiness(
+                parent(),
+                ReadinessPolicy::lifecycle_only(handle.status()),
+                move |_, parts| redispatch(parts, quota),
+            )
+            .assemble()
+            .in_process();
+        }
+        _ => {}
+    }
     if matches!(surface, Surface::Interruption | Surface::Browser) {
         approval.approve();
     }
@@ -189,6 +204,9 @@ async fn app(surface: Surface, quota: bool) -> Router {
             boundary = HttpBoundary::new(GroupPolicy::browser(policy, browser));
         }
         Surface::Admission | Surface::Interruption => {}
+        Surface::ProbesOnlyLiveness | Surface::ProbesOnlyReadiness => {
+            unreachable!("probes-only surfaces returned above")
+        }
         Surface::Fallback => {
             boundary = boundary
                 .with_rendered_fallback(move |parts| {
@@ -215,12 +233,7 @@ async fn app(surface: Surface, quota: bool) -> Router {
             .post(unexpected_browser_handler),
         )
     };
-    boundary
-        .assemble(guarded)
-        .await
-        .unwrap()
-        .into_router()
-        .layer(middleware::from_fn(operational_http_with_quota))
+    boundary.assemble(guarded).await.unwrap().in_process()
 }
 
 async fn unexpected_browser_handler() -> Response {
@@ -228,8 +241,6 @@ async fn unexpected_browser_handler() -> Response {
 }
 
 fn check(surface: Surface) {
-    // A fresh operational wrapper can rewrite correlation too; test both that
-    // path and the quota wrapper's shared-record replacement.
     for quota in [false, true] {
         let capture = Capture::new();
         let (original_id, child_id, child_response_id) = capture.block_on(async {
@@ -244,7 +255,17 @@ fn check(surface: Surface) {
                 .body(Body::empty())
                 .unwrap();
             request.extensions_mut().insert(ApplicationMetadata("kept"));
-            let response = app(surface, quota).await.oneshot(request).await.unwrap();
+            let response = app(
+                surface,
+                if quota {
+                    QuotaRecording::Enabled
+                } else {
+                    QuotaRecording::Disabled
+                },
+            )
+            .await
+            .request(request)
+            .await;
             assert_eq!(response.status(), surface.status());
             let original_id = response.headers()["x-request-id"]
                 .to_str()
@@ -297,7 +318,7 @@ fn check(surface: Surface) {
             "/parent"
         };
         assert!(parent.contains(&format!("route=\"{route}\"")), "{text}");
-        assert!(parent.contains("quota_outcome=\"not_checked\""), "{text}");
+        assert!(!parent.contains("quota_outcome="), "{text}");
         if quota {
             assert!(child.contains("quota_outcome=\"quota_denied\""), "{text}");
         } else {
@@ -334,4 +355,87 @@ fn browser_renderer_redispatch_cannot_rewrite_original_observation() {
 #[test]
 fn fallback_renderer_redispatch_cannot_rewrite_original_observation() {
     check(Surface::Fallback);
+}
+
+#[test]
+fn probes_only_liveness_renderer_redispatch_cannot_rewrite_original_observation() {
+    check(Surface::ProbesOnlyLiveness);
+}
+
+#[test]
+fn probes_only_readiness_renderer_redispatch_cannot_rewrite_original_observation() {
+    check(Surface::ProbesOnlyReadiness);
+}
+
+#[test]
+fn an_outer_low_level_quota_wrapper_does_not_lend_its_writer_to_a_renderer() {
+    let capture = Capture::new();
+    let (original_id, child_id) = capture.block_on(async {
+        let handle = ShutdownHandle::new_unapproved();
+        let policy = RequestPolicy::new(
+            handle.operation_admission(),
+            ResponseConstructionBudget::new(SECOND).unwrap(),
+        )
+        .with_failure_renderer(|failure, parts| {
+            let mut response = redispatch(parts, QuotaRecording::Enabled);
+            *response.status_mut() = failure.status();
+            response
+        });
+        let app = Router::new()
+            .route("/parent", get(unexpected_admitted_handler))
+            .layer(middleware::from_fn_with_state(policy, request_admission))
+            .layer(middleware::from_fn(operational_http_with_quota));
+        let mut request = Request::builder()
+            .uri("/parent")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ApplicationMetadata("kept"));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let original_id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(response.headers()["x-renderer-id"], original_id);
+        assert_eq!(response.headers()["x-child-admitted"], "false");
+        let child_id = response.headers()["x-child-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "rendered"
+        );
+        (original_id, child_id)
+    });
+    let text = capture.text();
+    let events: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            line.split_once("HTTP response boundary finished")
+                .map(|(_, fields)| fields)
+        })
+        .collect();
+    assert_eq!(events.len(), 2, "{text}");
+    assert_ne!(original_id, child_id, "child retained ownership: {text}");
+    let parent = events
+        .iter()
+        .find(|event| event.contains(&format!("request_id=\"{original_id}\"")))
+        .unwrap();
+    let child = events
+        .iter()
+        .find(|event| event.contains(&format!("request_id=\"{child_id}\"")))
+        .unwrap();
+    assert!(parent.contains("quota_outcome=\"not_checked\""), "{text}");
+    assert!(child.contains("quota_outcome=\"quota_denied\""), "{text}");
+}
+
+async fn unexpected_admitted_handler() -> Response {
+    panic!("admission rejection must precede its handler");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuotaRecording {
+    Enabled,
+    Disabled,
 }

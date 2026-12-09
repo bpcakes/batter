@@ -1,7 +1,5 @@
-//! Terminal results that finish without a boundary value: whole retry
-//! executions, abandoned admission waits and abandoned cleanup hooks.
-
 use super::{assert_catalog, capture::Capture, owner};
+use crate::bulkhead_testing::BulkheadTestExt;
 use batter_core::{
     admission::{Admission, Bulkhead, BulkheadCapacity},
     cleanup::{CleanupBudget, CleanupStack},
@@ -73,8 +71,6 @@ async fn every_retry_execution_records_one_terminal_result() {
     .await;
     assert!(dropped.is_err());
 
-    // Started attempts only: 1 + 2 returned, none for the pre-cancelled
-    // execution, and 1 dropped with its execution.
     assert_eq!(capture.samples(RETRY_ATTEMPTS).len(), 4);
     assert_eq!(
         capture.count(RETRY_ATTEMPTS, &[("outcome", "dropped")]),
@@ -100,10 +96,10 @@ async fn abandoned_admission_wait_records_a_dropped_decision() {
     let _recorder = facade::set_default_local_recorder(&capture);
     let context = owner().into_context();
     let bulkhead = Bulkhead::new(BulkheadCapacity::new(1).unwrap());
-    let _held = bulkhead.enter(&context, Admission::Reject).await.unwrap();
+    let _held = bulkhead.hold(&context, Admission::Reject).await.unwrap();
     let waiting = tokio::time::timeout(
         Duration::from_millis(1),
-        bulkhead.enter(&context, Admission::Wait),
+        bulkhead.hold(&context, Admission::Wait),
     )
     .await;
     assert!(waiting.is_err());
@@ -139,8 +135,6 @@ async fn abandoned_cleanup_hooks_are_counted_as_dropped() {
     let closing = tokio::time::timeout(Duration::from_millis(1), in_flight.close(budget)).await;
     assert!(closing.is_err());
 
-    // Never-run hooks of the unclosed stack are `dropped`; the hook the close
-    // driver had taken is `abandoned`, because it may have started.
     assert_eq!(capture.count(CLEANUP_HOOKS, &[("outcome", "dropped")]), 2.0);
     assert_eq!(
         capture.count(CLEANUP_HOOKS, &[("outcome", "abandoned")]),
@@ -195,7 +189,7 @@ async fn unwinding_boundaries_record_panicked_instead_of_dropped() {
             context
                 .run("example.read", |_| async {
                     panic!("operation defect");
-                    #[allow(unreachable_code)]
+                    #[expect(unreachable_code, reason = "names the return type")]
                     Ok::<(), &str>(())
                 })
                 .await
@@ -212,7 +206,7 @@ async fn unwinding_boundaries_record_panicked_instead_of_dropped() {
             &policy,
             |_| async {
                 panic!("attempt defect");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 Ok::<(), &str>(())
             },
             |_| RetryDecision::Retry,
@@ -242,7 +236,6 @@ fn stubborn_supervisor() -> Supervisor {
     supervisor
         .register("service.component", |startup| async move {
             let _shutdown = startup.acknowledge_started();
-            // Ignores drain so the driver stays inside its drain phase.
             std::future::pending::<()>().await;
             unreachable!()
         })
@@ -272,14 +265,11 @@ async fn abandoned_shutdown_drivers_record_exactly_one_dropped_shutdown() {
     assert_eq!(shutdowns("none"), 1.0);
     assert_eq!(shutdowns("requested"), 1.0);
     assert_eq!(capture.samples(SHUTDOWNS).len(), 2);
-    // Each abandoned supervisor's never-run cleanup is recorded before its
-    // shutdown sample, which is the last record of that drive.
     let cleanup = capture
         .first(CLEANUP_HOOKS, &[("outcome", "dropped")])
         .unwrap();
     assert!(cleanup < capture.first(SHUTDOWNS, &[]).unwrap());
     assert_eq!(capture.count(CLEANUP_HOOKS, &[("outcome", "dropped")]), 2.0);
-    // Abandoned drivers produce no report, so they record no duration.
     assert_eq!(capture.samples(SHUTDOWN_DURATION), []);
     assert_catalog(&capture);
 }
@@ -290,13 +280,12 @@ async fn admission_wait_destroyed_while_unwinding_records_panicked() {
     let _recorder = facade::set_default_local_recorder(&capture);
     let bulkhead = Bulkhead::new(BulkheadCapacity::new(1).unwrap());
     let context = owner().into_context();
-    let _held = bulkhead.enter(&context, Admission::Reject).await.unwrap();
+    let _held = bulkhead.hold(&context, Admission::Reject).await.unwrap();
     let waiting = tokio::spawn({
         let bulkhead = bulkhead.clone();
         async move {
-            let wait = bulkhead.enter(&context, Admission::Wait);
+            let wait = bulkhead.hold(&context, Admission::Wait);
             tokio::pin!(wait);
-            // A zero timeout polls the wait exactly once while it stays owned.
             let polled = tokio::time::timeout(Duration::ZERO, wait.as_mut()).await;
             assert!(polled.is_err());
             panic!("sibling defect");

@@ -18,7 +18,7 @@ use super::{
     fixture_run::{self, ProbeError},
 };
 
-async fn observed_failure<F>(
+pub(super) async fn observed_failure<F>(
     body: F,
 ) -> Result<FixtureReport<(), FixtureError>, Box<dyn std::error::Error + Send + Sync>>
 where
@@ -56,7 +56,6 @@ where
     }
     .await;
     observer.close().await;
-    // Return the actual report for identity checks only after catalog observation.
     assert!(
         observation.is_ok(),
         "independent catalog observation failed"
@@ -78,7 +77,6 @@ fn failing_pool(calls: Arc<AtomicUsize>) -> PgPoolOptions {
         .after_connect(move |connection, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                // Real PostgreSQL error; SQLx retries initialization until acquisition expires.
                 sqlx::query("SELECT 1 / 0").execute(connection).await?;
                 Ok(())
             })
@@ -190,7 +188,7 @@ pub async fn close_order_and_resumable_wait() -> ProbeResult {
     });
     let (connection, pools, name, independent) = receiver.await?;
     pools[0].close_event().await;
-    pools[1].close_event().await; // Independent pool closes must also start.
+    pools[1].close_event().await;
     let pending = run
         .wait_for(Duration::from_millis(40))
         .await
@@ -243,7 +241,7 @@ pub async fn observer_failure_preserves_body() -> ProbeResult {
             let body = sqlx::query("SELECT 1 / 0")
                 .execute(&fixture.pools()[0])
                 .await;
-            observer.close().await; // Force the subsequent independent catalog read to fail.
+            observer.close().await;
             body?;
             Ok(())
         })
@@ -442,8 +440,6 @@ pub async fn assertion_and_script_failure() -> ProbeResult {
             let _db = scope.empty(&plan).await?;
             let script = batter::test_support::Script::<(), std::io::Error>::new([Ok(())]);
             script.next()?;
-            // Returned assertion failure plus actual script exhaustion, combined by
-            // existing generic finish before the adapter drives native cleanup.
             let assertion = Err::<(), _>(std::io::Error::other("controlled assertion"));
             batter::test_support::finish(assertion, script.next())?;
             Ok(())

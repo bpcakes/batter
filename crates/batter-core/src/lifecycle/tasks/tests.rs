@@ -1,11 +1,15 @@
+use crate::lifecycle::state::Supervision;
+
 use super::*;
-use crate::lifecycle::{ComponentStartup, Fatal, ProcessAdmissionError, ProcessHandle, Readiness};
+use crate::lifecycle::{
+    ComponentStartup, Fatal, ProcessAdmissionError, ProcessHandle, Readiness, SupportObligation,
+};
 use std::{convert::Infallible, future::poll_fn, io, task::Poll};
 use tokio::sync::oneshot;
 
 #[test]
 fn registered_startup_pairs_acknowledgement_and_shutdown_observation() {
-    let (coordinator, approval) = LifecycleCoordinator::new(false);
+    let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Standalone);
     let handle = coordinator.shutdown_handle();
     let startup = ComponentStartup::registered(&coordinator);
     coordinator.shared.start_driver();
@@ -25,7 +29,7 @@ async fn cancelled_join_wait_keeps_each_failure_owned_and_recorded_once() {
         TaskOutcome::Failed,
         TaskOutcome::Panicked,
     ] {
-        let (coordinator, approval) = LifecycleCoordinator::new(false);
+        let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Standalone);
         let lifecycle = RegisteredComponent::new(&coordinator);
         coordinator.shared.start_driver();
         approval.approve();
@@ -37,6 +41,7 @@ async fn cancelled_join_wait_keeps_each_failure_owned_and_recorded_once() {
         let mut tasks = TaskSet::default();
         tasks.spawn_component(Component {
             name: "component",
+            class: ComponentClass::Ordinary,
             lifecycle,
             factory: Box::new(move |startup, _| {
                 Box::pin(async move {
@@ -58,14 +63,12 @@ async fn cancelled_join_wait_keeps_each_failure_owned_and_recorded_once() {
                 Poll::Ready(())
             })
             .await;
-            // Destroy this pending waiter without destroying the owned task.
         }
         release.send(()).unwrap();
         assert_eq!(
             tasks.next_exit(&coordinator).await,
             Some(ShutdownCause::ComponentExit("component"))
         );
-        // Failure closes finite admission before the cause reaches the caller.
         assert!(matches!(
             process.try_spawn("later", |_| async { Ok::<_, Fatal<Infallible>>(()) }),
             Err(ProcessAdmissionError::Closed)
@@ -130,10 +133,43 @@ async fn finishing_unjoined_tasks_releases_ownership_without_claiming_terminatio
     assert_eq!(summary.unjoined, ["unfinished"]);
     assert!(summary.unsafe_exit);
     assert!(summary.records.is_empty());
-    // Independently observe this yielding fixture's destruction after finish.
     tokio::time::timeout(std::time::Duration::from_secs(1), ended)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(summary.unjoined, ["unfinished"]);
+}
+
+#[tokio::test]
+async fn unjoined_component_evidence_excludes_a_finite_task_sharing_its_name() {
+    let (coordinator, _approval) = LifecycleCoordinator::new(Supervision::Standalone);
+    coordinator.shared.start_driver();
+    let lifecycle = RegisteredComponent::new(&coordinator);
+    let (component_started, component_ready) = oneshot::channel();
+    let (finite_started, finite_ready) = oneshot::channel();
+    let mut tasks = TaskSet::default();
+    tasks.spawn_component(Component {
+        name: "lease.renewal",
+        class: ComponentClass::PeriodicSupport(SupportObligation::default()),
+        lifecycle,
+        factory: Box::new(move |startup, _| {
+            Box::pin(async move {
+                let _startup = startup;
+                component_started.send(()).unwrap();
+                std::future::pending().await
+            })
+        }),
+    });
+    tasks.spawn_process(process::QueuedProcess {
+        name: "lease.renewal",
+        future: Box::pin(async move {
+            finite_started.send(()).unwrap();
+            std::future::pending().await
+        }),
+    });
+    component_ready.await.unwrap();
+    finite_ready.await.unwrap();
+    let summary = tasks.finish();
+    assert_eq!(summary.unjoined, ["lease.renewal", "lease.renewal"]);
+    assert_eq!(summary.unjoined_components, ["lease.renewal"]);
 }

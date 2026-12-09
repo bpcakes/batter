@@ -56,7 +56,6 @@ impl Case {
     }
 }
 
-/// Test-local SplitMix64 stream; wrapping arithmetic is part of schedule version 1.
 pub struct Choices(u64);
 
 impl Choices {

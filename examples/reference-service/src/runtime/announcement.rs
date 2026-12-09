@@ -1,6 +1,3 @@
-//! Optional application-owned discovery, inside the existing startup deadline.
-//! A datagram is a bind acknowledgement, not a readiness acknowledgement.
-
 use std::{io, net::SocketAddr, path::Path};
 use tokio::net::UnixDatagram;
 
@@ -91,8 +88,6 @@ mod tests {
             Ok(Err(error)) => saturated(&error),
             Ok(Ok(())) => false,
         });
-        // Cancellation leaves no blocking writer or spawned work. Draining the
-        // socket cannot trigger a late publication from the dropped future.
         let mut message = [0; 128];
         while receiver.socket.try_recv(&mut message).is_ok() {}
         publish(Some(&receiver.path), address).await?;

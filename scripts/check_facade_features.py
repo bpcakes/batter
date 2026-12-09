@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Prove Batter facade feature isolation and cross-package type identity."""
+"""Prove Batter facade feature isolation and cross-package type identity.
+
+It also checks that the outbound leaf and its facade example need no pooled
+HTTP client in their normal transport graph.
+"""
 
 from __future__ import annotations
 
@@ -11,8 +15,10 @@ import re
 import sys
 import tempfile
 
-from parallel_process import render_outcomes, run_parallel
+from parallel_process import ProcessOutcome, render_outcomes, run_parallel
 from consumer_manifest import consumer_patches
+from decision_query_consumer import run_checked_decision_query_case
+from test_matrix import OUTBOUND_SHIPPED_EXAMPLE
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_FEATURES = {
@@ -20,6 +26,7 @@ EXPECTED_FEATURES = {
     "axum",
     "metrics",
     "otlp",
+    "outbound-http",
     "sqlx",
     "runledger",
     "runledger-test-support",
@@ -49,10 +56,18 @@ BRIDGE_NATIVES = {
 }
 
 
+def execute_outcome(command: list[str], cwd: Path, *, timeout: float = 600,
+                    output_limit: int = 8 * 1024 * 1024) -> ProcessOutcome:
+    # External consumers do not inherit the root Cargo config. Their checked
+    # SQL must use committed metadata even when live-test endpoints are set.
+    offline = ["env", "SQLX_OFFLINE=true", *command]
+    return run_parallel([offline], timeout=timeout, output_limit=output_limit,
+                        cwd=cwd, retain_tail=True)[0]
+
+
 def execute(command: list[str], cwd: Path, *, timeout: float = 600,
             output_limit: int = 8 * 1024 * 1024) -> str:
-    outcome = run_parallel([command], timeout=timeout, output_limit=output_limit,
-                           cwd=cwd, retain_tail=True)[0]
+    outcome = execute_outcome(command, cwd, timeout=timeout, output_limit=output_limit)
     if not outcome.ok:
         render_outcomes(["facade-consumer"], [outcome])
         raise RuntimeError(f"command failed: {command!r}")
@@ -110,6 +125,7 @@ def feature_cases() -> list[tuple[str, ...]]:
         ("axum",),
         ("metrics",),
         ("otlp",),
+        ("outbound-http",),
         ("sqlx",),
         ("runledger",),
         ("runledger-test-support",),
@@ -133,9 +149,8 @@ def expected_graph(selected: tuple[str, ...]) -> dict[str, bool]:
     at_rest = "at-rest" in chosen
     # The Batter Axum adapter. Native runlimit-axum deliberately does not select it.
     axum = "axum" in chosen or "runlimit-axum" in chosen
-    # The Axum crate itself. The native transport layer needs it, and Runledger's
-    # test support drags testcontainers' Docker client HTTP stack in with it.
-    axum_crate = axum or bool(chosen & {"runlimit-native-axum", "runledger-test-support"})
+    # The Axum crate itself. Only the native transport layer also needs it.
+    axum_crate = axum or "runlimit-native-axum" in chosen
     runledger = bool(chosen & {"runledger", "runledger-test-support"})
     sqlx = bool(chosen & {"sqlx", "sqlx-test-support", "runlimit-postgres"}) or runledger
     batter_sqlx = sqlx
@@ -153,6 +168,7 @@ def expected_graph(selected: tuple[str, ...]) -> dict[str, bool]:
         "batter-otlp": "otlp" in chosen,
         "opentelemetry_sdk": "otlp" in chosen,
         "opentelemetry-otlp": "otlp" in chosen,
+        "batter-outbound-http": "outbound-http" in chosen,
         "batter-sqlx": batter_sqlx,
         "batter-runledger": runledger,
         "batter-runlimit": runlimit,
@@ -163,7 +179,9 @@ def expected_graph(selected: tuple[str, ...]) -> dict[str, bool]:
         "runledger-postgres": runledger,
         "runledger-runtime": runledger,
         "runledger-test-support": "runledger-test-support" in chosen,
-        "testcontainers": "runledger-test-support" in chosen,
+        "bollard": "runledger-test-support" in chosen,
+        "testcontainers": False,
+        "astral-tokio-tar": False,
         "runlimit-core": runlimit,
         "runlimit-memory": "runlimit-memory" in chosen,
         "runlimit-postgres": "runlimit-postgres" in chosen,
@@ -186,18 +204,26 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::otlp::{prepare, Schedule};")
     if "at-rest" in chosen:
         lines.insert(1, "use batter::at_rest::{BorrowedSealedPayload, Context, Keyring, MacKey};")
+    if "outbound-http" in chosen:
+        lines.insert(1, "use batter::outbound_http::{Client, DecidedExchange, Exchange, Origin, PreparedRequest, Verdict};")
+        # The feature alone must select the operation bridge on the facade's context.
+        lines.append("#[allow(dead_code)]\nasync fn send_once(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> Exchange { request.send_in(context, limit).await }")
+        lines.append("#[allow(dead_code)]\nasync fn send_decided(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |_: OperationContext| Verdict::Allow(())).await }")
     if "axum" in chosen or "runlimit-axum" in chosen:
-        lines.insert(1, "use batter::axum::{RequestPolicy, register_http_in};")
+        # Supported paths only: assembly is sealed into protected serving or
+        # an opaque request client, and the raw helpers live in low_level.
+        lines.insert(1, "use batter::axum::{AssembledHttp, HttpBoundary, InProcessClient, InProcessRefusal, RequestPolicy};")
     if chosen & ({"sqlx", "sqlx-test-support"} | RUNLEDGER_SELECTORS):
-        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgReadOnlySnapshot, run_atomic, pool_in};")
+        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgReadOnlySnapshot, run_atomic, pool_in};")
     if chosen & RUNLEDGER_SELECTORS:
-        lines.insert(1, "use batter::runledger::{NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
+        lines.insert(1, "use batter::runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization, JobPhasesRejection, NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
         lines.insert(1, "use batter::runledger::native::postgres::jobs::{JobEnqueue, JobEnqueueIntent};")
         lines.insert(1, "use batter::runledger::native::postgres::{MIGRATOR, migrate_after_idempotency_cutover};")
         lines.insert(1, "use batter::runledger::native::runtime::{PreparedSupervisor, Supervisor, catalog::JobCatalog, config::JobsConfig, registry::JobRegistry};")
     if "runledger-test-support" in chosen:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
+        lines.insert(1, "use batter::runledger::test_support::{HandlerExit, HandlerInvocation, HandlerRun, PersistedProgress};")
     if "runlimit" in chosen or chosen & set(RUNLIMIT_BRIDGES):
         lines.insert(1, "use batter::runlimit::{ConsumptionError, EmptyChecks, Quota};")
         lines.insert(1, "use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};")
@@ -209,7 +235,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::runlimit::attempts::{AttemptRunner, Authentication};")
         lines.insert(1, "use batter::runlimit::postgres::{MIGRATOR as RUNLIMIT_MIGRATOR, PostgresLimiter};")
     if "runlimit-native-http" in chosen:
-        lines.insert(1, "use batter::runlimit::native_transport::http::draft_11::{QuotaState, quota_policy, service_limit};")
+        lines.insert(1, "use batter::runlimit::native_transport::http::{EncodingError, HeaderField, draft_11, draft_11::QuotaState, draft_12};")
     if "runlimit-native-axum" in chosen:
         lines.insert(1, "use batter::runlimit::native_transport::axum::{Admissions, ExtractSubjectKey, RateLimitLayer, RateLimitRejection};")
     if "test-support" in chosen or "sqlx-test-support" in chosen:
@@ -232,7 +258,7 @@ def manifest(name: str, dependencies: list[str], selected: tuple[str, ...] = ())
         f"name = {json.dumps(name)}\n"
         "version = \"0.0.0\"\n"
         "edition = \"2024\"\n"
-        "rust-version = \"1.94\"\n"
+        "rust-version = \"1.100.0\"\n"
         "publish = false\n\n"
         "[workspace]\nresolver = \"3\"\n\n"
         "[dependencies]\n"
@@ -254,6 +280,13 @@ def run_metadata(cargo: list[str], host: str, cwd: Path) -> dict:
     return json.loads(execute(args + ["--offline"], cwd))
 
 
+def is_sqlx_only_consumer(selected: tuple[str, ...]) -> bool:
+    chosen = set(selected)
+    return bool(chosen & {"sqlx", "sqlx-test-support"}) and not (
+        chosen & (RUNLEDGER_SELECTORS | {"runlimit-postgres"})
+    )
+
+
 def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str, str, str | None]]) -> None:
     drift = source_tuples(metadata) - known
     if drift:
@@ -267,6 +300,91 @@ def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str,
                 f"{selected}: normal graph expected {package}={expected}, "
                 f"observed {package in names}; names={sorted(names)}"
             )
+    if is_sqlx_only_consumer(selected):
+        forbidden_sqlx = sorted(
+            resolved_features(metadata, "sqlx") & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"})
+        )
+        if forbidden_sqlx:
+            raise RuntimeError(
+                f"{selected}: SQLx-only consumer graph enabled forbidden SQLx features {forbidden_sqlx}"
+            )
+
+
+def check_sqlx_consumer_tree(tree: str, selected: tuple[str, ...]) -> None:
+    """Verify Resolver-v3 consumer trees exclude SQLx proc-macros and offline support."""
+    for macro_pkg in ("sqlx-macros", "sqlx-macros-core"):
+        if tree_features(tree, macro_pkg):
+            raise RuntimeError(f"{selected}: SQLx-only consumer compiled {macro_pkg}")
+    sqlx_sets = tree_features(tree, "sqlx")
+    if not sqlx_sets:
+        raise RuntimeError(f"{selected}: expected sqlx in consumer tree")
+    for features in sqlx_sets.values():
+        bad = sorted(features & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"}))
+        if bad:
+            raise RuntimeError(f"{selected}: consumer tree enabled forbidden sqlx features {bad}")
+    for driver_pkg in ("sqlx-core", "sqlx-postgres"):
+        driver_sets = tree_features(tree, driver_pkg)
+        if not driver_sets:
+            raise RuntimeError(f"{selected}: expected {driver_pkg} in consumer tree")
+        for forbidden_driver in ("offline", "json"):
+            if any(forbidden_driver in features for features in driver_sets.values()):
+                raise RuntimeError(f"{selected}: consumer tree enabled {driver_pkg}/{forbidden_driver}")
+    # Axum's own default `json` feature enables `serde_json/raw_value`; non-Axum
+    # SQLx consumers must retain default `serde_json` behavior.
+    if not (set(selected) & {"axum", "runlimit-axum", "runlimit-native-axum"}):
+        serde_json_sets = tree_features(tree, "serde_json")
+        if not serde_json_sets or any("raw_value" in features for features in serde_json_sets.values()):
+            raise RuntimeError(f"{selected}: consumer tree enabled serde_json/raw_value")
+
+
+# `cargo tree` flags that list each package with its features, one per line,
+# for the graph a test build compiles.
+TREE_FEATURES = ["--prefix", "none", "--format", "{p}|{f}", "--offline"]
+
+
+def tree_features(tree: str, name: str) -> dict[str, frozenset[str]]:
+    """Map each version of `name` in `cargo tree` output to its features."""
+    observed: dict[str, set[frozenset[str]]] = {}
+    for line in tree.splitlines():
+        package, separator, features = line.removesuffix(" (*)").partition("|")
+        if separator and package.split(" ", 1)[0] == name:
+            observed.setdefault(package, set()).add(frozenset(filter(None, features.split(","))))
+    conflicting = sorted(package for package, selections in observed.items() if len(selections) != 1)
+    if conflicting:
+        raise RuntimeError(f"cargo tree listed more than one feature set for {conflicting}")
+    return {package: next(iter(selections)) for package, selections in observed.items()}
+
+
+def shipped_example_tree_command(cargo: list[str]) -> list[str]:
+    """Return the `cargo tree` form of the matrix's shipped-feature example command."""
+    command = list(OUTBOUND_SHIPPED_EXAMPLE)
+    if command[:2] != ["cargo", "test"] or "--example" not in command:
+        raise RuntimeError(f"unexpected shipped-feature example command {command!r}")
+    example = command.index("--example")
+    del command[example:example + 2]
+    return cargo + ["tree"] + command[2:] + ["-e", "normal,dev"] + TREE_FEATURES
+
+
+def check_shipped_outbound_selection(cargo: list[str]) -> str:
+    """Keep reqwest and hyper-util's legacy client out of the shipped graphs.
+
+    The package's dev-only reqwest enables HTTP/2 and gzip for feature-unification
+    controls. The facade example exercises the transport without that test client.
+    """
+    standalone = cargo + ["tree", "-p", "batter-outbound-http", "-e", "normal", "--locked"] + TREE_FEATURES
+    for command in (standalone, shipped_example_tree_command(cargo)):
+        tree = execute(command, ROOT)
+        if command == standalone and tree_features(tree, "batter-core"):
+            raise RuntimeError("standalone outbound transport must not depend on batter-core by default")
+        if tree_features(tree, "reqwest"):
+            raise RuntimeError("the shipped outbound transport must not depend on reqwest")
+        util = tree_features(tree, "hyper-util")
+        if not util or any("client-legacy" in features for features in util.values()):
+            raise RuntimeError("the shipped outbound transport must use hyper-util only for runtime/server adapters")
+        hyper = tree_features(tree, "hyper")
+        if not hyper or any(not {"client", "http1"} <= features for features in hyper.values()):
+            raise RuntimeError("the shipped outbound transport requires hyper's HTTP/1 connection API")
+    return "owned HTTP/1 connection without reqwest or a legacy client pool"
 
 
 def run_positive_case(cargo: list[str], host: str, root_lock: bytes,
@@ -280,6 +398,9 @@ def run_positive_case(cargo: list[str], host: str, root_lock: bytes,
     (case / "src/main.rs").write_text(facade_source(selected))
     metadata = run_metadata(cargo, host, case)
     check_graph(metadata, selected, known)
+    if is_sqlx_only_consumer(selected):
+        tree = execute(cargo + ["tree", "-e", "normal", "--locked"] + TREE_FEATURES, case)
+        check_sqlx_consumer_tree(tree, selected)
     execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade consumer checks")
@@ -293,6 +414,8 @@ def identity_dependencies(selected: tuple[str, ...]) -> list[str]:
     ]
     if "at-rest" in chosen:
         deps.append("batter-at-rest = { path = " + json.dumps(str(ROOT / "crates/batter-at-rest")) + " }")
+    if "outbound-http" in chosen:
+        deps.append("batter-outbound-http = { path = " + json.dumps(str(ROOT / "crates/batter-outbound-http")) + " }")
     if "axum" in chosen or "runlimit-axum" in chosen:
         deps.append("batter-axum = { path = " + json.dumps(str(ROOT / "crates/batter-axum")) + " }")
     if chosen & ({"sqlx", "sqlx-test-support"} | RUNLEDGER_SELECTORS):
@@ -342,6 +465,17 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "fn borrowed_identity(_: batter_at_rest::BorrowedSealedPayload<'_>) {}",
             "const _: for<'a> fn(batter::at_rest::BorrowedSealedPayload<'a>) = borrowed_identity;",
         ]
+    if "outbound-http" in chosen:
+        lines += [
+            "const _: fn(batter::outbound_http::Exchange) = |_: batter_outbound_http::Exchange| {};",
+            "const _: fn(batter::outbound_http::PreparedRequest) = |_: batter_outbound_http::PreparedRequest| {};",
+            "const _: fn(batter::outbound_http::http::StatusCode) = |_: batter_outbound_http::http::StatusCode| {};",
+            # The bridge takes the facade's context and returns the direct package's outcome.
+            "async fn outbound_send_in(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::Exchange { request.send_in(context, limit).await }",
+            "const _: fn(batter::outbound_http::DecidedExchange<(), ()>) = |_: batter_outbound_http::DecidedExchange<(), ()>| {};",
+            # The decided bridge hands the decision a context of the facade's type.
+            "async fn outbound_send_decided_in(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |decision: OperationContext| batter_outbound_http::Verdict::Allow(drop(decision))).await }",
+        ]
     if "axum" in chosen or "runlimit-axum" in chosen:
         lines += [
             "use batter::axum::RequestPolicy;",
@@ -356,6 +490,13 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "fn sqlx_identity(_: DirectPgLease) {}",
             "const _: fn(PgLease) = sqlx_identity;",
             "const _: fn(batter::sqlx::PgAtomicScope) = |_: batter_sqlx::PgAtomicScope| {};",
+            "const _: fn(batter::sqlx::PgDecisionQuery) = |_: batter_sqlx::PgDecisionQuery| {};",
+            "const _: fn(batter::sqlx::PgCheckedExecute) = |_: batter_sqlx::PgCheckedExecute| {};",
+            "const _: fn(batter::sqlx::PgCheckedScalar<i64>) = |_: batter_sqlx::PgCheckedScalar<i64>| {};",
+            "fn facade_to_direct_bindable<D: batter::sqlx::PgDecisionBindable>(q: batter_sqlx::PgDecisionQuery<D>) -> batter_sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
+            "fn direct_to_facade_bindable<D: batter_sqlx::PgDecisionBindable>(q: batter::sqlx::PgDecisionQuery<D>) -> batter::sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
+            "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
+            "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
         ]
     if "sqlx-test-support" in chosen:
         lines += [
@@ -370,6 +511,10 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "use batter_runledger::NativeReport as DirectNativeReport;",
             "fn runledger_identity(_: DirectNativeReport) {}",
             "const _: fn(NativeReport) = runledger_identity;",
+            # The protected handler bridge is one item with direct native and core types.
+            "fn phased_identity<H: batter_runledger::PhasedJobHandler>(handler: H) -> Result<batter_runledger::PhasedJob<H>, batter_core::ConfigurationError> { batter::runledger::PhasedJob::new(handler, std::time::Duration::from_secs(1)) }",
+            "const _: fn(batter::runledger::JobPhasesRejection) = |_: batter_runledger::JobPhasesRejection| {};",
+            "const _: fn(batter::runledger::native::core::jobs::JobInvocation) = |_: runledger_core::jobs::JobInvocation| {};",
             "fn protected_registration(target: &mut batter::startup::ProtectedStartupScope, context: OperationContext, prepared: runledger_runtime::PreparedSupervisor) -> Result<(), batter::RegistrationError> { batter::runledger::register_in(target, \"worker\", context, prepared) }",
             # The native namespaces must be the native packages, not copies.
             "const _: fn(batter::runledger::native::core::jobs::JobType<'static>) = |_: runledger_core::jobs::JobType<'static>| {};",
@@ -380,6 +525,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
     if "runledger-test-support" in chosen:
         lines += [
             "const _: fn(batter::runledger::native::test_support::EphemeralDatabase) = |_: runledger_test_support::EphemeralDatabase| {};",
+            # The adapter-owned handler drive is one item through both paths.
+            "const _: fn(batter::runledger::test_support::HandlerInvocation) = |_: batter_runledger::test_support::HandlerInvocation| {};",
+            "const _: fn(batter::runledger::test_support::HandlerExit) = |_: batter_runledger::test_support::HandlerExit| {};",
         ]
     if chosen & {"runlimit", *RUNLIMIT_BRIDGES}:
         lines += [
@@ -405,11 +553,13 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn() = postgres_bridge::<runlimit_postgres::BatchCheckError>;",
             "const _: fn(batter::runlimit::attempts::AttemptRunner) = |_: batter_runlimit::attempts::AttemptRunner| {};",
             "const _: fn(batter::runlimit::postgres::PostgresLimiter) = |_: runlimit_postgres::PostgresLimiter| {};",
+            "const _: fn(batter::runlimit::maintenance::MaintainedLimiter<runlimit_postgres::PostgresLimiter>) = |_: batter_runlimit::maintenance::MaintainedLimiter<runlimit_postgres::PostgresLimiter>| {};",
         ]
     if "runlimit-native-http" in chosen:
         lines += [
             "const _: fn(batter::runlimit::native_transport::http::draft_11::QuotaState) = |_: runlimit_http::draft_11::QuotaState| {};",
-            "fn native_field(name: &str, state: runlimit_core::Allowance) -> Result<batter::runlimit::native_transport::http::draft_11::HeaderField, runlimit_http::draft_11::EncodingError> { batter::runlimit::native_transport::http::draft_11::service_limit(name, state) }",
+            "fn native_field(name: &str, state: runlimit_core::Allowance) -> Result<batter::runlimit::native_transport::http::HeaderField, runlimit_http::EncodingError> { batter::runlimit::native_transport::http::draft_12::service_limit(name, state) }",
+            "fn expired_field(name: &str, state: runlimit_core::Allowance) -> Result<batter::runlimit::native_transport::http::HeaderField, runlimit_http::EncodingError> { batter::runlimit::native_transport::http::draft_11::service_limit(name, state) }",
         ]
     if "runlimit-native-axum" in chosen:
         lines += [
@@ -495,10 +645,10 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
     ]
     for label, source, expected in negatives:
         (case / "src/main.rs").write_text(source)
-        outcome = run_parallel(
-            [cargo + ["check", "--locked", "--offline", "--target-dir", str(target)]],
-            timeout=600, output_limit=2 * 1024 * 1024, cwd=case, retain_tail=True,
-        )[0]
+        outcome = execute_outcome(
+            cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+            case, timeout=600, output_limit=2 * 1024 * 1024,
+        )
         diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
         if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
                 or not outcome.reaped or not outcome.output_eof
@@ -537,9 +687,8 @@ def run_composed_handler_case(cargo: list[str], host: str, root_lock: bytes,
         'axum = "0.8.9"',
         "runlimit-core = { path = " + json.dumps(str(ROOT / "runlimit/runlimit-core")) + " }",
         "runlimit-memory = { path = " + json.dumps(str(ROOT / "runlimit/runlimit-memory")) + " }",
-        'sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres"] }',
+        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }',
         'tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }',
-        'tower = { version = "0.5.3", features = ["util"] }',
     ]
     (case / "Cargo.toml").write_text(
         manifest("facade-composed-consumer", dependencies, COMPOSED_FEATURES))
@@ -560,12 +709,91 @@ def run_composed_handler_case(cargo: list[str], host: str, root_lock: bytes,
           "recursion limit and test-thread stack, unoptimized and optimized", flush=True)
 
 
+def run_sqlx_serde_json_isolation_case(cargo: list[str], host: str, root_lock: bytes,
+                                       known: set[tuple[str, str, str | None]], parent: Path,
+                                       target: Path) -> None:
+    """Verify non-Axum SQLx consumers preserve default serde_json deserialization."""
+    selected = ("sqlx",)
+    case = parent / "sqlx-serde-json-isolation"
+    (case / "src").mkdir(parents=True)
+    (case / "tests").mkdir()
+    dependencies = [facade_dependency(selected), 'serde_json = "1"']
+    (case / "Cargo.toml").write_text(
+        manifest("facade-sqlx-serde-json-consumer", dependencies, selected))
+    (case / "Cargo.lock").write_bytes(root_lock)
+    (case / "src/main.rs").write_text("fn main() {}\n")
+    (case / "tests/serde_json_isolation.rs").write_text(
+        "#[test]\n"
+        "fn persisted_raw_value_marker_remains_ordinary_object_without_sqlx_json() {\n"
+        "    let _ = batter::sqlx::PgDecisionQuery::new(\"SELECT $1\")\n"
+        "        .bind(serde_json::json!({\"ok\": true}));\n"
+        "    let value: serde_json::Value =\n"
+        "        serde_json::from_str(r#\"{\"$serde_json::private::RawValue\":\"42\"}\"#).unwrap();\n"
+        "    assert!(value.is_object(), \"expected JSON object, got {value:?}\");\n"
+        "    assert_eq!(value[\"$serde_json::private::RawValue\"], \"42\");\n"
+        "}\n"
+    )
+    check_graph(run_metadata(cargo, host, case), selected, known)
+    isolation = execute(
+        [*cargo, "test", "--locked", "--offline", "--test", "serde_json_isolation",
+         "--target-dir", str(target)], case, timeout=600,
+    )
+    if not re.search(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;", isolation):
+        raise RuntimeError("serde_json raw_value isolation check did not pass")
+    if (ROOT / "Cargo.lock").read_bytes() != root_lock:
+        raise RuntimeError("repository Cargo.lock changed during serde_json isolation check")
+    print("facade sqlx serde_json isolation: default RawValue marker remains an object", flush=True)
+
+    # Consumer that explicitly opts into sqlx/json: verify sqlx::types::Json is
+    # genuinely available, then verify PgDecisionQuery::bind rejects it with E0277.
+    optin = parent / "sqlx-json-optin-negative"
+    (optin / "src").mkdir(parents=True)
+    optin_deps = [
+        facade_dependency(selected),
+        'serde_json = "1"',
+        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json"] }',
+    ]
+    (optin / "Cargo.toml").write_text(
+        manifest("facade-sqlx-json-optin-consumer", optin_deps, selected))
+    (optin / "Cargo.lock").write_bytes(root_lock)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _wrapper = sqlx::types::Json(serde_json::json!({\"state\": \"ready\"}));\n"
+        "}\n"
+    )
+    optin_drift = source_tuples(run_metadata(cargo, host, optin)) - known
+    if optin_drift:
+        raise RuntimeError(f"sqlx-json-optin-negative dependency drift: {sorted(optin_drift)}")
+    execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], optin)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _ = batter::sqlx::PgDecisionQuery::new(\"SELECT $1\")\n"
+        "        .bind(sqlx::types::Json(serde_json::json!({\"state\": \"ready\"})));\n"
+        "}\n"
+    )
+    outcome = execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        optin, timeout=600, output_limit=2 * 1024 * 1024,
+    )
+    diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
+    if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
+            or not outcome.reaped or not outcome.output_eof
+            or "error[E0277]" not in diagnostics
+            or "PgDecisionBind" not in diagnostics):
+        render_outcomes(["sqlx-json-wrapper-rejection"], [outcome])
+        raise RuntimeError("sqlx::types::Json opt-in negative control did not fail with E0277 on PgDecisionBind")
+    if (ROOT / "Cargo.lock").read_bytes() != root_lock:
+        raise RuntimeError("repository Cargo.lock changed during sqlx::types::Json negative control")
+    print("facade sqlx opt-in json negative: sqlx::types::Json rejected with E0277", flush=True)
+
+
 def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
     return [
         ((), "at-rest", "batter::at_rest"),
         ((), "axum", "batter::axum"),
         ((), "metrics", "batter::telemetry::metrics"),
         ((), "otlp", "batter::otlp"),
+        ((), "outbound-http", "batter::outbound_http"),
         ((), "sqlx", "batter::sqlx"),
         ((), "runledger", "batter::runledger"),
         ((), "runlimit", "batter::runlimit"),
@@ -576,6 +804,8 @@ def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
         (("runledger",), "runledger-test-support", "batter::runledger::native::test_support"),
         (("runlimit",), "runlimit-memory", "batter::runlimit::memory"),
         (("runlimit",), "runlimit-postgres", "batter::runlimit::postgres"),
+        # A selected memory backend must not expose PostgreSQL maintenance.
+        (("runlimit-memory",), "runlimit-postgres", "batter::runlimit::maintenance"),
         (("runlimit",), "runlimit-native-http", "batter::runlimit::native_transport"),
         (("runlimit-native-http",), "runlimit-native-axum",
          "batter::runlimit::native_transport::axum"),
@@ -608,10 +838,10 @@ def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Pat
             raise RuntimeError(
                 f"{selected}: disabled {disabled} activated {package}/{feature}"
             )
-    outcome = run_parallel(
-        [cargo + ["check", "--locked", "--offline", "--target-dir", str(target)]],
-        timeout=600, output_limit=2 * 1024 * 1024, cwd=case, retain_tail=True,
-    )[0]
+    outcome = execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        case, timeout=600, output_limit=2 * 1024 * 1024,
+    )
     diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
     expected_token = symbol.replace("::", "::")
     if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
@@ -636,6 +866,96 @@ def declared_features(metadata: dict) -> None:
             f"unmapped={sorted(declared - EXPECTED_FEATURES)}, "
             f"removed={sorted(EXPECTED_FEATURES - declared)}"
         )
+
+
+# batter-sqlx does not implement `sqlx::Executor`, so it must not depend on any
+# internal `sqlx-*` driver/core crate or force `macros`/`derive` onto consumers.
+# It pins `sqlx` by exact version (`=X.Y.Z`), and `sqlx` in turn pins its
+# matching `sqlx-core` and `sqlx-postgres` crates by exact version.
+SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
+                        "sqlx-postgres", "sqlx-sqlite"}
+SQLX_FORBIDDEN_FEATURES = {"default", "derive", "json", "macros", "offline"}
+EXACT_SEMVER_PIN = re.compile(r"^=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def workspace_sqlx_adapter(metadata: dict) -> dict:
+    members = set(metadata["workspace_members"])
+    adapters = [p for p in metadata["packages"] if p["name"] == "batter-sqlx" and p["id"] in members]
+    if len(adapters) != 1:
+        raise RuntimeError("expected exactly one batter-sqlx workspace member")
+    return adapters[0]
+
+
+def declared_sqlx_offline(metadata: dict) -> None:
+    adapter = workspace_sqlx_adapter(metadata)
+    normal = [dep for dep in adapter["dependencies"] if dep["kind"] is None]
+    internal = sorted(dependency["name"] for dependency in normal
+                      if dependency["name"] in SQLX_INTERNAL_CRATES)
+    if internal:
+        raise RuntimeError(f"batter-sqlx must not declare internal SQLx crates directly: {internal}")
+    sqlx = [dependency for dependency in normal if dependency["name"] == "sqlx"]
+    if len(sqlx) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency on batter-sqlx, observed {len(sqlx)}")
+    declared = sqlx[0]
+    forbidden = sorted(set(declared["features"]) & SQLX_FORBIDDEN_FEATURES)
+    if declared["uses_default_features"] or forbidden:
+        raise RuntimeError(
+            f"batter-sqlx must not enable default/macros/derive/offline features on sqlx: {declared}"
+        )
+    forwarded: list[str] = []
+    for feature_name, actions in adapter.get("features", {}).items():
+        for action in actions:
+            target, sep, subfeature = action.removeprefix("dep:").partition("/")
+            if sep and target.rstrip("?") == "sqlx" and subfeature in SQLX_FORBIDDEN_FEATURES:
+                forwarded.append(f"{feature_name} -> {action}")
+    if forwarded:
+        raise RuntimeError(
+            f"batter-sqlx features must not forward forbidden sqlx features: {sorted(forwarded)}"
+        )
+    if not EXACT_SEMVER_PIN.fullmatch(declared.get("req", "")):
+        raise RuntimeError(
+            f"batter-sqlx must pin sqlx by exact version for the decision wire contract: {declared.get('req')!r}"
+        )
+
+
+def resolved_sqlx_shape(metadata: dict) -> None:
+    """Check that batter-sqlx resolves a single exact-pinned SQLx driver stack."""
+    adapter_pkg = workspace_sqlx_adapter(metadata)
+    adapter = adapter_pkg["id"]
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+
+    def normal_ids(owner: str, package: str) -> set[str]:
+        return {edge["pkg"] for edge in nodes[owner]["deps"]
+                if packages[edge["pkg"]]["name"] == package
+                and any(k["kind"] is None for k in edge["dep_kinds"])}
+
+    direct_internal = sorted(name for name in SQLX_INTERNAL_CRATES if normal_ids(adapter, name))
+    if direct_internal:
+        raise RuntimeError(f"batter-sqlx resolved direct normal internal SQLx edges: {direct_internal}")
+    drivers = normal_ids(adapter, "sqlx")
+    if len(drivers) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency of batter-sqlx, observed {sorted(drivers)}")
+    driver = drivers.pop()
+    resolved_version = packages[driver]["version"]
+    declared_sqlx = [dep for dep in adapter_pkg.get("dependencies", ())
+                     if dep["name"] == "sqlx" and dep["kind"] is None]
+    if len(declared_sqlx) != 1 or declared_sqlx[0].get("req") != "=" + resolved_version:
+        raise RuntimeError(
+            f"batter-sqlx must pin sqlx to '=' + resolved version {resolved_version!r}: {declared_sqlx!r}"
+        )
+    for name in ("sqlx-core", "sqlx-postgres"):
+        declared_driver = [dep for dep in packages[driver].get("dependencies", ())
+                           if dep["name"] == name and dep["kind"] is None]
+        if len(declared_driver) != 1 or declared_driver[0].get("req") != "=" + resolved_version:
+            raise RuntimeError(
+                f"{driver} must pin {name} to '=' + resolved version {resolved_version!r}: {declared_driver!r}"
+            )
+        native = normal_ids(driver, name)
+        if len(native) != 1:
+            raise RuntimeError(f"{name} package count mismatch on {driver}: {sorted(native)}")
+        if packages[next(iter(native))]["version"] != resolved_version:
+            raise RuntimeError(f"{name} version differs from {driver}")
 
 
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
@@ -704,6 +1024,8 @@ def main() -> int:
     ))
     target = consumer_target(baseline, rustc_info)
     declared_features(baseline)
+    declared_sqlx_offline(baseline)
+    resolved_sqlx_shape(baseline)
     internal_roots = internal_batter_crate_roots(baseline)
     check_facade_import_detector(internal_roots)
     check_facade_example_imports(internal_roots)
@@ -714,6 +1036,8 @@ def main() -> int:
         f"cargo-lock-sha256={hashlib.sha256(root_lock).hexdigest()} target={target}",
         flush=True,
     )
+    shipped = check_shipped_outbound_selection(cargo)
+    print(f"facade outbound example: tests build {shipped}, the shipped selection", flush=True)
     with tempfile.TemporaryDirectory(prefix="batter-facade-features-") as directory:
         parent = Path(directory)
         for selected in feature_cases():
@@ -727,6 +1051,8 @@ def main() -> int:
         print("facade identity all-features: compatibility passed", flush=True)
         run_checked_completion_case(cargo, host, root_lock, known, parent, target)
         run_composed_handler_case(cargo, host, root_lock, known, parent, target)
+        run_sqlx_serde_json_isolation_case(cargo, host, root_lock, known, parent, target)
+        run_checked_decision_query_case(sys.modules[__name__], cargo, host, root_lock, known, parent, target)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade feature checks")
     print("facade feature isolation, negative gating, and identity checks passed", flush=True)

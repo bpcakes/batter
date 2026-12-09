@@ -3,7 +3,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 impl DeliveryWorker {
-    /// Lock first, then validate time-dependent authority in a fresh statement.
+    // Lock first, then validate time-dependent authority in a fresh statement.
     async fn begin_live_effect(
         &self,
         execution: JobExecution<'_>,
@@ -178,12 +178,17 @@ impl DeliveryWorker {
         ) {
             return Err(StateError::Invariant);
         }
-        self.record_failed_attempt(execution, payload, code, expected, false, Duration::ZERO)
-            .await
+        self.record_failed_attempt(
+            execution,
+            payload,
+            code,
+            expected,
+            ProviderAcceptance::RuledOut,
+            Duration::ZERO,
+        )
+        .await
     }
 
-    /// Persist the outcome and its eligibility together, then construct the
-    /// native scheduling result. Callers cannot detach timing from persistence.
     pub(super) async fn record_provider_undispatched(
         &self,
         execution: JobExecution<'_>,
@@ -196,7 +201,7 @@ impl DeliveryWorker {
                 payload,
                 CODE_PROVIDER_UNDISPATCHED,
                 ProviderEffectState::ReconcileNeeded,
-                false,
+                ProviderAcceptance::RuledOut,
                 delay,
             )
             .await
@@ -222,7 +227,7 @@ impl DeliveryWorker {
             payload,
             code,
             ProviderEffectState::ReconcileNeeded,
-            true,
+            ProviderAcceptance::Possible,
             Duration::ZERO,
         )
         .await
@@ -234,9 +239,10 @@ impl DeliveryWorker {
         payload: &DeliveryJobPayload,
         code: &'static str,
         expected: ProviderEffectState,
-        acceptance_possible: bool,
+        acceptance_possible: ProviderAcceptance,
         retry_delay: Duration,
     ) -> Result<ProviderEffectState, StateError> {
+        let acceptance_possible = acceptance_possible == ProviderAcceptance::Possible;
         let legal_source = if acceptance_possible {
             expected == ProviderEffectState::ReconcileNeeded
         } else {
@@ -319,9 +325,10 @@ impl DeliveryWorker {
         payload: &DeliveryJobPayload,
         code: &'static str,
         provider_effect_id: Option<&str>,
-        acceptance_possible: bool,
+        acceptance_possible: ProviderAcceptance,
         expected: ProviderEffectState,
     ) -> Result<(), StateError> {
+        let acceptance_possible = acceptance_possible == ProviderAcceptance::Possible;
         self.record_terminal(
             execution,
             payload,
@@ -570,9 +577,10 @@ struct TerminalUpdate<'a> {
     expected: UnresolvedEffectState,
 }
 
-/// A terminal write can consume unresolved truth, never overwrite terminal truth.
-/// Keep this private to the persistence boundary so callers cannot skip validation.
-enum UnresolvedEffectState {
+// A terminal write can consume unresolved truth, never overwrite terminal truth.
+// Keep this private to the persistence boundary so callers cannot skip validation.
+#[derive(Clone, Copy)]
+pub(super) enum UnresolvedEffectState {
     AwaitingAttempt,
     RetryableUndispatched,
     ReconcileNeeded,
@@ -595,7 +603,7 @@ impl TryFrom<ProviderEffectState> for UnresolvedEffectState {
 }
 
 impl UnresolvedEffectState {
-    fn retained(self) -> ProviderEffectState {
+    pub(super) fn retained(self) -> ProviderEffectState {
         match self {
             Self::AwaitingAttempt => ProviderEffectState::AwaitingAttempt,
             Self::RetryableUndispatched => ProviderEffectState::RetryableUndispatched,
@@ -606,3 +614,9 @@ impl UnresolvedEffectState {
 
 #[cfg(test)]
 mod live_tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProviderAcceptance {
+    Possible,
+    RuledOut,
+}

@@ -5,8 +5,19 @@
 //! business rejection remains a typed successful task value and cannot be
 //! propagated into a drain with `?`. No automatic restart is provided.
 
+use crate::lifecycle::state::PeriodicRole;
+use crate::lifecycle::state::Supervision;
+
 mod caller_owned;
 mod capability;
+pub(crate) use capability::StartupPhase;
+mod continuation;
+
+/// Lower-level adapter seams with caller-owned obligations, apart from the
+/// protected admission path.
+pub mod low_level {
+    pub use super::continuation::{OperationContinuation, admit_root_with_continuation};
+}
 mod driver;
 mod managed;
 mod process;
@@ -18,6 +29,8 @@ mod unix;
 use caller_owned::SupervisorOwnership;
 use capability::LifecycleCoordinator;
 use tasks::TaskSet;
+
+pub(crate) use capability::PeriodicAdmission;
 
 pub use caller_owned::UnapprovedDriver;
 pub use capability::{
@@ -47,7 +60,6 @@ use crate::{
     scoped_dispatch, validation,
 };
 use std::{future::Future, pin::Pin, time::Duration};
-use tokio::sync::mpsc;
 
 /// Phase budgets, measured from one recorded stop time. Scheduling delays consume
 /// that allowance; entering a later phase cannot restart its clock. These rely on
@@ -92,7 +104,7 @@ impl ShutdownBudget {
     }
 }
 
-/// Observed termination of a directly registered component.
+/// Observed termination of a directly registered component or admitted finite task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskOutcome {
     /// A finite process task completed normally.
@@ -174,8 +186,28 @@ impl RegisteredComponent {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum ComponentClass {
+    Ordinary,
+    PeriodicSupport(SupportObligation),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SupportObligation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl SupportObligation {
+    pub(crate) fn assume(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn assumed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 struct Component {
     name: &'static str,
+    class: ComponentClass,
     lifecycle: RegisteredComponent,
     factory:
         Box<dyn FnOnce(ComponentStartup, LifecycleCoordinator) -> ComponentFuture + Send + 'static>,
@@ -196,22 +228,25 @@ pub struct Supervisor {
     ownership: Option<SupervisorOwnership>,
     components: Vec<Component>,
     managed: Vec<managed::Registration>,
+    periodic: Vec<crate::periodic::RetainedHistory>,
     reserved_components: Vec<&'static str>,
     cleanup: CleanupStack,
     coordinator: LifecycleCoordinator,
     budget: ShutdownBudget,
     process: Option<ProcessHandle>,
-    queued: Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: Option<process::ProcessQueue>,
 }
 
 impl Supervisor {
     /// Build an initially unready supervisor, without spawning anything.
     pub fn new(budget: ShutdownBudget) -> Self {
-        let (coordinator, approval) = LifecycleCoordinator::new(true);
+        let (coordinator, approval) =
+            LifecycleCoordinator::new(Supervision::Driven(budget.drain + budget.cancel));
         Self {
             ownership: Some(SupervisorOwnership::new(coordinator.clone(), approval)),
             components: Vec::new(),
             managed: Vec::new(),
+            periodic: Vec::new(),
             reserved_components: Vec::new(),
             cleanup: CleanupStack::new(),
             coordinator,
@@ -282,12 +317,56 @@ impl Supervisor {
         let lifecycle = RegisteredComponent::new(&self.coordinator);
         self.components.push(Component {
             name,
+            class: ComponentClass::Ordinary,
             lifecycle,
             factory: Box::new(move |startup, _coordinator| {
                 Box::pin(factory(startup)) as ComponentFuture
             }),
         });
         Ok(())
+    }
+
+    pub(crate) fn register_periodic<F, Fut, E>(
+        &mut self,
+        name: &'static str,
+        policy: crate::periodic::PeriodicPolicy,
+        work: F,
+    ) -> Result<crate::periodic::PeriodicReader, RegistrationError>
+    where
+        F: FnMut(crate::operation::OperationContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), crate::periodic::PeriodicFailure<E>>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.check_component_name(name)?;
+        let registration = crate::periodic::Registration::new(name, policy, work);
+        let reader = registration.reader();
+        let support = registration.supports_through_drain();
+        let obligation = SupportObligation::default();
+        let class = if support {
+            ComponentClass::PeriodicSupport(obligation.clone())
+        } else {
+            ComponentClass::Ordinary
+        };
+        let lifecycle = RegisteredComponent::new(&self.coordinator);
+        let graceful = self.budget.drain;
+        self.periodic.push(registration.retained());
+        self.components.push(Component {
+            name,
+            class,
+            lifecycle,
+            factory: Box::new(move |startup, coordinator| {
+                let admission = coordinator.periodic_admission(
+                    if support {
+                        PeriodicRole::Support
+                    } else {
+                        PeriodicRole::Ordinary
+                    },
+                    graceful,
+                );
+                Box::pin(registration.run(startup, admission, obligation)) as ComponentFuture
+            }),
+        });
+        Ok(reader)
     }
 
     fn check_component_name(&self, name: &'static str) -> Result<(), RegistrationError> {
@@ -327,6 +406,7 @@ impl Supervisor {
         let lifecycle = RegisteredComponent::new(&self.coordinator);
         self.components.push(Component {
             name,
+            class: ComponentClass::Ordinary,
             lifecycle,
             factory: Box::new(move |startup, _coordinator| {
                 Box::pin(factory(startup)) as ComponentFuture
@@ -381,7 +461,9 @@ impl Supervisor {
 
     /// Reserve a validated cleanup name before acquiring a resource.
     /// Registration through the returned slot cannot reject ownership afterward.
-    /// See [`crate::cleanup::CleanupSlot`] for the acquisition pattern and limits.
+    /// Use [`crate::cleanup::CleanupSlot::acquire_semaphore`] or
+    /// [`crate::cleanup::CleanupSlot::bind_udp`] for supported native resources;
+    /// manual registration remains a lower-level path.
     pub fn reserve_cleanup(
         &mut self,
         name: &'static str,
@@ -509,11 +591,7 @@ impl Supervisor {
         // work and cleanup are destroyed (and recorded) first.
         let mut terminal = crate::telemetry::record::ShutdownTerminal::new();
         let (report, coordinator) = self.drive(shutdown, &mut terminal).await;
-        // The drive future and its owned shutdown future are now destroyed.
-        // Record before returning the report, after Stopped was published.
-        // Native settlement may have tightened the clock after drain began;
-        // the disabled shim leaves this supplier unevaluated.
-        terminal.finish(report.is_success(), || {
+        terminal.finish(&report, || {
             coordinator
                 .shared
                 .stop_started()
@@ -530,7 +608,7 @@ impl Supervisor {
     where
         F: Future<Output = ()>,
     {
-        self.coordinator.shared.start_driver();
+        let decided = self.start_driver();
         let mut tasks = TaskSet::default();
         let mut managed = Vec::new();
         for registration in self.managed.drain(..) {
@@ -543,7 +621,9 @@ impl Supervisor {
             tasks.spawn_component(component);
         }
         tokio::pin!(shutdown);
-        let cause = self.wait_for_shutdown(shutdown.as_mut(), &mut tasks).await;
+        let cause = self
+            .wait_for_shutdown(decided, shutdown.as_mut(), &mut tasks)
+            .await;
         self.coordinator.shared.request();
         let drain = self.budget.drain;
         let cancel = drain + self.budget.cancel;
@@ -551,19 +631,15 @@ impl Supervisor {
         tracing::info!(target: "batter", "shutdown drain started");
         terminal.draining(cause);
         tasks
-            .collect_until(&mut self.queued, &self.coordinator, drain)
+            .drain_phase(&mut self.queued, &self.coordinator, drain, &managed)
             .await;
         let forced_cancellation = tasks.unfinished(&self.coordinator);
         self.coordinator.shared.force_cancel();
         tasks
             .collect_until(&mut self.queued, &self.coordinator, cancel)
             .await;
-        // No new descendants can arrive after forced cancellation. Transfer all
-        // already admitted queue entries into the owned JoinSet before abort.
-        if let Some(queued) = &mut self.queued {
-            while let Ok(task) = queued.try_recv() {
-                tasks.spawn_process(task);
-            }
+        if let Some(queued) = self.queued.take() {
+            queued.drain_after_close(|task| tasks.spawn_process(task));
         }
         tasks.collect_ready(&self.coordinator);
         let abort_requested = tasks.abort_unfinished();
@@ -574,8 +650,11 @@ impl Supervisor {
         }
         let summary = tasks.finish();
         let managed_records = managed::freeze(managed, &self.coordinator, reap).await;
-        // Joining a wrapper does not prove that its hidden children have ended.
-        // Be conservative after panic or forced abort, particularly for servers.
+        let periodic = self
+            .periodic
+            .drain(..)
+            .map(|retained| retained.into_record(&summary.unjoined_components))
+            .collect();
         let unsafe_exit = !abort_requested.is_empty()
             || summary.unsafe_exit
             || managed_records
@@ -590,6 +669,7 @@ impl Supervisor {
             cause,
             tasks: summary.records,
             managed: managed_records,
+            periodic,
             completed_process_tasks: summary.completed,
             forced_cancellation,
             abort_requested,
@@ -603,37 +683,52 @@ impl Supervisor {
         (report, self.coordinator)
     }
 
-    async fn wait_for_shutdown<F>(&mut self, shutdown: F, tasks: &mut TaskSet) -> ShutdownCause
+    fn start_driver(&self) -> Option<ShutdownCause> {
+        let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
+        if empty {
+            self.coordinator.shared.request();
+        }
+        self.coordinator.shared.start_driver();
+        empty.then_some(ShutdownCause::EmptySupervisor)
+    }
+
+    async fn wait_for_shutdown<F>(
+        &mut self,
+        decided: Option<ShutdownCause>,
+        shutdown: F,
+        tasks: &mut TaskSet,
+    ) -> ShutdownCause
     where
         F: Future<Output = ()>,
     {
+        if let Some(cause) = decided {
+            return cause;
+        }
         tokio::pin!(shutdown);
-        if tasks.is_empty() && self.process.is_none() {
-            ShutdownCause::EmptySupervisor
-        } else {
-            loop {
-                tokio::select! {
-                    biased;
-                    // Draining cannot be starved by a stream of finite success.
-                    _ = self.coordinator.shared.draining() => break ShutdownCause::Requested,
-                    _ = &mut shutdown => break ShutdownCause::Requested,
-                    cause = tasks.next_exit(&self.coordinator), if !tasks.is_empty() => {
-                        if let Some(cause) = cause {
-                            break cause;
-                        }
+        loop {
+            tokio::select! {
+                biased;
+                // Draining cannot be starved by a stream of finite success.
+                _ = self.coordinator.shared.draining() => break ShutdownCause::Requested,
+                _ = &mut shutdown => break ShutdownCause::Requested,
+                cause = tasks.next_exit(&self.coordinator), if !tasks.is_empty() => {
+                    if let Some(cause) = cause {
+                        break cause;
                     }
-                    Some(task) = receive_process(&mut self.queued) => tasks.spawn_process(task),
                 }
+                Some(task) = receive_process(&mut self.queued) => tasks.spawn_process(task),
             }
         }
     }
 }
 
 async fn receive_process(
-    queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: &mut Option<process::ProcessQueue>,
 ) -> Option<process::QueuedProcess> {
     match queued {
         Some(queued) => queued.recv().await,
         None => std::future::pending().await,
     }
 }
+
+pub(crate) use state::ReadinessProgress;

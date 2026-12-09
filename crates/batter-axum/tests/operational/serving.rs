@@ -1,25 +1,17 @@
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    routing::get,
-};
-use batter_axum::{
-    ResponseConstructionBudget, register_http, register_http_in, register_http_with_connect_info_in,
-};
+use axum::{Router, routing::get};
+use batter_axum::low_level::{register_http_in, register_http_with_connect_info_in};
 use batter_core::{
-    cleanup::{CleanupBudget, SkipReason},
+    cleanup::CleanupBudget,
     lifecycle::{Readiness, ShutdownBudget, Supervisor},
     startup::{Startup, StartupCause, StartupError, StartupOutcome},
 };
 use std::{
-    convert::Infallible,
     ops::{Deref, DerefMut},
-    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -87,7 +79,7 @@ async fn owned_startup_serves_after_acknowledgement_then_drains_and_runs_cleanup
     let supervisor = supervisor();
     let handle = supervisor.handle();
     assert_eq!(handle.status().readiness(), Readiness::Starting);
-    let mut starting = Startup::scoped(
+    let starting = Startup::scoped(
         supervisor,
         batter_core::operation::OperationOwner::new(Duration::from_secs(2))
             .unwrap()
@@ -118,7 +110,7 @@ async fn owned_startup_serves_after_acknowledgement_then_drains_and_runs_cleanup
         },
     )
     .start();
-    let running = timeout(Duration::from_secs(3), starting.wait())
+    let running = timeout(Duration::from_secs(3), starting.finish())
         .await
         .unwrap()
         .unwrap();
@@ -151,21 +143,15 @@ async fn owned_startup_serves_after_acknowledgement_then_drains_and_runs_cleanup
 
 #[tokio::test]
 async fn invalid_registration_and_unstarted_supervisor_drop_release_the_bound_listener() {
-    let _: fn(
-        &mut Supervisor,
-        &'static str,
-        TcpListener,
-        Router,
-    ) -> Result<(), batter_core::RegistrationError> = register_http;
     let mut wrapped = SupervisorWrapper(supervisor());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    assert!(register_http(&mut wrapped, "", listener, Router::new()).is_err());
+    assert!(register_http_in::<Supervisor>(&mut wrapped, "", listener, Router::new()).is_err());
 
     let mut supervisor = supervisor();
     for name in ["", "http"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let result = register_http(&mut supervisor, name, listener, Router::new());
+        let result = register_http_in::<Supervisor>(&mut supervisor, name, listener, Router::new());
         if name.is_empty() {
             assert!(result.is_err());
             let rebound = TcpListener::bind(address).await.unwrap();
@@ -181,81 +167,35 @@ async fn invalid_registration_and_unstarted_supervisor_drop_release_the_bound_li
     }
 }
 
-struct StreamingBody {
-    first: bool,
-    release: oneshot::Receiver<()>,
-    dropped: Option<oneshot::Sender<()>>,
-}
+#[derive(Clone)]
+struct CountBuilds(Arc<AtomicUsize>);
 
-impl http_body::Body for StreamingBody {
-    type Data = Bytes;
-    type Error = Infallible;
+impl<S> tower::Layer<S> for CountBuilds {
+    type Service = S;
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
-        if self.first {
-            self.first = false;
-            return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(
-                b"first",
-            )))));
-        }
-        use std::future::Future;
-        Pin::new(&mut self.release).poll(cx).map(|_| None)
-    }
-}
-
-impl Drop for StreamingBody {
-    fn drop(&mut self) {
-        if let Some(dropped) = self.dropped.take() {
-            let _ = dropped.send(());
-        }
+    fn layer(&self, inner: S) -> S {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        inner
     }
 }
 
 #[tokio::test]
-async fn streaming_outlives_response_budget_and_forced_wrapper_abort_skips_cleanup() {
-    streaming_abort(register_http).await;
+async fn plain_server_builds_application_layers_once_across_connections() {
+    layers_built_once(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
-async fn peer_server_forced_wrapper_abort_still_skips_dependent_cleanup() {
-    streaming_abort(register_http_with_connect_info_in).await;
+async fn peer_server_builds_application_layers_once_across_connections() {
+    layers_built_once(register_http_with_connect_info_in).await;
 }
 
-async fn streaming_abort(register: RegisterHttp) {
-    let (release_tx, release_rx) = oneshot::channel();
-    let (dropped_tx, mut dropped_rx) = oneshot::channel();
-    let body = Arc::new(std::sync::Mutex::new(Some(StreamingBody {
-        first: true,
-        release: release_rx,
-        dropped: Some(dropped_tx),
-    })));
+async fn layers_built_once(register: RegisterHttp) {
+    let builds = Arc::new(AtomicUsize::new(0));
     let mut supervisor = supervisor();
     let handle = supervisor.handle();
-    let cleaned = Arc::new(AtomicBool::new(false));
-    let cleanup = cleaned.clone();
-    supervisor
-        .on_cleanup("dependency", move || async move {
-            cleanup.store(true, Ordering::SeqCst);
-            Ok(())
-        })
-        .unwrap();
-    let policy = batter_axum::RequestPolicy::new(
-        handle.operation_admission(),
-        ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-    );
     let app = Router::new()
-        .route(
-            "/",
-            get(move || async move { Body::new(body.lock().unwrap().take().unwrap()) }),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(
-            policy,
-            batter_axum::request_admission,
-        ))
-        .layer(axum::middleware::from_fn(batter_axum::operational_http));
+        .route("/", get(|| async { "served" }))
+        .layer(CountBuilds(builds.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     register(&mut supervisor, "http", listener, app).unwrap();
@@ -264,55 +204,33 @@ async fn streaming_abort(register: RegisterHttp) {
         .await
         .unwrap()
         .unwrap();
-    let mut client = connect(address).await;
-    let mut bytes = Vec::new();
-    timeout(Duration::from_secs(2), async {
-        while !bytes.windows(5).any(|chunk| chunk == b"first") {
-            assert_ne!(client.read_buf(&mut bytes).await.unwrap(), 0);
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut observed = Vec::new();
+    for _ in 0..3 {
+        let mut client = connect(address).await;
+        let mut response = String::new();
+        timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.ends_with("served"), "{response}");
+        observed.push(builds.load(Ordering::SeqCst));
+    }
     handle.request();
     let report = timeout(Duration::from_secs(2), running.wait())
         .await
         .unwrap()
         .unwrap();
-    tokio::time::resume();
-    let body_still_owned = matches!(
-        dropped_rx.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
+    assert!(report.is_success(), "{report:?}");
+    assert_ne!(observed[0], 0, "the counting layer was never built");
+    assert_eq!(
+        observed, [observed[0]; 3],
+        "a later connection rebuilt the router"
     );
-    // Release and await the native connection body even if the assertions below fail.
-    let _ = release_tx.send(());
-    timeout(Duration::from_secs(2), client.read_to_end(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    timeout(Duration::from_secs(2), dropped_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&bytes).starts_with("HTTP/1.1 200 "));
-    assert!(
-        body_still_owned,
-        "joining the wrapper did not establish a stopped body"
-    );
-    assert!(!report.is_success());
-    assert!(report.forced_cancellation);
-    assert_eq!(report.abort_requested, ["http"]);
-    assert!(report.all_direct_tasks_joined());
-    assert_eq!(report.cleanup.skipped.len(), 1);
-    assert_eq!(report.cleanup.skipped[0].name, "dependency");
-    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-    assert!(!cleaned.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn borrowed_startup_waiter_is_inert_but_owner_drop_releases_listener_before_cleanup() {
-    startup_abandonment(register_http).await;
+    startup_abandonment(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
@@ -327,7 +245,7 @@ async fn startup_abandonment(register: RegisterHttp) {
     let (bound_tx, bound_rx) = oneshot::channel();
     let (cleanup_tx, mut cleanup_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let mut starting = Startup::new(
+    let starting = Startup::new(
         base,
         batter_core::operation::OperationOwner::new(Duration::from_secs(10))
             .unwrap()
@@ -341,8 +259,6 @@ async fn startup_abandonment(register: RegisterHttp) {
                 scope
                     .supervisor()
                     .on_cleanup("dependency", move || async move {
-                        // This fails if startup retains the registered server capture
-                        // while closing a resource that the server could still use.
                         let rebound = TcpListener::bind(address).await?;
                         cleanup_tx.send(()).unwrap();
                         release_rx.await.unwrap();
@@ -362,13 +278,12 @@ async fn startup_abandonment(register: RegisterHttp) {
         .await
         .unwrap()
         .unwrap();
-    let mut waiter = Box::pin(starting.wait());
+    let mut waiter = Box::pin(starting.finish());
     assert!(
         poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx)))
             .await
             .is_pending()
     );
-    drop(waiter);
     tokio::task::yield_now().await;
     assert_eq!(handle.status().readiness(), Readiness::Starting);
     assert!(matches!(
@@ -380,7 +295,7 @@ async fn startup_abandonment(register: RegisterHttp) {
         "borrowed waiter cannot release the listener"
     );
 
-    drop(starting);
+    drop(waiter);
     timeout(Duration::from_secs(2), &mut cleanup_rx)
         .await
         .unwrap()
@@ -415,10 +330,12 @@ async fn duplicate_http_registration_releases_only_the_rejected_listener() {
     let mut supervisor = supervisor();
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first_address = first.local_addr().unwrap();
-    register_http(&mut supervisor, "http", first, Router::new()).unwrap();
+    register_http_in::<Supervisor>(&mut supervisor, "http", first, Router::new()).unwrap();
     let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second_address = second.local_addr().unwrap();
-    assert!(register_http(&mut supervisor, "http", second, Router::new()).is_err());
+    assert!(
+        register_http_in::<Supervisor>(&mut supervisor, "http", second, Router::new()).is_err()
+    );
     drop(TcpListener::bind(second_address).await.unwrap());
     assert!(TcpListener::bind(first_address).await.is_err());
     drop(supervisor);

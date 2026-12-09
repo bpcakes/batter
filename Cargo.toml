@@ -1,7 +1,16 @@
 [workspace]
-members = ["crates/batter-otlp", "crates/batter", "crates/batter-at-rest", "crates/batter-core", "crates/batter-axum", "crates/batter-sqlx", "crates/batter-runledger", "crates/batter-runlimit", "crates/batter-test-support", "examples/postgres-lifecycle", "examples/reference-service", "runledger/runledger-core", "runledger/runledger-postgres", "runledger/runledger-runtime", "runledger/runledger-test-support", "runledger/runledger-tui", "runlimit/runlimit-axum", "runlimit/runlimit-core", "runlimit/runlimit-http", "runlimit/runlimit-memory", "runlimit/runlimit-postgres"]
+members = ["crates/batter-otlp", "crates/batter", "crates/batter-at-rest", "crates/batter-outbound-http", "crates/batter-core", "crates/batter-axum", "crates/batter-sqlx", "crates/batter-runledger", "crates/batter-runlimit", "crates/batter-test-support", "examples/postgres-lifecycle", "examples/reference-service", "runledger/runledger-core", "runledger/runledger-postgres", "runledger/runledger-runtime", "runledger/runledger-test-support", "runledger/runledger-tui", "runlimit/runlimit-axum", "runlimit/runlimit-core", "runlimit/runlimit-http", "runlimit/runlimit-memory", "runlimit/runlimit-postgres"]
 default-members = ["crates/batter", "crates/batter-core", "crates/batter-axum", "crates/batter-test-support"]
 resolver = "3"
+
+# Keep file/line backtraces while reducing local build artifacts. The test
+# profile inherits these settings; debug assertions remain enabled.
+[profile.dev]
+debug = "line-tables-only"
+
+# Non-workspace dependencies do not need debug information for routine builds.
+[profile.dev.package."*"]
+debug = false
 
 # Keep the full 64 MiB encryption boundary test practical without optimizing
 # unrelated workspace tests. Level 2 avoids sharing unoptimized generic code
@@ -17,14 +26,24 @@ license = "MIT"
 repository = "https://github.com/bpcakes/batter"
 homepage = "https://github.com/bpcakes/batter"
 
+[workspace.lints.rust]
+missing_docs = "warn"
+
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
 too_many_lines = "warn"
+fn_params_excessive_bools = "warn"
+allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+missing_assert_message = "warn"
 
 [workspace.dependencies]
 batter-otlp = { path = "crates/batter-otlp", version = "0.0.1", default-features = false }
 batter = { path = "crates/batter", version = "0.0.1", default-features = false }
 batter-at-rest = { path = "crates/batter-at-rest", version = "0.0.1", default-features = false }
+batter-outbound-http = { path = "crates/batter-outbound-http", version = "0.0.1", default-features = false }
 batter-axum = { path = "crates/batter-axum", version = "0.0.1", default-features = false }
 batter-core = { path = "crates/batter-core", version = "0.0.1" }
 batter-runledger = { path = "crates/batter-runledger", version = "0.0.1", default-features = false }
@@ -38,18 +57,19 @@ runledger-core = { path = "runledger/runledger-core", version = "0.13.0" }
 runledger-test-support = { path = "runledger/runledger-test-support", version = "0.13.0" }
 cron = "0.17"
 
+atomic-waker = "1.1.2"
 pin-project-lite = "0.2.17"
-tokio = { version = "1.53.1", default-features = false }
-tokio-util = { version = "0.7.19", default-features = false }
+tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.44"
 metrics = { version = "0.24.6", default-features = false }
 tracing-core = "0.1.36"
-thiserror = "2.0.20"
+thiserror = "2.0.21"
 axum = "0.8.9"
 cookie = { version = "0.18.2", default-features = false }
 http-body = "1.0.1"
 serde = "1.0.229"
-sqlx = { version = "0.9.0", default-features = false }
+sqlx = { version = "0.9.1", default-features = false }
 tracing-subscriber = "0.3.23"
 tower = "0.5.3"
 url = { version = "2.5.8", default-features = false, features = ["std"] }

@@ -34,7 +34,7 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
                 let next = scope
                     .application(async |_| {
                         panic!("poisoned scope must not invoke work");
-                        #[allow(unreachable_code)]
+                        #[expect(unreachable_code, reason = "names the return type")]
                         Ok::<(), ()>(())
                     })
                     .await
@@ -93,8 +93,6 @@ async fn snapshot_timeout_drift_rejects_success_and_preserves_recovered_errors()
                 PgSnapshotError::Transaction(PgTransactionError::Query(_))
             ));
             replacement(&fixture.pool, previous.unwrap()).await?;
-            // Rollback to the private guard also rolls back GUC changes. A
-            // recovered inspection error must retain its original classification.
             let error =
                 PgReadOnlySnapshot::inspect_profiled(&fixture.pool, &profile, async |sql| {
                     sqlx::query("SELECT set_config($1, '0', false)")

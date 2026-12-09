@@ -3,7 +3,6 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::super::{ActiveInput, App, FilterTarget, JobDetailPane, Screen, TopScreen};
 
 impl App {
-    /// Returns true when a data refresh should be scheduled.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         if !matches!(self.active_input(), ActiveInput::None) {
             return self.handle_active_input_key(key);
@@ -18,10 +17,6 @@ impl App {
         self.show_help && key.code != KeyCode::Char('?') && key.code != KeyCode::Esc
     }
 
-    /// Dispatch order is part of the keymap contract: global bindings take
-    /// precedence over navigation bindings, which take precedence over
-    /// screen-specific bindings. Guarded bindings intentionally fall through
-    /// to the next stage when their screen or pane is inactive.
     fn handle_idle_key(&mut self, key: KeyEvent) -> bool {
         if let Some(refresh) = self.handle_global_key(&key) {
             return refresh;
@@ -313,6 +308,18 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_fetch_error_is_shown_even_after_an_earlier_notice() {
+        let mut app = test_app();
+        app.notice = Some("Auto-refresh resumed".to_owned());
+        let status = crate::app::fetch::FetchStatus::default();
+        assert!(app.status_line(status).contains("Auto-refresh resumed"));
+        app.last_error = Some("database unreachable".to_owned());
+        let line = app.status_line(status);
+        assert!(line.contains("database unreachable"), "{line}");
+        assert!(!line.contains("Auto-refresh resumed"), "{line}");
     }
 
     enum ExpectedAction {

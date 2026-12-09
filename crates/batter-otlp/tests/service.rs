@@ -1,4 +1,6 @@
 //! Public adapter composition in a database-free worker root.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "support/collector.rs"]
 mod collector;
 #[path = "support/otel_env.rs"]
@@ -19,8 +21,10 @@ use batter_otlp::{
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use std::time::Duration;
 
-// One scenario checks startup, cleanup, export and the second installation.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario checks startup, cleanup, export and the second installation"
+)]
 #[tokio::test]
 async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected() {
     if otel_env::rerun_if_ambient() {
@@ -34,27 +38,24 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
     for first in [true, false] {
         let process =
             Supervisor::new(ShutdownBudget::new(second, second, second, cleanup).unwrap());
-        let status = process.status();
         let (cleaned, cleaning) = tokio::sync::oneshot::channel();
-        let startup = Startup::scoped(
+        let startup = Startup::protected(
             process,
             OperationOwner::new(second).unwrap().into_context(),
             cleanup,
-            move |scope| {
-                Box::pin(async move {
-                    scope.reserve_cleanup("resource")?.register(move || async {
-                        cleaned.send(()).unwrap();
-                        Ok(())
-                    });
-                    scope
-                        .registration()
-                        .register("worker", |startup| async move {
-                            let running = startup.acknowledge_started();
-                            running.draining().await;
-                            Ok(running.stopped())
-                        })?;
-                    Ok::<_, batter_core::RegistrationError>(())
-                })
+            async move |scope| {
+                scope.reserve_cleanup("resource")?.register(move || async {
+                    cleaned.send(()).unwrap();
+                    Ok(())
+                });
+                scope
+                    .registration()
+                    .register("worker", |startup| async move {
+                        let running = startup.acknowledge_started();
+                        running.draining().await;
+                        Ok(running.stopped())
+                    })?;
+                Ok::<_, batter_core::RegistrationError>(41_u8)
             },
         );
         let prepared = prepare(
@@ -63,8 +64,14 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
             Schedule::new(Duration::from_millis(50), second * 2, second).unwrap(),
         )
         .unwrap();
-        let owner = service::start(startup, prepared);
-        status.wait_ready().await.unwrap();
+        let starting = service::start_with_readiness(
+            startup,
+            prepared,
+            Some(tokio::time::Instant::now() + second),
+        );
+        let (owner, output) = starting.into_ready().await.unwrap();
+        assert_eq!(output, 41);
+        assert_eq!(owner.wait_ready().await, Ok(()));
         if first {
             OperationOwner::new(second)
                 .unwrap()
@@ -79,8 +86,6 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
         owner.request_shutdown();
         cleaning.await.unwrap();
         if first {
-            // Cleanup is complete, but the periodic request is still in flight.
-            // Finalization must retain it under its original attempt deadline.
             assert!(
                 tokio::time::timeout(Duration::from_millis(25), owner.wait())
                     .await
@@ -88,7 +93,7 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
             );
             assert_eq!(collector.requests().len(), 1, "no early final export");
             collector.set(collector::Behavior::Accept);
-            collector.release(); // The stalled periodic request returns 503.
+            collector.release();
         }
         let completion = tokio::time::timeout(second * 3, owner.wait())
             .await

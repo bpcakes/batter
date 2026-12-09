@@ -250,10 +250,6 @@ pub async fn record_job_enqueue_intent_tx(
     record_job_enqueue_intent_in_transaction(tx, intent).await
 }
 
-/// Record a durable intent atomically with application writes through an opaque
-/// transaction. This has the same idempotency and lock-order contract as
-/// [`record_job_enqueue_intent_tx`], and validates READ COMMITTED before writing.
-/// The caller retains commit/rollback ownership; no native transaction escapes.
 pub(crate) async fn record_job_enqueue_intent_in_transaction<
     T: PgTransactionalExecutor + ?Sized,
 >(
@@ -313,8 +309,6 @@ async fn record_job_enqueue_intent_read_committed_tx<T: PgTransactionalExecutor 
         }
     }
 
-    // The two bounded attempts above either return an outcome or a classified
-    // error. Keep this defensive fallback in case that control flow changes.
     Err(intent_conflict_missing_existing_error(
         enqueue.job_type.as_str(),
     ))
@@ -511,72 +505,6 @@ async fn load_existing_intent_with_key_share<T: PgTransactionalExecutor + ?Sized
     })
 }
 
-/// Loads one durable enqueue intent by ID.
-///
-/// Passing an organization ID filters to that tenant. Passing `None` performs
-/// an administrator-wide lookup; authentication remains the caller's concern.
-/// Prefer [`get_job_enqueue_intent_by_id_with_scope`] for new code.
-pub async fn get_job_enqueue_intent_by_id(
-    pool: &DbPool,
-    organization_id: Option<Uuid>,
-    intent_id: Uuid,
-) -> Result<Option<JobEnqueueIntentRecord>> {
-    get_job_enqueue_intent_by_id_with_scope(
-        pool,
-        JobReadScope::from_legacy(organization_id),
-        intent_id,
-    )
-    .await
-}
-
-/// Loads an intent within an application-authorized, explicit visibility scope.
-pub async fn get_job_enqueue_intent_by_id_with_scope(
-    pool: &DbPool,
-    scope: JobReadScope,
-    intent_id: Uuid,
-) -> Result<Option<JobEnqueueIntentRecord>> {
-    let (is_admin, organization_id) = scope.visibility_predicate();
-    let row = sqlx::query_as!(
-        JobEnqueueIntentRecordRow,
-        "SELECT
-            id,
-            job_type,
-            organization_id,
-            payload,
-            priority,
-            max_attempts,
-            timeout_seconds,
-            next_run_at,
-            idempotency_key,
-            stage,
-            enqueue_request_version,
-            execution_resource_key,
-            promotion_attempts,
-            next_promotion_at,
-            last_attempted_at,
-            status,
-            promoted_job_id,
-            promoted_at,
-            conflicted_at,
-            last_error_code,
-            last_error_message,
-            created_at,
-            updated_at
-         FROM job_enqueue_intents
-         WHERE id = $1
-           AND ($3::bool OR organization_id IS NOT DISTINCT FROM $2::uuid)
-         LIMIT 1",
-        intent_id,
-        organization_id,
-        is_admin,
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| Error::from_query_sqlx_with_context("get job enqueue intent by id", error))?;
-
-    row.map(JobEnqueueIntentRecordRow::into_record).transpose()
-}
-
 /// Lists intents with legacy visibility: no organization filter matches all scopes.
 /// Prefer [`list_job_enqueue_intents_with_scope`] for new code.
 pub async fn list_job_enqueue_intents(
@@ -596,7 +524,6 @@ pub async fn list_job_enqueue_intents(
     .await
 }
 
-/// Lists intents within an application-authorized, explicit visibility scope.
 pub async fn list_job_enqueue_intents_with_scope(
     pool: &DbPool,
     filter: &JobEnqueueIntentReadListFilter<'_>,
@@ -682,9 +609,6 @@ pub async fn get_job_enqueue_intent_metrics(
     .await
 }
 
-/// Returns intent metrics for the selected visibility with the same lifecycle,
-/// ordering, and pagination semantics as [`get_job_enqueue_intent_metrics`].
-/// Applications must authorize the selected [`JobReadScope`].
 pub async fn get_job_enqueue_intent_metrics_with_scope(
     pool: &DbPool,
     filter: &JobEnqueueIntentReadMetricsFilter<'_>,
@@ -841,9 +765,6 @@ async fn has_eligible_job_enqueue_intents(
     pool: &DbPool,
     allowed_job_types: &[String],
 ) -> Result<bool> {
-    // Keep this non-locking eligibility predicate aligned with the claiming
-    // query below. A false negative delays work until the next pass; a false
-    // positive only takes the transactional path unnecessarily.
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
             SELECT 1
@@ -934,9 +855,6 @@ async fn promote_intent_with_savepoint(
     candidate: IntentPromotionCandidate,
 ) -> Result<IntentPromotionDisposition> {
     let intent_id = candidate.id();
-    // Keep these control statements dynamic: compiling three fixed
-    // SAVEPOINT statements would create SQLx cache entries without adding
-    // result-shape safety.
     sqlx::query("SAVEPOINT promote_intent_row")
         .execute(&mut **tx.as_tx())
         .await
@@ -1128,11 +1046,6 @@ fn classify_intent_promotion_failure(error: &Error) -> IntentPromotionFailureAct
             return IntentPromotionFailureAction::Propagate;
         }
     };
-    // Maintenance invariant: only intrinsically invalid persisted requests are
-    // terminal. Drift between redundant columns and the canonical snapshot is
-    // repairable, so it follows the deferred path. Unknown query failures
-    // also remain retryable so an outage or repairable application policy
-    // cannot discard work.
     match error.code() {
         "job.intent_invalid_persisted_row"
         | "job.invalid_job_type"
@@ -1462,9 +1375,6 @@ async fn restore_job_enqueue_intent_lock_timeout_tx(
 async fn prepare_job_enqueue_intent_promotion_critical_section_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
 ) -> Result<()> {
-    // Promotion owns this transaction, so leave both caps active until commit
-    // or rollback. The per-lock cap bounds one acquisition; the transaction cap
-    // bounds all work performed while the shared retention fence is held.
     cap_local_transaction_timeout_duration_tx(
         tx.as_tx(),
         JOB_ENQUEUE_INTENT_PROMOTION_TRANSACTION_TIMEOUT,

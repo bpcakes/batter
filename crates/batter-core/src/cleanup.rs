@@ -4,6 +4,9 @@
 //! future aborts its directly owned cleanup task but cannot await completion.
 //! Hooks must not detach work or block runtime threads.
 
+mod acquisition;
+pub mod low_level;
+
 use crate::{BoxError, ConfigurationError, RegistrationError, scoped_dispatch, validation};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{
@@ -112,6 +115,13 @@ impl CleanupRecord {
 }
 
 /// A cleanup hook intentionally not invoked.
+///
+/// Not invoked does not mean retained: a skipped hook's captured values are
+/// still dropped. For the library's drop-only finalizers,
+/// [`CleanupSlot::acquire_semaphore`] and [`CleanupSlot::bind_udp`], that drop
+/// is the whole release. An entry naming one of them therefore describes a
+/// permit or socket reference that has been released, in the same LIFO order,
+/// but without evidence that its dependents had stopped first.
 #[derive(Debug)]
 pub struct SkippedCleanup {
     /// Developer-controlled name.
@@ -182,7 +192,14 @@ struct Hook {
     action: Box<dyn FnOnce() -> CleanupFuture + Send + 'static>,
 }
 
-/// Finalizers registered immediately after successful acquisition.
+/// A LIFO stack of explicitly awaited finalizers.
+///
+/// For supported resources, reserve a slot before acquisition and use
+/// [`CleanupSlot::acquire_semaphore`], [`CleanupSlot::bind_udp`], or adapter-owned
+/// acquisition such as SQLx `pool_in`. Those operations own registration before
+/// releasing the acquired handle. Manual [`Self::push`] and [`CleanupSlot::register`]
+/// are lower-level paths: the caller owns the acquisition-to-registration gap.
+/// Use them for application hooks and resource protocols without a supported adapter.
 ///
 /// Register dependencies first and their dependents later: close reverses
 /// registration order. No hook is run by Drop. Values captured by hooks must
@@ -194,6 +211,8 @@ pub struct CleanupStack {
 
 /// A validated name and exclusive registration slot, reserved before acquisition.
 ///
+/// Prefer [`Self::acquire_semaphore`] or [`Self::bind_udp`] for supported native
+/// resources; use adapter-owned acquisition such as SQLx `pool_in` for others. The following manual handoff is a lower-level escape hatch.
 /// Dropping an unused slot registers nothing. After acquisition succeeds, call
 /// [`Self::register`] without an intervening await. It cannot reject the name.
 /// This does not own an acquisition future or finalize an unregistered resource.
@@ -216,7 +235,8 @@ pub struct CleanupSlot<'a> {
 }
 
 impl CleanupSlot<'_> {
-    /// Register an owned finalizer under the already validated name.
+    /// Lower-level manual registration under the already validated name.
+    /// Prefer native acquisition methods when acquiring a supported resource.
     pub fn register<F, Fut>(self, action: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -235,7 +255,15 @@ impl CleanupStack {
         Self::default()
     }
 
-    /// Register a factory. It is only invoked inside a supervised cleanup task.
+    /// Lower-level manual registration of a finalizer factory.
+    ///
+    /// Prefer [`CleanupSlot::acquire_semaphore`], [`CleanupSlot::bind_udp`], or
+    /// adapter-owned acquisition for supported resources. This method does not
+    /// own acquisition or protect the interval before registration, and can
+    /// reject the name after the caller has acquired a resource. For application
+    /// hooks or unsupported resources, [`Self::reserve`] validates the name first;
+    /// the caller still owns acquisition-to-registration sequencing.
+    /// The factory is only invoked inside a supervised cleanup task.
     pub fn push<F, Fut>(&mut self, name: &'static str, action: F) -> Result<(), RegistrationError>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -332,7 +360,6 @@ impl CleanupStack {
         );
         let mut report = CleanupReport::default();
         loop {
-            // Let the shared skip path report pending hooks in reverse order.
             if Instant::now() >= work_deadline {
                 self.skip_remaining(&mut report, SkipReason::BudgetExhausted);
                 break;
@@ -341,8 +368,6 @@ impl CleanupStack {
                 break;
             };
             let name = hook.name;
-            // Armed as soon as the hook leaves the stack: from here its outcome
-            // is either observed below or reported as abandoned.
             let mut observation = PendingCleanupObservation {
                 name,
                 observed: false,

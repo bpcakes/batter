@@ -18,8 +18,6 @@ fn budget() -> RuntimeShutdownBudget {
         .expect("valid budget")
 }
 
-/// Construct a valid budget at the paused clock's platform-specific instant
-/// boundary, then move the first-stop clock beyond that boundary.
 async fn budget_that_overflows_at_shutdown() -> RuntimeShutdownBudget {
     let now = tokio::time::Instant::now();
     let (mut valid, mut upper) = (0_u64, u64::MAX);
@@ -102,7 +100,6 @@ async fn interruption_after_deadline_rejection_retains_the_rejected_total() {
         report.settlement(),
         RuntimeShutdownSettlement::Interrupted { .. }
     ));
-    // An interrupted report never claims a completed timeout boundary.
     assert!(!report.graceful_timed_out());
     assert!(!report.abort_timed_out());
     assert_eq!(report.unjoined().len(), 1);
@@ -179,7 +176,6 @@ async fn earlier_parent_deadline_interrupts_active_abort_observation() {
         .handle()
         .request_since(tokio::time::Instant::now() - Duration::from_secs(60));
     let observed = tokio::time::timeout(Duration::from_secs(1), &mut driver).await;
-    // Always release and observe the real descendant before assertions or errors.
     release.send(()).expect("release retained callback");
     descendants.wait().await;
     let (timely, report) = match observed {
@@ -339,7 +335,6 @@ async fn non_yielding_descendant_remains_unjoined_after_parent_completion() {
     let report = tasks
         .run_report_with_signal(async {}, budget(), &shutdown, &descendants)
         .await;
-    // Release before assertions so any failed assertion cannot strand runtime teardown.
     release.send(()).expect("release owned callback");
     tokio::time::timeout(Duration::from_secs(1), descendants.wait())
         .await
@@ -623,7 +618,6 @@ async fn an_invalid_configuration_exit_is_classified_without_losing_its_source()
             source: crate::config::JobsConfigValidationError::ZeroPollInterval,
         })
     ));
-    // Cleanup eligibility and shutdown success are independent decisions.
     assert!(report.is_cooperatively_stopped());
 }
 
@@ -665,8 +659,6 @@ async fn a_requested_stop_reports_its_missed_budget_ahead_of_the_abort_it_caused
         .await;
     assert_eq!(report.cause(), RuntimeShutdownCause::Requested);
     assert!(report.graceful_timed_out());
-    // The loop was aborted because the budget ran out, so the budget is the
-    // reported cause rather than the cancellation it produced.
     assert!(matches!(
         report.failure(),
         Some(RuntimeShutdownFailure::GracefulTimeout)
@@ -892,8 +884,6 @@ async fn final_harvest_observes_finished_loop_without_ready_notification() {
     let mut records = Vec::new();
     let (shutdown, _) = ShutdownSignal::channel();
     super::collect_ready(&mut joined, &mut pending, &mut records, &shutdown);
-    // Suppress the notification deterministically after the join stream has
-    // registered interest. This models completion published before wake delivery.
     let task = joined.iter_mut().next().expect("one pending loop");
     assert!(
         Pin::new(&mut task.handle)
@@ -939,7 +929,6 @@ async fn an_abort_we_issued_does_not_outrank_the_failure_that_caused_it() {
             ..
         }
     ));
-    // The loop was cancelled only because we aborted it after the budget ran out.
     assert!(report.graceful_timed_out());
     assert!(report.loops()[0].cancelled_by_abort());
     let Some(RuntimeShutdownFailure::DescendantJoin { source, .. }) = report.failure() else {

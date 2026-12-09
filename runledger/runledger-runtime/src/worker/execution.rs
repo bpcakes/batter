@@ -3,7 +3,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use runledger_core::jobs::{JobCompletion, JobContext, JobExecution, JobFailure};
+use runledger_core::jobs::{JobCompletion, JobContext, JobExecution, JobFailure, JobInvocation};
 use runledger_postgres::QueryErrorKind;
 use runledger_postgres::jobs::{self, JobLeaseIdentity, JobRunningUpdate};
 use tokio::time::{Duration, Instant, MissedTickBehavior, sleep_until};
@@ -14,10 +14,10 @@ use super::completion::{
     complete_job_failure_after_handler,
 };
 use super::execution_services::LeaseExecutionServices;
+use super::invocation::InvocationExit;
 use super::observers::{JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks};
 use crate::WorkerError;
 use crate::observer::{JobLeaseLostEvent, JobLifecycleObservers, ObservedJob};
-use crate::panic_payload::panic_payload_message;
 use crate::registry::JobRegistry;
 
 // Kept stable for clients that already match this code; it also covers leases
@@ -25,6 +25,9 @@ use crate::registry::JobRegistry;
 const LEASE_OWNER_MISMATCH_CODE: &str = "job.lease_owner_mismatch";
 const LEASE_MAINTENANCE_FAILED_CODE: &str = "job.lease_maintenance_failed";
 const HANDLER_PANIC_CODE: &str = "job.handler_panic";
+pub(super) const HANDLER_PANIC_MESSAGE: &str = "Job handler panicked.";
+/// The callback name of every interruption recorded for a job handler.
+pub(super) const HANDLER_CALLBACK: &str = "job_handler";
 const RUNNING_PROGRESS_PERSIST_FAILED_REASON: &str = "RUNNING_PROGRESS_PERSIST_FAILED";
 const UNSTARTED_CLAIM_RETRY_DELAY_MS: i32 = 1_000;
 const HEARTBEAT_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -39,7 +42,6 @@ enum HeartbeatMaintenanceError {
     Persistence(runledger_postgres::Error),
 }
 
-/// Executes one claimed job and owns all state that belongs to that claim.
 pub(super) struct ClaimedJobExecution {
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
@@ -289,12 +291,33 @@ impl ClaimedJobExecution {
         &self,
         context: &JobContext,
     ) -> Result<JobCompletion, JobExecutionFailure> {
+        // Task abort drops this owner while the handler is pending. Every
+        // returned path drops it below, after the handler future is destroyed
+        // and before the caller persists the outcome.
+        let invocation = InvocationExit::new(self.terminal_observer_tasks.registry());
+        let result = self
+            .drive_handler_with_heartbeats(context, invocation.observe())
+            .await;
+        drop(invocation);
+        result
+    }
+
+    async fn drive_handler_with_heartbeats(
+        &self,
+        context: &JobContext,
+        invocation: JobInvocation,
+    ) -> Result<JobCompletion, JobExecutionFailure> {
         let registry = Arc::clone(&self.registry);
         let settlement = self.terminal_observer_tasks.registry();
         let timeout_deadline =
             Instant::now() + Duration::from_secs(self.job.timeout_seconds.max(1) as u64);
-        let services =
-            LeaseExecutionServices::new(&self.pool, self.lease_identity(), timeout_deadline);
+        let services = LeaseExecutionServices::new(
+            &self.pool,
+            self.lease_identity(),
+            timeout_deadline,
+            invocation,
+            settlement.clone(),
+        );
         let mut execution = Box::pin(
             AssertUnwindSafe(execute_job_handler(
                 registry,
@@ -317,10 +340,10 @@ impl ClaimedJobExecution {
                     // Record execution evidence before applying durable outcome
                     // policy. A returned result can be late or lease-fenced
                     // without its handler having been interrupted.
-                    if let Err(payload) = &result {
+                    if result.is_err() {
                         settlement.record_callback(crate::RuntimeCallbackFailure::Panicked {
-                            callback: "job_handler",
-                            message: panic_payload_message(&**payload),
+                            callback: HANDLER_CALLBACK,
+                            message: HANDLER_PANIC_MESSAGE.to_owned(),
                         });
                     }
                     let result = map_handler_join(result, timeout_deadline);
@@ -330,11 +353,11 @@ impl ClaimedJobExecution {
                     return result;
                 }
                 _ = services.wait_for_lease_loss() => {
-                    settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: "job_handler" });
+                    settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
                     return Err(JobExecutionFailure::LeaseMaintenance(lease_owner_mismatch_failure()));
                 }
                 _ = &mut timeout => {
-                    settlement.record_callback(crate::RuntimeCallbackFailure::TimedOut { callback: "job_handler" });
+                    settlement.record_callback(crate::RuntimeCallbackFailure::TimedOut { callback: HANDLER_CALLBACK });
                     return Err(JobExecutionFailure::Handler(JobFailure::timeout(
                         "job.timeout_exceeded",
                         "Job exceeded the configured timeout.",
@@ -342,7 +365,7 @@ impl ClaimedJobExecution {
                 }
                 Some(result) = pending_heartbeats.next(), if !pending_heartbeats.is_empty() => {
                     if let Err(failure) = self.heartbeat_join_to_failure(result, heartbeat_budget) {
-                        settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: "job_handler" });
+                        settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
                         return Err(failure);
                     }
                 }
@@ -410,8 +433,6 @@ impl ClaimedJobExecution {
     }
 }
 
-// Classify durable outcomes only. This function deliberately has no settlement
-// registry: deadline rejection cannot establish that execution was interrupted.
 fn map_handler_join(
     result: Result<Result<JobCompletion, JobFailure>, Box<dyn Any + Send>>,
     timeout_deadline: Instant,
@@ -562,14 +583,10 @@ fn lease_maintenance_failure() -> JobFailure {
     )
 }
 
-fn handler_panic_failure(panic_payload: Box<dyn Any + Send>) -> JobFailure {
-    JobFailure::panicked(
-        HANDLER_PANIC_CODE,
-        format!(
-            "Job handler panicked: {}",
-            panic_payload_message(&*panic_payload)
-        ),
-    )
+fn handler_panic_failure(_panic_payload: Box<dyn Any + Send>) -> JobFailure {
+    // Panic payloads can contain error Debug output, including credentials.
+    // Never copy them into persisted failures or automatic diagnostics.
+    JobFailure::panicked(HANDLER_PANIC_CODE, HANDLER_PANIC_MESSAGE)
 }
 
 fn has_query_error_kind(error: &runledger_postgres::Error, expected_kind: QueryErrorKind) -> bool {
@@ -588,7 +605,9 @@ fn is_postgres_lock_not_available_error(error: &runledger_postgres::Error) -> bo
     has_query_error_kind(error, QueryErrorKind::PostgresLockNotAvailable)
 }
 
-fn is_unstarted_claim_release_not_applicable_error(error: &runledger_postgres::Error) -> bool {
+pub(super) fn is_unstarted_claim_release_not_applicable_error(
+    error: &runledger_postgres::Error,
+) -> bool {
     has_query_error_kind(error, QueryErrorKind::JobUnstartedClaimReleaseNotApplicable)
 }
 

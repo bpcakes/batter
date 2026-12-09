@@ -1,11 +1,9 @@
-//! Metadata-only unmatched-path rendering outside admission.
-
 use super::{BoundaryAssemblyError, HttpBoundary};
-use crate::correlation;
+use crate::{correlation, rendering::PolicyResponse};
 use axum::{Router, extract::Request, http::request::Parts, response::Response};
 use std::sync::Arc;
 
-type Renderer = dyn Fn(&Parts) -> Response + Send + Sync;
+type Renderer = dyn Fn(&Parts) -> PolicyResponse + Send + Sync;
 
 pub(super) struct RenderedFallback(Arc<Renderer>);
 
@@ -26,8 +24,10 @@ impl HttpBoundary {
     /// Render unmatched paths outside admission, with application status, body and headers.
     ///
     /// The renderer receives metadata, including the generated
-    /// [`CorrelationId`](crate::CorrelationId), but no body or private admission,
-    /// quota, observation or operational ownership state. It runs synchronously
+    /// [`CorrelationId`](crate::CorrelationId), but no body and none of the
+    /// private request records that
+    /// [`InProcessClient::request`](crate::InProcessClient::request) lists. It
+    /// runs synchronously
     /// and must not block or perform business work. There is no request deadline
     /// or streaming-body lifetime guarantee for this renderer, just as for probes.
     ///
@@ -68,7 +68,9 @@ impl HttpBoundary {
         if self.fallback.is_some() {
             return Err(BoundaryAssemblyError::ConflictingFallback);
         }
-        self.fallback = Some(RenderedFallback(Arc::new(render)));
+        self.fallback = Some(RenderedFallback(Arc::new(move |parts| {
+            PolicyResponse::new(render(parts))
+        })));
         Ok(self)
     }
 }

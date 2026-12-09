@@ -1,3 +1,5 @@
+use crate::verification::authority::MigrationCoverage;
+
 use super::super::required::tests::snapshot;
 use super::super::{AclEntry, RoutineObject, TypeObject};
 use super::*;
@@ -8,16 +10,13 @@ fn report(snapshot: &CatalogSnapshot, policy: &AuthorityPolicy) -> VerificationR
         snapshot.clone(),
         policy,
         Vec::new(),
-        false,
+        MigrationCoverage::Excluded,
     ))
     .unwrap()
 }
 
 #[test]
 fn thousands_of_discovered_public_defaults_keep_complete_verdict_and_detect_one_excess() {
-    // This tests real full-collection evaluation, not just HashMap lookups.
-    // The watchdog catches nonyielding regressions; verdicts and the injected
-    // excess are the behavioral oracle, independent of elapsed wall time.
     let (sender, receiver) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let mut snapshot = snapshot();
@@ -54,9 +53,9 @@ fn thousands_of_discovered_public_defaults_keep_complete_verdict_and_detect_one_
             ..AuthorityPolicy::default()
         };
         policy.defaults.types.public_privileges =
-            vec![AllowedPrivilege::new(ObjectPrivilege::Usage, false)];
+            vec![AllowedPrivilege::privilege(ObjectPrivilege::Usage)];
         policy.defaults.invoker_routines.public_privileges =
-            vec![AllowedPrivilege::new(ObjectPrivilege::Execute, false)];
+            vec![AllowedPrivilege::privilege(ObjectPrivilege::Execute)];
         let clean = report(&snapshot, &policy);
         assert_eq!(clean.status(), VerificationStatus::WithinDeclaredPolicy);
         assert!(clean.findings().is_empty());

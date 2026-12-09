@@ -1,3 +1,6 @@
+//! Supervisor readiness, drain and shutdown ordering across critical components.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::lifecycle::ComponentExit;
 use batter_core::{
     BoxError,
@@ -154,6 +157,15 @@ async fn early_exit_remains_a_failure_when_drain_precedes_join_observation() {
             .outcome,
         TaskOutcome::UnexpectedExit
     );
+    assert_eq!(
+        report
+            .tasks
+            .iter()
+            .find(|task| task.name == "requestor")
+            .unwrap()
+            .outcome,
+        TaskOutcome::Stopped
+    );
     assert!(!report.is_success());
 }
 
@@ -162,7 +174,6 @@ async fn component_panic_conservatively_skips_resource_finalizers() {
     let mut supervisor = Supervisor::new(budget());
     supervisor
         .register("panic", |startup| async move {
-            // Typed exit on a branch that is never taken; the poll then panics.
             if startup.shutdown().is_draining() {
                 return Ok(startup.abandon());
             }
@@ -172,7 +183,7 @@ async fn component_panic_conservatively_skips_resource_finalizers() {
     supervisor
         .on_cleanup("pool", || async {
             panic!("must be skipped");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             Ok(())
         })
         .unwrap();
@@ -226,7 +237,7 @@ async fn noncooperative_async_task_is_aborted_and_reported() {
     supervisor
         .on_cleanup("pool", || async {
             panic!("must skip after abort");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             Ok(())
         })
         .unwrap();
@@ -351,7 +362,8 @@ async fn partial_startup_can_extract_and_close_registered_resources() {
     assert!(supervisor.take_cleanup().is_empty());
 }
 
-fn assert_unpolled_caller_owned_drop(unapproved: bool) {
+fn assert_unpolled_caller_owned_drop(unapproved: ReadinessDecision) {
+    let unapproved = unapproved == ReadinessDecision::Unapproved;
     let called = Arc::new(AtomicBool::new(false));
     let cleanup_called = Arc::new(AtomicBool::new(false));
     let mut supervisor = Supervisor::new(budget());
@@ -386,12 +398,12 @@ fn assert_unpolled_caller_owned_drop(unapproved: bool) {
 
 #[test]
 fn dropping_unpolled_ordinary_driver_signals_before_application_captures() {
-    assert_unpolled_caller_owned_drop(false);
+    assert_unpolled_caller_owned_drop(ReadinessDecision::Approved);
 }
 
 #[test]
 fn dropping_unpolled_unapproved_driver_signals_before_application_captures() {
-    assert_unpolled_caller_owned_drop(true);
+    assert_unpolled_caller_owned_drop(ReadinessDecision::Unapproved);
 }
 
 #[tokio::test(start_paused = true)]
@@ -423,7 +435,6 @@ async fn aborting_driver_before_first_poll_notifies_readiness_waiters() {
     );
     let handle = supervisor.handle();
     let cancellation = handle.signal();
-    // On this current-thread runtime, abort runs before the coordinator polls.
     let task = tokio::spawn(supervisor.run_until(pending()));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -490,4 +501,43 @@ async fn component_failure_retains_shutdown_future_until_cleanup_finishes() {
     assert_eq!(report.cleanup.records.len(), 1);
     assert!(report.cleanup.is_success());
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadinessDecision {
+    Unapproved,
+    Approved,
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_cancellation_begins_when_the_drain_phase_ends() {
+    let drain = Duration::from_millis(10);
+    for outlasts_drain in [true, false] {
+        let mut supervisor = Supervisor::new(budget());
+        let handle = supervisor.handle();
+        let signal = handle.signal();
+        supervisor
+            .register("worker", move |startup| async move {
+                let running = startup.acknowledge_started();
+                if outlasts_drain {
+                    running.cancelled().await;
+                } else {
+                    running.draining().await;
+                }
+                Ok(running.stopped())
+            })
+            .unwrap();
+        let process = supervisor.start();
+        handle.status().wait_ready().await.unwrap();
+        assert_eq!(signal.forced_cancellation_at(), None);
+        let stop = tokio::time::Instant::now();
+        handle.request();
+        assert!(process.wait().await.unwrap().is_success());
+        let forced = signal.forced_cancellation_at().unwrap();
+        if outlasts_drain {
+            assert_eq!(forced, stop + drain);
+        } else {
+            assert_eq!(forced, stop);
+        }
+    }
 }

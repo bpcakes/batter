@@ -22,6 +22,7 @@ fn selected_settings_file(
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    std::panic::set_hook(batter::redacting_panic_hook());
     report_exit(run().await)
 }
 
@@ -32,8 +33,6 @@ async fn run() -> Result<runtime::ServiceCompletion, BoxError> {
     Ok(runtime::run(prepared).await)
 }
 
-/// Exit classification follows the original service result only; metrics
-/// diagnostics are retained in the completion and never printed here.
 fn report_exit(result: Result<runtime::ServiceCompletion, BoxError>) -> ExitCode {
     match result {
         Ok(completion) => {

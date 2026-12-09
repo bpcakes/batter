@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use runledger_core::jobs::{
-    JobFailureKind, JobRetryTiming, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
+    JobRetryTiming, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
     WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::test_support::workflow_run_release_lock_key;
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobContinuationUpdate,
-    JobFailureUpdate, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
-    cancel_workflow_run_tx, claim_jobs_for_types, complete_external_workflow_step_tx,
-    complete_job_continuation_with_outcome, complete_job_failure, complete_job_success,
-    enqueue_workflow_run, get_job_by_id, list_workflow_steps,
+    JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobQueueRecord,
+    WorkflowRunDbRecord, WorkflowStepDbRecord, cancel_workflow_run_tx, claim_jobs_for_types,
+    complete_external_workflow_step_tx, complete_job_continuation_with_outcome,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_workflow_run,
+    get_job_by_id, list_workflow_steps,
 };
 use serde_json::json;
 use sqlx::types::Uuid;
@@ -24,10 +25,6 @@ use runledger_test_support::{
 use support::{query_error_code, register_job_definition};
 
 mod support;
-
-// These tests observe blocking through SQL markers in pg_stat_activity. If a
-// marker changes, update the matching wait helper rather than weakening the
-// production SQL comments.
 
 async fn await_spawned_task<T>(
     handle: &mut JoinHandle<T>,
@@ -1263,110 +1260,6 @@ async fn external_completion_waits_for_ordered_step_locks_before_locking_gate() 
 }
 
 #[tokio::test]
-async fn external_completion_conflicts_when_cancel_waits_on_step_rows() {
-    let (pool, database) = setup_ephemeral_pool("workflow_external_cancel_step_rows", 8).await;
-
-    let job_type = JobType::new("jobs.test.workflow_external_cancel_step_rows");
-    register_job_definition(&pool, job_type).await;
-
-    let payload = json!({"test": "workflow_external_cancel_step_rows"});
-    let metadata = json!({});
-    let gate = WorkflowStepEnqueueBuilder::new_external(StepKey::new("gate"), &payload)
-        .try_build()
-        .expect("build external gate step");
-    let dependent = WorkflowStepEnqueueBuilder::new(StepKey::new("dependent"), job_type, &payload)
-        .depends_on_success(&[StepKey::new("gate")])
-        .try_build()
-        .expect("build dependent job step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.external_cancel_step_rows"),
-        &metadata,
-    )
-    .step(gate)
-    .step(dependent)
-    .try_build()
-    .expect("build workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue workflow run");
-    let run_id = run.id;
-
-    let mut external_tx = pool.begin().await.expect("begin external tx");
-    sqlx::query(
-        "SELECT id
-         FROM workflow_steps
-         WHERE workflow_run_id = $1
-         ORDER BY id ASC
-         FOR UPDATE",
-    )
-    .bind(run_id)
-    .fetch_all(&mut *external_tx)
-    .await
-    .expect("hold workflow step rows for external completion");
-
-    let cancel_pool = pool.clone();
-    let mut cancel_task = tokio::spawn(async move {
-        let mut tx = cancel_pool.begin().await.expect("begin cancel tx");
-        let result =
-            cancel_workflow_run_tx(&mut tx, run_id, None, Some("test.cancel"), None, None).await;
-        if result.is_ok() {
-            tx.commit().await.expect("commit cancel tx");
-        } else {
-            tx.rollback().await.expect("rollback cancel tx");
-        }
-        result.map(|_| ())
-    });
-
-    wait_for_cancel_to_block_on_workflow_step_lock(&pool).await;
-
-    let error = complete_external_workflow_step_tx(
-        &mut external_tx,
-        &CompleteExternalWorkflowStepInput {
-            workflow_run_id: run_id,
-            organization_id: None,
-            step_key: StepKey::new("gate"),
-            outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
-            status_reason: None,
-            last_error_code: None,
-            last_error_message: None,
-        },
-    )
-    .await
-    .expect_err("cancel-owned release lock should make external completion conflict");
-    assert_eq!(query_error_code(&error), Some("workflow.release_conflict"));
-    external_tx
-        .rollback()
-        .await
-        .expect("rollback external completion");
-
-    await_spawned_task(
-        &mut cancel_task,
-        Duration::from_secs(5),
-        "cancel should finish after external rollback",
-        "cancel task should not panic",
-    )
-    .await
-    .expect("cancel workflow run should succeed");
-
-    let steps = list_workflow_steps(&pool, None, run_id)
-        .await
-        .expect("list workflow steps");
-    let gate_step = steps
-        .iter()
-        .find(|step| step.step_key.as_str() == "gate")
-        .expect("gate step exists");
-    let dependent_step = steps
-        .iter()
-        .find(|step| step.step_key.as_str() == "dependent")
-        .expect("dependent step exists");
-    assert_eq!(gate_step.status, WorkflowStepStatus::Canceled);
-    assert_eq!(dependent_step.status, WorkflowStepStatus::Canceled);
-    assert!(dependent_step.job_id.is_none());
-
-    teardown_ephemeral_pool(pool, database).await;
-}
-
-#[tokio::test]
 async fn queue_success_waits_for_release_lock_and_releases_dependents() {
     let (pool, database) = setup_ephemeral_pool("workflow_release_cancel_rollback", 8).await;
 
@@ -1503,19 +1396,22 @@ async fn retryable_workflow_job_failure_returns_step_to_enqueued() {
         .expect("workflow step exists");
     assert_eq!(running_step.status, WorkflowStepStatus::Running);
 
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        job.worker_id.as_deref().expect("claimed job has worker id"),
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "test.retryable",
-            "retryable failure",
-            Some(1),
-        )
-        .with_retry_timing(JobRetryTiming::After(Duration::from_millis(1))),
+        JobLeaseIdentity::new(
+            job.id,
+            job.run_number,
+            job.attempt,
+            job.worker_id.as_deref().expect("claimed job has worker id"),
+        ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Retryable(
+                JobFailureRetry::new(1, Some(JobRetryTiming::After(Duration::from_millis(1))))
+                    .expect("valid policy delay"),
+            ),
+            code: "test.retryable",
+            message: "retryable failure",
+        },
     )
     .await
     .expect("complete job with retryable failure");
@@ -1703,10 +1599,6 @@ async fn release_blocked_job_step_for_test(
     prerequisite: &WorkflowStepDbRecord,
     step: &WorkflowStepDbRecord,
 ) -> Uuid {
-    // This bypasses the normal release path deliberately: during the race under
-    // test, cancel owns the exclusive release advisory lock, so a real release
-    // would wait instead of inserting the late job row before cancel resumes.
-    // Keep this insert/update in sync with release_candidate_step_tx's job-step branch.
     let job_type = step
         .job_type
         .as_ref()

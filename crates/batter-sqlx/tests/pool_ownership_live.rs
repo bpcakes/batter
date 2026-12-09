@@ -1,4 +1,6 @@
 //! Ignored in ordinary gates; scripts/test_sqlx_live.sh requires every case.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 use batter_core::{
     BoxError, RegistrationError,
@@ -8,7 +10,7 @@ use batter_core::{
     operation::{Interruption, OperationContext},
     startup::Startup,
 };
-use batter_sqlx::{SqlxFailure, pool_in, probe};
+use batter_sqlx::{SqlxFailure, probe};
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
@@ -46,7 +48,15 @@ fn options() -> PgPoolOptions {
         .acquire_timeout(Duration::from_secs(2))
 }
 
+fn require_no_ambient_hostaddr() {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running live PostgreSQL suites"
+    );
+}
+
 fn connection() -> PgConnectOptions {
+    require_no_ambient_hostaddr();
     PgConnectOptions::from_str(
         &std::env::var("DATABASE_URL").expect("explicit live runner requires DATABASE_URL"),
     )
@@ -54,6 +64,7 @@ fn connection() -> PgConnectOptions {
 }
 
 fn authentication_connections() -> (PgConnectOptions, PgConnectOptions) {
+    require_no_ambient_hostaddr();
     let accepted = PgConnectOptions::from_str(
         &std::env::var("BATTER_SQLX_AUTH_ACCEPT_URL")
             .expect("live runner requires a password-authenticated PostgreSQL URL"),
@@ -167,7 +178,7 @@ async fn startup_query_joins_before_pool_close() -> Result {
     let published = observed.clone();
     let stopped = events.clone();
     let finalized = events.clone();
-    let mut starting = Startup::new(supervisor(), operation(), cleanup_budget(), move |scope| {
+    let starting = Startup::new(supervisor(), operation(), cleanup_budget(), move |scope| {
         Box::pin(async move {
             let pool = pool_in(
                 scope.supervisor().reserve_cleanup("postgres.pool")?,
@@ -198,7 +209,7 @@ async fn startup_query_joins_before_pool_close() -> Result {
         })
     })
     .start();
-    let running = starting.wait().await.unwrap();
+    let running = starting.finish().await.unwrap();
     running.status().wait_ready().await.unwrap();
     running.handle().request();
     let report = running.wait().await.unwrap();
@@ -357,14 +368,15 @@ async fn authentication_error_keeps_pool_cleanup() -> Result {
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn cancelled_acquisition_keeps_pool_cleanup() -> Result {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+    let address = listener.local_addr()?;
     let observed = Arc::new(Mutex::new(None));
     let published = observed.clone();
     let command = Command::new(operation(), cleanup_budget(), move |scope| {
         Box::pin(async move {
             let target = PgConnectOptions::new_without_pgpass()
                 .host("127.0.0.1")
-                .port(port)
+                .hostaddr(address.ip())
+                .port(address.port())
                 .username("unused")
                 .database("unused")
                 .ssl_mode(PgSslMode::Disable);
@@ -435,7 +447,7 @@ async fn application_panic_keeps_pool_cleanup() -> Result {
                 .await
                 .unwrap();
             panic!("pool-application-panic-marker");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             Ok::<(), RegistrationError>(())
         })
     })
@@ -505,7 +517,8 @@ async fn two_pools_close_after_dependents_in_lifo_order() -> Result {
     Ok(())
 }
 
-async fn held_checkout(release_before_timeout: bool) -> Result {
+async fn held_checkout(release_before_timeout: CheckoutRelease) -> Result {
+    let release_before_timeout = release_before_timeout == CheckoutRelease::BeforeTimeout;
     let budget = if release_before_timeout {
         cleanup_budget()
     } else {
@@ -554,13 +567,13 @@ async fn held_checkout(release_before_timeout: bool) -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn held_checkout_delays_successful_close() -> Result {
-    held_checkout(true).await
+    held_checkout(CheckoutRelease::BeforeTimeout).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn held_checkout_timeout_is_not_success() -> Result {
-    held_checkout(false).await
+    held_checkout(CheckoutRelease::AfterTimeout).await
 }
 
 #[tokio::test]
@@ -653,3 +666,11 @@ async fn ownership_oracles_reject_missing_and_premature_cleanup() -> Result {
     );
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CheckoutRelease {
+    BeforeTimeout,
+    AfterTimeout,
+}
+
+use batter_sqlx::low_level::pool_in;

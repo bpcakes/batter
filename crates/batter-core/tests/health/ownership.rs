@@ -90,11 +90,10 @@ async fn drain_during_delay_stops_before_another_probe_and_overrides_cached_succ
     assert!(poll_once(run.as_mut()).await.is_pending());
     assert!(reader.is_healthy());
     handle.request();
-    // Even before the monitor is rescheduled, lifecycle state forbids readiness.
     assert_ne!(handle.status().readiness(), Readiness::Ready);
     let saved = reader.snapshot();
     run.await;
-    assert!(saved.is_healthy()); // explicitly historical, never self-updating
+    assert!(saved.is_healthy());
     assert_eq!(reader.snapshot().status(), HealthStatus::Stopped);
     assert!(matches!(
         reader.snapshot().last_probe().unwrap().outcome(),
@@ -147,8 +146,6 @@ async fn forced_cancellation_destroys_the_direct_probe_before_completion() {
     let reader = monitor.reader();
     let mut run = Box::pin(monitor.run(signal.clone()));
     assert!(poll_once(run.as_mut()).await.is_pending());
-    // Abandoning the unstarted supervisor synchronously signals forced
-    // cancellation as well as drain, before the parked monitor is polled again.
     drop(base);
     assert!(signal.is_cancelled());
     run.await;
@@ -184,7 +181,7 @@ async fn outer_task_abort_drops_active_probe_and_invalidates_readers() {
 async fn probe_panic_remains_a_critical_failure_and_stops_the_writer() {
     let monitor = HealthMonitor::new(policy(), || async {
         panic!("deliberate probe panic");
-        #[allow(unreachable_code)]
+        #[expect(unreachable_code, reason = "names the return type")]
         Ok::<_, Infallible>(())
     });
     let reader = monitor.reader();
@@ -210,7 +207,7 @@ async fn already_draining_run_never_invokes_its_factory() {
     handle.request();
     let monitor = HealthMonitor::new(policy(), || {
         panic!("a drained monitor must not construct a probe");
-        #[allow(unreachable_code)]
+        #[expect(unreachable_code, reason = "names the return type")]
         async {
             Ok::<_, Infallible>(())
         }

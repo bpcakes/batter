@@ -1,22 +1,32 @@
+use super::super::tests::bulkhead_testing::BulkheadTestExt;
+use crate::delivery::worker::state::ProviderAcceptance;
+
+use super::super::tests::{in_invocation, returned_failure};
 use super::*;
 use crate::delivery::{DeliveryService, OwnerId, SubmitDelivery};
+use batter::runledger::test_support::HandlerInvocation;
 use batter::{BoxError, admission::BulkheadCapacity, settings::SecretString};
-use runledger_core::jobs::{
-    JobContext, JobExecutionError, JobExecutionServices, JobExecutionUpdate,
-};
+use runledger_core::jobs::JobContext;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use std::time::Instant;
 
+mod before_factory;
 mod confirmation;
+mod fence;
+mod invariant;
+mod late;
+
+const PROBE_BUDGET: Duration = Duration::from_secs(10);
 
 async fn with_profiled<T, E>(
     pool: &PgPool,
     work: impl AsyncFnOnce(&runledger_postgres::RunledgerDatabase) -> Result<T, E>,
 ) -> Result<T, E> {
-    let database =
-        crate::database::configured((*pool.connect_options()).clone(), pool.options().clone())
-            .expect("test profile");
+    let database = crate::database::low_level_configured(
+        (*pool.connect_options()).clone(),
+        pool.options().clone(),
+    )
+    .expect("test profile");
     let result = work(&database).await;
     database.pool().close().await;
     result
@@ -39,24 +49,21 @@ fn finish<T>(body: Result<T, BoxError>, cleanup: Result<(), BoxError>) -> Result
     )?)
 }
 
-struct Services(Instant);
-
 #[tokio::test]
 async fn returned_storage_failure_retains_known_provider_delay() -> Result<(), BoxError> {
     let pool =
         PgPoolOptions::new().connect_lazy("postgres://fixture:fixture@127.0.0.1:9/fixture")?;
     let worker = worker(&pool)?;
     pool.close().await;
-    let context = inert_context();
-    let services = Services(Instant::now() + Duration::from_secs(10));
     let payload = inert_payload();
-    let failure = worker
-        .record_provider_undispatched(
-            JobExecution::new(&context, &services),
-            &payload,
-            Duration::from_secs(60),
-        )
-        .await;
+    let failure = in_invocation(PROBE_BUDGET, inert_context(), move |execution| {
+        Box::pin(async move {
+            worker
+                .record_provider_undispatched(execution, &payload, Duration::from_secs(60))
+                .await
+        })
+    })
+    .await;
     assert_eq!(failure.code, CODE_STATE_UNAVAILABLE);
     assert_eq!(
         failure.retry_timing(),
@@ -95,57 +102,59 @@ async fn terminal_writers_reject_terminal_sources_before_sql_acquisition() -> Re
         PgPoolOptions::new().connect_lazy("postgres://fixture:fixture@127.0.0.1:9/fixture")?;
     let worker = worker(&pool)?;
     pool.close().await;
-    let context = inert_context();
-    let services = Services(Instant::now() + Duration::from_secs(10));
-    let execution = JobExecution::new(&context, &services);
     let payload = inert_payload();
-    for (source, expected) in [
-        (ProviderEffectState::Confirmed, "invariant"),
-        (ProviderEffectState::BusinessDenied, "invariant"),
-        (ProviderEffectState::ManualResolution, "invariant"),
-        (ProviderEffectState::Exhausted, "invariant"),
-        (ProviderEffectState::AwaitingAttempt, "storage"),
-        (ProviderEffectState::RetryableUndispatched, "storage"),
-        (ProviderEffectState::ReconcileNeeded, "storage"),
-    ] {
-        let manual = worker
-            .record_manual(execution, &payload, "guard_probe", None, false, source)
-            .await;
-        let denied = worker
-            .record_business_denial(execution, &payload, "guard_probe", source)
-            .await;
-        for (writer, result) in [("manual", manual), ("denial", denied)] {
-            let actual = match result {
-                Err(StateError::Invariant) => "invariant",
-                Err(StateError::Storage) => "storage",
-                other => panic!("unexpected {writer} result for {source:?}: {other:?}"),
-            };
-            assert_eq!(actual, expected, "{writer} source={source:?}");
-        }
-    }
+    in_invocation(PROBE_BUDGET, inert_context(), move |execution| {
+        Box::pin(async move {
+            for (source, expected) in [
+                (ProviderEffectState::Confirmed, "invariant"),
+                (ProviderEffectState::BusinessDenied, "invariant"),
+                (ProviderEffectState::ManualResolution, "invariant"),
+                (ProviderEffectState::Exhausted, "invariant"),
+                (ProviderEffectState::AwaitingAttempt, "storage"),
+                (ProviderEffectState::RetryableUndispatched, "storage"),
+                (ProviderEffectState::ReconcileNeeded, "storage"),
+            ] {
+                let manual = worker
+                    .record_manual(
+                        execution,
+                        &payload,
+                        "guard_probe",
+                        None,
+                        ProviderAcceptance::RuledOut,
+                        source,
+                    )
+                    .await;
+                let denied = worker
+                    .record_business_denial(execution, &payload, "guard_probe", source)
+                    .await;
+                for (writer, result) in [("manual", manual), ("denial", denied)] {
+                    let actual = match result {
+                        Err(StateError::Invariant) => "invariant",
+                        Err(StateError::Storage) => "storage",
+                        other => panic!("unexpected {writer} result for {source:?}: {other:?}"),
+                    };
+                    assert_eq!(actual, expected, "{writer} source={source:?}");
+                }
+            }
+        })
+    })
+    .await;
     Ok(())
 }
 
-#[async_trait]
-impl JobExecutionServices for Services {
-    fn deadline(&self) -> Instant {
-        self.0
-    }
-    fn remaining_budget(&self) -> Duration {
-        self.0.saturating_duration_since(Instant::now())
-    }
-    async fn persist_progress(&self, _: JobExecutionUpdate<'_>) -> Result<(), JobExecutionError> {
-        unreachable!("these probes exercise application SQL, not native progress")
-    }
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an explicitly selected disposable PostgreSQL 18 endpoint"]
 async fn provider_state_lock_and_retry_boundaries() -> Result<(), Failure> {
     run_boundaries().await.map_err(Failure)
 }
 
 async fn run_boundaries() -> Result<(), BoxError> {
+    if std::env::var_os("PGHOSTADDR").is_some() {
+        return Err(std::io::Error::other(
+            "unset PGHOSTADDR before running reference-service live tests",
+        )
+        .into());
+    }
     let url = std::env::var("POSTGRES_TEST_ADMIN_URL")?;
     let config = postgres_test_harness::HarnessConfig::new("batter_state")?
         .with_admin_database_url(&url)
@@ -191,11 +200,28 @@ async fn probes(pool: &PgPool) -> Result<(), BoxError> {
     .await?;
     let worker = worker(pool)?;
     for effect_lock in [false, true] {
-        lock_only_expiry(&worker, effect_lock).await?;
+        lock_only_expiry(
+            &worker,
+            if effect_lock {
+                LockedRow::Effect
+            } else {
+                LockedRow::Job
+            },
+        )
+        .await?;
     }
     durable_eligibility(&worker).await?;
     stale_terminal_sources(&worker).await?;
+    final_state_reserve_outlives_provider_work(&worker).await?;
+    fence::interruption(&worker).await?;
+    before_factory::interruption(&worker).await?;
     confirmation::ordering(&worker).await?;
+    late::settlement(&worker).await?;
+    invariant::finalization(&worker).await?;
+    with_profiled(pool, async |database| {
+        crate::delivery::service::live_tests::admitted_commit(database).await
+    })
+    .await?;
     Ok(())
 }
 
@@ -208,10 +234,6 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
         ProviderEffectState::RetryableUndispatched,
     ] {
         let (context, payload) = claimed(&worker.pool).await?;
-        let services = Services(Instant::now() + Duration::from_secs(10));
-        let execution = JobExecution::new(&context, &services);
-        // Model another settled writer after this caller read AwaitingAttempt.
-        // Preserve a provider identity and uncertainty to detect collateral loss.
         let before: Value = sqlx::query_scalar(
             "UPDATE reference_delivery_effects e SET state = $1,
                 provider_effect_id = 'fixture-retained', acceptance_possible = true
@@ -221,24 +243,33 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
         .bind(payload.delivery_id)
         .fetch_one(&worker.pool)
         .await?;
-        let manual = worker
-            .record_manual(
-                execution,
-                &payload,
-                "stale_probe",
-                None,
-                false,
-                ProviderEffectState::AwaitingAttempt,
-            )
-            .await;
-        let denied = worker
-            .record_business_denial(
-                execution,
-                &payload,
-                "stale_probe",
-                ProviderEffectState::AwaitingAttempt,
-            )
-            .await;
+        let (manual, denied) = in_invocation(PROBE_BUDGET, context, {
+            let (worker, payload) = (worker.clone(), payload.clone());
+            move |execution| {
+                Box::pin(async move {
+                    let manual = worker
+                        .record_manual(
+                            execution,
+                            &payload,
+                            "stale_probe",
+                            None,
+                            ProviderAcceptance::RuledOut,
+                            ProviderEffectState::AwaitingAttempt,
+                        )
+                        .await;
+                    let denied = worker
+                        .record_business_denial(
+                            execution,
+                            &payload,
+                            "stale_probe",
+                            ProviderEffectState::AwaitingAttempt,
+                        )
+                        .await;
+                    (manual, denied)
+                })
+            }
+        })
+        .await;
         assert!(
             matches!(manual, Err(StateError::Invariant)),
             "{retained:?}: {manual:?}"
@@ -255,6 +286,38 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
         .await?;
         assert_eq!(after, before, "stale source changed retained {retained:?}");
     }
+    Ok(())
+}
+
+async fn final_state_reserve_outlives_provider_work(
+    worker: &DeliveryWorker,
+) -> Result<(), BoxError> {
+    let (mut context, payload) = claimed(&worker.pool).await?;
+    context.organization_id = Some(payload.owner_id);
+    let holder = batter::operation::OperationOwner::new(Duration::from_secs(30))?;
+    let held = worker
+        .admission
+        .hold(holder.context(), Admission::Wait)
+        .await?;
+    let run =
+        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(400), context)?
+            .execute(
+                &worker.clone().into_job_handler(),
+                serde_json::to_value(&payload)?,
+            )
+            .await;
+    drop(held);
+    let failure = returned_failure(run);
+    assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
+    assert_eq!(failure.code, CODE_ADMISSION_INTERRUPTED);
+    let (state, outcome): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, outcome_code FROM reference_delivery_effects WHERE delivery_id = $1",
+    )
+    .bind(payload.delivery_id)
+    .fetch_one(&worker.pool)
+    .await?;
+    assert_eq!(state, "RETRYABLE_UNDISPATCHED");
+    assert_eq!(outcome.as_deref(), Some(CODE_ADMISSION_INTERRUPTED));
     Ok(())
 }
 
@@ -322,9 +385,9 @@ async fn claimed(pool: &PgPool) -> Result<(JobContext, DeliveryJobPayload), BoxE
     ))
 }
 
-async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: bool) -> Result<(), BoxError> {
+async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Result<(), BoxError> {
+    let effect_lock = effect_lock == LockedRow::Effect;
     let (context, payload) = claimed(&worker.pool).await?;
-    let services = Services(Instant::now() + Duration::from_secs(10));
     sqlx::query("UPDATE job_queue SET lease_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1")
         .bind(context.job_id).execute(&worker.pool).await?;
     let mut blocker = worker.pool.begin().await?;
@@ -341,17 +404,25 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: bool) -> Result<
             "%SELECT id FROM job_queue WHERE id = $1 FOR UPDATE%",
         )
     };
-    // Both query alternatives above are static, controlled test SQL.
     sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(id)
         .execute(&mut *blocker)
         .await?;
-    let mutation = worker.record_business_denial(
-        JobExecution::new(&context, &services),
-        &payload,
-        "fixture_denial",
-        ProviderEffectState::AwaitingAttempt,
-    );
+    let mutation = in_invocation(PROBE_BUDGET, context.clone(), {
+        let (worker, payload) = (worker.clone(), payload.clone());
+        move |execution| {
+            Box::pin(async move {
+                worker
+                    .record_business_denial(
+                        execution,
+                        &payload,
+                        "fixture_denial",
+                        ProviderEffectState::AwaitingAttempt,
+                    )
+                    .await
+            })
+        }
+    });
     let release = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -396,29 +467,37 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: bool) -> Result<
 
 async fn durable_eligibility(worker: &DeliveryWorker) -> Result<(), BoxError> {
     let (context, payload) = claimed(&worker.pool).await?;
-    let services = Services(Instant::now() + Duration::from_secs(10));
-    let execution = JobExecution::new(&context, &services);
-    assert!(
-        worker
-            .mark_dispatch_possible(execution, &payload, ProviderEffectState::AwaitingAttempt)
-            .await
-            .unwrap()
-    );
-    let failure = worker
-        .record_provider_undispatched(execution, &payload, Duration::from_secs(60))
-        .await;
-    assert_eq!(
-        failure.retry_timing(),
-        Some(runledger_core::jobs::JobRetryTiming::After(
-            Duration::from_secs(60)
-        ))
-    );
-    // Drop the native completion value: nothing persists it. The effect commit
-    // alone must protect both initial and proven-absence dispatch authorization.
-    drop(failure);
-    let loaded = worker.load(execution, &payload).await.unwrap();
-    assert!(matches!(loaded.plan(1), EffectPlan::Defer(delay) if delay > Duration::from_secs(50)));
-    dispatch_eligibility_boundaries(worker, execution, &payload).await
+    let worker = worker.clone();
+    in_invocation(PROBE_BUDGET, context, move |execution| {
+        Box::pin(async move {
+            assert!(
+                worker
+                    .mark_dispatch_possible(
+                        execution,
+                        &payload,
+                        ProviderEffectState::AwaitingAttempt
+                    )
+                    .await
+                    .unwrap()
+            );
+            let failure = worker
+                .record_provider_undispatched(execution, &payload, Duration::from_secs(60))
+                .await;
+            assert_eq!(
+                failure.retry_timing(),
+                Some(runledger_core::jobs::JobRetryTiming::After(
+                    Duration::from_secs(60)
+                ))
+            );
+            drop(failure);
+            let loaded = worker.load(execution, &payload).await.unwrap();
+            assert!(
+                matches!(loaded.plan(1), EffectPlan::Defer(delay) if delay > Duration::from_secs(50))
+            );
+            dispatch_eligibility_boundaries(&worker, execution, &payload).await
+        })
+    })
+    .await
 }
 
 async fn dispatch_eligibility_boundaries(
@@ -464,4 +543,10 @@ async fn dispatch_eligibility_boundaries(
             .unwrap()
     );
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LockedRow {
+    Effect,
+    Job,
 }

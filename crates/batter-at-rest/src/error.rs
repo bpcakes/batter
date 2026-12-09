@@ -1,52 +1,141 @@
-use thiserror::Error;
+use batter_core::{DiagnosticCause, RedactedDiagnostic};
+use std::fmt;
 
 /// A value-free failure from key validation, format validation, or cryptography.
 ///
 /// Variants intentionally carry no source value. `Display` and `Debug` can
 /// therefore be sent through ordinary error plumbing without exposing key
 /// material, plaintext, or application context identifiers.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// A master key did not contain exactly 32 bytes.
-    #[error("invalid secret-key length")]
     InvalidSecretKey,
-    /// An imported MAC key did not contain exactly 32 bytes.
-    #[error("invalid MAC-key length")]
+    /// An imported MAC key did not contain exactly 32 bytes, or HKDF input key
+    /// material was empty.
     InvalidMacKey,
     /// A wrapping-key identifier was empty, oversized, or noncanonical.
-    #[error("invalid key identifier")]
     InvalidKeyId,
     /// Keyring construction received the same identifier more than once.
-    #[error("duplicate key identifier")]
     DuplicateKeyId,
     /// The configured current key does not exist in the supplied entries.
-    #[error("current key is unavailable")]
     CurrentKeyUnavailable,
     /// Opening or rewrapping requires a key absent from this keyring.
-    #[error("required key is unavailable")]
     KeyUnavailable,
     /// A context component was empty, oversized, or noncanonical.
-    #[error("invalid encryption context")]
     InvalidContext,
     /// The plaintext exceeds the format's documented limit.
-    #[error("plaintext exceeds the supported limit")]
     PlaintextTooLarge,
     /// Encoded data is truncated, inconsistent, oversized, or noncanonical.
-    #[error("malformed at-rest encoding")]
     MalformedEncoding,
     /// Encoded data names a cryptographic format this crate does not support.
-    #[error("unsupported at-rest format version")]
     UnsupportedVersion,
     /// Bytes remain after an otherwise complete canonical value.
-    #[error("trailing data after at-rest encoding")]
     TrailingData,
     /// Ciphertext, associated data, a wrapped data key, or a MAC failed authentication.
-    #[error("at-rest authentication failed")]
     AuthenticationFailed,
     /// The operating-system random source could not fill a required value.
-    #[error("operating-system randomness is unavailable")]
     RandomnessUnavailable,
     /// A fixed cryptographic construction could not be initialized.
-    #[error("at-rest cryptographic operation failed")]
     CryptographicFailure,
+}
+
+impl Error {
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::InvalidSecretKey => ("at_rest.invalid_secret_key", "invalid secret-key length"),
+            Self::InvalidMacKey => (
+                "at_rest.invalid_mac_key",
+                "invalid MAC key or derivation input",
+            ),
+            Self::InvalidKeyId => ("at_rest.invalid_key_id", "invalid key identifier"),
+            Self::DuplicateKeyId => ("at_rest.duplicate_key_id", "duplicate key identifier"),
+            Self::CurrentKeyUnavailable => (
+                "at_rest.current_key_unavailable",
+                "current key is unavailable",
+            ),
+            Self::KeyUnavailable => ("at_rest.key_unavailable", "required key is unavailable"),
+            Self::InvalidContext => ("at_rest.invalid_context", "invalid encryption context"),
+            Self::PlaintextTooLarge => (
+                "at_rest.plaintext_too_large",
+                "plaintext exceeds the supported limit",
+            ),
+            Self::MalformedEncoding => ("at_rest.malformed_encoding", "malformed at-rest encoding"),
+            Self::UnsupportedVersion => (
+                "at_rest.unsupported_version",
+                "unsupported at-rest format version",
+            ),
+            Self::TrailingData => (
+                "at_rest.trailing_data",
+                "trailing data after at-rest encoding",
+            ),
+            Self::AuthenticationFailed => (
+                "at_rest.authentication_failed",
+                "at-rest authentication failed",
+            ),
+            Self::RandomnessUnavailable => (
+                "at_rest.randomness_unavailable",
+                "operating-system randomness is unavailable",
+            ),
+            Self::CryptographicFailure => (
+                "at_rest.cryptographic_failure",
+                "at-rest cryptographic operation failed",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.labels().1)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl RedactedDiagnostic for Error {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        let (code, summary) = self.labels();
+        DiagnosticCause::new(code, summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use batter_core::RedactedDiagnostic;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_variant_has_a_distinct_code_and_its_display_summary() {
+        let variants = [
+            Error::InvalidSecretKey,
+            Error::InvalidMacKey,
+            Error::InvalidKeyId,
+            Error::DuplicateKeyId,
+            Error::CurrentKeyUnavailable,
+            Error::KeyUnavailable,
+            Error::InvalidContext,
+            Error::PlaintextTooLarge,
+            Error::MalformedEncoding,
+            Error::UnsupportedVersion,
+            Error::TrailingData,
+            Error::AuthenticationFailed,
+            Error::RandomnessUnavailable,
+            Error::CryptographicFailure,
+        ];
+        let mut codes = HashSet::new();
+        for error in variants {
+            let cause = error.diagnostic_cause();
+            assert!(
+                cause.code.starts_with("at_rest."),
+                "{error:?} code namespace"
+            );
+            assert!(codes.insert(cause.code), "{error:?} code is unique");
+            assert_eq!(
+                cause.summary,
+                error.to_string(),
+                "{error:?} summary matches Display"
+            );
+        }
+    }
 }

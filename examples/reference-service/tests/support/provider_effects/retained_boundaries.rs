@@ -3,7 +3,6 @@ use super::*;
 use batter_example_reference_service::delivery::{QueryError, StorageError};
 use serde_json::Value;
 
-/// Corrupt each identity input independently before any worker can load it.
 pub(super) async fn identity(
     pool: &PgPool,
     fixture: &ProviderFixture,
@@ -54,8 +53,6 @@ pub(super) async fn identity(
                     row.job_status == "DEAD_LETTERED" && row.effect_state == "MANUAL_RESOLUTION"
                 })
                 .await?;
-            // This code distinguishes load rejection from the later request
-            // constructor rejecting an invalid provider key.
             if retained.attempt != 1
                 || retained.outcome_code.as_deref() != Some("retained_state_invariant")
                 || retained.last_error_code.as_deref()
@@ -84,7 +81,6 @@ pub(super) async fn identity(
     }).await
 }
 
-/// A dispatch lower bound never delays the keyed GET that resolves uncertainty.
 pub(super) async fn reconciliation(
     pool: &PgPool,
     fixture: &ProviderFixture,
@@ -186,9 +182,7 @@ async fn seed_acceptance(pool: &PgPool, provider_url: &str, delivery: Uuid) -> P
     let (key, payload): (String, Value) = sqlx::query_as(
         "SELECT provider_key, provider_payload FROM reference_delivery_effects WHERE delivery_id = $1",
     ).bind(delivery).fetch_one(pool).await?;
-    let response: Value = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let response: Value = super::super::provider::client_builder()
         .timeout(EXTERNAL_EFFECT_ALLOWANCE)
         .build()?
         .post(format!("{provider_url}effects"))

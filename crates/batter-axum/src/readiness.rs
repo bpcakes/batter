@@ -1,8 +1,8 @@
-use crate::HttpObservationLevel;
+use crate::{HttpObservationLevel, rendering::PolicyResponse};
 use axum::{
     extract::State,
     http::{StatusCode, request::Parts},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use batter_core::{
     health::HealthReader,
@@ -87,13 +87,12 @@ pub const fn default_readiness_level(decision: ReadinessDecision) -> Level {
 /// conditions, so an observed drain overrides cached success. This is a
 /// point-in-time decision, not atomic with later drain. Mount outside
 /// admission, as [`crate::HttpBoundary::with_readiness`] and
-/// [`crate::HttpBoundary::with_rendered_readiness`] do. Existing
-/// [`crate::readiness`] remains status-only.
+/// [`crate::HttpBoundary::with_rendered_readiness`] do.
 ///
 /// ```
 /// use axum::{Router, routing::get};
 /// use batter_core::{health::HealthReader, lifecycle::ShutdownHandle};
-/// use batter_axum::{ReadinessPolicy, dependency_readiness};
+/// use batter_axum::{ReadinessPolicy, low_level::dependency_readiness};
 /// fn probes(control: ShutdownHandle, health: HealthReader<std::io::Error>) -> Router {
 ///     Router::new().route("/ready", get(dependency_readiness::<std::io::Error>))
 ///         .with_state(ReadinessPolicy::new(control.status(), health))
@@ -218,15 +217,11 @@ impl<E> ReadinessPolicy<E> {
         self.finish(decision, Response::default())
     }
 
-    /// Render a fresh decision with the application's renderer, then apply the
-    /// adapter-owned status, decision extension and severity.
     pub(crate) fn render(&self, parts: &Parts, renderer: &ReadinessRenderer) -> Response {
         let decision = self.decision();
-        self.finish(decision, renderer(decision, parts))
+        self.finish(decision, renderer(decision, parts).into_response())
     }
 
-    /// Replace the status and the decision and severity extensions, whatever a
-    /// renderer set, so only the decision and the severity policy select them.
     fn finish(&self, decision: ReadinessDecision, mut response: Response) -> Response {
         *response.status_mut() = readiness_status(decision);
         let extensions = response.extensions_mut();
@@ -236,10 +231,18 @@ impl<E> ReadinessPolicy<E> {
     }
 }
 
-/// An application renderer for readiness probe responses.
-pub(crate) type ReadinessRenderer = dyn Fn(ReadinessDecision, &Parts) -> Response + Send + Sync;
+pub(crate) type ReadinessRenderer =
+    dyn Fn(ReadinessDecision, &Parts) -> PolicyResponse + Send + Sync;
 
 /// Serve [`ReadinessPolicy`]'s read-only decision outside guarded routes.
+///
+/// Migration: `batter_axum::dependency_readiness` moved to
+/// `batter_axum::low_level::dependency_readiness` with the same caller obligations.
+///
+/// Migration: `batter_axum::low_level::readiness`, the status-only lifecycle
+/// probe, is removed. Serve this handler with
+/// [`ReadinessPolicy::lifecycle_only`] for the same 200 or 503 statuses; it
+/// also selects INFO rather than WARN for an expected Starting or Draining 503.
 pub async fn dependency_readiness<E>(State(policy): State<ReadinessPolicy<E>>) -> Response {
     policy.response()
 }

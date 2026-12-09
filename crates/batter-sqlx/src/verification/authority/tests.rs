@@ -1,3 +1,6 @@
+use crate::verification::authority::privileges::OwnerAllowance;
+use crate::verification::authority::privileges::SuperuserAllowance;
+
 use super::privileges::{
     actual_for_capability_source, inspect_acl_object_collect, routine_matches,
 };
@@ -145,8 +148,6 @@ fn active_createrole_reaches_admin_through_all_membership_edges() {
 #[test]
 fn membership_edge_inherit_controls_nested_subjects_not_role_attribute() {
     let root = role(1, "root");
-    // PostgreSQL's role-level INHERIT flag is not the membership edge
-    // policy used by the PG18 role graph. The edge remains effective.
     let inherited_login = role(2, "login");
     let nested = role(3, "nested");
     let predefined = role(4, "pg_read_all_data");
@@ -167,9 +168,6 @@ fn membership_edge_inherit_controls_nested_subjects_not_role_attribute() {
             set: false,
         },
     ];
-    // The test helper cannot currently model rolinherit (it is deliberately
-    // not part of RoleInfo), so the important oracle is the nested edge
-    // closure: an active login reaches both inherited roles.
     let graph = RoleGraph::new(&roles, &memberships, Some(2), 99);
     let capabilities = graph
         .capability_roles()
@@ -331,8 +329,8 @@ fn allowed_owner_authority_remains_available_to_follow_on_checks() {
         1,
         &[],
         &[],
-        true,
-        false,
+        OwnerAllowance::Allow,
+        SuperuserAllowance::Deny,
         &super::privileges::PublicPolicy::from_grants(&[]),
         PublicObject::Database,
         &[ObjectPrivilege::Execute],
@@ -421,9 +419,8 @@ fn routine_matching_uses_quoted_structural_identity_and_canonical_types() {
             [RoutineType::new("pg_catalog", "int4").unwrap()],
         )
         .unwrap(),
-        privileges: vec![AllowedPrivilege::new(
+        privileges: vec![AllowedPrivilege::privilege(
             crate::verification::policy::ObjectPrivilege::Execute,
-            false,
         )],
         allow_owner: false,
         allow_security_definer: false,
@@ -461,9 +458,8 @@ fn routine_matching_preserves_catalog_case_and_true_array_identity() {
     };
     let policy = |type_name: RoutineType| RoutinePolicy {
         routine: RoutineSignature::new("quoted.schema", "quoted.function", [type_name]).unwrap(),
-        privileges: vec![AllowedPrivilege::new(
+        privileges: vec![AllowedPrivilege::privilege(
             crate::verification::policy::ObjectPrivilege::Execute,
-            false,
         )],
         allow_owner: false,
         allow_security_definer: false,

@@ -1,8 +1,22 @@
 //! PostgreSQL 18 contracts for owned scopes; included in the explicit live runner.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "atomic_live/cancellation.rs"]
 mod cancellation;
+#[path = "atomic_live/checked_types.rs"]
+mod checked_types;
 #[path = "atomic_live/commit.rs"]
 mod commit;
+#[path = "atomic_live/decision_backend.rs"]
+mod decision_backend;
+#[path = "atomic_live/decision_read.rs"]
+mod decision_read;
+#[path = "atomic_live/decision_schema.rs"]
+mod decision_schema;
+#[path = "atomic_live/decision_table.rs"]
+mod decision_table;
+#[path = "atomic_live/decision_types.rs"]
+mod decision_types;
 #[path = "atomic_live/fail_fast.rs"]
 mod fail_fast;
 #[path = "atomic_live/fail_fast_context.rs"]
@@ -21,6 +35,12 @@ mod policy_cancellation;
 mod policy_context;
 #[path = "atomic_live/profile.rs"]
 mod profile;
+#[path = "atomic_live/profile_batch.rs"]
+mod profile_batch;
+#[path = "profile/hook_events.rs"]
+mod profile_hook_events;
+#[path = "atomic_live/profile_login.rs"]
+mod profile_login;
 #[path = "atomic_live/profile_timeout_drift.rs"]
 mod profile_timeout_drift;
 #[path = "atomic_live/profile_timeout_expiry.rs"]
@@ -29,6 +49,8 @@ mod profile_timeout_expiry;
 mod profile_timeouts;
 #[path = "atomic_live/profiled_pool.rs"]
 mod profiled_pool;
+#[path = "atomic_live/profiled_pool_drift.rs"]
+mod profiled_pool_drift;
 #[path = "atomic_live/query_helpers.rs"]
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
@@ -51,6 +73,10 @@ use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
 use support::{Fixture, Result};
 
 async fn fixture() -> Result<Fixture> {
+    versioned_fixture().await
+}
+
+async fn versioned_fixture<T>() -> Result<Fixture<T>> {
     let mut fixture = Fixture::new().await?;
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&mut fixture.observer)

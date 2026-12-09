@@ -11,6 +11,7 @@ mod execution;
 mod handler;
 mod identifier_macros;
 mod identifiers;
+mod invocation;
 mod runtime_types;
 mod spec;
 mod status;
@@ -19,11 +20,17 @@ mod typed_handler;
 mod workflow_enqueue;
 
 pub use dead_letter::{JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason};
-pub use execution::{JobExecution, JobExecutionError, JobExecutionServices, JobExecutionUpdate};
+pub use execution::{
+    JobCallbackInterruption, JobExecution, JobExecutionError, JobExecutionServices,
+    JobExecutionUpdate,
+};
 pub use handler::{ExecutionHandlerAdapter, JobExecutionHandler, JobHandler, JobHandlerRegistry};
 pub use identifiers::{
     IdentifierValidationError, JobType, JobTypeName, StepKey, StepKeyName, WorkflowType,
     WorkflowTypeName,
+};
+pub use invocation::{
+    JobInvocation, JobInvocationEnded, JobInvocationHookPanics, JobInvocationOwner,
 };
 pub use runtime_types::{
     JobCompletion, JobCompletionDisposition, JobContext, JobFailure, JobProgressValidationError,

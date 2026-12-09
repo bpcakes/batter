@@ -8,7 +8,9 @@ use axum::{
     middleware,
     routing::{any, get},
 };
-use batter_axum::{HttpObservationLevel, RequestPolicy, ResponseConstructionBudget, observe_http};
+use batter_axum::{
+    HttpObservationLevel, RequestPolicy, ResponseConstructionBudget, low_level::operational_http,
+};
 use batter_core::lifecycle::ShutdownHandle;
 use std::{
     collections::BTreeMap,
@@ -69,7 +71,6 @@ struct Events(Arc<Mutex<Vec<Completion>>>);
 impl<S: Subscriber> Layer<S> for Events {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let mut fields = Fields::default();
-        // Only read this event's fields: span formatting cannot satisfy the oracle.
         event.record(&mut fields);
         if event.metadata().target() == "batter"
             && fields.0.get("message")
@@ -131,7 +132,7 @@ impl Events {
 
 #[tokio::test(start_paused = true)]
 async fn completion_fields_belong_to_events_at_every_level_with_independent_span_filtering() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         for (level, status, outcome) in [
             (
                 Level::ERROR,
@@ -198,32 +199,31 @@ async fn rejected_and_unmatched_requests_keep_event_fields_without_info_spans() 
         panic!("handler must not execute")
     }
 
-    for mode in [Boundary::Split, Boundary::Combined] {
-        let events = Events::default();
-        let router = mode.apply(
-            Router::new().route("/work", get(must_not_run)),
-            RequestPolicy::new(
-                ShutdownHandle::new_unapproved().operation_admission(),
-                ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-            ),
-        );
-        assert_eq!(
-            router
-                .oneshot(request("GET", "/work"))
-                .with_subscriber(events.dispatch(Level::WARN))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        events.assert_completion(Level::WARN, Some(503), "server_error", "/work", "GET");
-        assert!(!events.0.lock().unwrap()[0].has_parent);
-    }
+    let mode = Boundary::Split;
+    let events = Events::default();
+    let router = mode.apply(
+        Router::new().route("/work", get(must_not_run)),
+        RequestPolicy::new(
+            ShutdownHandle::new_unapproved().operation_admission(),
+            ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
+        ),
+    );
+    assert_eq!(
+        router
+            .oneshot(request("GET", "/work"))
+            .with_subscriber(events.dispatch(Level::WARN))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    events.assert_completion(Level::WARN, Some(503), "server_error", "/work", "GET");
+    assert!(!events.0.lock().unwrap()[0].has_parent);
 
     let events = Events::default();
     let router = Router::new()
         .fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR })
-        .layer(middleware::from_fn(observe_http));
+        .layer(middleware::from_fn(operational_http));
     assert_eq!(
         router
             .oneshot(request("GET", "/secret-unmatched?secret-query=1"))
@@ -239,7 +239,7 @@ async fn rejected_and_unmatched_requests_keep_event_fields_without_info_spans() 
 
 #[test]
 fn dropped_future_keeps_event_fields_and_first_poll_dispatch_without_info_spans() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         let events = Events::default();
         let ambient = Capture::new();
         ambient.block_on(async {
@@ -265,7 +265,6 @@ fn dropped_future_keeps_event_fields_and_first_poll_dispatch_without_info_spans(
                 Poll::Ready(())
             })
             .await;
-            // WithSubscriber protects polling only; Batter must protect destruction.
             drop(future);
         });
         events.assert_completion(Level::WARN, None, "dropped", "/records/{id}", "GET");

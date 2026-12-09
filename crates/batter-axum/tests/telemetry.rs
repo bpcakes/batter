@@ -1,4 +1,7 @@
-#[allow(dead_code)]
+//! HTTP telemetry records the actual status without untrusted request values.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+#[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../test-support/capture.rs"]
 mod capture;
 
@@ -17,7 +20,10 @@ async fn http_observes_actual_failure_status_and_nested_context_without_untruste
         middleware,
         routing::any,
     };
-    use batter_axum::{RequestPolicy, ResponseConstructionBudget, request_scope};
+    use batter_axum::{
+        RequestPolicy, ResponseConstructionBudget,
+        low_level::{operational_http, request_admission},
+    };
     use batter_core::lifecycle::ShutdownHandle;
     use tower::ServiceExt;
 
@@ -46,8 +52,9 @@ async fn http_observes_actual_failure_status_and_nested_context_without_untruste
                     handle.operation_admission(),
                     ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
                 ),
-                request_scope,
-            ));
+                request_admission,
+            ))
+            .layer(middleware::from_fn(operational_http));
         for method in ["GET", "SECRET-CUSTOM-METHOD"] {
             let request = Request::builder()
                 .method(method)
@@ -127,7 +134,10 @@ async fn readiness_rejection_has_http_status_telemetry_before_any_handler_runs()
         middleware,
         routing::get,
     };
-    use batter_axum::{RequestPolicy, ResponseConstructionBudget, request_scope};
+    use batter_axum::{
+        RequestPolicy, ResponseConstructionBudget,
+        low_level::{operational_http, request_admission},
+    };
     use batter_core::lifecycle::ShutdownHandle;
     use tower::ServiceExt;
 
@@ -139,8 +149,9 @@ async fn readiness_rejection_has_http_status_telemetry_before_any_handler_runs()
                 ShutdownHandle::new_unapproved().operation_admission(),
                 ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
             ),
-            request_scope,
-        ));
+            request_admission,
+        ))
+        .layer(middleware::from_fn(operational_http));
     let response = router
         .oneshot(Request::builder().uri("/work").body(Body::empty()).unwrap())
         .with_subscriber(capture.dispatch.clone())

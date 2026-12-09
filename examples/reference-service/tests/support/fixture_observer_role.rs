@@ -12,22 +12,22 @@ use super::{
 };
 
 pub async fn restricted_observer_sees_other_role() -> ProbeResult {
-    role_case(false).await
+    role_case(BodyOutcome::Success).await
 }
 
 pub async fn role_cleanup_after_assertion() -> ProbeResult {
-    role_case(true).await
+    role_case(BodyOutcome::Panic).await
 }
 
-async fn role_case(inject_panic: bool) -> ProbeResult {
+async fn role_case(inject_panic_choice: BodyOutcome) -> ProbeResult {
+    let inject_panic = inject_panic_choice == BodyOutcome::Panic;
     let catalog = admin().await?;
-    // The SQL identifier contains only this literal prefix and decimal digits.
     let role = format!(
         "fixture_monitor_{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
     let password = create_role(&catalog, &role).await?;
-    let result = restricted_case(&catalog, &role, &password, inject_panic).await;
+    let result = restricted_case(&catalog, &role, &password, inject_panic_choice).await;
     let removed = sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
         .execute(&catalog)
         .await;
@@ -56,10 +56,7 @@ async fn role_case(inject_panic: bool) -> ProbeResult {
     Ok(())
 }
 
-async fn create_role(catalog: &PgPool, role: &str) -> Result<String, sqlx::Error> {
-    // PostgreSQL quotes the identifier/literals, generates fresh random credentials
-    // and sets expiry from its own clock. A killed process cannot leave a known,
-    // permanently valid password; expiry does not promise role removal.
+pub(super) async fn create_role(catalog: &PgPool, role: &str) -> Result<String, sqlx::Error> {
     let (password, statement): (String, String) = sqlx::query_as(
         "WITH credentials AS MATERIALIZED (SELECT gen_random_uuid()::text AS password)
          SELECT password, format(
@@ -80,8 +77,9 @@ async fn restricted_case(
     catalog: &PgPool,
     role: &str,
     password: &str,
-    inject_panic: bool,
+    inject_panic: BodyOutcome,
 ) -> ProbeResult {
+    let inject_panic = inject_panic == BodyOutcome::Panic;
     let observer_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -93,8 +91,6 @@ async fn restricted_case(
                 .password(password),
         )
         .await?;
-    // Keep the pool in this cleanup owner while the assertion-bearing task runs.
-    // Its native JoinError cannot unwind past pool close and the caller's DROP ROLE.
     let body_pool = observer_pool.clone();
     let body_catalog = catalog.clone();
     let result = tokio::spawn(async move {
@@ -165,4 +161,10 @@ async fn observe_other_role(catalog: &PgPool, pool: &PgPool) -> ProbeResult {
         FixtureError::ObservationTimeout
     ));
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BodyOutcome {
+    Panic,
+    Success,
 }

@@ -1,4 +1,4 @@
-//! Typed collector outcomes, transport bounds and noninterference.
+use crate::ExportTiming;
 
 use super::collector::{BODY_MARKER, Behavior};
 use super::{
@@ -97,7 +97,6 @@ fn every_collector_response_maps_to_one_closed_outcome_without_retry() {
         });
         assert_eq!(outcome, expected, "{behavior:?}");
         assert!(started.elapsed() < SHORT.attempt + Duration::from_secs(1));
-        // One dispatch per attempt: partial success and failures are never retried.
         assert_eq!(harness.collector().requests().len(), 1, "{behavior:?}");
         assert!(!format!("{outcome:?}").contains(BODY_MARKER));
     }
@@ -136,7 +135,6 @@ fn oversized_payloads_and_requests_outside_an_attempt_are_never_sent() {
             .unwrap()
     };
     harness.runtime.block_on(async {
-        // No open attempt: only the export owner may authorize a send.
         assert!(client.send_bytes(request(Vec::new())).await.is_err());
         slot.begin(Instant::now() + Duration::from_secs(1));
         let oversized = request(vec![0; PAYLOAD_MAX_BYTES + 1]);
@@ -158,27 +156,29 @@ fn outer_deadline_classification_uses_only_typed_evidence() {
     let evidence = |phase, outcome| Evidence { phase, outcome };
     let failed = ExportOutcome::Failed;
     assert_eq!(
-        classify(true, evidence(Phase::Receiving, None)),
+        classify(ExportTiming::TimedOut, evidence(Phase::Receiving, None)),
         failed(ExportFailure::BodyTimedOut)
     );
     for phase in [Phase::Prepared, Phase::Sending] {
         assert_eq!(
-            classify(true, evidence(phase, None)),
+            classify(ExportTiming::TimedOut, evidence(phase, None)),
             failed(ExportFailure::HeadersTimedOut)
         );
     }
     assert_eq!(
-        classify(false, evidence(Phase::Prepared, None)),
+        classify(ExportTiming::Returned, evidence(Phase::Prepared, None)),
         failed(ExportFailure::Encoding)
     );
-    // Typed transport evidence wins over the outer race.
     assert_eq!(
-        classify(true, evidence(Phase::Receiving, Some(Ok(())))),
+        classify(
+            ExportTiming::TimedOut,
+            evidence(Phase::Receiving, Some(Ok(())))
+        ),
         ExportOutcome::Acknowledged
     );
     assert_eq!(
         classify(
-            false,
+            ExportTiming::Returned,
             evidence(Phase::Sending, Some(Err(ExportFailure::Refused)))
         ),
         failed(ExportFailure::Refused)
@@ -198,8 +198,6 @@ fn stalled_collector_and_series_storm_change_no_result_or_bound() {
         .into_context();
     let (outcome, value) = harness.run(&recorder, async {
         tokio::join!(session.attempt(Instant::now() + SHORT.attempt), async {
-            // The only request is stalled at the collector. Recording neither
-            // waits for it nor queues anything behind it.
             let started = Instant::now();
             for index in 0..10_000 {
                 let storm = batter_core::telemetry::metrics::facade::Key::from_name(format!(
@@ -222,7 +220,6 @@ fn stalled_collector_and_series_storm_change_no_result_or_bound() {
         ExportOutcome::Failed(ExportFailure::HeadersTimedOut)
     );
     assert_eq!(state.rejections().unknown_names, 10_000);
-    // Only the operation's completion counter and duration histogram exist.
     assert_eq!(state.admitted(), 2);
     harness.collector().set(Behavior::Accept);
     let (_, report) = harness.run(&recorder, async {

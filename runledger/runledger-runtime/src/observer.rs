@@ -12,6 +12,9 @@ use uuid::Uuid;
 use crate::panic_payload::panic_payload_message;
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 const OBSERVER_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(not(test))]
 const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,7 +96,6 @@ impl JobSucceededEvent {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct JobContinuedEvent {
-    /// Identity of the successfully completed run slice.
     pub job: ObservedJob,
     pub duration: Duration,
     pub next_run_number: i32,
@@ -131,24 +133,17 @@ impl JobContinuedEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobFailureDisposition {
-    /// Another attempt was scheduled from a relative delay.
     RetryScheduled {
-        /// Persisted positive delay, rounded up to millisecond precision.
         retry_delay_ms: i32,
-        /// Effective claim time calculated from the PostgreSQL completion clock.
         next_run_at: DateTime<Utc>,
     },
-    /// The handler's lower bound selected the effective retry schedule.
     RetryScheduledAt {
-        /// Handler not-before time, rounded up to PostgreSQL microsecond
-        /// precision.
         requested_retry_at: DateTime<Utc>,
-        /// Effective claim time. This is never earlier than policy backoff.
         next_run_at: DateTime<Utc>,
     },
-    /// No retry was scheduled and the job was dead-lettered.
-    DeadLettered { reason: JobDeadLetterReason },
-    /// A future persistence disposition unknown to this runtime version.
+    DeadLettered {
+        reason: JobDeadLetterReason,
+    },
     Unknown,
 }
 
@@ -157,9 +152,7 @@ pub enum JobFailureDisposition {
 pub struct JobFailedEvent {
     pub job: ObservedJob,
     pub duration: Duration,
-    /// Handler failure, including any requested retry timing.
     pub failure: JobFailure,
-    /// Authoritative post-commit retry or dead-letter outcome.
     pub disposition: JobFailureDisposition,
 }
 
@@ -183,11 +176,8 @@ impl JobFailedEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobCompletionPersistenceOperation {
-    /// Terminal-success persistence failed.
     Success,
-    /// Successful handler-continuation persistence failed.
     Continuation,
-    /// Failure/retry/dead-letter persistence failed.
     Failure,
 }
 
@@ -520,7 +510,6 @@ where
                 attempt = job.attempt,
                 max_attempts = job.max_attempts,
                 worker_id = %job.worker_id,
-                panic = %panic_message,
                 "job lifecycle observer panicked"
             );
             Some(crate::RuntimeCallbackFailure::Panicked {

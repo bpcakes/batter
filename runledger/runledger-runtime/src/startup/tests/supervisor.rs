@@ -9,7 +9,6 @@ async fn closed_pool() -> runledger_postgres::DbPool {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
         .expect("valid lazy pool");
-    // No runtime loop can complete any database operation against this pool.
     pool.close().await;
     pool
 }
@@ -45,7 +44,6 @@ async fn initialization_does_not_require_database_success_or_queue_activity() {
         observer.snapshot(),
         RuntimeStartup::Starting { .. }
     ));
-    // Cancelling this first observation does not cancel startup or lose updates.
     tokio::select! {
         biased;
         state = observer.wait_initialized() => panic!("loops have not been polled yet: {state:?}"),

@@ -69,8 +69,6 @@ impl PgFailurePolicy<()> for Policy {
     }
 }
 
-// Explicit inspection keeps native causes available; default formatting is not
-// used as an error oracle. Most variants are exercised in the foundation suite.
 impl ConsumerError {
     fn retained_cause(&self) -> &dyn std::fmt::Debug {
         match self {
@@ -115,8 +113,28 @@ async fn exercise_policy(fast: bool) {
     };
     let work = async |mut scope: runledger_postgres::PgPolicyIntentScope<'_, (), Policy>| {
         check_intent_queries(&mut scope).await?;
-        scope.record_required_job_enqueue_intent(&intent).await?;
+        let accepted = scope.record_required_job_enqueue_intent(&intent).await?;
+        let observed = scope
+            .reconcile_job_enqueue_intent(
+                runledger_postgres::jobs::JobScope::Global,
+                accepted.intent_id(),
+            )
+            .await?;
+        assert!(matches!(
+            observed,
+            runledger_postgres::IntentReconciliation::Retained(_)
+        ));
         let mut queue = scope.queue();
+        let observed = queue
+            .reconcile_job_enqueue_intent(
+                runledger_postgres::jobs::JobScope::Global,
+                accepted.intent_id(),
+            )
+            .await?;
+        assert!(matches!(
+            observed,
+            runledger_postgres::IntentReconciliation::Retained(_)
+        ));
         queue.enqueue_job(&request).await?;
         check_queue_queries(&mut queue).await?;
         Ok(())
@@ -137,8 +155,6 @@ async fn exercise_policy(fast: bool) {
             .expect("read committed queue row");
     assert_eq!(count, 1);
 
-    // A required conflict uses the same consumer error as SQL, with no wrapping
-    // or type annotation at any question-mark in the transaction body.
     sqlx::query("UPDATE job_enqueue_intents SET status = 'CONFLICTED', promotion_attempts = 1, last_attempted_at = now(), conflicted_at = now(), last_error_code = 'fixture_conflict', last_error_message = 'persisted conflict fixture' WHERE idempotency_key = 'policy-key'")
         .execute(&pool).await.expect("seed persisted conflict");
     let work = async |mut scope: runledger_postgres::PgPolicyIntentScope<'_, (), Policy>| {
@@ -397,8 +413,6 @@ async fn observation_and_resource_enqueue_preserve_native_errors_and_recover() {
     let (pool, database) = setup_ephemeral_pool("atomic_policy_recovery", 4).await;
     let profiled = support::profiled_database(&pool).await;
     support::register_test_job_definition(&pool, "test.atomic.policy.recovery").await;
-    // Fail inside each named operation's SQL, so continuing requires actual
-    // savepoint recovery rather than only handling a validation rejection.
     sqlx::raw_sql(
         "CREATE TABLE policy_recovery_audit (id integer);
          ALTER TABLE job_enqueue_intents ADD CONSTRAINT policy_intent_rejected

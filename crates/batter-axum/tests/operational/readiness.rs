@@ -8,7 +8,8 @@ use axum::{
 };
 use batter_axum::{
     HttpObservationLevel, ReadinessDecision, ReadinessPolicy, default_readiness_level,
-    dependency_readiness, operational_http, readiness_status,
+    low_level::{dependency_readiness, operational_http},
+    readiness_status,
 };
 use batter_core::{
     cleanup::CleanupBudget,
@@ -170,7 +171,7 @@ async fn decisions_are_read_only_and_distinguish_all_dependency_and_process_stat
         );
         let stopped = ReadinessPolicy::new(supervisor.status(), monitor.reader());
         let report = supervisor.start().wait().await.unwrap();
-        assert!(!report.is_success()); // Empty supervisor, used only to observe terminal state.
+        assert!(!report.is_success());
         assert_response(&stopped, unready(ReadinessUnreadyReason::Stopped)).await;
     }
     .with_subscriber(capture.dispatch.clone())
@@ -303,7 +304,6 @@ async fn supervised_monitor_stop_during_drain_stays_info_until_process_stops() {
             .await
             .unwrap()
             .unwrap();
-        // The sole writer has sampled before waiting for its next interval.
         assert_eq!(reader.snapshot().status(), HealthStatus::Healthy);
         assert_response(&policy, ReadinessDecision::Ready).await;
         handle.request();

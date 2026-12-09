@@ -10,10 +10,16 @@ fn native_endpoint_mapping_preserves_credentials_tls_and_encoded_values() {
 }
 
 pub(crate) fn native_options() {
-    for host in ["localhost", "127.0.0.1", "[::1]"] {
+    for (host, native_host) in [
+        ("localhost", "localhost"),
+        ("local%68ost", "localhost"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("[::1]", "[::1]"),
+        ("%3A%3A1", "[::1]"),
+    ] {
         let root = load(&[("DATABASE_URL", &format!("postgresql://user%40name:fake%2540pass%3Aword@{host}:6543/data%2Fbase?sslmode=verify-full&application_name=configured%20app"))]).unwrap();
         let options = root.connect_options_from_process().unwrap();
-        assert_eq!(options.get_host(), host.trim_matches(['[', ']']));
+        assert_eq!(options.get_host(), native_host.trim_matches(['[', ']']));
         assert_eq!(options.get_port(), 6543);
         assert_eq!(options.get_username(), "user@name");
         assert_eq!(options.get_database(), Some("data/base"));
@@ -21,17 +27,12 @@ pub(crate) fn native_options() {
         assert_eq!(options.get_application_name(), Some("configured app"));
         assert!(options.get_socket().is_none());
         assert!(options.get_options().is_none());
-        // Deliberate native URL exposure with fake credentials only.
-        // SQLx 0.9's URL formatter does not bracket a setter-provided IPv6 host.
-        // Credential round-tripping is checked on DNS/IPv4; the separate native
-        // wire test below proves IPv6 credentials and endpoint consumption.
-        if host != "[::1]" {
-            let native_url = options.to_url_lossy();
-            let password = percent_encoding::percent_decode_str(native_url.password().unwrap())
-                .decode_utf8()
-                .unwrap();
-            assert_eq!(password, "fake%40pass:word");
-        }
+        let native_url = options.to_url_lossy();
+        assert_eq!(native_url.host_str(), Some(native_host));
+        let password = percent_encoding::percent_decode_str(native_url.password().unwrap())
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(password, "fake%40pass:word");
     }
     let root = load(&[(
         "DATABASE_URL",
@@ -66,6 +67,32 @@ pub(crate) fn native_options() {
     ] {
         assert!(!text.contains("secret-maintenance-marker"));
         assert!(text.contains("PreparedMaintenance([REDACTED])"));
+    }
+}
+
+#[test]
+fn serving_and_maintenance_reject_decoded_host_delimiters() {
+    for host in [
+        "%5Blocalhost",
+        "localhost%5D",
+        "%5Blocalhost%5D",
+        "local%5Bhost",
+        "%5B%3A%3A1%5D",
+        "%2Ftmp",
+        "host%3Ainvalid",
+    ] {
+        let url = format!("postgres://user:secret-marker@{host}/db?sslmode=disable");
+        let serving = load(&[("DATABASE_URL", &url)]).unwrap_err();
+        let maintenance = MaintenanceSettings::from_sources(
+            None,
+            SettingsSource::default(),
+            source(&[("DATABASE_URL", &url)]),
+        )
+        .unwrap_err();
+        for error in [serving, maintenance] {
+            assert_eq!(error.field(), "DATABASE_URL");
+            assert!(!format!("{error} {error:?}").contains("secret-marker"));
+        }
     }
 }
 
@@ -183,9 +210,6 @@ fn inert_serving_preparation() {
     let address = listener.local_addr().unwrap();
     let settings = load(&[("BATTER_BIND", &address.to_string())]).unwrap();
 
-    // This function intentionally runs without a Tokio runtime. Spawning would
-    // panic, and attempting to bind the configured address would fail because
-    // this test owns it already.
     let prepared = batter_example_reference_service::runtime::prepare(settings).unwrap();
     assert_eq!(format!("{prepared:?}"), "PreparedServing([REDACTED])");
     drop(prepared);
@@ -203,7 +227,6 @@ fn environment_child(scenario: &str) {
         "valid-passfile-ignored" => {
             let settings = loaded.unwrap();
             let options = settings.connect_options_from_process().unwrap();
-            // Empty explicit maintenance password must not pick up the fake .pgpass value.
             assert!(options.to_url_lossy().password().is_none_or(str::is_empty));
             super::live_endpoint::check_no_passfile(&std::env::var("DATABASE_URL").unwrap());
             eprintln!("configuration-child:passfile-ignored");
@@ -284,7 +307,6 @@ pub(crate) async fn native_ipv6() {
             let mut password = vec![0; length as usize - 4];
             socket.read_exact(&mut password).await.unwrap();
             assert_eq!(password, b"fake%40pass:word\0");
-            // Intentionally end the fake server after authentication evidence.
         };
         let (connected, ()) = tokio::join!(options.connect(), server);
         assert!(connected.is_err());

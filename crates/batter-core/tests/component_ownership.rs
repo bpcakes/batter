@@ -1,4 +1,6 @@
 //! A direct component join is meaningful only with an application-owned child protocol.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 use batter_core::{
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
@@ -20,8 +22,6 @@ fn snapshot(events: &Events) -> Vec<&'static str> {
 }
 
 async fn bounded(future: impl Future<Output = ()>) {
-    // Paused Tokio time bounds yielding deadlocks, not non-yielding execution.
-    // Non-yielding evidence belongs to the independent subprocess suite.
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("component comparison exceeded virtual-time bound");
@@ -156,7 +156,6 @@ async fn nonconforming_component() {
                 }
             });
             initialized_rx.await.unwrap();
-            // Only the test retains this handle. The registered wrapper never joins it.
             child_tx.send(child).unwrap();
             let signal = signal.acknowledge_started();
             signal.draining().await;

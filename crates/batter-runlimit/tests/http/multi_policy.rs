@@ -21,9 +21,7 @@ async fn protected_batch_denies_each_policy_without_charging_other_checks() {
     .in_process();
 
     let cases = [
-        // Charge owner-a and peer one.
         ("Bearer secret-a", "127.0.0.1:10001", StatusCode::OK, 1),
-        // Owner-a is exhausted; the failed batch must leave peer two available.
         (
             "Bearer secret-a",
             "127.0.0.2:10002",
@@ -31,7 +29,6 @@ async fn protected_batch_denies_each_policy_without_charging_other_checks() {
             1,
         ),
         ("Bearer secret-b", "127.0.0.2:10002", StatusCode::OK, 2),
-        // Peer two is exhausted; the failed batch must leave owner-c available.
         (
             "Bearer secret-c",
             "127.0.0.2:10002",
@@ -57,12 +54,9 @@ fn http_policy_modes_are_validated_at_construction() {
         HttpQuota::new(
             Quota::new(memory()),
             policies,
+            hasher,
             |_input: AuthInput| async { Ok::<_, AuthError>(Principal("owner-a")) },
-            move |principal: &Principal, _peer: DirectPeer, policy: &FixedWindowPolicy| {
-                hasher
-                    .hash_for(policy, principal.0)
-                    .into_unbound_subject_key()
-            },
+            |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
         )
     };
 

@@ -1,11 +1,8 @@
-//! Routers built outside `GuardedRouter` serve only their declared routes,
-//! inside their group's policy.
-
 use super::{
     capture::Capture,
     support::{
-        ORIGIN, SECOND, assert_not_private, assert_private, body_text, browser_group, count,
-        exact_origin, from_origin, ready_handle, request, request_policy,
+        ORIGIN, SECOND, assert_not_private, assert_private, body_text, browser_group, completions,
+        count, exact_origin, from_origin, ready_handle, request, request_policy,
     },
 };
 use axum::{
@@ -17,7 +14,7 @@ use axum::{
     routing::{MethodRouter, get, put},
 };
 use batter_axum::{
-    GuardedRouter, HttpBoundary, ProbePath, RouteGroup, RouteInventory,
+    GuardedRouter, HttpBoundary, InProcessClient, ProbePath, RouteGroup, RouteInventory,
     browser::PrivateResponsePolicy,
 };
 use batter_core::lifecycle::ShutdownHandle;
@@ -26,7 +23,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::time::Instant;
-use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 
 #[derive(Clone)]
@@ -40,9 +36,6 @@ fn undeclared_route(calls: &Arc<AtomicUsize>) -> MethodRouter<Catalog> {
     })
 }
 
-/// A stateful router as another router builder would produce it, with one
-/// undeclared route inside the declared paths, one outside them, and its own
-/// fallback. `undeclared` counts calls to everything the inventory omits.
 fn catalog(undeclared: &Arc<AtomicUsize>) -> Router<Catalog> {
     let fallback = undeclared.clone();
     Router::new()
@@ -79,7 +72,7 @@ fn default_routes() -> GuardedRouter {
         .fallback(|| async { (StatusCode::NOT_FOUND, "default fallback") })
 }
 
-async fn with_items_group(handle: &ShutdownHandle, items: GuardedRouter) -> Router {
+async fn with_items_group(handle: &ShutdownHandle, items: GuardedRouter) -> InProcessClient {
     let policy = browser_group(
         handle,
         3 * SECOND,
@@ -94,11 +87,11 @@ async fn with_items_group(handle: &ShutdownHandle, items: GuardedRouter) -> Rout
         .assemble(default_routes())
         .await
         .unwrap()
-        .into_router()
+        .in_process()
 }
 
-async fn call(app: &Router, request: Request) -> (StatusCode, HeaderMap, String) {
-    let response = app.clone().oneshot(request).await.unwrap();
+async fn call(app: &InProcessClient, request: Request) -> (StatusCode, HeaderMap, String) {
+    let response = app.request(request).await;
     let status = response.status();
     let headers = response.headers().clone();
     (status, headers, body_text(response).await)
@@ -113,11 +106,9 @@ async fn admitted_router_serves_declared_routes_inside_its_group_policy() {
     let (status, headers, body) = call(&app, request(Method::GET, "/items")).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "catalog"));
     assert_private(&headers, "no-referrer");
-    // Native routing runs once: one path parameter and one matched pattern.
     let (status, _, body) = call(&app, request(Method::GET, "/items/7")).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "7:/items/{id}"));
 
-    // The group's mutation checks and method handling cover the admitted routes.
     let cross_site = from_origin(Method::PUT, "/items/7", "https://attacker.example");
     let (status, headers, body) = call(&app, cross_site).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -127,7 +118,6 @@ async fn admitted_router_serves_declared_routes_inside_its_group_policy() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert_private(&headers, "no-referrer");
 
-    // Undeclared routes and the router's own fallback never serve a request.
     for path in ["/items/featured", "/hidden", "/missing"] {
         let (status, headers, body) = call(&app, request(Method::GET, path)).await;
         assert_eq!(
@@ -186,7 +176,7 @@ async fn nesting_merging_and_layers_carry_the_admitted_router() {
         .assemble(default)
         .await
         .unwrap()
-        .into_router();
+        .in_process();
 
     for (path, expected) in [
         ("/v1/items/7", "7:/v1/items/{id}"),
@@ -212,13 +202,12 @@ async fn nesting_merging_and_layers_carry_the_admitted_router() {
     }
     assert_eq!(count(&undeclared), 0);
 
-    // A route layer applied to an admitted router alone needs no native route.
     let alone = declared_catalog(&undeclared).route_layer(middleware::map_response(route_tag));
     let app = HttpBoundary::new(request_policy(&ready_handle(), SECOND))
         .assemble(alone)
         .await
         .unwrap()
-        .into_router();
+        .in_process();
     let (status, headers, _) = call(&app, request(Method::GET, "/items")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["x-layer"], "route");
@@ -250,7 +239,7 @@ async fn nested_fallback_captures_stay_out_of_admitted_routes() {
         } else {
             default = default.merge(items);
         }
-        let app = boundary.assemble(default).await.unwrap().into_router();
+        let app = boundary.assemble(default).await.unwrap().in_process();
         for (path, status, body) in [
             ("/tenants/acme/items/7", StatusCode::OK, "acme:7"),
             ("/tenants/acme/profile", StatusCode::OK, "profile:acme"),
@@ -284,7 +273,6 @@ async fn a_slash_named_capture_extracts_its_value() {
     assert_eq!((status, body.as_str()), (StatusCode::OK, "7"));
 }
 
-/// A layer that counts how often Axum builds the service it wraps.
 #[derive(Clone)]
 struct CountBuilds(Arc<AtomicUsize>);
 
@@ -302,7 +290,6 @@ async fn served_requests_reuse_layers_built_before_serving() {
     for admitted in [false, true] {
         let builds = Arc::new(AtomicUsize::new(0));
         let handle = ready_handle();
-        // A handler fallback, unlike Axum's default one, is layered lazily.
         let default = default_routes().layer(CountBuilds(builds.clone()));
         let mut boundary = HttpBoundary::new(request_policy(&handle, SECOND));
         if admitted {
@@ -315,26 +302,13 @@ async fn served_requests_reuse_layers_built_before_serving() {
             let group = RouteGroup::new("items", request_policy(&handle, SECOND), items);
             boundary = boundary.with_group(group).unwrap();
         }
-        let assembled = boundary.assemble(default).await.unwrap();
-        // Prepare the router once, as registration with the direct peer does.
-        let app = assembled
-            .into_router()
-            .into_make_service()
-            .oneshot(())
-            .await
-            .unwrap();
+        let app = boundary.assemble(default).await.unwrap().in_process();
         let built = count(&builds);
         for path in ["/work", "/items/7", "/work", "/items/8", "/missing"] {
             call(&app, request(Method::GET, path)).await;
         }
         assert_eq!(count(&builds), built, "admitted={admitted}");
     }
-}
-
-fn completions(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter(|line| line.contains("HTTP response boundary finished"))
-        .collect()
 }
 
 #[test]
@@ -388,8 +362,11 @@ fn aborted_admitted_request_is_destroyed_under_its_first_poll_dispatch() {
             GuardedRouter::from_router(converted, RouteInventory::new(["/items/{id}"]).unwrap());
         let app = with_items_group(&ready_handle(), items).await;
         let task = tokio::spawn(
-            app.oneshot(from_origin(Method::PUT, "/items/7", ORIGIN))
-                .with_subscriber(scoped.dispatch.clone()),
+            async move {
+                app.request(from_origin(Method::PUT, "/items/7", ORIGIN))
+                    .await
+            }
+            .with_subscriber(scoped.dispatch.clone()),
         );
         started_rx.await.unwrap();
         task.abort();

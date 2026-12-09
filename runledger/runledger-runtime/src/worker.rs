@@ -11,9 +11,13 @@ mod completion;
 mod dead_letter;
 mod execution;
 mod execution_services;
+mod invocation;
 mod observers;
 
-use self::execution::ClaimedJobExecution;
+use self::execution::{
+    ClaimedJobExecution, is_lease_owner_mismatch_error,
+    is_unstarted_claim_release_not_applicable_error,
+};
 use self::observers::TerminalObserverTasks;
 use crate::RuntimeLoopExit;
 use crate::WorkerError;
@@ -21,6 +25,8 @@ use crate::config::JobsConfig;
 use crate::observer::JobLifecycleObservers;
 use crate::registry::JobRegistry;
 use crate::shutdown;
+
+const STOPPED_BEFORE_START_REASON: &str = "WORKER_STOPPED_BEFORE_START";
 
 pub async fn run_worker_loop(
     pool: runledger_postgres::DbPool,
@@ -163,7 +169,7 @@ impl WorkerLoop {
 
         let available = self.available_capacity();
         if available == 0 {
-            if self.wait_for_shutdown_or_poll_interval().await {
+            if self.wait_for_shutdown_job_exit_or_poll_interval().await {
                 return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
             }
             return WorkerLoopControl::Continue;
@@ -175,6 +181,11 @@ impl WorkerLoop {
         if claimed.is_empty() {
             self.wait_for_shutdown_or_poll_interval().await;
             return WorkerLoopControl::Continue;
+        }
+
+        if shutdown::is_requested_or_closed(&self.shutdown) {
+            self.release_claims_overtaken_by_stop(claimed).await;
+            return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
         }
 
         let claimed_len = claimed.len();
@@ -213,6 +224,33 @@ impl WorkerLoop {
         }
     }
 
+    async fn release_claims_overtaken_by_stop(&self, claimed: Vec<jobs::JobQueueRecord>) {
+        let mut released = 0_usize;
+        for job in &claimed {
+            let identity = jobs::JobLeaseIdentity::new(
+                job.id,
+                job.run_number,
+                job.attempt,
+                &self.config.worker_id,
+            );
+            match jobs::release_unstarted_job_claim(
+                &self.pool,
+                identity,
+                STOPPED_BEFORE_START_REASON,
+                0,
+            )
+            .await
+            {
+                Ok(()) => released += 1,
+                Err(source) => log_overtaken_claim_release_failure(job, source),
+            }
+        }
+        info!(
+            claimed = claimed.len(),
+            released, "stop request overtook a claim; released unstarted claims back to pending"
+        );
+    }
+
     fn available_capacity(&self) -> usize {
         self.config
             .max_global_concurrency
@@ -245,6 +283,20 @@ impl WorkerLoop {
         shutdown::wait_for_request_or_timeout(&mut self.shutdown, self.config.poll_interval).await
     }
 
+    async fn wait_for_shutdown_job_exit_or_poll_interval(&mut self) -> bool {
+        tokio::select! {
+            biased;
+            stop = shutdown::wait_for_request_or_timeout(
+                &mut self.shutdown,
+                self.config.poll_interval,
+            ) => stop,
+            Some(result) = self.join_set.join_next() => {
+                log_finished_job_task_result(result);
+                false
+            }
+        }
+    }
+
     async fn drain(mut self, exit: RuntimeLoopExit) -> RuntimeLoopExit {
         self.log_drain_start(&exit);
         while let Some(result) = self.join_set.join_next().await {
@@ -272,6 +324,37 @@ impl WorkerLoop {
     }
 }
 
+fn log_overtaken_claim_release_failure(
+    job: &jobs::JobQueueRecord,
+    source: runledger_postgres::Error,
+) {
+    let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
+    let error = WorkerError::ReleaseUnstartedClaim {
+        job_id: job.id,
+        attempt: job.attempt,
+        source,
+    };
+    if no_longer_applies {
+        warn!(
+            %error,
+            job_id = %job.id,
+            attempt = job.attempt,
+            "stop request overtook a claim; the claimed attempt no longer holds its lease, so unstarted release does not apply"
+        );
+        return;
+    }
+    warn!(
+        %error,
+        job_id = %job.id,
+        attempt = job.attempt,
+        "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
+    );
+}
+
+fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
+    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
+}
+
 fn log_worker_shutdown_drain() {
     info!("worker shutdown requested; draining in-flight jobs");
 }
@@ -284,15 +367,27 @@ fn log_worker_completed_drain() {
     warn!("worker loop completed before shutdown; draining in-flight jobs");
 }
 
+// `JoinError` Display and Debug include the panic payload, so these helpers log
+// only its task id and classification.
 fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(%error, "job task crashed while draining in-flight jobs");
+        error!(
+            task_id = %error.id(),
+            is_panic = error.is_panic(),
+            is_cancelled = error.is_cancelled(),
+            "job task crashed while draining in-flight jobs"
+        );
     }
 }
 
 fn log_finished_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(%error, "job task crashed");
+        error!(
+            task_id = %error.id(),
+            is_panic = error.is_panic(),
+            is_cancelled = error.is_cancelled(),
+            "job task crashed"
+        );
     }
 }
 
@@ -353,5 +448,7 @@ async fn process_claimed_job_with_terminal_observers(
     execution.execute().await;
 }
 
+#[cfg(test)]
+mod redaction_tests;
 #[cfg(test)]
 mod tests;

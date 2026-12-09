@@ -8,7 +8,7 @@ use std::{
 
 use batter::sqlx::test_support::{
     AcquisitionFailure, BodyFailure, ConnectionPlan, FixtureError, FixtureScope, FixtureSuite,
-    template_spec,
+    PlannedPool, template_spec,
 };
 use postgres_test_harness::{
     DatabaseTemplate, HarnessConfig, PostgresHarness, cleanup_stale_databases,
@@ -102,8 +102,6 @@ pub async fn cancelled_creation() -> ProbeResult {
 async fn cancelled(mode: Creation) -> ProbeResult {
     let harness = harness(8).await?;
     let url = harness.admin_database_url().to_owned();
-    // Reclaim only tagged, inactive resources through upstream ownership checks.
-    // Stable inputs are reused; no random template identity is introduced.
     cleanup_stale_databases(&url, PROJECT, Duration::ZERO).await?;
     let observer = PgPoolOptions::new()
         .max_connections(2)
@@ -215,12 +213,18 @@ fn assert_cancelled_report(
 
 pub async fn abandoned_failure() -> ProbeResult {
     for panic in [false, true] {
-        failed_template(panic).await?;
+        failed_template(if panic {
+            FixtureFailure::Panic
+        } else {
+            FixtureFailure::Returned
+        })
+        .await?;
     }
     Ok(())
 }
 
-async fn failed_template(panic: bool) -> ProbeResult {
+async fn failed_template(panic_choice: FixtureFailure) -> ProbeResult {
+    let panic = panic_choice == FixtureFailure::Panic;
     let harness = harness(8).await?;
     let url = harness.admin_database_url().to_owned();
     cleanup_stale_databases(&url, PROJECT, Duration::ZERO).await?;
@@ -265,14 +269,15 @@ async fn failed_template(panic: bool) -> ProbeResult {
     );
     reclaimed?;
     assert!(names?.is_empty());
-    assert_template_failure(&report, panic);
+    assert_template_failure(&report, panic_choice);
     Ok(())
 }
 
 fn assert_template_failure(
     report: &batter::sqlx::test_support::FixtureReport<(), FixtureError>,
-    panic: bool,
+    panic: FixtureFailure,
 ) {
+    let panic = panic == FixtureFailure::Panic;
     assert!(matches!(
         report.body,
         Err(BodyFailure::Returned(FixtureError::ObservationTimeout))
@@ -346,13 +351,19 @@ pub async fn shared_admission() -> ProbeResult {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
-    // The external owner still controls a usable harness after the run completes.
-    let later = suite
-        .empty(&ConnectionPlan::new(
-            vec![PgPoolOptions::new().max_connections(1)],
-            0,
-        )?)
-        .await?;
+    let mut declaration = ConnectionPlan::declare(0);
+    let key = declaration.pool(PlannedPool::lease_login(
+        PgPoolOptions::new().max_connections(1),
+    ));
+    let mut other = ConnectionPlan::declare(0);
+    let foreign = other.pool(PlannedPool::lease_login(
+        PgPoolOptions::new().max_connections(1),
+    ));
+    let later = suite.empty(&declaration.finish()?).await?;
+    let selected = later
+        .pool(key)
+        .is_some_and(|pool| std::ptr::eq(pool, &later.pools()[0]));
+    let refused = later.pool(foreign).is_none();
     let later_cleanup = later.finish(Ok::<_, FixtureError>(())).await;
     let drain = suite.drain().await;
     observer.close().await;
@@ -362,7 +373,14 @@ pub async fn shared_admission() -> ProbeResult {
     held_absence?;
     observation?;
     assert!(pending && calls_before_release == 0);
+    assert!(selected && refused);
     assert!(observed.load(Ordering::SeqCst) > 0 && report.is_ok());
     assert_eq!(report.databases.len(), 1);
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixtureFailure {
+    Panic,
+    Returned,
 }

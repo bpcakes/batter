@@ -10,6 +10,7 @@ const SIGINT_OBSERVED: &str = "batter-fixture:executable-sigint-observed";
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    std::panic::set_hook(batter::redacting_panic_hook());
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
@@ -39,9 +40,6 @@ async fn run() -> Result<(), BoxError> {
         completion = &mut application => return service_result(&completion),
     };
 
-    // The parent signals only after the withheld native handshake is accepted,
-    // which proves startup installed its own listeners. Await application cleanup
-    // before touching output so a broken capture cannot discard the runtime owner.
     let completion = application.await;
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{event}")?;

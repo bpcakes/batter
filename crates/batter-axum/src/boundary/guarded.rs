@@ -1,5 +1,3 @@
-//! Guarded application routes whose identities remain visible to assembly.
-
 use super::{
     RouteInventory,
     declared::{DeclaredRouter, nested_pattern},
@@ -126,7 +124,7 @@ where
     ///     .with_group(RouteGroup::new("items", policy, items))?
     ///     .assemble(GuardedRouter::new().route("/work", get(|| async { "ok" })))
     ///     .await?;
-    /// # let _ = assembled.into_router();
+    /// # let _ = assembled.in_process();
     /// # Ok(()) }
     /// ```
     ///

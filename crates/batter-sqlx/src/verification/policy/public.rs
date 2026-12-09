@@ -1,9 +1,6 @@
 use super::{AllowedPrivilege, AuthorityPolicy, ObjectPrivilege, PublicObject};
 use std::collections::HashMap;
 
-/// Exact PUBLIC declarations, including empty denies. An exact relation policy
-/// replaces defaults for its columns; explicitly declared columns remain valid
-/// exceptions. A whole-relation allowance still supplies column privileges.
 pub(crate) struct PublicDeclarations<'a> {
     grants: HashMap<&'a PublicObject, Vec<AllowedPrivilege>>,
 }
@@ -55,7 +52,7 @@ mod tests {
             QualifiedName::new("service", "records").unwrap(),
             Identifier::new("id").unwrap(),
         );
-        let select = AllowedPrivilege::new(ObjectPrivilege::Select, false);
+        let select = AllowedPrivilege::privilege(ObjectPrivilege::Select);
         let mut policy = AuthorityPolicyBuilder {
             discovery: DiscoveryScope::Schemas(vec![Identifier::new("service").unwrap()]),
             public_overrides: vec![PublicAllowance {
@@ -78,15 +75,13 @@ mod tests {
             privileges: vec![select],
         });
         assert!(policy.clone().build().is_ok());
-        // A column deny cannot undo a deliberately permitted whole-table grant.
         policy.public_overrides[0].privileges = vec![select];
         policy.public_overrides[1].privileges.clear();
         assert!(policy.clone().build().is_ok());
-        // The older PublicGrant form has the same exact-parent precedence.
         policy.public_overrides.clear();
         policy.public_grants.push(PublicGrant {
             object: relation,
-            privilege: AllowedPrivilege::new(ObjectPrivilege::Update, false),
+            privilege: AllowedPrivilege::privilege(ObjectPrivilege::Update),
         });
         assert_eq!(
             policy.build(),

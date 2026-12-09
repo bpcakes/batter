@@ -1,13 +1,22 @@
+use batter as bulkhead_foundation;
+#[path = "../../../../../crates/batter-core/tests/support/bulkhead.rs"]
+pub(super) mod bulkhead_testing;
+use crate::delivery::AttemptBudget;
+use bulkhead_testing::BulkheadTestExt;
+
 use super::*;
+use batter::runledger::test_support::{HandlerExit, HandlerInvocation, HandlerRun};
+use runledger_core::jobs::JobContext;
 use serde_json::json;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[test]
 fn terminal_projection_covers_every_retained_state_and_native_budget_pair() {
     use crate::delivery::{DeliveryState as Job, ProviderEffectState as Effect};
 
-    // Explicit oracle: native termination cannot overwrite terminal provider
-    // truth, and exhaustion requires both dead-lettering and a spent budget.
     for (job, attempts_spent, unresolved) in [
         (Job::Pending, false, None),
         (Job::Pending, true, None),
@@ -26,7 +35,14 @@ fn terminal_projection_covers_every_retained_state_and_native_budget_pair() {
             Effect::ReconcileNeeded,
         ] {
             assert_eq!(
-                retained.project(job, attempts_spent),
+                retained.project(
+                    job,
+                    if attempts_spent {
+                        AttemptBudget::Spent
+                    } else {
+                        AttemptBudget::Available
+                    }
+                ),
                 unresolved.unwrap_or(retained),
                 "retained={retained:?}, job={job:?}, attempts_spent={attempts_spent}"
             );
@@ -38,7 +54,14 @@ fn terminal_projection_covers_every_retained_state_and_native_budget_pair() {
             Effect::Exhausted,
         ] {
             assert_eq!(
-                retained.project(job, attempts_spent),
+                retained.project(
+                    job,
+                    if attempts_spent {
+                        AttemptBudget::Spent
+                    } else {
+                        AttemptBudget::Available
+                    }
+                ),
                 retained,
                 "retained={retained:?}, job={job:?}, attempts_spent={attempts_spent}"
             );
@@ -48,9 +71,10 @@ fn terminal_projection_covers_every_retained_state_and_native_budget_pair() {
 
 fn snapshot(
     state: ProviderEffectState,
-    retention_active: bool,
+    retention_active: RetentionWindow,
     current_generation: Option<i64>,
 ) -> EffectSnapshot {
+    let retention_active = retention_active == RetentionWindow::Active;
     let provider_payload = ProviderEffectRequest {
         version: crate::provider::EFFECT_PROTOCOL_VERSION,
         effect_id: Uuid::from_u128(1),
@@ -75,7 +99,7 @@ fn durable_retry_delay_precedes_dispatch_but_not_terminal_or_generation_decision
         ProviderEffectState::AwaitingAttempt,
         ProviderEffectState::RetryableUndispatched,
     ] {
-        let mut retained = snapshot(state, false, Some(4));
+        let mut retained = snapshot(state, RetentionWindow::Expired, Some(4));
         retained.retry_delay = Duration::from_secs(60);
         assert_eq!(retained.plan(4), EffectPlan::Defer(Duration::from_secs(60)));
         retained.current_generation = None;
@@ -165,7 +189,16 @@ fn retained_state_exhaustively_selects_work_before_provider_admission() {
         ),
     ] {
         assert_eq!(
-            snapshot(state, retention_active, current_generation).plan(generation),
+            snapshot(
+                state,
+                if retention_active {
+                    RetentionWindow::Active
+                } else {
+                    RetentionWindow::Expired
+                },
+                current_generation
+            )
+            .plan(generation),
             expected,
             "unexpected plan for {state:?}"
         );
@@ -175,7 +208,11 @@ fn retained_state_exhaustively_selects_work_before_provider_admission() {
 #[test]
 fn future_dispatch_eligibility_never_defers_required_reconciliation() {
     for generation in [Some(4), Some(5), None] {
-        let mut retained = snapshot(ProviderEffectState::ReconcileNeeded, true, generation);
+        let mut retained = snapshot(
+            ProviderEffectState::ReconcileNeeded,
+            RetentionWindow::Active,
+            generation,
+        );
         retained.retry_delay = Duration::from_secs(24 * 60 * 60);
         assert_eq!(retained.plan(4), EffectPlan::Reconcile);
         retained.retention_active = false;
@@ -223,4 +260,189 @@ fn admission_failures_preserve_distinct_native_causes() {
         assert_eq!(actual, code);
         assert_eq!(actual_interrupted, interrupted);
     }
+}
+
+struct Legacy(std::time::Instant);
+
+#[async_trait]
+impl runledger_core::jobs::JobExecutionServices for Legacy {
+    fn deadline(&self) -> std::time::Instant {
+        self.0
+    }
+    fn remaining_budget(&self) -> Duration {
+        self.0
+            .saturating_duration_since(tokio::time::Instant::now().into_std())
+    }
+    async fn persist_progress(
+        &self,
+        _: runledger_core::jobs::JobExecutionUpdate<'_>,
+    ) -> Result<(), runledger_core::jobs::JobExecutionError> {
+        unreachable!("rejected before any write")
+    }
+}
+
+struct Ended(std::time::Instant, runledger_core::jobs::JobInvocation);
+
+#[async_trait]
+impl runledger_core::jobs::JobExecutionServices for Ended {
+    fn deadline(&self) -> std::time::Instant {
+        self.0
+    }
+    fn remaining_budget(&self) -> Duration {
+        self.0
+            .saturating_duration_since(tokio::time::Instant::now().into_std())
+    }
+    async fn persist_progress(
+        &self,
+        _: runledger_core::jobs::JobExecutionUpdate<'_>,
+    ) -> Result<(), runledger_core::jobs::JobExecutionError> {
+        unreachable!("rejected before any write")
+    }
+    fn invocation(&self) -> Option<runledger_core::jobs::JobInvocation> {
+        Some(self.1.clone())
+    }
+}
+
+type ProbeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type ProbeBody<T> = Box<dyn for<'a> FnOnce(JobExecution<'a>) -> ProbeFuture<'a, T> + Send>;
+
+struct Probe<T> {
+    body: Mutex<Option<ProbeBody<T>>>,
+    output: Arc<Mutex<Option<T>>>,
+}
+
+#[async_trait]
+impl<T: Send + 'static> JobExecutionHandler for Probe<T> {
+    fn job_type(&self) -> JobType<'static> {
+        JobType::new(DELIVERY_JOB_TYPE)
+    }
+
+    async fn execute(
+        &self,
+        execution: JobExecution<'_>,
+        _: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        let body = self
+            .body
+            .lock()
+            .expect("probe")
+            .take()
+            .expect("one invocation");
+        let output = body(execution).await;
+        *self.output.lock().expect("probe") = Some(output);
+        Ok(JobCompletion::success())
+    }
+}
+
+pub(super) async fn in_invocation<T: Send + 'static>(
+    budget: Duration,
+    context: JobContext,
+    body: impl for<'a> FnOnce(JobExecution<'a>) -> ProbeFuture<'a, T> + Send + 'static,
+) -> T {
+    let output = Arc::new(Mutex::new(None));
+    let probe = Probe {
+        body: Mutex::new(Some(Box::new(body))),
+        output: Arc::clone(&output),
+    };
+    let run = HandlerInvocation::for_context(budget, context)
+        .expect("claimed context")
+        .execute(&probe.into_job_handler(), Value::Null)
+        .await;
+    assert!(
+        matches!(run.exit, HandlerExit::Returned(Ok(_))),
+        "probe exit: {:?}",
+        run.exit
+    );
+    assert!(run.exit_hook_panics.is_empty());
+    let output = output.lock().expect("probe").take();
+    output.expect("probe output")
+}
+
+pub(super) fn returned_failure(run: HandlerRun) -> JobFailure {
+    assert!(run.exit_hook_panics.is_empty());
+    match run.exit {
+        HandlerExit::Returned(Err(failure)) => failure,
+        exit => panic!("expected the handler's own failure: {exit:?}"),
+    }
+}
+
+async fn offline_worker() -> Result<DeliveryWorker, batter::BoxError> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://fixture:fixture@127.0.0.1:9/fixture")?;
+    pool.close().await;
+    Ok(DeliveryWorker::new(
+        pool,
+        ProviderClient::new(
+            url::Url::parse("http://127.0.0.1:9/")?,
+            batter::settings::SecretString::new("fixture-token"),
+        )?,
+        Bulkhead::new(batter::admission::BulkheadCapacity::new(1)?),
+    ))
+}
+
+fn owned_payload() -> (JobContext, DeliveryJobPayload) {
+    let payload = DeliveryJobPayload {
+        version: DELIVERY_PAYLOAD_VERSION,
+        delivery_id: Uuid::from_u128(2),
+        owner_id: Uuid::from_u128(3),
+        record_id: Uuid::from_u128(4),
+        record_generation: 1,
+        payload: json!({}),
+    };
+    let context = JobContext {
+        job_id: Uuid::from_u128(1),
+        run_number: 1,
+        attempt: 1,
+        worker_id: "fixture-worker".into(),
+        organization_id: Some(payload.owner_id),
+        checkpoint: None,
+    };
+    (context, payload)
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_derivation_starts_no_state_or_provider_work() -> Result<(), batter::BoxError> {
+    let worker = offline_worker().await?;
+    let handler = worker.clone().into_job_handler();
+    let (context, payload) = owned_payload();
+    let value = serde_json::to_value(&payload)?;
+    let run = HandlerInvocation::for_context(FINAL_STATE_RESERVE, context.clone())?
+        .execute(&handler, value.clone())
+        .await;
+    let failure = returned_failure(run);
+    assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
+    assert_eq!(failure.code, CODE_OPERATION_BUDGET_EXHAUSTED);
+    let owner = runledger_core::jobs::JobInvocationOwner::new();
+    let ended = Ended(
+        (tokio::time::Instant::now() + Duration::from_secs(10)).into_std(),
+        owner.invocation(),
+    );
+    assert!(owner.end().is_empty());
+    let failure = worker
+        .execute(JobExecution::new(&context, &ended), value.clone())
+        .await
+        .expect_err("an ended invocation leaves no provider time");
+    assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
+    assert_eq!(failure.code, CODE_OPERATION_BUDGET_EXHAUSTED);
+    let legacy = Legacy((tokio::time::Instant::now() + Duration::from_secs(10)).into_std());
+    let failure = worker
+        .execute(JobExecution::new(&context, &legacy), value.clone())
+        .await
+        .expect_err("services without an exit claim are refused");
+    assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Terminal);
+    assert_eq!(failure.code, CODE_OPERATION_PHASES_UNAVAILABLE);
+    let run = HandlerInvocation::for_context(Duration::from_secs(10), context)?
+        .execute(&handler, value)
+        .await;
+    assert_eq!(returned_failure(run).code, CODE_STATE_UNAVAILABLE);
+    Ok(())
+}
+
+mod panic_policy;
+mod phase_ownership;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetentionWindow {
+    Active,
+    Expired,
 }

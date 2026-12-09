@@ -1,3 +1,6 @@
+use batter as bulkhead_foundation;
+#[path = "../../../../crates/batter-core/tests/support/bulkhead.rs"]
+mod bulkhead_testing;
 use crate::load;
 use batter::lifecycle::Fatal;
 use batter::{
@@ -5,6 +8,7 @@ use batter::{
     cleanup::CleanupBudget,
     lifecycle::{ProcessAdmissionError, ShutdownBudget, ShutdownHandle},
 };
+use bulkhead_testing::BulkheadTestExt;
 use std::{convert::Infallible, time::Duration};
 
 fn budget() -> ShutdownBudget {
@@ -45,7 +49,7 @@ async fn configured_request_policy_changes_actual_response_deadline() {
             )
             .layer(middleware::from_fn_with_state(
                 root.request_policy(handle.operation_admission()),
-                batter::axum::request_admission,
+                batter::axum::low_level::request_admission,
             ));
         let response = app
             .oneshot(Request::builder().uri("/held").body(Body::empty()).unwrap())
@@ -69,10 +73,10 @@ async fn bulkhead_and_process_capacities_change_independent_native_admission() {
             .into_context();
         let mut held = Vec::new();
         for _ in 0..bulk_limit {
-            held.push(bulkhead.enter(&context, Admission::Reject).await.unwrap());
+            held.push(bulkhead.hold(&context, Admission::Reject).await.unwrap());
         }
         assert!(matches!(
-            bulkhead.enter(&context, Admission::Reject).await,
+            bulkhead.hold(&context, Admission::Reject).await,
             Err(AdmissionError::Overloaded)
         ));
         let mut supervisor = root.supervisor(budget());
@@ -105,9 +109,8 @@ async fn bulkhead_and_process_capacities_change_independent_native_admission() {
             process.try_spawn("excess", |_| async { Ok::<_, Fatal<Infallible>>(()) }),
             Err(ProcessAdmissionError::Full)
         ));
-        // Capacity remains separate: freeing one bulkhead permit cannot admit a finite task.
         held.pop();
-        let permit = bulkhead.enter(&context, Admission::Reject).await.unwrap();
+        let permit = bulkhead.hold(&context, Admission::Reject).await.unwrap();
         assert!(matches!(
             process.try_spawn("still-full", |_| async { Ok::<_, Fatal<Infallible>>(()) }),
             Err(ProcessAdmissionError::Full)
@@ -141,8 +144,6 @@ pub(crate) async fn native_worker() {
         .pool_options()
         .connect_lazy_with(root.connect_options_from_process().unwrap());
     pool.close().await;
-    // Local native initialization needs no database. Settings supply data; the
-    // adapter owns launch and settlement through the process lifecycle.
     let catalog = runledger_runtime::catalog::JobCatalog::new();
     let config = root.jobs_config();
     assert_eq!(config.worker_id, "configured-worker");

@@ -1,8 +1,18 @@
 //! Bounded metrics are recorded once per outcome and never alter results.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "metrics")]
 
+use batter_core as bulkhead_foundation;
+#[path = "support/bulkhead.rs"]
+mod bulkhead_testing;
+use bulkhead_testing::BulkheadTestExt;
+#[path = "metrics/blocking.rs"]
+mod blocking;
 #[path = "metrics/capture.rs"]
 mod capture;
+#[path = "metrics/cold_callsites.rs"]
+mod cold_callsites;
 #[path = "metrics/ordering.rs"]
 mod ordering;
 #[path = "metrics/retry_destruction.rs"]
@@ -11,6 +21,13 @@ mod retry_destruction;
 mod shutdown_destruction;
 #[path = "metrics/terminal.rs"]
 mod terminal;
+#[path = "../../../test-support/dispatch.rs"]
+mod test_dispatch;
+
+#[test]
+fn child_fixture() {
+    cold_callsites::child_fixture();
+}
 
 use batter_core::{
     admission::{Admission, AdmissionError, Bulkhead, BulkheadCapacity},
@@ -27,7 +44,6 @@ pub(crate) fn owner() -> OperationOwner {
     OperationOwner::new(Duration::from_secs(5)).unwrap()
 }
 
-/// The shared registration vocabulary, or a documented placeholder.
 fn name_ok(value: &str) -> bool {
     value == INVALID_NAME
         || value == OVERFLOW_NAME
@@ -38,7 +54,6 @@ fn name_ok(value: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
 }
 
-/// Sorted label keys of each metric and whether their values are documented.
 fn documented(name: &str, values: &[&str]) -> Option<(&'static [&'static str], bool)> {
     Some(match (name, values) {
         (OPERATION_COMPLETIONS | OPERATION_DURATION | RETRY_ATTEMPTS, [operation, outcome]) => (
@@ -76,7 +91,6 @@ fn documented(name: &str, values: &[&str]) -> Option<(&'static [&'static str], b
     })
 }
 
-/// Every emitted label belongs to its documented closed domain or name table.
 pub(crate) fn assert_catalog(capture: &Capture) {
     for (name, labels) in capture.series() {
         let keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
@@ -146,7 +160,6 @@ async fn each_operation_outcome_records_one_completion_and_duration() {
     .await;
     assert!(dropped.is_err());
 
-    // `panicked` is covered separately; every other outcome occurred once.
     for outcome in OUTCOMES
         .into_iter()
         .filter(|outcome| *outcome != "panicked")
@@ -241,7 +254,6 @@ async fn retry_attempts_are_counted_separately_from_operations() {
         ),
         1.0
     );
-    // Neither attempts nor foundation-owned backoff waits are operations.
     assert_eq!(capture.samples(OPERATION_COMPLETIONS), []);
     assert_eq!(capture.samples(OPERATION_DURATION), []);
     assert_catalog(&capture);
@@ -251,15 +263,15 @@ async fn bulkhead_storm(capture: &Capture, storm: usize) -> Vec<String> {
     let _recorder = facade::set_default_local_recorder(capture);
     let context = owner().into_context();
     let bulkhead = Bulkhead::new(BulkheadCapacity::new(1).unwrap());
-    let held = bulkhead.enter(&context, Admission::Reject).await.unwrap();
+    let held = bulkhead.hold(&context, Admission::Reject).await.unwrap();
     let mut results = Vec::with_capacity(storm);
     for _ in 0..storm {
-        let result = bulkhead.enter(&context, Admission::Reject).await;
+        let result = bulkhead.hold(&context, Admission::Reject).await;
         results.push(format!("{:?}", result.map(|_| ())));
     }
     drop(held);
     bulkhead.close();
-    let closed = bulkhead.enter(&context, Admission::Wait).await;
+    let closed = bulkhead.hold(&context, Admission::Wait).await;
     assert!(matches!(closed, Err(AdmissionError::Closed)));
     results
 }
@@ -286,13 +298,16 @@ async fn rejection_storm_under_a_saturated_recorder_keeps_decisions_and_bounds()
     assert_eq!(decision(&complete, "admitted"), 1.0);
     assert_eq!(decision(&complete, "overloaded"), STORM as f64);
     assert_eq!(decision(&complete, "closed"), 1.0);
-    // The waiting admission is not also recorded as an operation.
-    assert_eq!(complete.samples(OPERATION_COMPLETIONS), []);
-    // Rejection by the recorder is neither retried nor reported to Batter:
-    // both recorders received exactly one registration per decision.
+    assert_eq!(complete.samples(OPERATION_COMPLETIONS).len(), 1);
+    assert_eq!(
+        complete.count(
+            OPERATION_COMPLETIONS,
+            &[("operation", "test.held_work"), ("outcome", "dropped")]
+        ),
+        1.0
+    );
     assert_eq!(complete.registrations(), saturated.registrations());
     assert_eq!(saturated.discarded(), saturated.registrations() - 5);
-    // A storm adds samples to existing series, never new series.
     assert_eq!(
         complete
             .series()
@@ -390,8 +405,6 @@ async fn process_tasks_cleanup_and_shutdown_record_bounded_outcomes() {
         1.0
     );
     assert_eq!(capture.samples(SHUTDOWN_DURATION).len(), 1);
-    // A process admission is recorded before its task's exit, and both before
-    // the shutdown that an application root may use as its flush signal.
     let admitted = capture
         .first(
             ADMISSION_DECISIONS,
@@ -441,7 +454,7 @@ async fn skipped_cleanup_and_failed_shutdown_are_distinct_outcomes() {
 }
 
 #[tokio::test]
-async fn results_are_identical_without_any_recorder() {
+async fn an_operation_returns_its_value_without_any_recorder() {
     let context = owner().into_context();
     let result = context
         .run("example.read", |_| async { Ok::<_, Infallible>(3) })

@@ -1,45 +1,55 @@
-//! The admitted request's context, read through one typed extractor.
-
-use crate::{CorrelationId, HttpFailure, RequestInterruptionResponder, correlation};
+use crate::{
+    CorrelationId, HttpFailure, RequestInterruptionResponder, correlation,
+    observation::ObservationState, streaming::BodyStart,
+};
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRequestParts, Request},
     http::{Extensions, request::Parts},
     response::{IntoResponse, Response},
 };
-use batter_core::operation::OperationContext;
+use batter_core::{
+    lifecycle::{ShutdownSignal, low_level::OperationContinuation},
+    operation::{OperationContext, OperationOwner, RootDeadline},
+};
 use std::{error::Error, fmt};
 
-/// What admission records for one admitted request.
-///
-/// Only this crate can name the type, so no application layer can insert,
-/// replace or remove the record by type. Admission replaces any record a
-/// request arrives with, and the renderer filter removes it from renderer
-/// metadata so that redispatched metadata is not admitted.
 #[derive(Clone)]
 pub(crate) struct Admission {
     context: OperationContext,
     correlation_id: CorrelationId,
     interruption: RequestInterruptionResponder,
+    pub(crate) start: BodyStart,
+    pub(crate) shutdown: ShutdownSignal,
+    pub(crate) observation: Option<ObservationState>,
+    pub(crate) dispatch: tracing::dispatcher::WeakDispatch,
 }
 
-/// Record the admitted request for [`AdmittedRequest`].
-///
-/// Only a request inside the operational wrapper that generated its server
-/// correlation is recorded. Without one, any record copied from another
-/// request is removed and nothing replaces it, so the extractor rejects.
+pub(crate) fn recorded_under(extensions: &Extensions) -> Option<CorrelationId> {
+    correlation::server_correlation(extensions)
+}
+
 pub(crate) fn record(
-    extensions: &mut Extensions,
+    request: &mut Request,
     context: OperationContext,
     interruption: RequestInterruptionResponder,
+    recorded: Option<(CorrelationId, OperationContinuation)>,
 ) {
-    extensions.remove::<Admission>();
-    if let Some(correlation_id) = correlation::server_correlation(extensions) {
-        extensions.insert(Admission {
-            context,
-            correlation_id,
-            interruption,
-        });
-    }
+    request.extensions_mut().remove::<Admission>();
+    let Some((correlation_id, continuation)) = recorded else {
+        return;
+    };
+    let observation = request.extensions().get::<ObservationState>().cloned();
+    let shutdown = continuation.signal();
+    let start = BodyStart::new(request, continuation);
+    request.extensions_mut().insert(Admission {
+        context,
+        correlation_id,
+        interruption,
+        start,
+        shutdown,
+        observation,
+        dispatch: tracing::dispatcher::get_default(tracing::Dispatch::downgrade),
+    });
 }
 
 /// The request that lifecycle admission let in: its operation context, its
@@ -89,11 +99,10 @@ pub(crate) fn record(
 ///
 /// ```compile_fail,E0423
 /// use batter_axum::AdmittedRequest;
-/// use batter_core::operation::OperationContext;
 ///
-/// fn forge(context: OperationContext) -> AdmittedRequest {
-///     AdmittedRequest(context)
-/// }
+/// // The constructor itself is private, so it cannot even be named; with a
+/// // public field this line would compile.
+/// let _forge = AdmittedRequest;
 /// ```
 ///
 /// Request extensions accept only `Clone` values, and this one is not
@@ -111,7 +120,7 @@ pub(crate) fn record(
 ///
 /// The extractor reads admission's private record, never the native
 /// `OperationContext`, [`CorrelationId`] or [`RequestInterruptionResponder`]
-/// extensions. Admission and [`operational_http`] still insert those for
+/// extensions. Admission and [`crate::low_level::operational_http`] still insert those for
 /// Batter's adapters and existing handlers, but they are ordinary extensions:
 /// any layer can insert or replace them, and reading one where it is absent
 /// fails with Axum's missing-extension text. Inserting them cannot make this
@@ -120,16 +129,15 @@ pub(crate) fn record(
 /// Admission records the value only inside the [`operational_http`] wrapper
 /// that generated the request's correlation, as
 /// [`HttpBoundary`](crate::HttpBoundary) and Runlimit's protected assembly
-/// install it. A lower-level [`request_admission`] or [`request_scope`]
-/// without that wrapper outside it records nothing, so its handlers receive
+/// install it. A lower-level [`request_admission`] without that wrapper
+/// outside it records nothing, so its handlers receive
 /// the rejection. Probe renderers, failure and interruption renderers and
 /// browser rejection renderers receive request metadata without the record.
 /// Copying a whole extension map from an admitted request into another
 /// request carries the record too, like every other value in the map.
 ///
-/// [`operational_http`]: crate::operational_http
-/// [`request_admission`]: crate::request_admission
-/// [`request_scope`]: crate::request_scope
+/// [`operational_http`]: crate::low_level::operational_http
+/// [`request_admission`]: crate::low_level::request_admission
 pub struct AdmittedRequest(Admission);
 
 impl AdmittedRequest {
@@ -140,6 +148,11 @@ impl AdmittedRequest {
     ///
     /// Pass it to nested operations. Clones observe and execute without
     /// authority to cancel the request.
+    ///
+    /// It ends with the handler. A response body that is still being produced
+    /// after the handler returns must not keep it: its first step would find
+    /// the context already cancelled. Hand such a body to
+    /// [`Self::into_streaming_response`], which gives it a context of its own.
     pub fn context(&self) -> &OperationContext {
         &self.0.context
     }
@@ -147,7 +160,10 @@ impl AdmittedRequest {
     /// The server-generated correlation of this request: the identifier on its
     /// `x-request-id` response header and its completion event.
     ///
-    /// It identifies related work and grants no authority.
+    /// It identifies related work and grants no authority. It is returned by
+    /// reference: pass `Some(admitted.correlation_id())` to
+    /// [`render_infrastructure_failure`](crate::render_infrastructure_failure),
+    /// or clone it to retain it beyond the request.
     pub fn correlation_id(&self) -> &CorrelationId {
         &self.0.correlation_id
     }
@@ -157,6 +173,24 @@ impl AdmittedRequest {
     /// interrupted.
     pub fn interruption_responder(&self) -> &RequestInterruptionResponder {
         &self.0.interruption
+    }
+}
+
+impl AdmittedRequest {
+    pub(crate) fn into_admission(self) -> Admission {
+        self.0
+    }
+}
+
+impl Admission {
+    pub(crate) fn correlation_id(&self) -> &CorrelationId {
+        &self.correlation_id
+    }
+
+    pub(crate) fn start_continuation(&self, deadline: RootDeadline) -> Option<OperationOwner> {
+        let continuation = self.start.take_continuation();
+        self.context.check().ok()?;
+        continuation?.try_start(deadline)
     }
 }
 

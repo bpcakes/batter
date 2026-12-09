@@ -1,5 +1,8 @@
 use super::*;
 
+mod framing;
+mod redaction;
+
 fn descriptor() -> ContentDescriptor {
     ContentDescriptor::new([0x11; NONCE_BYTES])
 }
@@ -24,7 +27,19 @@ fn descriptor_codec_is_exact_and_canonical() {
     expected[2..].fill(0x11);
 
     assert_eq!(descriptor().encode(), expected);
-    assert_eq!(ContentDescriptor::decode(&expected).unwrap(), descriptor());
+    assert_eq!(descriptor().format_version(), FORMAT_VERSION);
+    assert_eq!(descriptor().payload_nonce(), &[0x11; NONCE_BYTES]);
+    let decoded = ContentDescriptor::decode(&expected).unwrap();
+    assert_eq!(decoded, descriptor());
+    assert_eq!(decoded.format_version(), FORMAT_VERSION);
+    assert_eq!(decoded.payload_nonce(), &[0x11; NONCE_BYTES]);
+
+    let distinct_nonce: [u8; NONCE_BYTES] =
+        std::array::from_fn(|index| 0x10_u8.wrapping_add(index as u8));
+    let distinct = ContentDescriptor::new(distinct_nonce);
+    let decoded_distinct = ContentDescriptor::decode(&distinct.encode()).unwrap();
+    assert_eq!(decoded_distinct.format_version(), FORMAT_VERSION);
+    assert_eq!(decoded_distinct.payload_nonce(), &distinct_nonce);
 
     let mut unknown = expected;
     unknown[0] = FORMAT_VERSION + 1;
@@ -318,69 +333,4 @@ fn composite_accepts_tag_only_and_maximum_body() {
         .copy_from_slice(&u32::try_from(MAX_BODY_BYTES + 1).unwrap().to_be_bytes());
     assert_eq!(largest.len() - body_offset, MAX_BODY_BYTES + 1);
     assert_composite_error(&largest, Error::MalformedEncoding);
-}
-
-#[test]
-fn bodies_are_bounded_and_debug_output_is_redacted() {
-    assert_eq!(
-        SealedPayload::from_parts(envelope(), vec![0_u8; TAG_BYTES - 1]).unwrap_err(),
-        Error::MalformedEncoding
-    );
-    assert_eq!(
-        SealedPayloadRef::new(&envelope(), &[0_u8; TAG_BYTES - 1]).unwrap_err(),
-        Error::MalformedEncoding
-    );
-
-    let oversized_envelope = envelope();
-    let oversized = vec![0_u8; MAX_BODY_BYTES + 1];
-    assert_eq!(
-        SealedPayloadRef::new(&oversized_envelope, &oversized).unwrap_err(),
-        Error::MalformedEncoding
-    );
-    assert_eq!(
-        SealedPayload::from_parts(oversized_envelope, oversized).unwrap_err(),
-        Error::MalformedEncoding
-    );
-
-    let sealed = SealedPayload::from_parts(envelope(), vec![0x7a; TAG_BYTES]).unwrap();
-    let rendered = format!("{sealed:?}");
-    assert!(rendered.contains("<redacted>"));
-    assert!(!rendered.contains("122"));
-    let encoded = sealed.encode();
-    let borrowed = BorrowedSealedPayload::decode(&encoded).unwrap();
-    let rendered = format!("{borrowed:?}");
-    assert!(rendered.contains("<redacted>"));
-    assert!(!rendered.contains("122"));
-}
-
-#[test]
-fn composite_decoder_rejects_bad_magic_and_every_truncation() {
-    let sealed = SealedPayload::from_parts(envelope(), vec![0x44; TAG_BYTES + 3]).unwrap();
-    let encoded = sealed.encode();
-
-    let mut bad_magic = encoded.clone();
-    bad_magic[0] ^= 1;
-    assert_composite_error(&bad_magic, Error::MalformedEncoding);
-    for length in 0..encoded.len() {
-        assert_composite_error(&encoded[..length], Error::MalformedEncoding);
-    }
-}
-
-#[test]
-fn composite_byte_mutations_either_reject_or_round_trip_canonically() {
-    let sealed = SealedPayload::from_parts(envelope(), vec![0x44; TAG_BYTES + 3]).unwrap();
-    let encoded = sealed.encode();
-    for offset in 0..encoded.len() {
-        for replacement in 0..=u8::MAX {
-            let mut candidate = encoded.clone();
-            candidate[offset] = replacement;
-            assert_eq!(
-                BorrowedSealedPayload::decode(&candidate).err(),
-                SealedPayload::decode(&candidate).err()
-            );
-            if let Ok(decoded) = SealedPayload::decode(&candidate) {
-                assert_eq!(decoded.encode(), candidate);
-            }
-        }
-    }
 }

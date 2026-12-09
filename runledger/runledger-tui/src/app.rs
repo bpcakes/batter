@@ -260,9 +260,9 @@ impl App {
             .unwrap_or_else(|| "query --".to_owned());
         let filters = self.filter_status_label();
         let message = self
-            .notice
+            .last_error
             .as_ref()
-            .or(self.last_error.as_ref())
+            .or(self.notice.as_ref())
             .map(|e| format!(" | {}", truncate_status(e, 52)))
             .unwrap_or_default();
         format!(
@@ -490,7 +490,6 @@ impl App {
         }
     }
 
-    /// Applies a current fetch outcome and reports whether it refreshed data.
     pub(crate) fn apply_fetch(&mut self, outcome: FetchOutcome) -> bool {
         let refreshed = match outcome {
             FetchOutcome::Dashboard(Ok(data)) => {

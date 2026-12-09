@@ -96,10 +96,6 @@ pub(in crate::jobs) struct JobEnqueueIntentOutcomeRow {
     pub(in crate::jobs) enqueue_request_matches: bool,
 }
 
-/// Promotion input selected behind the current snapshot-version predicate.
-///
-/// Widening version support requires a separate decoder for each accepted
-/// version before the selection query admits those rows.
 pub(in crate::jobs) struct SupportedJobEnqueueIntentPromotionRow {
     pub(in crate::jobs) id: Uuid,
     pub(in crate::jobs) job_type: String,

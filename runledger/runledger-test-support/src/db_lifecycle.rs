@@ -2,14 +2,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::postgres_container::admin_database_url;
+use crate::postgres_container::{admin_database_url, migrated_template_cell};
 
 const TEST_DB_CONNECTION_BUDGET_ENV: &str = "RUNLEDGER_TEST_DB_CONNECTION_BUDGET";
 const DEFAULT_TEST_DB_CONNECTION_BUDGET: usize = 64;
 const DEFAULT_CREATE_DATABASE_PERMITS: u32 = 9;
+const DEFAULT_TEMPLATE: &str = "template1";
 
 static DATABASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EPHEMERAL_DB_CONNECTION_BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -19,18 +23,54 @@ pub struct TestDbConnectionBudgetPermit {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Opens a separate writable database with the bundled SQLx migration history.
+/// A process-owned container clones its sealed, migrated template. An external
+/// cluster applies the migrations to the new database. Pass both returned
+/// values to [`teardown_ephemeral_pool`] to await removal.
 pub async fn setup_ephemeral_pool(
     prefix: &str,
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
-    let (pool, database) = setup_unmigrated_ephemeral_pool(prefix, max_connections).await;
+    let mut permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
+    if let Some(cell) = migrated_template_cell().await {
+        let template = cell
+            .get_or_init(|| build_migrated_template(&mut permit))
+            .await;
+        return setup_reserved_pool(prefix, max_connections, permit, template).await;
+    }
 
+    let (pool, database) =
+        setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool).await;
+    (pool, database)
+}
+
+async fn migrate(pool: &PgPool) {
     let migrations_dir = runledger_migrations_dir();
     let migrator = sqlx::migrate::Migrator::new(migrations_dir.as_path())
         .await
         .expect("load migrations");
-    migrator.run(&pool).await.expect("run migrations");
-    (pool, database)
+    migrator.run(pool).await.expect("run migrations");
+}
+
+async fn build_migrated_template(reservation: &mut OwnedSemaphorePermit) -> String {
+    let permit = reservation
+        .split(1)
+        .expect("pool reservation includes an admin connection");
+    let (pool, database) =
+        setup_reserved_pool("runledger_template", 1, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool).await;
+    pool.close().await;
+    let admin = connect_admin_pool(admin_database_url().await)
+        .await
+        .expect("connect template admin");
+    let seal = format!("ALTER DATABASE {} ALLOW_CONNECTIONS false", database.name());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seal))
+        .execute(&admin)
+        .await
+        .expect("seal migrated template");
+    admin.close().await;
+    database.retain_in_owned_container(reservation)
 }
 
 pub async fn setup_ephemeral_pool_with_untracked_migrations(
@@ -49,7 +89,16 @@ pub async fn setup_unmigrated_ephemeral_pool(
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
     let permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
-    let database = create_ephemeral_database_with_permit(prefix, permit)
+    setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await
+}
+
+async fn setup_reserved_pool(
+    prefix: &str,
+    max_connections: u32,
+    permit: OwnedSemaphorePermit,
+    template: &str,
+) -> (PgPool, EphemeralDatabase) {
+    let database = create_ephemeral_database_with_permit(prefix, permit, template)
         .await
         .expect("create ephemeral database");
     let pool = PgPoolOptions::new()
@@ -103,13 +152,25 @@ pub struct EphemeralDatabase {
     permit: Option<OwnedSemaphorePermit>,
 }
 
-#[derive(Debug)]
 struct EphemeralDatabaseIdentity {
     name: String,
     url: String,
 }
 
+impl std::fmt::Debug for EphemeralDatabaseIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralDatabaseIdentity")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EphemeralDatabase {
+    fn retain_in_owned_container(mut self, reservation: &mut OwnedSemaphorePermit) -> String {
+        reservation.merge(self.permit.take().expect("active database reservation"));
+        std::mem::take(&mut self.identity.name)
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.identity.name
@@ -144,29 +205,28 @@ impl Drop for EphemeralDatabase {
 
 pub async fn create_ephemeral_database(prefix: &str) -> Result<EphemeralDatabase, sqlx::Error> {
     let permit = acquire_ephemeral_db_permit(DEFAULT_CREATE_DATABASE_PERMITS).await;
-    create_ephemeral_database_with_permit(prefix, permit).await
+    create_ephemeral_database_with_permit(prefix, permit, DEFAULT_TEMPLATE).await
 }
 
 async fn create_ephemeral_database_with_permit(
     prefix: &str,
     permit: OwnedSemaphorePermit,
+    template: &str,
 ) -> Result<EphemeralDatabase, sqlx::Error> {
     let admin_url = admin_database_url().await;
     let name = build_database_name(prefix);
+    let url = derive_lease_url(admin_url, &name)?;
     let admin_pool = connect_admin_pool(admin_url).await?;
 
-    // build_database_name restricts the identifier to ASCII letters, digits and underscores.
-    let create_sql = format!("CREATE DATABASE {name}");
+    // Both names come from build_database_name or the fixed default template.
+    let create_sql = format!("CREATE DATABASE {name} TEMPLATE {template}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(create_sql))
         .execute(&admin_pool)
         .await?;
     admin_pool.close().await;
 
     Ok(EphemeralDatabase {
-        identity: EphemeralDatabaseIdentity {
-            url: with_database_name(admin_url, &name),
-            name,
-        },
+        identity: EphemeralDatabaseIdentity { url, name },
         permit: Some(permit),
     })
 }
@@ -250,11 +310,56 @@ fn build_database_name(prefix: &str) -> String {
     format!("{}_{}_{}", compact_prefix, std::process::id(), index)
 }
 
+pub(crate) fn validate_external_admin_url(admin_url: &str) {
+    let _: PgConnectOptions = admin_url
+        .parse()
+        .expect("RUNLEDGER_TEST_ADMIN_DATABASE_URL must be a valid PostgreSQL URL");
+    for probe in ["runledger_probe_a", "runledger_probe_b"] {
+        derive_lease_url(admin_url, probe).expect(
+            "RUNLEDGER_TEST_ADMIN_DATABASE_URL must not override the derived database name via query parameters",
+        );
+    }
+}
+
+fn derive_lease_url(admin_url: &str, database_name: &str) -> Result<String, sqlx::Error> {
+    let derived = with_database_name(admin_url, database_name);
+    let parsed: PgConnectOptions = derived.parse()?;
+    if parsed.get_database() != Some(database_name) {
+        return Err(sqlx::Error::Configuration(
+            "derived ephemeral database URL does not select the generated database".into(),
+        ));
+    }
+    Ok(derived)
+}
+
 fn with_database_name(admin_url: &str, database_name: &str) -> String {
-    let (base, _) = admin_url
-        .rsplit_once('/')
-        .expect("DATABASE_URL must include database name");
-    format!("{base}/{database_name}")
+    let without_fragment = admin_url.split_once('#').map_or(admin_url, |(url, _)| url);
+    let (without_query, query) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, None), |(path, query)| {
+            (path, Some(query))
+        });
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .expect("DATABASE_URL must include scheme");
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    let base = format!("{scheme}://{authority}/{database_name}");
+    let Some(query) = query else {
+        return base;
+    };
+    let preserved: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty() && pair.split_once('=').map_or(*pair, |(key, _)| key) != "dbname"
+        })
+        .collect();
+    if preserved.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", preserved.join("&"))
+    }
 }
 
 fn sanitize_identifier(input: &str) -> String {
@@ -315,12 +420,75 @@ mod tests {
             setup_ephemeral_pool_with_untracked_migrations("support_untracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(!relation_exists(&pool, "_sqlx_migrations").await);
+        let direct_attributes = database_attributes(&pool).await;
         teardown_ephemeral_pool(pool, database).await;
 
         let (pool, database) = setup_ephemeral_pool("support_tracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(relation_exists(&pool, "_sqlx_migrations").await);
+        assert_eq!(database_attributes(&pool).await, direct_attributes);
         teardown_ephemeral_pool(pool, database).await;
+    }
+
+    async fn database_attributes(pool: &PgPool) -> (Option<String>, Vec<String>) {
+        sqlx::query_as(
+            "SELECT datacl::text, ARRAY(SELECT format('%s=%s', setrole, setconfig)
+             FROM pg_db_role_setting WHERE setdatabase = d.oid ORDER BY setrole)
+             FROM pg_database d WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read database grants and settings")
+    }
+
+    #[tokio::test]
+    async fn tracked_databases_isolate_schema_and_migration_history() {
+        let _guard = LIFECYCLE_TEST_LOCK.lock().await;
+        let available = ephemeral_db_connection_budget().available_permits();
+        let (first, database) = setup_ephemeral_pool("isolated", 1).await;
+        assert_eq!(
+            ephemeral_db_connection_budget().available_permits(),
+            available - 2
+        );
+        let original_name = database.name().to_owned();
+        let history =
+            "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version";
+        let expected = sqlx::query_as::<_, (i64, Vec<u8>)>(history)
+            .fetch_all(&first)
+            .await
+            .expect("read original history");
+        assert!(!expected.is_empty());
+        sqlx::raw_sql("CREATE TABLE fixture_private (id int); DELETE FROM _sqlx_migrations")
+            .execute(&first)
+            .await
+            .expect("change this database");
+        teardown_ephemeral_pool(first, database).await;
+
+        let (second, database) = setup_ephemeral_pool("isolated", 1).await;
+        assert_ne!(database.name(), original_name);
+        assert!(!relation_exists(&second, "fixture_private").await);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, Vec<u8>)>(history)
+                .fetch_all(&second)
+                .await
+                .expect("read independent history"),
+            expected
+        );
+        if let Some(cell) = migrated_template_cell().await {
+            let name = cell.get().expect("owned template published");
+            let sealed: bool =
+                sqlx::query_scalar("SELECT NOT datallowconn FROM pg_database WHERE datname = $1")
+                    .bind(name)
+                    .fetch_one(&second)
+                    .await
+                    .expect("inspect migrated template");
+            assert!(sealed);
+        }
+        teardown_ephemeral_pool(second, database).await;
+        assert_eq!(
+            ephemeral_db_connection_budget().available_permits(),
+            available
+        );
     }
 
     #[tokio::test]
@@ -342,7 +510,8 @@ mod tests {
         );
         assert_eq!(database.name(), name);
         assert_eq!(database.url(), url);
-        assert!(url.ends_with(&format!("/{name}")));
+        let path_part = url.split_once('?').map_or(url.as_str(), |(path, _)| path);
+        assert!(path_part.ends_with(&format!("/{name}")));
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT current_database()")
                 .fetch_one(&pool)
@@ -458,6 +627,75 @@ mod tests {
         .expect("query database existence");
         admin_pool.close().await;
         exists
+    }
+
+    #[test]
+    fn with_database_name_preserves_hostaddr_and_strips_dbname_and_fragment() {
+        use sqlx::ConnectOptions as _;
+
+        let derived = with_database_name(
+            "postgres://u:p@db.example:5432/postgres?hostaddr=192.0.2.1&host=db.example&dbname=postgres#frag",
+            "ephemeral_1",
+        );
+        assert_eq!(
+            derived,
+            "postgres://u:p@db.example:5432/ephemeral_1?hostaddr=192.0.2.1&host=db.example"
+        );
+        let parsed: PgConnectOptions = derived.parse().expect("parse derived lease URL");
+        assert_eq!(parsed.get_host(), "db.example");
+        assert_eq!(parsed.get_database(), Some("ephemeral_1"));
+        assert!(
+            parsed
+                .to_url_lossy()
+                .query_pairs()
+                .any(|(k, v)| k == "hostaddr" && v == "192.0.2.1")
+        );
+        assert_eq!(
+            with_database_name("postgres://u:p@/postgres?host=/var/run/postgresql", "db_2"),
+            "postgres://u:p@/db_2?host=/var/run/postgresql"
+        );
+        validate_external_admin_url(
+            "postgres://u:p@db.example:5432/postgres?hostaddr=192.0.2.1&host=db.example",
+        );
+    }
+
+    #[test]
+    fn validate_external_admin_url_and_derive_lease_reject_encoded_dbname_overrides() {
+        for bad in [
+            "postgres://u:p@db.example:5432/postgres?%64bname=other&hostaddr=192.0.2.1",
+            "postgres://u:p@db.example:5432/postgres?%64bname=runledger_probe&hostaddr=192.0.2.1",
+            "postgres://u:p@db.example:5432/postgres?%64bname=runledger_probe_a&hostaddr=192.0.2.1",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| validate_external_admin_url(bad)).is_err(),
+                "expected external admin validation to reject {bad}"
+            );
+            assert!(
+                derive_lease_url(bad, "generated_ephemeral_42").is_err(),
+                "expected lease derivation to reject {bad} for generated database name"
+            );
+        }
+    }
+
+    #[test]
+    fn ephemeral_database_debug_omits_url_and_query_password() {
+        let identity = EphemeralDatabaseIdentity {
+            name: "ephemeral_42".to_owned(),
+            url: "postgres://user:authority-secret@db.example:5432/ephemeral_42?password=query-secret&hostaddr=192.0.2.1".to_owned(),
+        };
+        let formatted = format!("{identity:?}");
+        assert!(formatted.contains("ephemeral_42"));
+        for secret in [
+            "authority-secret",
+            "query-secret",
+            "192.0.2.1",
+            "db.example",
+        ] {
+            assert!(
+                !formatted.contains(secret),
+                "Debug exposed {secret}: {formatted}"
+            );
+        }
     }
 
     async fn relation_exists(pool: &PgPool, name: &str) -> bool {

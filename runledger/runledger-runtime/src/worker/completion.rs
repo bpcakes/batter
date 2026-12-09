@@ -2,10 +2,12 @@ use std::time::Duration;
 
 use runledger_core::jobs::{
     JobCompletion, JobCompletionDisposition, JobContext, JobDeadLetterInfo, JobFailure,
+    JobFailureKind,
 };
 use runledger_postgres::QueryErrorKind;
 use runledger_postgres::jobs::{
-    self, JobCompletionUpdate, JobContinuationUpdate, JobFailureUpdate, JobLeaseIdentity,
+    self, JobCompletionUpdate, JobContinuationUpdate, JobFailureRetry, JobFailureUpdate,
+    JobFailureUpdateKind, JobLeaseIdentity,
 };
 use tracing::{error, info, warn};
 
@@ -84,23 +86,25 @@ fn failure_update<'a>(
     registry: &JobRegistry,
     job: &jobs::JobQueueRecord,
     failure: &'a JobFailure,
-) -> JobFailureUpdate<'a> {
-    let policy_retry_delay_ms = if failure.kind.is_retryable() {
-        Some(policy_retry_delay_ms_for_failure(registry, job, failure))
-    } else {
-        None
+) -> runledger_postgres::Result<JobFailureUpdate<'a>> {
+    let retry = || {
+        JobFailureRetry::new(
+            policy_retry_delay_ms_for_failure(registry, job, failure),
+            failure.retry_timing(),
+        )
     };
-    let failure_update = JobFailureUpdate::new(
-        failure.kind,
-        failure.code,
-        failure.message.as_ref(),
-        policy_retry_delay_ms,
-    );
-
-    match failure.retry_timing() {
-        Some(retry_timing) => failure_update.with_retry_timing(retry_timing),
-        None => failure_update,
-    }
+    let kind = match failure.kind {
+        JobFailureKind::Retryable => JobFailureUpdateKind::Retryable(retry()?),
+        JobFailureKind::Timeout => JobFailureUpdateKind::Timeout(retry()?),
+        JobFailureKind::LeaseExpired => JobFailureUpdateKind::LeaseExpired(retry()?),
+        JobFailureKind::Terminal => JobFailureUpdateKind::Terminal,
+        JobFailureKind::Panicked => JobFailureUpdateKind::Panicked,
+    };
+    Ok(JobFailureUpdate {
+        kind,
+        code: failure.code,
+        message: failure.message.as_ref(),
+    })
 }
 
 fn failure_completion_post_commit_effects(
@@ -419,17 +423,21 @@ pub(super) async fn complete_job_failure_after_handler(
 ) {
     let mut invalid_retry_timing_rewritten = false;
     loop {
-        let failure_payload = failure_update(
+        let completion_result = match failure_update(
             completion_context.registry,
             completion_context.job,
             &failure,
-        );
-        let completion_result = jobs::complete_job_failure_with_outcome_for_lease(
-            completion_context.pool,
-            completion_context.lease_identity,
-            &failure_payload,
-        )
-        .await;
+        ) {
+            Ok(update) => {
+                jobs::complete_job_failure_with_outcome_for_lease(
+                    completion_context.pool,
+                    completion_context.lease_identity,
+                    &update,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
 
         match completion_result {
             Ok(outcome) => {

@@ -1,4 +1,3 @@
-//! Role/schema regression: admission evidence is written by an invoker trigger.
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
@@ -36,24 +35,29 @@ impl ProfileFixture {
         let options = base.pool.connect_options();
         let login = options.get_username();
         let profile = |role: &str| {
-            PgSessionProfile::new(
-                login,
-                role,
-                vec![schema.clone()],
+            let timeouts = PgSessionTimeouts::new(
                 Duration::from_secs(2),
                 Duration::from_millis(250),
+                Duration::ZERO,
+                Duration::ZERO,
             )
-            .unwrap()
-            .with_setting("app.tenant", "expected")
-            .unwrap()
+            .unwrap();
+            PgSessionProfile::new(login, role, vec![schema.clone()], timeouts)
+                .unwrap()
+                .with_setting("app.tenant", "expected")
+                .unwrap()
         };
-        let migration = PgProfiledPool::connect((*options).clone(), profile(login), 2)
-            .await
-            .unwrap();
-        PostgresAttemptLimiter::new(migration.pool().clone())
-            .migrate()
-            .await
-            .unwrap();
+        let migration =
+            batter_sqlx::low_level::connect_profiled_pool((*options).clone(), profile(login), 2)
+                .await
+                .unwrap();
+        PostgresAttemptLimiter::new(
+            migration.pool().clone(),
+            PostgresSchema::new(migration.profile().schema()).unwrap(),
+        )
+        .migrate()
+        .await
+        .unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE events (kind text, actor text DEFAULT current_user, tenant text DEFAULT current_setting('app.tenant'), schema_name text DEFAULT current_schema());
              ALTER TABLE events ENABLE ROW LEVEL SECURITY;
@@ -65,9 +69,10 @@ impl ProfileFixture {
              CREATE TRIGGER observe_admission AFTER INSERT ON runlimit_attempts FOR EACH ROW EXECUTE FUNCTION admission_observation();
              GRANT SELECT, INSERT, UPDATE, DELETE ON runlimit_attempts, events TO {r};"
         ))).execute(migration.pool()).await.unwrap();
-        let database = PgProfiledPool::connect((*options).clone(), profile(&role), 1)
-            .await
-            .unwrap();
+        let database =
+            batter_sqlx::low_level::connect_profiled_pool((*options).clone(), profile(&role), 1)
+                .await
+                .unwrap();
         Self {
             base,
             database,
@@ -113,11 +118,10 @@ async fn fallback_schemas_are_rejected_before_execution() {
         "login",
         "serving",
         vec!["authoritative".into(), "public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )
     .unwrap();
-    let database = PgProfiledPool::connect_lazy(
+    let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
         "postgres://login@127.0.0.1:1/unused".parse().unwrap(),
         profile,
         PgPoolOptions::new().min_connections(0),

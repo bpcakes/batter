@@ -1,7 +1,3 @@
-//! Real recorder, SDK aggregation and OTLP transport against a loopback sink.
-//! Recording uses thread-scoped recorders; global installation is exercised
-//! only in isolated Unix child processes by the `metrics_export` test target.
-
 #[path = "../../tests/support/collector.rs"]
 mod collector;
 #[path = "tests/guard_closure.rs"]
@@ -39,7 +35,6 @@ use std::{
     time::Duration,
 };
 
-/// No periodic attempt runs within a test; only explicit and final exports.
 const QUIET: Schedule = Schedule {
     interval: Duration::from_secs(3600),
     attempt: Duration::from_secs(2),
@@ -56,7 +51,6 @@ fn pipeline(
         .into_parts()
 }
 
-/// One current-thread runtime owning a loopback collector.
 struct Harness {
     runtime: tokio::runtime::Runtime,
     collector: Option<Collector>,
@@ -85,8 +79,6 @@ impl Harness {
         pipeline(&self.collector().endpoint(), schedule)
     }
 
-    /// Run `body` with `recorder` scoped to this thread, so every task polled
-    /// by the current-thread runtime records locally.
     fn run<T>(&self, recorder: &dyn Recorder, body: impl Future<Output = T>) -> T {
         catalog::facade::with_local_recorder(recorder, || self.runtime.block_on(body))
     }
@@ -116,8 +108,6 @@ enum Kind {
     Histogram,
 }
 
-/// Every complete key the foundation can create: both name tables full of
-/// maximum-length names, plus both placeholders, across every vocabulary.
 fn every_series() -> Vec<(Kind, Key)> {
     let mut names: Vec<String> = (0..catalog::NAME_CAPACITY)
         .map(|index| format!("{index:.>width$}", width = catalog::MAX_NAME_LEN))
@@ -195,7 +185,6 @@ fn register(recorder: &dyn Recorder, kind: Kind, key: &Key) {
     }
 }
 
-/// Publish the catalog descriptions exactly as the canonical installation does.
 fn describe(recorder: &dyn Recorder) {
     for (name, kind, unit) in [
         (catalog::OPERATION_COMPLETIONS, Kind::Counter, Unit::Count),
@@ -259,7 +248,6 @@ fn guard_rejects_outside_the_catalog_before_delegation() {
     ] {
         let _ = guard.register_counter(&key(catalog::OPERATION_COMPLETIONS, &labels), &METADATA);
     }
-    // A bulkhead decision under the root admission label is outside its domain.
     let root = [("admission", "root"), ("decision", "overloaded")];
     let _ = guard.register_counter(&key(catalog::ADMISSION_DECISIONS, &root), &METADATA);
     let labels = [("operation", "a"), ("outcome", "succeeded")];
@@ -319,12 +307,10 @@ fn every_foundation_series_fits_and_the_next_key_is_rejected() {
     let guard = CatalogRecorder::new(Counting::default(), state.clone());
     for (kind, key) in &series {
         register(&guard, *kind, key);
-        // Repeated observations of an admitted key never add capacity.
         register(&guard, *kind, key);
     }
     assert_eq!(state.admitted(), catalog::MAX_SERIES);
     assert_eq!(state.rejections(), GuardRejections::default());
-    // A native producer reusing a catalog name with a new valid operation name.
     let storm = [("operation", "storm.extra"), ("outcome", "succeeded")];
     for _ in 0..1000 {
         let _ = guard.register_counter(&key(catalog::OPERATION_COMPLETIONS, &storm), &METADATA);
@@ -349,8 +335,6 @@ fn full_catalog_aggregates_into_one_bounded_cumulative_payload() {
     harness.run(&recorder, async {
         let mut session = session;
         describe(&recorder);
-        // A later consumer description cannot replace catalog metadata before
-        // the bridge creates its first instrument.
         recorder.describe_counter(
             catalog::OPERATION_COMPLETIONS.into(),
             Some(Unit::Count),
@@ -391,7 +375,6 @@ fn full_catalog_aggregates_into_one_bounded_cumulative_payload() {
         );
         let name = format!("{:.>width$}", 0, width = catalog::MAX_NAME_LEN);
         let labels = [("operation", name.as_str()), ("outcome", "succeeded")];
-        // Cumulative temporality: the second snapshot contains both observations.
         assert_eq!(
             counter(
                 &series(&requests[0]),

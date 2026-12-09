@@ -33,8 +33,6 @@ pub fn request_policy(handle: &ShutdownHandle, budget: Duration) -> RequestPolic
     )
 }
 
-/// The application's own envelope for browser mutation rejections. It also
-/// reports the request metadata the boundary hands to the renderer.
 pub fn render_rejection(rejection: MutationRejection, parts: &Parts) -> Response {
     let correlated = parts.extensions.get::<CorrelationId>().is_some();
     let admitted = parts.extensions.get::<OperationContext>().is_some();
@@ -48,7 +46,6 @@ pub fn render_rejection(rejection: MutationRejection, parts: &Parts) -> Response
         .into_response()
 }
 
-/// A private browser group requiring the exact configured Origin on mutations.
 pub fn browser_group(
     handle: &ShutdownHandle,
     budget: Duration,
@@ -65,7 +62,6 @@ pub fn exact_origin() -> MutationPolicy {
     MutationPolicy::exact_origin(BrowserOrigin::https(ORIGIN).unwrap())
 }
 
-/// A handler for every method that counts its calls.
 pub fn counted(calls: &Arc<AtomicUsize>, body: &'static str) -> MethodRouter {
     let calls = calls.clone();
     any(move || {
@@ -114,4 +110,10 @@ pub fn assert_not_private(headers: &HeaderMap) {
         !headers.contains_key("x-content-type-options"),
         "{headers:?}"
     );
+}
+
+pub fn completions(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("HTTP response boundary finished"))
+        .collect()
 }

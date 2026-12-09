@@ -143,8 +143,6 @@ pub(super) async fn cleanup(
                     state[index].phase = CleanupPhase::AwaitingRetry;
                 }
             }
-            // The retained sender keeps this pending even if the caller loses
-            // its retry handle. Owner loss must never authorize deletion.
             let _ = retry.changed().await;
         }
     }
@@ -167,10 +165,6 @@ fn set_phase(progress: &Progress, index: usize, phase: CleanupPhase) {
 async fn observe(pool: &PgPool, name: &str, bound: Duration) -> Result<(), FixtureError> {
     let work = async {
         loop {
-            // Each query is a separate auto-commit transaction: no cached
-            // pg_stat_activity snapshot spans attempts. Check database presence
-            // too: a missing target cannot prove quiescence. Name presence does
-            // not authenticate cluster identity; same-server targeting is required.
             let (outside, exists, active): (bool, bool, bool) = sqlx::query_as(
                 "SELECT current_database() <> $1, \
                  EXISTS(SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1), \

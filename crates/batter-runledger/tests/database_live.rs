@@ -1,4 +1,6 @@
 //! Opt-in external PostgreSQL coverage for opaque native database composition.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::operation::OperationContext;
 use batter_runledger::{PgAtomicError, run_atomic, verify_schema};
 use runledger_core::jobs::JobType;
@@ -9,11 +11,20 @@ use tokio::time::{Instant, timeout};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn live_database_url() -> Result<String> {
+    if std::env::var_os("PGHOSTADDR").is_some() {
+        return Err(std::io::Error::other(
+            "unset PGHOSTADDR before running batter-runledger live tests",
+        )
+        .into());
+    }
+    Ok(std::env::var("DATABASE_URL")?)
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated disposable PostgreSQL 18 database"]
 async fn opaque_session_composes_intents_and_native_schema_verification() -> Result {
-    let url = std::env::var("DATABASE_URL")?;
-    // Retain an independent cleanup connection even if the body panics or closes its pool.
+    let url = live_database_url()?;
     let mut control = sqlx::PgConnection::connect(&url).await?;
     let suffix: String = sqlx::query_scalar("SELECT replace(uuidv7()::text, '-', '')")
         .fetch_one(&mut control)
@@ -25,10 +36,9 @@ async fn opaque_session_composes_intents_and_native_schema_verification() -> Res
         login,
         login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_runledger::PgSessionTimeouts::disabled(),
     )?;
-    let database = batter_runledger::RunledgerDatabase::connect_lazy(
+    let database = runledger_postgres::low_level::connect_database_lazy(
         options,
         profile,
         sqlx::postgres::PgPoolOptions::new().max_connections(1),
@@ -114,7 +124,6 @@ fn combine(body: Result, cleanup: Result) -> Result {
 async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Result {
     let keys = [format!("{table}-1"), format!("{table}-2")];
     let intents: Result = async {
-        // A migration failure may precede creation of the intent table.
         let exists: bool = sqlx::query_scalar("SELECT to_regclass('job_enqueue_intents') IS NOT NULL")
             .fetch_one(&mut *control).await?;
         if exists {
@@ -127,7 +136,6 @@ async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Resul
         Ok(())
     }.await;
     let audit: Result = async {
-        // The identifier is generated above from PostgreSQL's hexadecimal UUID.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(&mut *control)
             .await?;
@@ -144,14 +152,12 @@ async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Resul
     combine(intents, audit)
 }
 
-// Block the actual verifier on history access, then prove that cancellation
-// retires that same backend before its server-side lock wait can complete.
 async fn schema_cancellation_retires(
     database: &batter_runledger::RunledgerDatabase,
     _context: &OperationContext,
 ) -> Result {
     let pool = database.pool();
-    let url = std::env::var("DATABASE_URL")?;
+    let url = live_database_url()?;
     let mut blocker = sqlx::PgConnection::connect(&url).await?;
     let mut observer = sqlx::PgConnection::connect(&url).await?;
     let mut lock = blocker.begin().await?;
@@ -165,7 +171,7 @@ async fn schema_cancellation_retires(
         let mut check = Box::pin(verify_schema(database));
         tokio::select! {
             result = &mut check => { result?; return Err("schema verification did not block".into()); }
-            result = observe_backend(&mut observer, pid, true) => result?,
+            result = observe_backend(&mut observer, pid, BackendState::Blocked) => result?,
         }
         drop(check);
         let replacement: i32 = timeout(Duration::from_secs(2),
@@ -173,13 +179,12 @@ async fn schema_cancellation_retires(
         assert_ne!(pid, replacement, "cancelled schema session returned to the pool");
         timeout(Duration::from_secs(2), pool.close()).await?;
         assert!(pool.is_closed());
-        // The client has retired, even though PostgreSQL may still be waiting.
-        observe_backend(&mut observer, pid, true).await?;
+        observe_backend(&mut observer, pid, BackendState::Blocked).await?;
         Ok(())
     }.await;
     let unlock = lock.rollback().await;
     let blocker_close = blocker.close().await;
-    let disappeared = observe_backend(&mut observer, pid, false).await;
+    let disappeared = observe_backend(&mut observer, pid, BackendState::Idle).await;
     let observer_close = observer.close().await;
     body?;
     unlock?;
@@ -189,7 +194,12 @@ async fn schema_cancellation_retires(
     Ok(())
 }
 
-async fn observe_backend(observer: &mut sqlx::PgConnection, pid: i32, blocked: bool) -> Result {
+async fn observe_backend(
+    observer: &mut sqlx::PgConnection,
+    pid: i32,
+    blocked: BackendState,
+) -> Result {
+    let blocked = blocked == BackendState::Blocked;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let observed: bool = sqlx::query_scalar(
@@ -207,4 +217,10 @@ async fn observe_backend(observer: &mut sqlx::PgConnection, pid: i32, blocked: b
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackendState {
+    Blocked,
+    Idle,
 }

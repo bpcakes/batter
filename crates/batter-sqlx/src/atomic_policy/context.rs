@@ -176,11 +176,10 @@ mod tests {
             "login",
             "login",
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            crate::PgSessionTimeouts::disabled(),
         )
         .unwrap();
-        let database = PgProfiledPool::connect_lazy(
+        let database = crate::low_level::connect_profiled_pool_lazy(
             "postgres://login@127.0.0.1:1/unused".parse().unwrap(),
             profile,
             sqlx::postgres::PgPoolOptions::new().min_connections(0),

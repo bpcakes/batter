@@ -310,25 +310,8 @@ class MatrixTests(unittest.TestCase):
     success = ProcessOutcome(0, b"", b"", 0, False, False, True, True, ())
     failure = ProcessOutcome(7, b"failure", b"", 0, False, False, True, True, ())
 
-    def setUp(self):
-        prerequisite = mock.patch.object(matrix, "nextest_ready", return_value=True)
-        self.nextest_ready = prerequisite.start()
-        self.addCleanup(prerequisite.stop)
-
-    def test_nextest_prerequisite_failure_prevents_core_batch(self):
-        self.nextest_ready.return_value = False
-        with mock.patch.object(sys, "argv", ["test_matrix.py", "no-default-features"]), \
-                mock.patch.object(matrix, "run_parallel") as execute:
-            self.assertEqual(matrix.main(), 1)
-        execute.assert_not_called()
-
-    def test_other_parts_do_not_require_nextest(self):
-        self.nextest_ready.return_value = False
-        self.assertEqual(self.run_part("workspace", lambda commands, **kwargs: [self.success] * len(commands)), 0)
-        self.nextest_ready.assert_not_called()
-
     def run_part(self, part, execute):
-        with mock.patch.object(sys, "argv", ["test_matrix.py", part]), \
+        with mock.patch.object(sys, "argv", ["test_matrix.py", part, "--jobs", "1"]), \
                 mock.patch.object(matrix, "run_parallel", execute), \
                 mock.patch.object(matrix, "render_outcomes"):
             return matrix.main()
@@ -339,19 +322,30 @@ class MatrixTests(unittest.TestCase):
                          "sys.stdout.flush(); sys.stderr.write('failure details\\n'); "
                          "raise SystemExit(7)")
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, "argv", ["test_matrix.py", "no-default-features"]), \
+        launched = []
+
+        def stubs_only(commands, **kwargs):
+            # Only stubs may run: a real build's output depends on the Cargo
+            # cache and would make the size bound below environment-dependent.
+            self.assertTrue(all(peer[:2] == [sys.executable, "-c"] for peer in commands), commands)
+            launched.extend(commands)
+            return parallel.run_parallel(commands, **kwargs)
+
+        with mock.patch.object(sys, "argv", ["test_matrix.py", "no-default-features", "--jobs", "1"]), \
                 mock.patch.object(matrix, "CORE_CHECK", command), \
-                mock.patch.object(matrix, "FACADE_CHECK", python("print('peer completed')")), \
+                mock.patch.object(matrix, "FACADE_CHECK", python("print('facade peer completed')")), \
                 mock.patch.object(matrix, "CORE_TESTS", python("print('tests peer completed')")), \
+                mock.patch.object(matrix, "OUTBOUND_CHECK", python("print('outbound peer completed')")), \
+                mock.patch.object(matrix, "run_parallel", stubs_only), \
                 redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(matrix.main(), 1)
+        self.assertIn(command, launched)
         rendered = stdout.getvalue()
-        self.assertIn("BUILD_START\n", rendered)
-        self.assertIn("FINAL_TEST_FAILURE\n", rendered)
-        self.assertIn("failure details\n", rendered)
-        self.assertIn("peer completed\n", rendered)
-        self.assertIn("tests peer completed\n", rendered)
-        self.assertIn(parallel.Capture.OMITTED.decode(), rendered)
+        for marker in ("BUILD_START\n", "FINAL_TEST_FAILURE\n", "failure details\n",
+                       "facade peer completed\n", "tests peer completed\n",
+                       "outbound peer completed\n", parallel.Capture.OMITTED.decode()):
+            # A short message: assertIn would print the whole 8 MiB rendering.
+            self.assertTrue(marker in rendered, marker)
         self.assertIn('"overflow": true', stderr.getvalue())
         self.assertIn('"status": 7', stderr.getvalue())
         self.assertLess(len(rendered), 8 * 1024 * 1024 + 1024)
@@ -367,8 +361,8 @@ class MatrixTests(unittest.TestCase):
 
             self.assertEqual(self.run_part(part, execute), 0)
         self.assertEqual({part: [len(batch) for batch in recorded] for part, recorded in batches.items()},
-                         {"workspace": [2, 2], "no-default-features": [3], "doctests": [1],
-                          "consumers": [4, 4, 1], "runlimit": [3], "scripts": [4, 2]})
+                         {"workspace": [2, 2], "no-default-features": [4, 1, 1, 1], "doctests": [1],
+                          "consumers": [4, 4, 1], "runlimit": [2], "scripts": [4, 4]})
         planned = matrix.parts()
         # Each part executes exactly the batches it plans, in the planned order.
         self.assertEqual({part: [commands for _, commands in plan] for part, plan in planned.items()},
@@ -376,16 +370,18 @@ class MatrixTests(unittest.TestCase):
         commands = {label: command for plan in planned.values() for labels, batch in plan
                     for label, command in zip(labels, batch)}
         self.assertCountEqual(commands.values(), [
-            matrix.CORE_CHECK, matrix.FACADE_CHECK, matrix.CORE_TESTS, matrix.WORKSPACE_TESTS,
+            matrix.CORE_CHECK, matrix.FACADE_CHECK, matrix.CORE_TESTS, matrix.OUTBOUND_CHECK,
+            matrix.OUTBOUND_TESTS, matrix.OUTBOUND_SHIPPED_EXAMPLE, matrix.WORKSPACE_TESTS,
             matrix.HOSTILE_CONFIGURATION, matrix.DOC_TESTS, matrix.RUNNER_TESTS, matrix.SMOKE_TESTS,
             matrix.REFERENCE_RUNNER_TESTS, matrix.SQLX_RUNNER_TESTS, matrix.RUNLIMIT_FEATURES,
             matrix.RUNLEDGER_GRAPH, matrix.RUNLEDGER_CONTROLS, matrix.RUNLEDGER_CONSUMER,
             matrix.RUNLEDGER_TOOL_CONTROLS, matrix.RUNLIMIT_CONSUMER, matrix.RUNLIMIT_CONSUMER_CONTROLS,
             matrix.RUNLIMIT_GRAPH, matrix.RUNLIMIT_CONTROLS, matrix.RUNLIMIT_DEFAULT,
-            matrix.RUNLIMIT_RELEASE, matrix.FACADE_FEATURES, matrix.FACADE_CACHE_CONTROLS,
+            matrix.FACADE_FEATURES, matrix.FACADE_CACHE_CONTROLS,
             matrix.FUTURE_SIZE_RELEASE, matrix.SINGLE_FACADE_CONSUMER, matrix.SINGLE_FACADE_CONTROLS,
+            matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS, matrix.AT_REST_TESTS,
         ])
-        self.assertEqual(len(commands), 26)
+        self.assertEqual(len(commands), 31)
         self.assertIn("--all-targets", commands["workspace-tests"])
         self.assertIn("--workspace", commands["workspace-tests"])
         hostile = commands["configuration-hostile-environment"]
@@ -398,8 +394,9 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(future_sizes[future_sizes.index("--test") + 1], "future_size")
         self.assertIn("--release", future_sizes)
         self.assertIn("test_reference_live.py", commands["reference-runner-controls"])
+        self.assertIn("test_smoke_http.py", commands["http-smoke-controls"])
         self.assertTrue(all("--no-default-features" in command
-                            for command in batches["no-default-features"][0]))
+                            for batch in batches["no-default-features"] for command in batch))
         self.assertIn("--doc", batches["doctests"][0][0])
         self.assertIn("test_parallel_process.py", batches["scripts"][0][0])
         self.assertIn("scripts/test_smoke_postgres.py", batches["scripts"][0][1])
@@ -434,9 +431,120 @@ class MatrixTests(unittest.TestCase):
     def test_verification_runs_every_part_exactly_once(self):
         root = Path(__file__).resolve().parent.parent
         script = (root / "scripts/verify.sh").read_text()
-        selected, = re.findall(r"for part in ([^;]+); do", script)
-        self.assertCountEqual(selected.split(), matrix.parts())
-        self.assertIn('python3 scripts/test_matrix.py "$part"', script)
+        calls = re.findall(r"^python3 scripts/test_matrix\.py (.+)$", script, re.MULTILINE)
+        self.assertCountEqual(" ".join(calls).split(), matrix.parts())
+
+    def test_combined_parts_retain_each_focused_command_and_separate_shared_resources(self):
+        planned = matrix.parts()
+        selected = ["doctests", "consumers", "runlimit"]
+        serial = matrix.selected_batches(planned, selected, 1)
+        combined = matrix.selected_batches(planned, selected, 4)
+
+        def commands(batches):
+            return [(label, tuple(cmd)) for labels, batch in batches for label, cmd in zip(labels, batch)]
+
+        self.assertCountEqual(commands(combined), commands(serial))
+        for labels, _ in combined:
+            self.assertLessEqual(len(labels), 4)
+            for pair in ({"doctests", "runlimit-default"}, {"runledger-consumer", "single-facade-consumer"},
+                         {"facade-feature-controls", "facade-cache-controls"}):
+                self.assertFalse(pair <= set(labels), labels)
+        planned["consumers"].append((["new-consumer"], [["new-command"]]))
+        with self.assertRaisesRegex(ValueError, "omitted checks"):
+            matrix.selected_batches(planned, selected, 4)
+
+
+class CargoShardTests(unittest.TestCase):
+    def test_cargo_runs_each_selected_target_once_and_retains_a_failing_shard(self):
+        # A bin as both a normal integration-test dependency and a test artifact,
+        # two packages with the same test target name, and a harness-free bench.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "rust-toolchain.toml").write_bytes((matrix.ROOT / "rust-toolchain.toml").read_bytes())
+            (root / "Cargo.toml").write_text('[workspace]\nmembers=["one","two"]\nresolver="3"\n')
+            for name in ("one", "two"):
+                package = root / name
+                for folder in ("src", "tests", "benches"):
+                    (package / folder).mkdir(parents=True)
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n'
+                    '[features]\nselected=[]\n'
+                    '[[bench]]\nname="standalone"\nharness=false\n')
+                (package / "src/main.rs").write_text(
+                    'fn main() { println!("{}", cfg!(feature="selected")); }\n#[test] fn unit() {}\n')
+                (package / "tests/shared.rs").write_text(f'''
+#[test]
+fn shared() {{
+    assert!(std::path::Path::new("tests/shared.rs").is_file());
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_{name}")).output().unwrap();
+    assert!(child.status.success());
+    assert_eq!(child.stdout, b"true\\n");
+}}
+''')
+                (package / "benches/standalone.rs").write_text(
+                    'fn main() { println!("RAN_BENCH"); }\n')
+            command = ["cargo", "test", "--workspace", "--all-features", "--all-targets", "--offline"]
+            with mock.patch.object(matrix, "ROOT", root):
+                def execute(jobs):
+                    log = io.StringIO()
+                    with redirect_stdout(log), redirect_stderr(log):
+                        result = matrix.run_part([(["workspace-tests"], [command]),
+                                                  (["later"], [python('print("LATER_BATCH")')])], jobs)
+                    return result, log.getvalue()
+
+                status, original = execute(1)
+                self.assertEqual(status, 0, original)
+                status, sharded = execute(4)
+                self.assertEqual(status, 0, sharded)
+                for marker, count in (("test unit ... ok", 2), ("test shared ... ok", 2),
+                                      ("RAN_BENCH", 2)):
+                    self.assertEqual(original.count(marker), count)
+                    self.assertEqual(sharded.count(marker), count)
+                (root / "two/tests/shared.rs").write_text('#[test] fn shared() { panic!("failed-shard"); }')
+                status, failed = execute(4)
+                self.assertEqual(status, 1)
+                self.assertNotIn("LATER_BATCH", failed)
+                self.assertIn("failed-shard", failed)
+                self.assertEqual(failed.count("RAN_BENCH"), 2)
+
+    def test_missing_inventory_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "no test executables"):
+            matrix.test_shards(matrix.WORKSPACE_TESTS, b'{"reason":"build-finished","success":true}', 4)
+
+    def test_selectors_sharing_a_binary_stay_in_one_cargo_invocation(self):
+        def artifact(package, kind, name, test=True):
+            return json.dumps({"reason": "compiler-artifact", "package_id": package,
+                               "executable": name, "profile": {"test": test},
+                               "target": {"kind": [kind], "name": name}}).encode()
+
+        build = b"\n".join([
+            artifact("one", "bin", "first", False), artifact("two", "bin", "second", False),
+            artifact("one", "test", "shared"), artifact("two", "test", "shared"),
+            artifact("one", "bench", "benchmark"), artifact("two", "test", "other"),
+            artifact("three", "test", "independent"),
+        ])
+        shards = matrix.test_shards(matrix.WORKSPACE_TESTS, build, 4)
+        self.assertEqual(len(shards), 2)
+        owners = [s for s in shards if "shared" in s]
+        self.assertEqual(len(owners), 1)
+        self.assertTrue({"benchmark", "other", "--no-fail-fast"} <= set(owners[0]))
+        self.assertNotIn("independent", owners[0])
+
+    def test_build_can_exhaust_the_shared_execution_budget(self):
+        artifact = json.dumps({"reason": "compiler-artifact", "executable": "bin",
+                               "target": {"kind": ["lib"], "name": "sample"},
+                               "profile": {"test": True}}).encode()
+        build = ProcessOutcome(0, artifact, b"compiler note", matrix.BATCH_TIMEOUT, False, False, True, True, ())
+        log = io.StringIO()
+        with mock.patch.object(matrix, "monotonic", side_effect=[0, matrix.BATCH_TIMEOUT]), \
+                mock.patch.object(matrix, "run_parallel", return_value=[build]) as run, \
+                redirect_stdout(log), redirect_stderr(log):
+            self.assertEqual(matrix.run_part([(["workspace-tests"], [matrix.WORKSPACE_TESTS])], 4), 1)
+        run.assert_called_once()
+        self.assertIn("budget expired", log.getvalue())
+        self.assertIn("compiler note", log.getvalue())
+        self.assertIn(f'"captured_bytes": {len(artifact) + len(build.stderr)}', log.getvalue())
+        self.assertNotIn("compiler-artifact", log.getvalue())
 
 
 class ExclusiveBuildTests(unittest.TestCase):
@@ -530,7 +638,7 @@ artifact.write_text('default')
             rendered.update(zip(labels, outcomes))
 
         patches = [
-            mock.patch.object(sys, "argv", ["test_matrix.py", "workspace"]),
+            mock.patch.object(sys, "argv", ["test_matrix.py", "workspace", "--jobs", "1"]),
             mock.patch.object(matrix, "run_parallel", bounded),
             mock.patch.object(matrix, "render_outcomes", render),
         ]

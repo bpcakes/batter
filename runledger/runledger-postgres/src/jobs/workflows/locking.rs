@@ -60,14 +60,46 @@ impl LockedWorkflowStepState {
     }
 }
 
-/// Cancellation's completed lock-acquisition phase.
-///
-/// The contained transaction capability is only available after cancellation
-/// has established the required isolation and acquired every workflow lock in
-/// its deadlock-avoidance order.
+// Lock order: job row -> advisory lock -> run row FOR UPDATE -> step rows
+// (never FOR SHARE->FOR UPDATE). Bound to the producing transaction only.
+#[derive(Debug)]
+pub(crate) struct WorkflowRunRowLock {
+    workflow_run_id: Uuid,
+}
+
+impl WorkflowRunRowLock {
+    #[must_use]
+    pub(crate) const fn workflow_run_id(&self) -> Uuid {
+        self.workflow_run_id
+    }
+}
+
+pub(in crate::jobs::workflows) async fn lock_workflow_run_row_tx(
+    tx: &mut DbTx<'_>,
+    workflow_run_id: Uuid,
+    organization_id: Option<Uuid>,
+) -> Result<Option<WorkflowRunRowLock>> {
+    // Keep the marker in the SQL text; lock-order regression tests observe it.
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id /* runledger:lock_workflow_run_row */
+         FROM workflow_runs
+         WHERE id = $1
+           AND ($2::uuid IS NULL OR organization_id = $2)
+         FOR UPDATE",
+    )
+    .bind(workflow_run_id)
+    .bind(organization_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| Error::from_query_sqlx_with_context("lock workflow run row", error))?;
+
+    Ok(locked.map(|workflow_run_id| WorkflowRunRowLock { workflow_run_id }))
+}
+
 pub(in crate::jobs::workflows) struct CancelWorkflowLockPhase<'tx, 'db> {
     read_committed_tx: ReadCommittedTx<'tx, 'db>,
     locked_steps: Vec<LockedWorkflowStepState>,
+    run_lock: WorkflowRunRowLock,
     workflow_run: WorkflowRunDbRecord,
 }
 
@@ -77,9 +109,15 @@ impl<'tx, 'db> CancelWorkflowLockPhase<'tx, 'db> {
     ) -> (
         ReadCommittedTx<'tx, 'db>,
         Vec<LockedWorkflowStepState>,
+        WorkflowRunRowLock,
         WorkflowRunDbRecord,
     ) {
-        (self.read_committed_tx, self.locked_steps, self.workflow_run)
+        (
+            self.read_committed_tx,
+            self.locked_steps,
+            self.run_lock,
+            self.workflow_run,
+        )
     }
 }
 
@@ -113,10 +151,11 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_release_exclusive_afte
     Ok(())
 }
 
-// Blocks until no cancellation owns the exclusive release lock. Terminal job
-// completion uses this after it has already persisted the terminal step state
-// so dependency release observes cancellation as an ordered transaction boundary
-// instead of surfacing a transient release-conflict error to the worker.
+// Job-backed completion holds its job row, then takes this shared advisory
+// lock before the run and step rows. Reaper batches prepare it before processing
+// any row; later terminal completion reacquires it on the same transaction.
+// External completion/append already hold the run and steps and must use the
+// try-lock below instead: waiting there could cycle with cancellation.
 pub(in crate::jobs::workflows) async fn lock_workflow_run_release_shared_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
@@ -140,8 +179,6 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_release_shared_tx(
 
     match lock_result {
         Ok(_) => {
-            // Restore defensively so release/recompute work that follows in this
-            // transaction uses the caller's original lock-wait policy.
             set_local_lock_timeout_tx(
                 tx,
                 &previous_lock_timeout,
@@ -170,8 +207,38 @@ fn is_release_lock_timeout_error(error: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014"))
 }
 
-// Releases take a shared advisory lock so independent releases on the same run
-// can proceed together; cancellation takes the exclusive form above.
+// Retain `lock_timeout` alongside NOWAIT: NOWAIT does not bound table locks.
+pub(crate) async fn lock_workflow_run_for_reaper_tx(
+    tx: &mut DbTx<'_>,
+    workflow_run_id: Uuid,
+) -> Result<WorkflowRunRowLock> {
+    lock_workflow_run_release_shared_tx(tx, workflow_run_id).await?;
+    let previous = cap_local_lock_timeout_tx(
+        tx,
+        WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
+        WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
+        "cap reaper workflow run acquisition timeout",
+    )
+    .await?;
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id /* runledger:prepare_reaper_workflow_run */
+         FROM workflow_runs WHERE id = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(workflow_run_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| Error::from_query_sqlx_with_context("prepare reaper workflow run", error))?;
+    set_local_lock_timeout_tx(
+        tx,
+        &previous,
+        "restore reaper workflow run acquisition timeout",
+    )
+    .await?;
+    locked
+        .map(|workflow_run_id| WorkflowRunRowLock { workflow_run_id })
+        .ok_or_else(|| workflow_internal_state_error("reaper job lost its workflow run"))
+}
+
 pub(in crate::jobs::workflows) async fn try_lock_workflow_run_release_shared_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
@@ -250,39 +317,37 @@ pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'t
     .await?;
     lock_workflow_run_release_exclusive_after_jobs_tx(read_committed_tx.as_tx(), workflow_run_id)
         .await?;
-    // Catch job rows inserted by releases that committed while cancel was
-    // waiting on the advisory lock.
     lock_workflow_step_jobs_for_update_tx(
         read_committed_tx.as_tx(),
         workflow_run_id,
         organization_id,
     )
     .await?;
-    let locked_steps = lock_workflow_steps_for_update_tx(
+    // Run row before step rows, matching completion and whole-run step lockers.
+    let (run_lock, workflow_run) = lock_workflow_run_for_update_tx(
         read_committed_tx.as_tx(),
         workflow_run_id,
         organization_id,
     )
     .await?;
-    let workflow_run = lock_workflow_run_for_update_tx(
-        read_committed_tx.as_tx(),
-        workflow_run_id,
-        organization_id,
-    )
-    .await?;
+    let locked_steps =
+        lock_workflow_steps_for_update_tx(read_committed_tx.as_tx(), &run_lock, organization_id)
+            .await?;
 
     Ok(CancelWorkflowLockPhase {
         read_committed_tx,
         locked_steps,
+        run_lock,
         workflow_run,
     })
 }
 
 pub(in crate::jobs::workflows) async fn lock_workflow_step_rows_for_update_tx(
     tx: &mut DbTx<'_>,
-    workflow_run_id: Uuid,
+    run_lock: &WorkflowRunRowLock,
     organization_id: Option<Uuid>,
 ) -> Result<()> {
+    let workflow_run_id = run_lock.workflow_run_id();
     // Keep the inline marker below in sync with lock-order regression tests
     // that identify this wait in pg_stat_activity.
     sqlx::query(
@@ -307,9 +372,10 @@ pub(in crate::jobs::workflows) async fn lock_workflow_step_rows_for_update_tx(
 
 pub(in crate::jobs::workflows) async fn lock_workflow_steps_for_update_tx(
     tx: &mut DbTx<'_>,
-    workflow_run_id: Uuid,
+    run_lock: &WorkflowRunRowLock,
     organization_id: Option<Uuid>,
 ) -> Result<Vec<LockedWorkflowStepState>> {
+    let workflow_run_id = run_lock.workflow_run_id();
     let rows = sqlx::query!(
         "SELECT
             ws.id,
@@ -352,14 +418,19 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_for_update_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
     organization_id: Option<Uuid>,
-) -> Result<WorkflowRunDbRecord> {
+) -> Result<(WorkflowRunRowLock, WorkflowRunDbRecord)> {
+    // Lock through the marked statement so lock-order tests can observe the
+    // wait; the status read below re-locks the held row without waiting.
+    let run_lock = lock_workflow_run_row_tx(tx, workflow_run_id, organization_id)
+        .await?
+        .ok_or_else(workflow_run_not_found_error)?;
     let row = sqlx::query!(
         "SELECT id, status::text AS \"status!\"
          FROM workflow_runs
          WHERE id = $1
            AND ($2::uuid IS NULL OR organization_id = $2)
          FOR UPDATE",
-        workflow_run_id,
+        run_lock.workflow_run_id(),
         organization_id,
     )
     .fetch_optional(&mut **tx)
@@ -376,7 +447,7 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_for_update_tx(
             workflow_run.id
         )));
     }
-    Ok(workflow_run)
+    Ok((run_lock, workflow_run))
 }
 
 #[cfg(test)]

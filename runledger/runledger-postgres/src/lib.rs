@@ -42,14 +42,20 @@
 //!
 //! ```rust,no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! use runledger_postgres::{PgSessionProfile, RunledgerDatabase};
+//! use runledger_postgres::{PgSessionProfile, PgSessionTimeouts};
 //! use std::time::Duration;
 //! let options = "postgres://login@localhost/runledger".parse()?;
-//! let profile = PgSessionProfile::new("login", "serving", vec!["application".into()],
-//!     Duration::from_secs(30), Duration::from_secs(5))?;
-//! let database = RunledgerDatabase::connect(options, profile, 8).await?;
+//! let timeouts = PgSessionTimeouts::new(
+//!     Duration::from_secs(30),
+//!     Duration::from_secs(5),
+//!     Duration::from_secs(10),
+//!     Duration::from_secs(60),
+//! )?;
+//! let profile = PgSessionProfile::new("login", "serving", vec!["application".into()], timeouts)?;
+//! let database = runledger_postgres::low_level::connect_database(options, profile, 8).await?;
 //! runledger_postgres::migrate_after_idempotency_cutover(&database).await?;
 //! let pool = database.pool(); // ordinary APIs and runtime use the same policy
+//! pool.close().await; // standalone native caller owns cleanup
 //! # Ok(())
 //! # }
 //! ```
@@ -63,14 +69,13 @@
 //!
 //! # Copy-Paste Examples
 //!
-//! - [Enqueue one job](https://github.com/bpcakes/runledger/blob/master/runledger-postgres/examples/enqueue_job.rs)
-//! - [Enqueue a workflow DAG](https://github.com/bpcakes/runledger/blob/master/runledger-postgres/examples/workflow_dag.rs)
-//! - [Use an external workflow gate](https://github.com/bpcakes/runledger/blob/master/runledger-postgres/examples/external_gate.rs)
-//! - [Create a scheduled job entrypoint](https://github.com/bpcakes/runledger/blob/master/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, coordination, replay, and recovery](https://github.com/bpcakes/runledger/blob/master/docs/downstream-agent-guide.md)
+//! - [Enqueue one job](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/enqueue_job.rs)
+//! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
+//! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
+//! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
 //!
 //! Import `runledger_runtime::prelude::*` and use
-//! [the worker binary example](https://github.com/bpcakes/runledger/blob/master/runledger-runtime/examples/worker_binary.rs)
+//! [the worker binary example](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
 //! when adding a worker process for the jobs and workflows enqueued through this
 //! crate.
 //!
@@ -281,7 +286,7 @@
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! use runledger_postgres::prelude::*;
 //!
-//! let scope = WorkflowRunReadScope::Admin;
+//! let scope = WorkflowRunReadScope::Global;
 //! let _run = get_workflow_run_by_id_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _steps = list_workflow_steps_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _dependencies =
@@ -305,9 +310,8 @@
 //!   new lineage-linked run rather than rewriting source history.
 //!
 //! The caller-transaction variants of recovery and replay require PostgreSQL
-//! `READ COMMITTED`. See the
-//! [downstream guide](https://github.com/bpcakes/runledger/blob/master/docs/downstream-agent-guide.md)
-//! for rollout fences, request idempotency, and retention behavior.
+//! `READ COMMITTED`; see each function's rustdoc for request idempotency and
+//! retention rules.
 //!
 //! # Handle Errors Safely
 //!
@@ -334,7 +338,9 @@
 
 use std::fmt;
 
+mod diagnostic;
 mod error;
+pub mod grants;
 pub mod jobs;
 mod migration_identity;
 mod migrations;
@@ -347,9 +353,11 @@ pub use error::{
 };
 pub use migration_identity::{MigrationBundle, RUNLEDGER_POSTGRES_VERSION, migration_bundle};
 pub use migrations::{
-    MIGRATOR, SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic,
+    MIGRATOR, MigrationCleanupError, MigrationLockTimeout, MigrationTimeoutSetting,
+    OnlineIndexExecutionError, OnlineIndexPhase, OnlineIndexPreparation, OnlineIndexProblem,
+    OnlineIndexRollbackError, SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic,
     WorkflowJobLinkTriggerProblem, ensure_schema_compatible_after_idempotency_cutover,
-    migrate_after_idempotency_cutover,
+    migrate_after_idempotency_cutover, prepare_online_indexes_for_external_migrator,
 };
 #[allow(
     deprecated,
@@ -383,10 +391,11 @@ pub mod prelude {
         JobEnqueueIntentPromotionReport, JobEnqueueIntentReadListFilter,
         JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord, JobEnqueueIntentState,
         JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord, JobFailureCompletionDisposition,
-        JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobListFilter,
-        JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate,
-        JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate,
-        JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
+        JobFailureCompletionOutcome, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+        JobLeaseIdentity, JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
+        JobOrdinaryProgressUpdate, JobPayloadUuidArrayFieldUpdate,
+        JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate, JobQueueRecord,
+        JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
         JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
         JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
         JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
@@ -419,22 +428,20 @@ pub mod prelude {
         enqueue_workflow_run_handle, enqueue_workflow_run_tx, get_job_by_id,
         get_job_by_id_with_scope, get_job_continuation_metrics,
         get_job_continuation_metrics_with_scope, get_job_definition_by_type,
-        get_job_enqueue_intent_by_id, get_job_enqueue_intent_by_id_with_scope,
         get_job_enqueue_intent_metrics, get_job_enqueue_intent_metrics_with_scope, get_job_metrics,
         get_job_metrics_with_scope, get_job_payload_by_idempotency_key,
         get_job_payload_by_idempotency_key_with_scope, get_job_runtime_config_by_type,
         get_job_schedule_by_name, get_job_statuses_with_scope, get_latest_job_payload_for_run,
         get_latest_job_payload_for_run_with_scope, get_latest_workflow_run_by_type,
         get_latest_workflow_run_by_type_with_scope, get_required_job_runtime_config_by_type,
-        get_workflow_run_by_id, get_workflow_run_by_id_with_scope,
-        get_workflow_run_by_type_and_idempotency_key, get_workflow_run_id_for_job,
-        heartbeat_job_for_lease, insert_job_definition_if_missing_tx, insert_job_log,
-        insert_job_runtime_config_if_missing, list_job_definitions, list_job_enqueue_intents,
-        list_job_enqueue_intents_with_scope, list_job_events, list_job_events_with_scope,
-        list_job_logs, list_job_logs_with_scope, list_job_runtime_configs, list_job_summaries,
-        list_jobs, list_jobs_with_scope, list_workflow_runs, list_workflow_runs_with_scope,
-        list_workflow_step_dependencies, list_workflow_step_dependencies_page,
-        list_workflow_step_dependencies_page_with_scope,
+        get_workflow_run_by_id_with_scope, get_workflow_run_by_type_and_idempotency_key,
+        get_workflow_run_id_for_job, heartbeat_job_for_lease, insert_job_definition_if_missing_tx,
+        insert_job_log, insert_job_runtime_config_if_missing, list_job_definitions,
+        list_job_enqueue_intents, list_job_enqueue_intents_with_scope, list_job_events,
+        list_job_events_with_scope, list_job_logs, list_job_logs_with_scope,
+        list_job_runtime_configs, list_job_summaries, list_jobs, list_jobs_with_scope,
+        list_workflow_runs, list_workflow_runs_with_scope, list_workflow_step_dependencies,
+        list_workflow_step_dependencies_page, list_workflow_step_dependencies_page_with_scope,
         list_workflow_step_dependencies_with_scope, list_workflow_steps, list_workflow_steps_page,
         list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
         mark_job_running_for_lease, prepare_schedule_exact_sync_critical_section_tx,
@@ -453,19 +460,24 @@ pub mod prelude {
         deactivate_schedules_absent_from_names_tx,
     };
     pub use crate::{
-        AcceptedIntentOutcome, AcceptedIntentState, DbPool, DbTx, FrameworkConstraintSpec,
-        MIGRATOR, PgAtomicError, PgAtomicUncertainty, PgFailurePolicy, PgIntentScope,
-        PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope, PgScopeFailure, PgScopeLoss,
-        PgSessionProfile, QueryError, QueryErrorCategory, QueryErrorKind, RequiredIntentError,
-        RunledgerDatabase, SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic,
-        WorkflowJobLinkTriggerProblem, ensure_schema_compatible_after_idempotency_cutover,
-        migrate_after_idempotency_cutover, run_atomic, run_atomic_fail_fast_with, run_atomic_with,
+        AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob, DbPool,
+        DbTx, FrameworkConstraintSpec, IntentCorrelationState, IntentReconciliation, MIGRATOR,
+        MigrationCleanupError, MigrationLockTimeout, MigrationTimeoutSetting,
+        OnlineIndexExecutionError, OnlineIndexPhase, OnlineIndexPreparation, OnlineIndexProblem,
+        OnlineIndexRollbackError, PgAtomicError, PgAtomicUncertainty, PgFailurePolicy,
+        PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope, PgScopeFailure,
+        PgScopeLoss, PgSessionProfile, PgSessionTimeouts, QueryError, QueryErrorCategory,
+        QueryErrorKind, RequiredIntentError, RetainedIntent, RunledgerDatabase,
+        SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
+        ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
+        prepare_online_indexes_for_external_migrator, run_atomic, run_atomic_fail_fast_with,
+        run_atomic_with,
     };
 }
 
 pub type DbPool = sqlx::PgPool;
 mod database;
-pub use database::{PgProfileError, PgSessionProfile, RunledgerDatabase};
+pub use database::{PgProfileError, PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
 pub type DbTx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -473,10 +485,12 @@ pub use error::{CommitUnconfirmed, RollbackFailure};
 pub(crate) use transaction_executor::{PgQueryExecutor, PgTransactionalExecutor};
 mod atomic;
 pub use atomic::{
-    AcceptedIntentOutcome, AcceptedIntentState, IntentConflict, PgAtomicError, PgAtomicUncertainty,
-    PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
-    PgScopeError, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgScopedSql, PgTransactionError,
-    RequiredIntentError, run_atomic, run_atomic_fail_fast_with, run_atomic_with,
+    AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob,
+    IntentConflict, IntentCorrelationState, IntentReconciliation, PgAtomicError,
+    PgAtomicUncertainty, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope,
+    PgQueueScope, PgScopeError, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgScopedSql,
+    PgTransactionError, RequiredIntentError, RetainedIntent, run_atomic, run_atomic_fail_fast_with,
+    run_atomic_with,
 };
 pub use migrations::SchemaCompatibilitySnapshot;
 
@@ -489,7 +503,6 @@ pub enum Error {
     /// An owned transaction's `COMMIT` did not confirm success. The outcome is
     /// unknown rather than failed; see [`CommitUnconfirmed`] before retrying.
     CommitUnconfirmed(CommitUnconfirmed),
-    /// Failed cancellation and its separately observed rollback failure.
     RollbackFailure(Box<RollbackFailure>),
 }
 
@@ -537,3 +550,7 @@ impl Error {
         Self::CommitUnconfirmed(CommitUnconfirmed::new(operation, error))
     }
 }
+
+/// Standalone native database construction with caller-owned cleanup.
+/// Protected services use `batter_sqlx::pool_in` and [`RunledgerDatabase::from_profiled`].
+pub mod low_level;

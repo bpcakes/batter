@@ -1,29 +1,21 @@
-//! Application-owned transport for the selected reference effect protocol.
-//!
-//! This is intentionally private application code. It does not claim that an
-//! arbitrary provider supports keyed lookup, payload retention, or the outcome
-//! vocabulary implemented by the local protocol fixture.
+mod tls;
 
 use batter::{
-    operation::{Interruption, OperationContext, OperationError},
+    operation::{Interruption, OperationContext, OperationError, TrackedOperationError},
     settings::SecretString,
 };
 use reqwest::{Request, Response, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fmt, time::Duration};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 pub(crate) const EFFECT_PROTOCOL_VERSION: u8 = 1;
 pub(crate) const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-// Application retry policy, deliberately independent of key retention. Never
-// shorten an accepted provider lower bound to make work run earlier.
 const MAX_ACCEPTED_RETRY_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const PROVIDER_EFFECT_ID_MAX_BYTES: usize = 256;
 
-/// Canonical provider body retained with one application delivery identity.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ProviderEffectRequest {
     pub(crate) version: u8,
@@ -47,12 +39,22 @@ pub(crate) struct ProviderClient {
     token: SecretString,
 }
 
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls::config())
+        .http1_only()
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .redirect(Policy::none())
+        .no_proxy()
+}
+
 impl ProviderClient {
     pub(crate) fn new(base_url: Url, token: SecretString) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .build()?;
+        let client = client_builder().build()?;
         Ok(Self {
             client,
             base_url,
@@ -60,7 +62,6 @@ impl ProviderClient {
         })
     }
 
-    /// Build and serialize a mutation request before dispatch becomes possible.
     pub(crate) fn prepare_dispatch(
         &self,
         key: &str,
@@ -83,7 +84,6 @@ impl ProviderClient {
     pub(crate) async fn reconcile(
         &self,
         context: &OperationContext,
-        _permit: OwnedSemaphorePermit,
         key: &str,
         expected: &ProviderEffectRequest,
     ) -> Result<ReconcileOutcome, ProviderCallError> {
@@ -132,7 +132,6 @@ impl PreparedDispatch {
     pub(crate) async fn execute(
         self,
         context: &OperationContext,
-        _permit: OwnedSemaphorePermit,
     ) -> Result<DispatchOutcome, ProviderCallError> {
         let Self {
             client,
@@ -140,18 +139,28 @@ impl PreparedDispatch {
             expected,
         } = self;
         let response = match context
-            .run("provider.dispatch", move |_| async move {
+            .run_tracked("provider.dispatch", move |_| async move {
                 execute_bounded(client, request).await
             })
             .await
         {
             Ok(response) => response,
-            Err(OperationError::Failed(ProviderCallError::Send(error))) if error.is_connect() => {
+            Err(TrackedOperationError::NotStarted(_)) => {
                 return Ok(DispatchOutcome::KnownNotDispatched {
                     retry_not_before: Duration::ZERO,
                 });
             }
-            Err(error) => return Err(ProviderCallError::from_operation(error)),
+            Err(TrackedOperationError::Failed(ProviderCallError::Send(error)))
+                if error.is_connect() =>
+            {
+                return Ok(DispatchOutcome::KnownNotDispatched {
+                    retry_not_before: Duration::ZERO,
+                });
+            }
+            Err(TrackedOperationError::Failed(error)) => return Err(error),
+            Err(TrackedOperationError::Interrupted(reason)) => {
+                return Err(ProviderCallError::Interrupted(reason));
+            }
         };
         Ok(classify_dispatch(response, &expected))
     }
@@ -363,12 +372,6 @@ fn valid_provider_effect_id(value: &str) -> bool {
 
 #[cfg(test)]
 mod contract_tests;
-#[cfg(test)]
-fn test_permit() -> OwnedSemaphorePermit {
-    std::sync::Arc::new(tokio::sync::Semaphore::new(1))
-        .try_acquire_owned()
-        .unwrap()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,7 +605,7 @@ mod tests {
                 client
                     .prepare_dispatch(&key, &request)
                     .unwrap()
-                    .execute(&operation, test_permit())
+                    .execute(&operation)
                     .await
                     .unwrap(),
                 DispatchOutcome::Accepted {
@@ -618,16 +621,13 @@ mod tests {
             client
                 .prepare_dispatch(&key, &changed)
                 .unwrap()
-                .execute(&operation, test_permit())
+                .execute(&operation)
                 .await
                 .unwrap(),
             DispatchOutcome::Conflict
         );
         assert_eq!(
-            client
-                .reconcile(&operation, test_permit(), &key, &request)
-                .await
-                .unwrap(),
+            client.reconcile(&operation, &key, &request).await.unwrap(),
             ReconcileOutcome::Accepted {
                 provider_effect_id: format!("provider:{}", request.effect_id)
             }
@@ -674,7 +674,7 @@ mod tests {
         let result = client
             .prepare_dispatch(&request.idempotency_key(), &request)
             .unwrap()
-            .execute(&operation, test_permit())
+            .execute(&operation)
             .await;
         assert!(matches!(
             result,
@@ -718,7 +718,6 @@ mod tests {
                 &batter::operation::OperationOwner::new(Duration::from_secs(2))
                     .unwrap()
                     .into_context(),
-                test_permit(),
             )
             .await;
         server.await.unwrap();

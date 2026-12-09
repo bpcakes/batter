@@ -1,5 +1,3 @@
-//! Adapter-owned native runtimes with settlement retained outside their waiter.
-
 mod drive;
 mod report;
 
@@ -214,12 +212,12 @@ impl Registration {
             factory,
         } = self;
         let registration = PreparedRegistration { context, factory };
-        // Completion observation exists only once the supervisor driver starts.
         let (publication, completion) = tokio::sync::watch::channel(ManagedOutcome::default());
         let observer = ManagedObserver { completion };
         let waiter = observer.clone();
         let component = Component {
             name,
+            class: super::ComponentClass::Ordinary,
             lifecycle,
             factory: Box::new(move |startup, coordinator| {
                 Box::pin(async move {

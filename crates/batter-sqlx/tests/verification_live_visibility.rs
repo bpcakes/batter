@@ -1,3 +1,9 @@
+use crate::ParameterAllowance;
+use crate::PublicTableAllowance;
+use crate::RoutineAllowance;
+use crate::SequenceAllowance;
+use crate::TableOwnerAllowance;
+
 use super::support::{Result, require};
 use super::{AuthorityFixture, exec, names_policy, quote};
 use batter_sqlx::verification::{
@@ -7,7 +13,10 @@ use batter_sqlx::verification::{
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live scenario keeps its steps in execution order"
+)]
 async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> Result {
     AuthorityFixture::create()
         .await?
@@ -27,7 +36,7 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                 .bind(&parameters[..])
                 .fetch_one(&pool)
                 .await?;
-                require(
+                require!(
                     visible == 0,
                     "restricted-role control unexpectedly sees the hidden settings",
                 )?;
@@ -38,16 +47,16 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                     &names.table_a,
                     RolePolicy::default(),
                     Vec::new(),
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
+                    ParameterAllowance::Deny,
+                    PublicTableAllowance::Include,
+                    SequenceAllowance::Deny,
+                    TableOwnerAllowance::Deny,
+                    RoutineAllowance::Deny,
                 )?;
                 for parameter in parameters {
                     policy.authority.parameters.push(ParameterPolicy {
                         parameter: ParameterName::new(parameter)?,
-                        privileges: vec![AllowedPrivilege::new(ObjectPrivilege::Set, false)],
+                        privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Set)],
                     });
                     policy
                         .authority
@@ -58,7 +67,7 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                         });
                 }
                 let report = super::verify_policy(&pool, &policy).await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete
                         && report
                             .unsupported()
@@ -66,14 +75,14 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                     "unobservable parameters did not make the report explicitly incomplete",
                 )?;
                 for parameter in parameters {
-                    require(
+                    require!(
                         report.findings().iter().any(|finding| {
                             finding.kind == FindingKind::ParameterUnobservable
                                 && finding.object.as_deref() == Some(parameter)
                         }),
                         "hidden or absent setting was not reported unobservable",
                     )?;
-                    require(
+                    require!(
                         !report.findings().iter().any(|finding| {
                             matches!(
                                 finding.kind,
@@ -97,12 +106,12 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                 .bind(&parameters[..])
                 .fetch_one(&pool)
                 .await?;
-                require(
+                require!(
                     visible == 0,
                     "SET-only settings membership unexpectedly changed current visibility",
                 )?;
                 let report = super::verify_policy(&pool, &policy).await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete,
                     "SET-only settings visibility was mistaken for current-role observation",
                 )?;
@@ -120,19 +129,19 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                 .bind(&parameters[..])
                 .fetch_one(&pool)
                 .await?;
-                require(
+                require!(
                     visible == 2,
                     "inherited pg_read_all_settings did not reveal the two existing parameters",
                 )?;
                 let report = super::verify_policy(&pool, &policy).await?;
-                require(
+                require!(
                     !report.findings().iter().any(|finding| {
                         finding.kind == FindingKind::ParameterUnobservable
                             && finding.object.as_deref() != Some("role")
                     }),
                     "fully visible built-ins remained unobservable",
                 )?;
-                require(
+                require!(
                     report.findings().iter().any(|finding| {
                         finding.kind == FindingKind::MissingObject
                             && finding.object.as_deref() == Some("missing_parameter")
@@ -143,11 +152,11 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                     sqlx::query_scalar("SELECT current_setting('role', true) IS NOT NULL")
                         .fetch_one(&pool)
                         .await?;
-                require(
+                require!(
                     role_exists,
                     "the NO_SHOW_ALL built-in control did not exist",
                 )?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete
                         && report.findings().iter().any(|finding| {
                             finding.kind == FindingKind::ParameterUnobservable
@@ -155,7 +164,7 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                         }),
                     "known NO_SHOW_ALL parameter was mistaken for complete context coverage",
                 )?;
-                require(
+                require!(
                     !report.findings().iter().any(|finding| {
                         matches!(
                             finding.kind,
@@ -165,7 +174,7 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                     "known NO_SHOW_ALL parameter was reported absent",
                 )?;
                 for parameter in &parameters[..2] {
-                    require(
+                    require!(
                         !report.findings().iter().any(|finding| {
                             finding.kind == FindingKind::MissingObject
                                 && finding.object.as_deref() == Some(*parameter)
@@ -179,7 +188,7 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
                 )
                 .await?;
                 let report = super::verify_policy(&pool, &policy).await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete,
                     "revoking visibility did not restore the incomplete verdict",
                 )?;
@@ -191,7 +200,10 @@ async fn verification_distinguishes_hidden_parameters_from_missing_objects() -> 
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live scenario keeps its steps in execution order"
+)]
 async fn verification_reserved_custom_parameter_requirement() -> Result {
     use batter_sqlx::verification::{
         AuthorityPolicyBuilder, DatabasePolicy, PublicGrant, verify_authority,
@@ -206,13 +218,13 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                 let native = sqlx::query("SET plpgsql.missing_parameter = 'x'")
                     .execute(&pool)
                     .await;
-                require(
+                require!(
                     native.is_err(),
                     "native reserved prefix unexpectedly accepted the parameter",
                 )?;
                 let allowances = vec![
-                    AllowedPrivilege::new(ObjectPrivilege::Connect, false),
-                    AllowedPrivilege::new(ObjectPrivilege::Temporary, false),
+                    AllowedPrivilege::privilege(ObjectPrivilege::Connect),
+                    AllowedPrivilege::privilege(ObjectPrivilege::Temporary),
                 ];
                 let mut policy = AuthorityPolicyBuilder {
                     database: DatabasePolicy {
@@ -229,11 +241,11 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                     parameters: vec![
                         ParameterPolicy {
                             parameter: ParameterName::new("work_mem")?,
-                            privileges: vec![AllowedPrivilege::new(ObjectPrivilege::Set, false)],
+                            privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Set)],
                         },
                         ParameterPolicy {
                             parameter: ParameterName::new("plpgsql.missing_parameter")?,
-                            privileges: vec![AllowedPrivilege::new(ObjectPrivilege::Set, false)],
+                            privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Set)],
                         },
                     ],
                     required_privileges: vec![RequiredPrivilege {
@@ -254,7 +266,7 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                     &compiled,
                 )
                 .await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete
                         && report.findings().iter().any(|finding| {
                             finding.kind == FindingKind::ParameterUnobservable
@@ -266,8 +278,6 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                             .any(|finding| finding.kind == FindingKind::MissingPrivilege),
                     "unknown reserved-prefix requirement did not retain honest incomplete coverage",
                 )?;
-                // A currently assignable placeholder still has no observable definition.
-                // Do not mistake its successful native SET for catalog context proof.
                 exec(&pool, "SET verification_fixture.user_setting = 'x'".into()).await?;
                 policy.parameters[1].parameter =
                     ParameterName::new("verification_fixture.user_setting")?;
@@ -284,11 +294,10 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                     &compiled,
                 )
                 .await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::Incomplete,
                     "placeholder syntax became positive required-authority evidence",
                 )?;
-                // PL/pgSQL's actual user-context setting is visible after initialization.
                 exec(&pool, "SET plpgsql.print_strict_params = on".into()).await?;
                 policy.parameters[1].parameter = ParameterName::new("plpgsql.print_strict_params")?;
                 policy.required_privileges[0].object =
@@ -303,7 +312,7 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                     &compiled,
                 )
                 .await?;
-                require(
+                require!(
                     report.is_within_declared_policy() && report.findings().is_empty(),
                     "observable loaded parameter failed its current-role requirement",
                 )?;

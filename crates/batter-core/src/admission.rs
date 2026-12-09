@@ -1,4 +1,11 @@
-//! Process-local concurrency admission, distinct from Runlimit quota checks.
+//! Process-local concurrency admission, distinct from Runlimit quota checks,
+//! and bounded blocking work that holds its permit until the closure returns.
+
+mod asynchronous;
+mod blocking;
+
+pub use asynchronous::BulkheadError;
+pub use blocking::BlockingError;
 
 use crate::{
     ConfigurationError,
@@ -93,42 +100,30 @@ impl Bulkhead {
         self.semaphore.close();
     }
 
-    /// Obtain a native Tokio permit. Hold it for the work's full lifetime.
-    pub async fn enter(
+    async fn admit(
         &self,
         context: &OperationContext,
         admission: Admission,
     ) -> Result<OwnedSemaphorePermit, AdmissionError> {
-        // Record exactly one decision, including `dropped` when a waiting
-        // caller abandons this future before admission completes.
-        let mut decision = crate::telemetry::record::BulkheadTerminal::new();
-        let result = match context.check() {
-            Err(reason) => Err(AdmissionError::Interrupted(reason)),
-            Ok(()) => {
-                let semaphore = self.semaphore.clone();
-                match admission {
-                    Admission::Reject => {
-                        semaphore.try_acquire_owned().map_err(|error| match error {
-                            TryAcquireError::NoPermits => AdmissionError::Overloaded,
-                            TryAcquireError::Closed => AdmissionError::Closed,
-                        })
-                    }
-                    Admission::Wait => match context
-                        .run_internal("batter.admission", |_| async move {
-                            semaphore.acquire_owned().await
-                        })
-                        .await
-                    {
-                        Ok(permit) => Ok(permit),
-                        Err(OperationError::Failed(_)) => Err(AdmissionError::Closed),
-                        Err(OperationError::Interrupted(reason)) => {
-                            Err(AdmissionError::Interrupted(reason))
-                        }
-                    },
+        context.check()?;
+        let semaphore = self.semaphore.clone();
+        match admission {
+            Admission::Reject => semaphore.try_acquire_owned().map_err(|error| match error {
+                TryAcquireError::NoPermits => AdmissionError::Overloaded,
+                TryAcquireError::Closed => AdmissionError::Closed,
+            }),
+            Admission::Wait => match context
+                .run_internal("batter.admission", |_| async move {
+                    semaphore.acquire_owned().await
+                })
+                .await
+            {
+                Ok(permit) => Ok(permit),
+                Err(OperationError::Failed(_)) => Err(AdmissionError::Closed),
+                Err(OperationError::Interrupted(reason)) => {
+                    Err(AdmissionError::Interrupted(reason))
                 }
-            }
-        };
-        decision.finish(&result);
-        result
+            },
+        }
     }
 }

@@ -2,46 +2,16 @@ use super::*;
 use crate::{
     RuntimeLoopExit, RuntimeShutdownFailure, RuntimeShutdownSettlement,
     supervisor::tests::{disabled_supervisor, test_budget},
+    test_logs::{LogBuffer, capture_logs},
 };
 use std::{
-    io::{self, Write},
+    io,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
 mod panics;
-
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("log buffer").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogBuffer {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().expect("log buffer").clone()).expect("UTF-8 tracing")
-    }
-}
-
-fn capture_logs(log: &LogBuffer) -> tracing::subscriber::DefaultGuard {
-    let writer = log.clone();
-    tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    )
-}
 
 const UNOBSERVED: &str = "jobs runtime settlement completed after its report waiter was dropped";
 
@@ -75,8 +45,6 @@ async fn terminal_activation_preserves_ready_loop_failure_priority() {
 
             let driver =
                 supervisor.run_until_shutdown_report(ready_signal(signal_fails), test_budget());
-            // Establish priority at the public activation boundary, independent
-            // of how Tokio schedules the signal and settlement tasks afterward.
             assert_eq!(
                 shutdown.cause(),
                 crate::RuntimeShutdownCause::LoopFailure("trigger")
@@ -203,8 +171,6 @@ impl Drop for BlockingDropSignal {
         if let Some(entered) = self.entered.take() {
             entered.send(()).expect("test observes signal destruction");
         }
-        // Exercise blocked destruction without starving work queued on this
-        // Tokio worker. Disconnection releases the fixture during test unwind.
         tokio::task::block_in_place(|| {
             let _ = self.release.recv();
         });
@@ -226,8 +192,7 @@ impl Future for BlockingPollSignal {
         if let Some(entered) = this.entered.take() {
             entered.send(()).expect("test observes signal polling");
         }
-        this.release
-            .recv()
+        tokio::task::block_in_place(|| this.release.recv())
             .expect("test releases the blocked signal poll");
         Poll::Pending
     }
@@ -396,8 +361,6 @@ async fn runtime_authored_pending_signal_owner_cancellation_is_accounted() {
     let driver =
         supervisor.run_until_shutdown_report(RuntimeShutdownSignal::pending(), test_budget());
 
-    // Keep this sequence synchronous so the registered listener cannot retire
-    // cooperatively before this test exercises its trusted cancellation path.
     shutdown.request();
     descendants.abort_all();
     let report = driver.await;
@@ -428,8 +391,6 @@ async fn runtime_authored_ctrl_c_owner_cancellation_is_accounted() {
     let driver =
         supervisor.run_until_shutdown_report(RuntimeShutdownSignal::ctrl_c(), test_budget());
 
-    // Exercise Ctrl-C provenance without delivering a process signal: another
-    // source wins first cause and the settlement owner cancels the listener.
     shutdown.request();
     descendants.abort_all();
     let report = driver.await;
@@ -728,8 +689,6 @@ async fn signal_output_that_loses_first_cause_remains_abortable() {
     .expect("destruction observer joins");
     assert!(shutdown.signal_error().is_some());
 
-    // Exercise the exact policy transition used when grace expires. A signal
-    // that merely produced output must not gain the initiator's exemption.
     descendants.abort_after_graceful_timeout();
     assert!(
         descendants
@@ -936,7 +895,7 @@ async fn dropping_before_owner_poll_requests_stop_and_settles() {
         });
     let driver =
         supervisor.run_until_shutdown_report(RuntimeShutdownSignal::pending(), test_budget());
-    drop(driver); // Current-thread runtime has not polled the owner yet.
+    drop(driver);
     assert!(original.is_requested());
     tokio::time::timeout(Duration::from_secs(1), stop)
         .await

@@ -1,3 +1,6 @@
+//! Aborted owned tasks keep their submitter's tracing context through cleanup.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "../../../test-support/dispatch.rs"]
 mod test_dispatch;
 
@@ -24,6 +27,10 @@ use tracing::{Instrument, instrument::WithSubscriber};
 mod command;
 #[path = "scoped_owned_tasks/filtered.rs"]
 mod filtered;
+#[path = "scoped_owned_tasks/phased.rs"]
+mod phased;
+#[path = "scoped_owned_tasks/service.rs"]
+mod service;
 
 #[derive(Clone)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -102,7 +109,6 @@ impl Drop for DropMarker {
     fn drop(&mut self) {
         tracing::info!(marker = self.name, "owned capture dropped");
         if let Some(dropped) = self.dropped.take() {
-            // A cancelled observer does not change the captured resource's Drop.
             let _ = dropped.send(());
         }
     }
@@ -128,8 +134,6 @@ fn assert_cancelled(error: &BoxError) {
 #[tokio::test(flavor = "current_thread")]
 async fn critical_abort_drops_captures_under_driver_subscriber_and_retains_cancelled_join() {
     let ambient = Logs::new();
-    // Current-thread execution deliberately drops aborted futures outside their
-    // scoped poll dispatch, while a different registry is active on this thread.
     let _ambient = tracing::dispatcher::set_default(&ambient.dispatch);
     let driver = Logs::new();
     let mut supervisor = Supervisor::new(shutdown_budget());

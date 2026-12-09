@@ -1,4 +1,6 @@
 //! Explicit PostgreSQL 18 compatibility probes. Run through the root live runner.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 #[path = "support/mod.rs"]
 mod support;
@@ -312,6 +314,36 @@ async fn fixture_autovacuum_retains_lease() {
 #[ignore = "requires disposable PostgreSQL 18 with superuser and SCRAM"]
 async fn fixture_role_cleanup_after_assertion() {
     assert_probe(support::fixture_observer_role::role_cleanup_after_assertion().await);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with superuser and SCRAM"]
+async fn fixture_login_pools_distinguish_principals() {
+    assert_probe(support::fixture_login::principals_and_authority().await);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with superuser and SCRAM"]
+async fn fixture_login_rejection_retained() {
+    assert_probe(support::fixture_login_failures::rejected_login_retained().await);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with superuser and SCRAM"]
+async fn fixture_login_session_policy_failure_retained() {
+    assert_probe(support::fixture_login_failures::session_policy_failure_retained().await);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 with superuser and SCRAM"]
+async fn fixture_login_cancelled_waiter_retains_pools() {
+    assert_probe(support::fixture_login::cancelled_waiter_retains_pools().await);
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly selected disposable PostgreSQL 18 endpoint"]
+async fn fixture_lease_database_mismatch_retained() {
+    assert_probe(support::fixture_lease_target::mismatch_retained().await);
 }
 
 #[tokio::test]

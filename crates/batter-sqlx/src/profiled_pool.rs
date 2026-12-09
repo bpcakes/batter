@@ -1,4 +1,3 @@
-//! Shared pool/profile ownership for native adapters and owned atomic work.
 use crate::PgSessionProfile;
 use sqlx::{
     ConnectOptions, PgPool,
@@ -8,23 +7,26 @@ use std::sync::Arc;
 
 /// A pool with one immutable declared session profile and mandatory reset hooks.
 /// No arbitrary-pool constructor or replaceable setup callback is supported.
-/// All three hooks are owned here, including restoration before idle admission
-/// for native `try_acquire`/`try_begin` paths that skip acquisition hooks.
+///
+/// The endpoint must keep each SQLx connection on one PostgreSQL backend
+/// session for its lifetime. Use a direct connection or session pooling.
+/// With transaction or statement pooling, setup, verification and subsequent
+/// work can run on different backends. Pool hooks cannot establish affinity.
+///
+/// All three hooks are owned here. A session is reset and verified when it
+/// connects and again before idle admission, which also covers native
+/// `try_acquire`/`try_begin` paths that skip acquisition hooks; acquisition
+/// verifies that idle evidence and current permission to assume the effective
+/// role instead of repeating the reset. Declared custom settings also undergo a
+/// native assignment check with their current values before policy verification.
+/// A failed check discards the session.
 ///
 /// Profiles describe session policy, not endpoint identity or permanent grants.
 /// Native SQL remains an escape hatch, not a sandbox or atomic outcome guarantee.
 /// Use the same owner's [`Self::profile`] for profiled owned transactions.
 ///
-/// ```no_run
-/// # async fn example(options: sqlx::postgres::PgConnectOptions,
-/// # profile: batter_sqlx::PgSessionProfile) -> Result<(), sqlx::Error> {
-/// let database = batter_sqlx::PgProfiledPool::connect(options, profile, 4).await?;
-/// let role: String = sqlx::query_scalar("SELECT current_user::text")
-///     .fetch_one(database.pool()).await?;
-/// # let _ = role;
-/// database.pool().close().await;
-/// # Ok(()) }
-/// ```
+/// Construct with [`crate::pool_in`] to publish pool closure before access.
+/// Standalone native ownership is explicit in [`crate::low_level`].
 #[derive(Clone)]
 pub struct PgProfiledPool {
     pool: PgPool,
@@ -38,13 +40,7 @@ impl std::fmt::Debug for PgProfiledPool {
 }
 
 impl PgProfiledPool {
-    /// Connect under explicit policy. Roles/schemas must already exist. A direct
-    /// probe preserves configuration errors instead of a pool retry timeout;
-    /// it never returns to the pool, including on cancellation. Zero capacity
-    /// is rejected. Profile setup failures have redacted default formatting;
-    /// connection errors remain native SQLx errors. See
-    /// [`PgSessionProfile::reset_and_apply`] for logging limits.
-    pub async fn connect(
+    pub(crate) async fn connect(
         options: PgConnectOptions,
         profile: PgSessionProfile,
         max_connections: u32,
@@ -62,16 +58,7 @@ impl PgProfiledPool {
         Ok(database)
     }
 
-    /// Construct a lazy pool, preserving native capacity/lifetime configuration
-    /// but replacing all session hooks with the declared policy. SQLx may start
-    /// minimum-connection maintenance: reserve cleanup before construction and
-    /// register pool close before yielding. This does not verify connectivity.
-    ///
-    /// Returned sessions are reset and verified before becoming idle. Failed
-    /// restoration discards the connection; native `try_*` calls may return
-    /// `None` while asynchronous release cleanup is running. No session hook
-    /// may be used to add application authority outside the explicit profile.
-    pub fn connect_lazy(
+    pub(crate) fn connect_lazy(
         options: PgConnectOptions,
         profile: PgSessionProfile,
         pool_options: PgPoolOptions,
@@ -88,7 +75,10 @@ impl PgProfiledPool {
             })
             .before_acquire(move |connection, _| {
                 let profile = Arc::clone(&on_acquire);
-                Box::pin(async move { profile.reset_and_apply(connection).await.map(|()| true) })
+                // Idle sessions were reset and verified at connection or release
+                // but role/schema/parameter grants can change while idle. Check
+                // current authority and session policy before handing it out.
+                Box::pin(async move { profile.verify_idle(connection).await.map(|()| true) })
             })
             .after_release(move |connection, _| {
                 let profile = Arc::clone(&on_release);

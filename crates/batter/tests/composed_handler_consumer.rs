@@ -1,10 +1,5 @@
 //! External-style composition of quota admission, a bounded pooled query and an
 //! atomic workflow inside one Axum handler behind the canonical HTTP boundary.
-//!
-//! `scripts/check_facade_features.py` also copies this file into an independent
-//! consumer crate and runs it unoptimized and optimized there: at rustc's default
-//! recursion limit, on the default test-thread stack, without future erasure.
-//! Keep it free of crate recursion limits, stack settings and boxed futures.
 
 use axum::{
     Extension,
@@ -29,7 +24,6 @@ use std::{
     },
     time::Duration,
 };
-use tower::ServiceExt;
 
 struct Records {
     pool: sqlx::PgPool,
@@ -45,7 +39,6 @@ enum RecordError {
     Write,
 }
 
-// The eight-bind scalar shape from the original consumer report.
 fn total() -> sqlx::query::QueryScalar<'static, sqlx::Postgres, i64, sqlx::postgres::PgArguments> {
     (1..=8).fold(
         sqlx::query_scalar("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
@@ -95,8 +88,6 @@ async fn record(
 
 #[tokio::test]
 async fn quota_query_and_atomic_workflow_compose_in_one_registered_handler() {
-    // No database is reachable: both operations fail at acquisition after the
-    // quota admitted work, which still drives every adapter layer on this thread.
     let records = Arc::new(Records {
         pool: sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(100))
@@ -119,15 +110,15 @@ async fn quota_query_and_atomic_workflow_compose_in_one_registered_handler() {
     let guarded = GuardedRouter::new()
         .route("/records", post(record))
         .with_state(records.clone());
-    let router = HttpBoundary::new(RequestPolicy::new(control.operation_admission(), budget))
+    let client = HttpBoundary::new(RequestPolicy::new(control.operation_admission(), budget))
         .assemble(guarded)
         .await
         .expect("guarded routes assemble")
-        .into_router();
+        .in_process();
     let mut statuses = Vec::new();
     for _ in 0..2 {
         let request = Request::post("/records").body(Body::empty()).unwrap();
-        statuses.push(router.clone().oneshot(request).await.unwrap().status());
+        statuses.push(client.request(request).await.status());
     }
     assert_eq!(
         statuses,

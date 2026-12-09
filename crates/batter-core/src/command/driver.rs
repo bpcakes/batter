@@ -1,19 +1,21 @@
 use super::{
-    Command, CommandCause, CommandFuture, CommandOutcome, CommandReport, CommandScope,
-    SharedCommandReport,
+    Command, CommandCause, CommandFuture, CommandOutcome, CommandOwner, CommandReport,
+    CommandScope, SharedCommandReport,
+    signals::{NoSignals, WorkSignals},
 };
 use crate::{
     PanicPayload,
     cleanup::CleanupStack,
     completion::wait_published,
     operation::{Interruption, OperationContext},
-    scoped_dispatch,
+    scoped_dispatch::{self, ScopedOutput},
 };
 use std::{
-    future::poll_fn,
+    future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
 };
 use tokio::sync::watch;
 use tracing::Instrument;
@@ -21,6 +23,8 @@ use tracing::Instrument;
 /// A command's sole work-cancellation owner. Drop requests cancellation while
 /// the independently owned coordinator continues registered finalization.
 /// Observers do not retain this owner. The live runtime must outlast cleanup.
+/// Every observer shares one report, so the work value stays behind an `Arc`;
+/// to receive it by move, use [`CommandOwner`] instead.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -93,7 +97,9 @@ where
 {
     let context = command.context.clone();
     let (publication, completion) = watch::channel(None);
-    let coordinator = tokio::spawn(scoped_dispatch::scope(drive(command).in_current_span()));
+    let coordinator = tokio::spawn(scoped_dispatch::scope(
+        drive(command, NoSignals).in_current_span(),
+    ));
     drop(tokio::spawn(scoped_dispatch::scope(
         async move {
             let outcome = coordinator
@@ -110,9 +116,24 @@ where
     }
 }
 
-async fn drive<F, T, E>(command: Command<F>) -> CommandReport<T, E>
+pub(super) fn start_owned<F, T, E, S>(command: Command<F>, signals: S) -> CommandOwner<T, E>
+where
+    F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    S: WorkSignals + Send + 'static,
+{
+    let context = command.context.clone();
+    let coordinator = tokio::spawn(scoped_dispatch::scope(
+        async move { ScopedOutput::capture(drive(command, signals).await) }.in_current_span(),
+    ));
+    CommandOwner::new(context, coordinator)
+}
+
+async fn drive<F, T, E, S>(command: Command<F>, mut signals: S) -> CommandReport<T, E>
 where
     F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E>,
+    S: WorkSignals,
 {
     let Command {
         context,
@@ -126,7 +147,10 @@ where
         stage: "command",
     };
     let (work, interruption_after_work, destruction_panic) =
-        run_work(&mut scope, &context, work).await;
+        run_work(&mut scope, &context, work, &mut signals).await;
+    // Listeners live only while work can be cancelled: they are removed after
+    // work destruction and before cleanup on every path, so no signal reaches it.
+    drop(signals);
     context.cancel();
     // A cleanup coordinator panic cannot unwind through and discard work evidence.
     let cleanup = tokio::spawn(scoped_dispatch::scope(
@@ -143,18 +167,23 @@ where
     }
 }
 
-async fn run_work<F, T, E>(
-    scope: &mut CommandScope,
+pub(crate) async fn run_work<F, T, E, S, Scope>(
+    scope: &mut Scope,
     context: &OperationContext,
     work: F,
+    signals: &mut S,
 ) -> (
     Result<T, CommandCause<E>>,
     Option<Interruption>,
     Option<PanicPayload>,
 )
 where
-    F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E>,
+    F: for<'a> FnOnce(&'a mut Scope) -> CommandFuture<'a, T, E>,
+    S: WorkSignals,
 {
+    if poll_fn(|cx| Poll::Ready(signal_visible(signals, cx))).await {
+        context.cancel();
+    }
     if let Err(reason) = context.check() {
         let destruction = catch_unwind(AssertUnwindSafe(|| drop(work)))
             .err()
@@ -172,25 +201,50 @@ where
         }
     };
     let mut interruption_after_work = None;
-    let result = tokio::select! {
-        biased;
-        _ = context.cancelled() => Err(CommandCause::Interrupted(Interruption::Cancelled)),
-        _ = tokio::time::sleep_until(context.deadline()) => Err(CommandCause::Interrupted(Interruption::DeadlineExceeded)),
-        result = poll_fn(|cx| {
-            let result = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                Ok(poll) => poll.map(|result| result.map_err(CommandCause::Failed)),
-                Err(payload) => Poll::Ready(Err(CommandCause::Panicked(PanicPayload::new(payload)))),
-            };
-            if result.is_ready() {
-                // Preserve the returned value/error and snapshot its boundary
-                // before destruction can cancel the context or cross its deadline.
-                interruption_after_work = context.check().err();
+    let cancelled = context.cancelled();
+    let deadline = tokio::time::sleep_until(context.deadline());
+    tokio::pin!(cancelled, deadline);
+    let result = poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(CommandCause::Interrupted(Interruption::Cancelled)));
+        }
+        if signal_visible(signals, cx) {
+            context.cancel();
+            return Poll::Ready(Err(CommandCause::Interrupted(Interruption::Cancelled)));
+        }
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(CommandCause::Interrupted(
+                Interruption::DeadlineExceeded,
+            )));
+        }
+        let result = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(|result| result.map_err(CommandCause::Failed)),
+            Err(payload) => Poll::Ready(Err(CommandCause::Panicked(PanicPayload::new(payload)))),
+        };
+        if result.is_ready() {
+            // A signal visible when work returns is effective cancellation, as
+            // a concurrent `cancel` is. Preserve the returned value/error and
+            // snapshot its boundary before destruction can cancel the context
+            // or cross its deadline.
+            if signal_visible(signals, cx) {
+                context.cancel();
             }
-            result
-        }) => result,
-    };
+            interruption_after_work = context.check().err();
+        }
+        result
+    })
+    .await;
     let destruction = catch_unwind(AssertUnwindSafe(|| drop(future)))
         .err()
         .map(PanicPayload::new);
     (result, interruption_after_work, destruction)
+}
+
+// Poll outside Tokio cooperative budget: work may have spent this poll's
+// budget, and a budget-gated Pending would miss an already-visible signal.
+fn signal_visible<S: WorkSignals>(signals: &mut S, cx: &mut Context<'_>) -> bool {
+    let observing = pin!(tokio::task::unconstrained(poll_fn(|cx| {
+        signals.poll_received(cx)
+    })));
+    observing.poll(cx).is_ready()
 }

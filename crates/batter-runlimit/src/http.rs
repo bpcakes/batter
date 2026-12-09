@@ -1,36 +1,37 @@
 //! Protected authenticated HTTP admission with native atomic quotas.
 
-use crate::quota::{Checks, ConsumptionError, Quota, RunResult, Snapshot};
+use crate::quota::{Checks, ConsumptionError, Quota, RunResult, observation::CheckObservation};
 use axum::{
     Json, Router,
-    body::Body,
     extract::{ConnectInfo, FromRequestParts, Request, State},
     handler::Handler,
-    http::{HeaderMap, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use batter_axum::{
-    RequestInterruptionResponder, RequestPolicy, operational_http_with_quota,
-    quota_observation::{QuotaConsumption, QuotaRecorder, QuotaTerminalFacts},
-    request_admission,
+    RequestInterruptionResponder, RequestPolicy,
+    low_level::{RouterClient, operational_http_with_quota, request_admission},
+    quota_observation::QuotaRecorder,
 };
 use batter_core::{
     operation::{OperationContext, OperationError},
     registration::RegistrationTarget,
 };
-use runlimit_core::{
-    BatchDecisionView, Check, ConsumptionStatus, Denial, Limiter, QuotaMode, RateLimitPolicy,
-    SubjectKey,
-};
+use runlimit_core::{Check, Denial, KeyHasher, Limiter, PolicySubject, QuotaMode, RateLimitPolicy};
 use std::{
     convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tower::ServiceExt;
+
+#[cfg(doctest)]
+mod derivation_contract;
+mod test_client;
+
+pub use test_client::TestClient;
 
 /// Supplied only by this boundary's native or explicit test transport.
 #[derive(Clone, Copy)]
@@ -189,6 +190,35 @@ pub enum HttpQuotaConfigError {
     },
 }
 
+/// The boundary's key derivation for one of its policies, handed to the
+/// subject selector once per policy and request.
+///
+/// The selector chooses the normalized subject material; only
+/// [`SubjectDeriver::derive`] turns it into a key, with the boundary's
+/// [`KeyHasher`] and exactly this policy. Only the boundary creates a
+/// deriver.
+pub struct SubjectDeriver<'a, Policy> {
+    hasher: &'a KeyHasher,
+    policy: &'a Policy,
+}
+
+impl<'a, Policy: RateLimitPolicy> SubjectDeriver<'a, Policy> {
+    /// The policy this subject is derived for.
+    pub const fn policy(&self) -> &'a Policy {
+        self.policy
+    }
+
+    /// Derives the subject key from normalized `material`, which is read
+    /// here and not retained, so it may borrow from the principal.
+    pub fn derive(self, material: impl AsRef<[u8]>) -> DerivedSubject<'a, Policy> {
+        DerivedSubject(self.hasher.hash_for(self.policy, material))
+    }
+}
+
+/// A subject key the boundary derived for exactly one of its policies; only
+/// [`SubjectDeriver::derive`] creates one.
+pub struct DerivedSubject<'a, Policy: RateLimitPolicy>(PolicySubject<'a, Policy>);
+
 /// Authenticates a principal, derives native subjects, and checks one atomic batch.
 ///
 /// This is not a pre-authentication throttle. The constructor enforces a
@@ -202,6 +232,7 @@ where
 {
     quota: Quota<L>,
     policies: Vec<L::Policy>,
+    hasher: KeyHasher,
     authenticate: A,
     subject: K,
     public_probes: Option<PublicProbes>,
@@ -217,21 +248,37 @@ where
     /// are retained in response extensions as `Arc<E>`.
     /// Authentication and subject-selector signatures are checked here.
     ///
+    /// For each policy, `subject` receives a [`SubjectDeriver`] for that
+    /// policy, chooses the normalized subject material, such as an owner id
+    /// or a peer address, and returns `deriver.derive(material)`. The
+    /// material may borrow from the principal. Only the boundary creates a
+    /// deriver, with its `hasher` and the policy it checks, so a selector
+    /// cannot return an unbound key, an opaque digest or a key derived for
+    /// another policy.
+    ///
+    /// Migration: the selector used to take `&L::Policy` and return a
+    /// `SubjectKey`, usually
+    /// `hasher.hash_for(policy, material).into_unbound_subject_key()`; pass
+    /// that `KeyHasher` as the third argument, take the deriver instead of
+    /// the policy and return `deriver.derive(material)`. Read the policy with
+    /// [`SubjectDeriver::policy`].
+    ///
     /// A wrong authentication input fails at construction:
     ///
     /// ```compile_fail
     /// use batter_runlimit::{ConsumptionError, Quota};
     /// use batter_runlimit::http::{AuthInput, DirectPeer, HttpQuota};
-    /// use runlimit_core::{Limiter, SubjectKey};
+    /// use runlimit_core::{KeyHasher, Limiter};
     ///
     /// fn wrong_auth<L: Limiter + 'static>(quota: Quota<L>, policies: Vec<L::Policy>)
     /// where
     ///     L::CheckAllError: ConsumptionError,
     /// {
+    ///     let hasher = KeyHasher::new([7; 32]).unwrap(); // Deterministic test secret only.
     ///     let _ = HttpQuota::new(
-    ///         quota, policies,
+    ///         quota, policies, hasher,
     ///         |_wrong: u8| async { Ok::<&'static str, std::io::Error>("owner") },
-    ///         |_principal: &&'static str, _peer: DirectPeer, _policy: &L::Policy| -> SubjectKey { todo!() },
+    ///         |principal: &&'static str, _peer: DirectPeer, subject| subject.derive(*principal),
     ///     );
     /// }
     /// ```
@@ -241,22 +288,104 @@ where
     /// ```compile_fail
     /// use batter_runlimit::{ConsumptionError, Quota};
     /// use batter_runlimit::http::{AuthInput, DirectPeer, HttpQuota};
-    /// use runlimit_core::{Limiter, SubjectKey};
+    /// use runlimit_core::{KeyHasher, Limiter};
     ///
     /// fn wrong_selector<L: Limiter + 'static>(quota: Quota<L>, policies: Vec<L::Policy>)
     /// where
     ///     L::CheckAllError: ConsumptionError,
     /// {
+    ///     let hasher = KeyHasher::new([7; 32]).unwrap(); // Deterministic test secret only.
     ///     let _ = HttpQuota::new(
-    ///         quota, policies,
+    ///         quota, policies, hasher,
     ///         |_input: AuthInput| async { Ok::<&'static str, std::io::Error>("owner") },
-    ///         |_wrong: &u64, _peer: DirectPeer, _policy: &L::Policy| -> SubjectKey { todo!() },
+    ///         |_wrong: &u64, _peer: DirectPeer, subject| subject.derive("owner"),
     ///     );
     /// }
     /// ```
+    /// A selector that returns a key instead of a derived subject fails at
+    /// construction, so an opaque digest or a key derived for another policy
+    /// cannot reach the boundary:
+    ///
+    /// ```compile_fail,E0308
+    /// use batter_runlimit::{ConsumptionError, Quota};
+    /// use batter_runlimit::http::{AuthInput, DirectPeer, HttpQuota};
+    /// use runlimit_core::{KeyHasher, Limiter, SubjectKey};
+    ///
+    /// fn returns_a_key<L: Limiter + 'static>(quota: Quota<L>, policies: Vec<L::Policy>)
+    /// where
+    ///     L::CheckAllError: ConsumptionError,
+    /// {
+    ///     let hasher = KeyHasher::new([7; 32]).unwrap(); // Deterministic test secret only.
+    ///     let _ = HttpQuota::new(
+    ///         quota, policies, hasher,
+    ///         |_input: AuthInput| async { Ok::<&'static str, std::io::Error>("owner") },
+    ///         |_principal: &&'static str, _peer: DirectPeer, _subject| {
+    ///             SubjectKey::from_digest([1; 32])
+    ///         },
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// A native subject derived with another hasher for another policy fails
+    /// on its type, even when that policy outlives the boundary:
+    ///
+    /// ```compile_fail,E0308
+    /// use batter_runlimit::{ConsumptionError, Quota};
+    /// use batter_runlimit::http::{AuthInput, DirectPeer, HttpQuota};
+    /// use runlimit_core::{KeyHasher, Limiter};
+    ///
+    /// fn returns_a_foreign_subject<L: Limiter + 'static>(
+    ///     quota: Quota<L>,
+    ///     policies: Vec<L::Policy>,
+    ///     other_policy: &'static L::Policy,
+    /// ) where
+    ///     L::CheckAllError: ConsumptionError,
+    /// {
+    ///     let hasher = KeyHasher::new([7; 32]).unwrap(); // Deterministic test secret only.
+    ///     let other_hasher = KeyHasher::new([8; 32]).unwrap(); // Deterministic test secret only.
+    ///     let _ = HttpQuota::new(
+    ///         quota, policies, hasher,
+    ///         |_input: AuthInput| async { Ok::<&'static str, std::io::Error>("owner") },
+    ///         move |principal: &&'static str, _peer: DirectPeer, _subject| {
+    ///             other_hasher.hash_for(other_policy, *principal)
+    ///         },
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// Nor can a selector wrap that foreign subject itself: only the boundary's
+    /// deriver constructs a [`DerivedSubject`]:
+    ///
+    /// ```compile_fail,E0423
+    /// use batter_runlimit::{ConsumptionError, Quota};
+    /// use batter_runlimit::http::{AuthInput, DerivedSubject, DirectPeer, HttpQuota};
+    /// use runlimit_core::{KeyHasher, Limiter};
+    ///
+    /// fn wraps_a_foreign_subject<L: Limiter + 'static>(
+    ///     quota: Quota<L>,
+    ///     policies: Vec<L::Policy>,
+    ///     other_policy: &'static L::Policy,
+    /// ) where
+    ///     L::CheckAllError: ConsumptionError,
+    /// {
+    ///     let hasher = KeyHasher::new([7; 32]).unwrap(); // Deterministic test secret only.
+    ///     let other_hasher = KeyHasher::new([8; 32]).unwrap(); // Deterministic test secret only.
+    ///     let _ = HttpQuota::new(
+    ///         quota, policies, hasher,
+    ///         |_input: AuthInput| async { Ok::<&'static str, std::io::Error>("owner") },
+    ///         move |principal: &&'static str, _peer: DirectPeer, _subject| {
+    ///             DerivedSubject(other_hasher.hash_for(other_policy, *principal))
+    ///         },
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// Nor can a selector replace the deriver's policy or hasher before
+    /// deriving; `http/derivation_contract.rs` shows both fields are private.
     pub fn new<P, AE, AF>(
         quota: Quota<L>,
         policies: Vec<L::Policy>,
+        hasher: KeyHasher,
         authenticate: A,
         subject: K,
     ) -> Result<Self, HttpQuotaConfigError>
@@ -265,7 +394,14 @@ where
         AE: std::error::Error + Send + Sync + 'static,
         A: Fn(AuthInput) -> AF + Send + Sync + 'static,
         AF: Future<Output = Result<P, AE>> + Send + 'static,
-        K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey + Send + Sync + 'static,
+        K: for<'a> Fn(
+                &P,
+                DirectPeer,
+                SubjectDeriver<'a, L::Policy>,
+            ) -> DerivedSubject<'a, L::Policy>
+            + Send
+            + Sync
+            + 'static,
     {
         let Some(first) = policies.first() else {
             return Err(HttpQuotaConfigError::EmptyPolicies);
@@ -284,6 +420,7 @@ where
         Ok(Self {
             quota,
             policies,
+            hasher,
             authenticate,
             subject,
             public_probes: None,
@@ -293,7 +430,10 @@ where
     /// Explicitly add public GET probe paths (and Axum's corresponding HEAD).
     ///
     /// These handlers bypass lifecycle/deadline request admission,
-    /// authentication, and quota. They receive no protected `OperationContext`.
+    /// authentication, and quota. They receive no protected `OperationContext`
+    /// from this assembly. A [`TestClient`] request built from a map captured
+    /// behind request admission is refused before a probe runs (tested in
+    /// `batter-axum` only); a context the caller inserts on its own is not.
     /// Registered probe paths and their default method responses still receive
     /// the root HTTP observation and correlation ID. The default is no public
     /// probes; the builder accepts only literal paths and cannot install public
@@ -313,20 +453,33 @@ where
     /// protected fallback, unmatched requests receive the default public 404.
     /// Routes supplied through
     /// [`with_public_probes`](Self::with_public_probes) bypass those gates and
-    /// receive no protected `OperationContext`; they share the root observer.
+    /// receive no protected `OperationContext`, with the exception noted there;
+    /// they share the root observer.
     /// [`Authenticated<P>`] is installed only after successful authentication;
     /// handlers must extract it rather than a raw `Extension<P>`.
     /// A public probe and protected GET route at the same path cause Axum's
     /// router merge to panic here, before the service can be registered.
     /// Use distinct paths for public and protected GET handlers.
     /// Response-body streaming is outside the operation and observation lifetime.
+    ///
+    /// Migration: a generic helper that bounded the selector as
+    /// `K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey` before calling
+    /// `prepare` now bounds it as
+    /// `K: for<'a> Fn(&P, DirectPeer, SubjectDeriver<'a, L::Policy>) -> DerivedSubject<'a, L::Policy>`.
     pub fn prepare<P, AE, AF>(mut self, policy: RequestPolicy, routes: Router) -> PreparedHttp
     where
         P: Clone + Send + Sync + 'static,
         AE: std::error::Error + Send + Sync + 'static,
         A: Fn(AuthInput) -> AF + Send + Sync + 'static,
         AF: Future<Output = Result<P, AE>> + Send + 'static,
-        K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey + Send + Sync + 'static,
+        K: for<'a> Fn(
+                &P,
+                DirectPeer,
+                SubjectDeriver<'a, L::Policy>,
+            ) -> DerivedSubject<'a, L::Policy>
+            + Send
+            + Sync
+            + 'static,
     {
         let probes = self
             .public_probes
@@ -371,26 +524,23 @@ impl PreparedHttp {
         target: &mut T,
         listener: tokio::net::TcpListener,
     ) -> Result<(), batter_core::RegistrationError> {
-        batter_axum::register_http_with_connect_info_in(target, "quota.http", listener, self.router)
+        batter_axum::low_level::register_http_with_connect_info_in(
+            target,
+            "quota.http",
+            listener,
+            self.router,
+        )
     }
     /// Consumes the prepared service into an explicit synthetic test transport.
+    ///
+    /// The router is prepared once by `batter_axum::low_level::RouterClient::new`,
+    /// as [`Self::register_in`] serving prepares it, so an application layer
+    /// wrapping a handler route is built here and never again per request.
     pub fn in_process(self) -> TestClient {
         TestClient {
-            router: self.router,
+            client: RouterClient::new(self.router),
         }
     }
-}
-
-/// Explicit synthetic transport; does not implement Service or expose its Router.
-///
-/// ```compile_fail
-/// async fn cannot_serve(listener: tokio::net::TcpListener, client: batter_runlimit::http::TestClient) {
-///     axum::serve(listener, client).await.unwrap();
-/// }
-/// ```
-#[derive(Clone)]
-pub struct TestClient {
-    router: Router,
 }
 
 async fn discard_probe_writer(mut request: Request, next: Next) -> Response {
@@ -438,14 +588,6 @@ impl BoundaryRejection {
     }
 }
 
-impl TestClient {
-    /// Dispatches with the supplied synthetic peer, replacing any request peer.
-    pub async fn request(&self, mut request: Request<Body>, peer: SocketAddr) -> Response {
-        request.extensions_mut().insert(ConnectInfo(peer));
-        self.router.clone().oneshot(request).await.unwrap()
-    }
-}
-
 async fn boundary<L, A, K, P, AE, AF>(
     State(boundary): State<Arc<HttpQuota<L, A, K>>>,
     mut request: Request,
@@ -458,7 +600,10 @@ where
     AE: std::error::Error + Send + Sync + 'static,
     A: Fn(AuthInput) -> AF + Send + Sync + 'static,
     AF: Future<Output = Result<P, AE>> + Send,
-    K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey + Send + Sync + 'static,
+    K: for<'a> Fn(&P, DirectPeer, SubjectDeriver<'a, L::Policy>) -> DerivedSubject<'a, L::Policy>
+        + Send
+        + Sync
+        + 'static,
 {
     // Never accept an already-installed principal as authentication evidence.
     request.extensions_mut().remove::<Authenticated<P>>();
@@ -480,8 +625,6 @@ where
     let Some(record) = QuotaRecorder::take(&mut request) else {
         return rejection(BoundaryRejection::MissingObserver);
     };
-    let mut unstarted = Some(record);
-    let mut started = None;
     let principal = match (boundary.authenticate)(AuthInput {
         headers: request.headers().clone(),
         peer,
@@ -499,25 +642,21 @@ where
     let checks = boundary
         .policies
         .iter()
-        .map(|policy| Check::new((boundary.subject)(&principal, peer, policy).bind(policy)))
+        .map(|policy| {
+            let deriver = SubjectDeriver {
+                hasher: &boundary.hasher,
+                policy,
+            };
+            Check::new((boundary.subject)(&principal, peer, deriver).0)
+        })
         .collect::<Vec<_>>();
     request.extensions_mut().insert(Authenticated(principal));
     match boundary
         .quota
         .run_recorded(
             &context,
-            Checks::new(&checks).unwrap(),
-            |snapshot| match snapshot {
-                Snapshot::Started => {
-                    started = Some(unstarted.take().expect("one quota check").start());
-                }
-                Snapshot::Decided(_) | Snapshot::Failed(_) => {
-                    started
-                        .take()
-                        .expect("started quota check")
-                        .finish(project_terminal(snapshot));
-                }
-            },
+            Checks::new(&checks).expect("construction rejects an empty policy list"),
+            CheckObservation::Http(record),
             |_| async move { Ok::<_, Infallible>(next.run(request).await) },
         )
         .await
@@ -553,29 +692,10 @@ where
             if let Some(seconds) = retry_after.map(|delay| delay.seconds()) {
                 response
                     .headers_mut()
-                    .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
+                    .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
             }
             response
         }
-    }
-}
-
-fn project_terminal(snapshot: &Snapshot) -> QuotaTerminalFacts {
-    match snapshot {
-        Snapshot::Failed(consumption) => QuotaTerminalFacts::BackendFailed(match consumption {
-            ConsumptionStatus::Consumed => QuotaConsumption::Consumed,
-            ConsumptionStatus::NotConsumed => QuotaConsumption::NotConsumed,
-            ConsumptionStatus::PossiblyConsumed => QuotaConsumption::Unknown,
-        }),
-        Snapshot::Decided(decision) => match decision.view() {
-            BatchDecisionView::Allowed { .. } => QuotaTerminalFacts::Allowed,
-            BatchDecisionView::ShadowDenied { .. } => QuotaTerminalFacts::ShadowDenied,
-            BatchDecisionView::Denied { denial, .. } => match denial {
-                Denial::QuotaExceeded(_) => QuotaTerminalFacts::QuotaDenied,
-                Denial::StorageCapacity { .. } => QuotaTerminalFacts::StorageCapacity,
-            },
-        },
-        Snapshot::Started => unreachable!("only completed quota results"),
     }
 }
 

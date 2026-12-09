@@ -15,22 +15,20 @@ use std::{
 
 pub const BLOCKED_OBSERVATION: Duration = Duration::from_secs(2);
 
-fn emit(event: &str) {
+pub(super) fn emit(event: &str) {
     let mut output = std::io::stdout().lock();
     // libtest can print its test-name prefix without a trailing newline.
     writeln!(output, "\nbatter-fixture:{event}").unwrap();
     output.flush().unwrap();
 }
 
-fn block_forever() -> ! {
-    // OS parking releases the CPU, but this Tokio task's poll never returns.
-    // Repeat on spurious unparks; no self-release can rescue a broken watchdog.
+pub(super) fn block_forever() -> ! {
     loop {
         std::thread::park();
     }
 }
 
-struct TaskLifetime(Arc<AtomicBool>);
+pub(super) struct TaskLifetime(pub(super) Arc<AtomicBool>);
 
 impl Drop for TaskLifetime {
     fn drop(&mut self) {
@@ -39,7 +37,7 @@ impl Drop for TaskLifetime {
     }
 }
 
-fn budget() -> ShutdownBudget {
+pub(super) fn budget() -> ShutdownBudget {
     ShutdownBudget::new(
         Duration::from_millis(100),
         Duration::from_millis(250),
@@ -55,11 +53,12 @@ fn budget() -> ShutdownBudget {
 }
 
 fn supervisor(
-    cooperative: bool,
+    cooperative: TaskCooperation,
     live: Arc<AtomicBool>,
     cleanup_called: Arc<AtomicBool>,
     entered: std::sync::mpsc::Sender<()>,
 ) -> Supervisor {
+    let cooperative = cooperative == TaskCooperation::Cooperative;
     let mut supervisor = Supervisor::new(budget());
     let handle = supervisor.handle();
     let active = live.clone();
@@ -87,8 +86,6 @@ fn supervisor(
         .unwrap();
     supervisor
         .on_cleanup("dependency", move || {
-            // Observe factory invocation, including a factory whose future
-            // might never be polled. Skipping must not call this at all.
             cleanup_called.store(true, Ordering::SeqCst);
             emit("cleanup-invoked");
             async move {
@@ -120,8 +117,6 @@ fn assert_unjoined(report: &ShutdownReport) {
     assert!(!report.all_direct_tasks_joined());
     assert_eq!(report.abort_requested, ["worker"]);
     assert_eq!(report.unjoined, ["worker"]);
-    // Abort was requested, but no termination was observed. An invented
-    // TaskOutcome::Aborted here would incorrectly claim a joined direct future.
     assert!(report.tasks.is_empty());
     assert!(!report.cleanup.is_success());
     assert!(report.cleanup.records.is_empty());
@@ -138,8 +133,6 @@ fn invalid_output(scenario: &str) {
         }
     }
     if scenario != "unexpected-cleanup" {
-        // More than the diagnostic preview and typical pipe capacity.
-        // The forbidden event comes AFTER the preview, then exit 0.
         std::io::stdout().write_all(&[b'x'; 128 * 1024]).unwrap();
         println!();
     }
@@ -149,6 +142,10 @@ fn invalid_output(scenario: &str) {
 pub fn run(scenario: &str) {
     emit("fixture-entered");
     match scenario {
+        "periodic-non-yielding" | "periodic-finite-namesake" => {
+            super::periodic::run(scenario);
+            return;
+        }
         "stuck-before-runtime" => block_forever(),
         "fixture-failure" => panic!("deliberate fixture failure"),
         "exit-success" => return,
@@ -181,7 +178,11 @@ pub fn run(scenario: &str) {
     let cleanup_called = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let supervisor = supervisor(
-        cooperative,
+        if cooperative {
+            TaskCooperation::Cooperative
+        } else {
+            TaskCooperation::Blocking
+        },
         live.clone(),
         cleanup_called.clone(),
         entered_tx,
@@ -196,8 +197,6 @@ pub fn run(scenario: &str) {
         requesting.request();
         emit("drain-requested");
         if current_thread {
-            // Prove time really passed after task entry, even with slow child
-            // startup. This exceeds both the armed timer and all phase budgets.
             assert!(BLOCKED_OBSERVATION > budget().total_allowance());
             std::thread::sleep(BLOCKED_OBSERVATION);
             emit("blocked-observation-elapsed");
@@ -206,8 +205,6 @@ pub fn run(scenario: &str) {
     });
     let report = runtime.block_on(async {
         if current_thread {
-            // Poll the timer once BEFORE starting the driver, so its failure to
-            // complete cannot be explained by a timer that was never armed.
             let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async {
                 let timer = tokio::time::sleep(Duration::from_secs(1));
@@ -243,8 +240,12 @@ pub fn run(scenario: &str) {
         emit("report-unjoined-cleanup-skipped");
     }
     emit("runtime-drop-started");
-    // Intentionally do not leak the runtime or exit(0). A non-yielding task
-    // prevents native runtime destruction even after the report is available.
     drop(runtime);
     emit("runtime-dropped");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskCooperation {
+    Cooperative,
+    Blocking,
 }

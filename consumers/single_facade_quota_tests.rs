@@ -6,16 +6,16 @@ use batter::{
     runlimit::{
         Admission, InterruptedCheck,
         native::{Capacity, ConsumptionStatus},
-        postgres::{CheckError, PostgresLimiter},
+        postgres::{CheckError, PostgresLimiter, PostgresSchema},
     },
 };
 use std::time::Duration;
 
-// Run every failure through both application expectations, not only the first.
 fn expectations() -> [fn(QuotaOutcome) -> Outcome; 2] {
-    [expect_admission, |result| {
-        expect_exhaustion(result).map(|_| ())
-    }]
+    [
+        |result| expect_admission(result).map(|_| ()),
+        |result| expect_exhaustion(result).map(|_| ()),
+    ]
 }
 
 #[test]
@@ -95,6 +95,21 @@ fn interrupted_admitted_work_keeps_its_admission_evidence() {
     }
 }
 
+#[test]
+fn a_shadow_denied_admission_has_no_allowance_to_encode() {
+    let denial = QuotaDenial::new(Capacity::new(1).unwrap(), Duration::from_secs(17));
+    let failure = expect_admission(RunResult::Admitted {
+        admission: Admission::ShadowDenied {
+            index: 0,
+            batch_size: 1.try_into().unwrap(),
+            denial,
+        },
+        work: Ok(()),
+    })
+    .unwrap_err();
+    assert!(failure.downcast_ref::<UnexpectedQuotaOutcome>().is_some());
+}
+
 #[tokio::test]
 async fn closed_pool_failure_survives_checked_shutdown_with_and_without_cleanup_failure() {
     for cleanup_fails in [false, true] {
@@ -124,7 +139,13 @@ async fn closed_pool_failure_survives_checked_shutdown_with_and_without_cleanup_
         running.status().wait_ready().await.unwrap();
         let failure = complete(
             running,
-            crate::run_limiter(PostgresLimiter::new(pool), "owner"),
+            crate::run_limiter(
+                PostgresLimiter::new(
+                    pool,
+                    PostgresSchema::new("public").expect("a valid schema name"),
+                ),
+                "owner",
+            ),
         )
         .await
         .unwrap_err();

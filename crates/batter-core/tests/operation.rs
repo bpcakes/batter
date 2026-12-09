@@ -1,3 +1,4 @@
+//! Operation deadlines and cancellation travel downward from parent to child.
 use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationError},
@@ -17,6 +18,14 @@ impl Drop for Dropped {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+#[test]
+fn cancellation_text_states_that_the_external_outcome_may_be_unknown() {
+    assert_eq!(
+        Interruption::Cancelled.to_string(),
+        "operation cancelled; external outcome may be unknown",
+    );
 }
 
 #[test]
@@ -62,7 +71,7 @@ async fn expired_context_does_not_invoke_factory() {
     let result = context
         .run("expired", |_| {
             panic!("factory must not be invoked");
-            #[allow(unreachable_code)]
+            #[expect(unreachable_code, reason = "names the return type")]
             async {
                 Ok::<_, std::io::Error>(())
             }
@@ -192,7 +201,7 @@ async fn panic_is_not_converted_to_expected_failure() {
         context
             .run("panic", |_| async {
                 panic!("programming defect");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 Ok::<_, std::io::Error>(())
             })
             .await
@@ -289,6 +298,55 @@ async fn work_cancellation_preserves_finalization_but_parent_cancellation_does_n
     assert!(parent.context().check().is_ok());
     parent.cancel();
     assert_eq!(phases.finalization().check(), Err(Interruption::Cancelled));
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_finalization_keeps_one_deadline_and_sibling_cancellation() {
+    let parent = batter_core::operation::OperationOwner::new(Duration::from_secs(10)).unwrap();
+    let deadline = parent.context().deadline();
+    let phases = parent.context().split_finalization().unwrap();
+    assert_eq!(phases.work().deadline(), deadline);
+    assert_eq!(phases.finalization().deadline(), deadline);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    phases.cancel_work();
+    assert_eq!(phases.work().check(), Err(Interruption::Cancelled));
+    assert!(parent.context().check().is_ok());
+    let finalized = phases
+        .finalization()
+        .run("unreserved.finalization", |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+    assert!(
+        finalized.is_ok(),
+        "time saved by work stays with finalization"
+    );
+    parent.cancel();
+    assert_eq!(phases.finalization().check(), Err(Interruption::Cancelled));
+
+    let expiring = batter_core::operation::OperationOwner::new(Duration::from_secs(10))
+        .unwrap()
+        .into_context();
+    let phases = expiring.split_finalization().unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(phases.work().check(), Err(Interruption::DeadlineExceeded));
+    assert_eq!(
+        phases.finalization().check(),
+        Err(Interruption::DeadlineExceeded),
+        "no interval outlives work without a reserve"
+    );
+    assert!(matches!(
+        expiring.split_finalization(),
+        Err(ConfigurationError::InvalidReserve)
+    ));
+    assert!(
+        matches!(
+            expiring.reserve_finalization(Duration::ZERO),
+            Err(ConfigurationError::Zero(_))
+        ),
+        "the reserving form still rejects zero"
+    );
 }
 
 #[tokio::test(start_paused = true)]

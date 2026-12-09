@@ -67,7 +67,7 @@ impl ChildRun {
 }
 
 fn killed_status(status: ExitStatus) -> bool {
-    status.signal() == Some(9) // SIGKILL, not merely any unsuccessful exit.
+    status.signal() == Some(9)
 }
 
 struct FixtureChild {
@@ -121,7 +121,6 @@ impl FixtureChild {
     }
 
     fn kill_and_reap(&mut self) -> io::Result<ExitStatus> {
-        // Preserve the first request's time even if cleanup retries a kill.
         self.kill_requested_at.get_or_insert(self.started.elapsed());
         if let Err(error) = self.child.kill() {
             // Some platforms reject a kill racing with natural exit. Preserve
@@ -160,9 +159,6 @@ impl FixtureChild {
                 // before deciding whether the exited child supplied its event.
                 self.capture.finish().unwrap();
                 if let WaitPolicy::AfterEvent { event, .. } = policy {
-                    // Missing final evidence is terminal regardless of when the
-                    // parent resumed. Do not turn an observed exit into waiting
-                    // for (or merely reporting) a startup deadline.
                     self.capture.snapshot().require_final_event(event).unwrap();
                 }
             }

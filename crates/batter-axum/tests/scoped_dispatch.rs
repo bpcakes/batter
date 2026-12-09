@@ -1,3 +1,6 @@
+//! An aborted HTTP request destroys its nested spans under its own dispatch.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "../../../test-support/capture.rs"]
 mod capture;
 
@@ -19,7 +22,10 @@ impl Drop for DropTrace {
 #[test]
 fn aborted_http_request_destroys_nested_spans_without_cross_registry_panic() {
     use axum::{Router, body::Body, http::Request, middleware, routing::get};
-    use batter_axum::{RequestPolicy, ResponseConstructionBudget, request_scope};
+    use batter_axum::{
+        RequestPolicy, ResponseConstructionBudget,
+        low_level::{operational_http, request_admission},
+    };
     use batter_core::lifecycle::ShutdownHandle;
     use tower::ServiceExt;
 
@@ -47,8 +53,9 @@ fn aborted_http_request_destroys_nested_spans_without_cross_registry_panic() {
                     handle.operation_admission(),
                     ResponseConstructionBudget::new(Duration::from_secs(60)).unwrap(),
                 ),
-                request_scope,
-            ));
+                request_admission,
+            ))
+            .layer(middleware::from_fn(operational_http));
         let task = tokio::spawn(
             router
                 .oneshot(

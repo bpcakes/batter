@@ -1,0 +1,201 @@
+use batter::sqlx::verification::AuthorityAllowance;
+
+use super::support::Result;
+use batter::runledger::grants::RunledgerOperation;
+use batter::runlimit::grants::RunlimitOperation;
+use batter::sqlx::verification::{
+    ColumnGrantGroup, CompiledExactRole, DatabaseGrantSpec, DeclarationPurpose, DiscoveryDefaults,
+    DiscoveryScope, ExactRoleManifest, FragmentObjectPolicy, Identifier, ObjectDefaults,
+    ObjectPrivilege, PublicDelivery, QualifiedName, RelationGrantGroup, RolePolicy,
+    RoutineGrantSpec, RoutineSignature, RoutineType, SchemaGrantSpec,
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PublicPolicy {
+    Deny,
+    PermitSelectedDelivery,
+}
+
+pub(crate) struct Composition<'a> {
+    pub(crate) jobs: Option<(&'a str, &'a [RunledgerOperation])>,
+    pub(crate) quotas: Option<(&'a str, &'a [RunlimitOperation])>,
+    pub(crate) application: Option<&'a str>,
+    pub(crate) public: PublicPolicy,
+}
+
+impl<'a> Composition<'a> {
+    pub(crate) const fn new(public: PublicPolicy) -> Self {
+        Self {
+            jobs: None,
+            quotas: None,
+            application: None,
+            public,
+        }
+    }
+
+    pub(crate) const fn with_jobs(
+        mut self,
+        schema: &'a str,
+        operations: &'a [RunledgerOperation],
+    ) -> Self {
+        self.jobs = Some((schema, operations));
+        self
+    }
+
+    pub(crate) const fn with_quotas(
+        mut self,
+        schema: &'a str,
+        operations: &'a [RunlimitOperation],
+    ) -> Self {
+        self.quotas = Some((schema, operations));
+        self
+    }
+
+    pub(crate) const fn with_application(mut self, schema: &'a str) -> Self {
+        self.application = Some(schema);
+        self
+    }
+
+    pub(crate) fn compile(&self) -> Result<CompiledExactRole> {
+        let primary = self
+            .application
+            .or(self.jobs.map(|(schema, _)| schema))
+            .or(self.quotas.map(|(schema, _)| schema))
+            .ok_or_else(|| super::support::fail("a composition needs at least one schema"))?;
+        let mut scope = Vec::new();
+        for schema in [
+            self.jobs.map(|(schema, _)| schema),
+            self.quotas.map(|(schema, _)| schema),
+            self.application,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            scope.push(Identifier::new(schema)?);
+        }
+        let mut manifest = ExactRoleManifest::new(
+            Identifier::new(primary)?,
+            DiscoveryScope::Schemas(scope.clone()),
+        )?;
+        manifest.set_discovery_defaults(self.defaults())?;
+        manifest.set_role_policy(RolePolicy::default())?;
+        manifest.database_ownership(AuthorityAllowance::Deny);
+        manifest.add_database(
+            DatabaseGrantSpec::new(
+                [ObjectPrivilege::Connect],
+                DeclarationPurpose::RequiredAndProvisioned,
+            )?
+            .public_delivery(PublicDelivery::AllowDeclared),
+        )?;
+        manifest.add_database(
+            DatabaseGrantSpec::new(
+                [ObjectPrivilege::Temporary],
+                DeclarationPurpose::AllowedOnly,
+            )?
+            .public_delivery(PublicDelivery::AllowDeclared),
+        )?;
+
+        if let Some((schema, operations)) = self.jobs {
+            let fragment = batter::runledger::grants::grant_fragment(
+                &self.objects(schema)?,
+                operations.iter().copied(),
+            )?;
+            manifest = manifest.with_fragment(fragment)?;
+        }
+        if let Some((schema, operations)) = self.quotas {
+            let fragment = batter::runlimit::grants::grant_fragment(
+                &self.objects(schema)?,
+                operations.iter().copied(),
+            )?;
+            manifest = manifest.with_fragment(fragment)?;
+        }
+        if let Some(schema) = self.application {
+            manifest = self.declare_application_objects(manifest, schema)?;
+        }
+        Ok(manifest.compile()?)
+    }
+
+    fn objects(&self, schema: &str) -> Result<FragmentObjectPolicy> {
+        let policy = FragmentObjectPolicy::new(Identifier::new(schema)?)
+            .row_type_public_usage(AuthorityAllowance::Allow);
+        Ok(match self.public {
+            PublicPolicy::Deny => policy,
+            PublicPolicy::PermitSelectedDelivery => {
+                policy.with_public_delivered_privileges([ObjectPrivilege::Select])?
+            }
+        })
+    }
+
+    fn defaults(&self) -> DiscoveryDefaults {
+        DiscoveryDefaults {
+            types: ObjectDefaults {
+                public_privileges: vec![batter::sqlx::verification::AllowedPrivilege::privilege(
+                    ObjectPrivilege::Usage,
+                )],
+                ..ObjectDefaults::default()
+            },
+            allow_row_type_public_usage: true,
+            ..DiscoveryDefaults::default()
+        }
+    }
+
+    fn declare_application_objects(
+        &self,
+        mut manifest: ExactRoleManifest,
+        schema: &str,
+    ) -> Result<ExactRoleManifest> {
+        let identifier = Identifier::new(schema)?;
+        let deliveries = match self.public {
+            PublicPolicy::Deny => (PublicDelivery::Deny, PublicDelivery::Deny),
+            PublicPolicy::PermitSelectedDelivery => {
+                (PublicDelivery::AllowDeclared, PublicDelivery::AllowDeclared)
+            }
+        };
+        manifest.add_schema(SchemaGrantSpec::new(
+            identifier.clone(),
+            [ObjectPrivilege::Usage],
+            DeclarationPurpose::RequiredAndProvisioned,
+        )?)?;
+        let deliveries_relation = deliveries.0;
+        let ledger = QualifiedName::new(schema, APPLICATION_RELATION)?;
+        manifest.add_relations(
+            RelationGrantGroup::new(
+                [ledger.clone()],
+                [],
+                DeclarationPurpose::RequiredAndProvisioned,
+            )?
+            .row_type_public_usage(AuthorityAllowance::Allow),
+        )?;
+        manifest.add_columns(
+            ColumnGrantGroup::new(
+                ledger.clone(),
+                [Identifier::new("id")?, Identifier::new("note")?],
+                [ObjectPrivilege::Select],
+                DeclarationPurpose::RequiredAndProvisioned,
+            )?
+            .public_delivery(deliveries_relation),
+        )?;
+        manifest.add_columns(ColumnGrantGroup::new(
+            ledger,
+            [Identifier::new("id")?, Identifier::new("note")?],
+            [ObjectPrivilege::Insert],
+            DeclarationPurpose::RequiredAndProvisioned,
+        )?)?;
+        manifest.add_routine(
+            RoutineGrantSpec::new(
+                RoutineSignature::new(
+                    schema,
+                    APPLICATION_ROUTINE,
+                    [RoutineType::new("pg_catalog", "text")?],
+                )?,
+                [ObjectPrivilege::Execute],
+                DeclarationPurpose::RequiredAndProvisioned,
+            )?
+            .public_delivery(deliveries.1),
+        )?;
+        Ok(manifest)
+    }
+}
+
+pub(crate) const APPLICATION_RELATION: &str = "delivery_notes";
+pub(crate) const APPLICATION_ROUTINE: &str = "normalize_note";

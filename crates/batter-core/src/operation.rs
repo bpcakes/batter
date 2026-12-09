@@ -1,6 +1,22 @@
 //! Total deadlines and cancellation without a universal application error.
 
 mod owner;
+mod phased;
+mod resolved;
+mod tracked;
+
+/// Adapter-facing execution seams with caller-owned lifetime obligations.
+pub mod low_level {
+    pub use super::phased::scoped::{ScopedPhaseResult, ScopedPhases, drive_phases};
+    pub use super::resolved::{ResolvedOutcome, run_resolved_value};
+}
+
+pub use tracked::{NotStarted, TrackedOperationError};
+
+pub use phased::{
+    FailedPhasedReport, FinalizationScope, PhaseAction, PhaseFailure, PhaseOutcome, PhasedFailure,
+    PhasedObserver, PhasedOperation, PhasedReport, PhasedSuccess, RunningPhasedOperation,
+};
 
 pub use owner::{OperationOwner, RootDeadline};
 
@@ -70,7 +86,10 @@ pub struct OperationContext {
     cancellation: CancellationToken,
 }
 
-/// Work and finalization contexts sharing one original total deadline.
+/// Lower-level manual work and finalization contexts sharing one deadline.
+///
+/// Prefer [`PhasedOperation`] for library-owned sequencing and retained outcomes.
+/// This escape hatch exposes both contexts and leaves ordering with the caller.
 ///
 /// Work stops before the reserved finalization interval. Finalization can use
 /// all time remaining until the original deadline, including time saved by
@@ -80,6 +99,10 @@ pub struct OperationContext {
 /// The caller must explicitly await finalization after observing the work
 /// result. This value does not run cleanup on drop, own spawned descendants,
 /// shield parent cancellation, or guarantee scheduling within the reserve.
+///
+/// Migration: `OperationPhases` is no longer `Clone`, because [`Self::cancel_work`]
+/// is cancellation authority. Share clones of [`Self::work`] and
+/// [`Self::finalization`] with tasks instead of cloning the pair.
 #[derive(Debug)]
 pub struct OperationPhases {
     work: OperationContext,
@@ -87,6 +110,21 @@ pub struct OperationPhases {
 }
 
 impl OperationPhases {
+    /// Validate a positive, clock-representable reserve of at most one year.
+    /// Adapters use this before registration, without creating an invocation.
+    /// Creating phases still checks that the current deadline leaves work time.
+    ///
+    /// ```
+    /// use batter_core::operation::OperationPhases;
+    /// use std::time::Duration;
+    /// OperationPhases::validate_reserve(Duration::from_millis(200))?;
+    /// assert!(OperationPhases::validate_reserve(Duration::MAX).is_err());
+    /// # Ok::<(), batter_core::ConfigurationError>(())
+    /// ```
+    pub fn validate_reserve(reserve: Duration) -> Result<(), ConfigurationError> {
+        validation::positive(reserve, "finalization reserve").map(|_| ())
+    }
+
     /// Explicitly cancel the work phase, leaving its finalization sibling active.
     pub fn cancel_work(&self) {
         self.work.cancel();
@@ -120,7 +158,6 @@ impl OperationContext {
         Self::under(self.deadline.min(requested), &self.cancellation)
     }
 
-    /// Create an independent context. A past deadline is valid and expired.
     pub(crate) fn at(deadline: Instant) -> Self {
         Self {
             deadline,
@@ -128,8 +165,6 @@ impl OperationContext {
         }
     }
 
-    /// Inherit cancellation without giving this context authority over parent.
-    /// This is useful for request contexts tied to process forced cancellation.
     pub(crate) fn under(deadline: Instant, parent: &CancellationToken) -> Self {
         Self {
             deadline,
@@ -138,6 +173,31 @@ impl OperationContext {
     }
 
     /// Create a child whose deadline is no later than this context's deadline.
+    ///
+    /// The child's deadline is the earlier of `maximum` after this call and
+    /// this context's deadline, so derive it just before the step it limits; it
+    /// can shorten the remaining time but never extend it. The child inherits
+    /// this context's cancellation, so an expired or cancelled context yields
+    /// an already expired or cancelled child rather than an error. The returned
+    /// owner can cancel only the child and its descendants. A zero `maximum`,
+    /// one longer than a year, or one the runtime clock cannot represent is
+    /// rejected with [`ConfigurationError`].
+    ///
+    /// Migration: `OperationContext::child` previously returned another context;
+    /// it now returns an [`OperationOwner`]. Use `parent.child(budget)?.into_context()`
+    /// to keep the former execution handle, or retain the owner and use `context()`
+    /// when the caller needs explicit child cancellation authority.
+    /// ```
+    /// # use batter_core::operation::OperationOwner;
+    /// # use std::time::Duration;
+    /// # fn example() -> Result<(), batter_core::ConfigurationError> {
+    /// let parent = OperationOwner::new(Duration::from_secs(2))?.into_context();
+    /// let child = parent.child(Duration::from_secs(1))?.into_context();
+    /// assert!(child.deadline() <= parent.deadline());
+    /// # Ok(())
+    /// # }
+    /// # example().unwrap();
+    /// ```
     pub fn child(&self, maximum: Duration) -> Result<OperationOwner, ConfigurationError> {
         validation::positive(maximum, "child budget")?;
         Ok(OperationOwner {
@@ -145,7 +205,30 @@ impl OperationContext {
         })
     }
 
-    /// Reserve a positive interval before this context's total deadline.
+    /// Create a child bounded by the earlier of `deadline` and this deadline.
+    ///
+    /// A past or current instant yields an expired child, not a configuration
+    /// error. Cancellation travels from this context to the child; the returned
+    /// owner can cancel the child without cancelling this context.
+    ///
+    /// ```
+    /// use batter_core::operation::OperationOwner;
+    /// use std::time::Duration;
+    /// use tokio::time::Instant;
+    /// let parent = OperationOwner::new(Duration::from_secs(10))?;
+    /// let deadline = Instant::now() + Duration::from_secs(1);
+    /// let child = parent.context().child_until(deadline);
+    /// assert_eq!(child.context().deadline(), parent.context().deadline().min(deadline));
+    /// # Ok::<(), batter_core::ConfigurationError>(())
+    /// ```
+    pub fn child_until(&self, deadline: Instant) -> OperationOwner {
+        OperationOwner {
+            context: Self::under(self.deadline.min(deadline), &self.cancellation),
+        }
+    }
+
+    /// Lower-level manual reservation before this context's total deadline.
+    /// Prefer [`PhasedOperation`] to own work/finalization order and outcomes.
     ///
     /// The reserve must leave positive work time when this method is called.
     /// The work deadline is the original deadline minus `reserve`; the
@@ -164,7 +247,37 @@ impl OperationContext {
         &self,
         reserve: Duration,
     ) -> Result<OperationPhases, ConfigurationError> {
-        validation::positive(reserve, "finalization reserve")?;
+        OperationPhases::validate_reserve(reserve)?;
+        self.phases_before(reserve)
+    }
+
+    /// Split work and finalization without reserving an interval between them.
+    ///
+    /// This is the zero-reserve form of [`Self::reserve_finalization`], which
+    /// still rejects `Duration::ZERO`. Both phases end at this context's
+    /// deadline, so finalization has time left only when work finishes or is
+    /// cancelled early; once the work deadline passes, finalization has expired
+    /// too. They remain siblings: cancelling work leaves finalization active,
+    /// and cancellation of this context cancels both. This context must have
+    /// positive time remaining when called.
+    ///
+    /// ```
+    /// use batter_core::operation::{Interruption, OperationOwner};
+    /// use std::time::Duration;
+    ///
+    /// let owner = OperationOwner::new(Duration::from_secs(1))?;
+    /// let phases = owner.context().split_finalization()?;
+    /// assert_eq!(phases.work().deadline(), owner.context().deadline());
+    /// phases.cancel_work();
+    /// assert_eq!(phases.work().check(), Err(Interruption::Cancelled));
+    /// assert!(phases.finalization().check().is_ok());
+    /// # Ok::<(), batter_core::ConfigurationError>(())
+    /// ```
+    pub fn split_finalization(&self) -> Result<OperationPhases, ConfigurationError> {
+        self.phases_before(Duration::ZERO)
+    }
+
+    fn phases_before(&self, reserve: Duration) -> Result<OperationPhases, ConfigurationError> {
         let work_deadline = self
             .deadline
             .checked_sub(reserve)
@@ -186,7 +299,6 @@ impl OperationContext {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// Request cancellation for this context, its clones, and its children.
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -237,8 +349,6 @@ impl OperationContext {
         .await
     }
 
-    /// Run a foundation-owned wait whose caller records its own decision.
-    /// Captures the dispatcher when called; await it immediately.
     pub(crate) fn run_internal<T, E, F, Fut>(
         &self,
         operation: &'static str,
@@ -319,9 +429,6 @@ impl OperationContext {
         .await
     }
 
-    /// Run one traced retry attempt with an outcome mapper owned by the retry
-    /// boundary, which also records the attempt metric. Captures the
-    /// dispatcher when called; await it immediately.
     pub(crate) fn run_retry_attempt<T, E, F, Fut>(
         &self,
         operation: &'static str,
@@ -341,11 +448,6 @@ impl OperationContext {
         )
     }
 
-    /// The one observed boundary behind every `run` variant. It captures the
-    /// current dispatcher when called, and the returned future owns the
-    /// factory, work and observation during drop too. The public variants are
-    /// `async fn`s, so for them the call, and the capture, happens on first
-    /// poll; crate-internal callers must await the result immediately.
     fn observed<T, E, U, R, F, Fut, Resolve>(
         &self,
         operation: &'static str,
@@ -359,23 +461,27 @@ impl OperationContext {
         Fut: Future<Output = Result<T, E>>,
         Resolve: FnOnce(Result<T, OperationError<E>>) -> Result<U, OperationError<R>>,
     {
-        crate::scoped_dispatch::scope(
-            self.run_inner(operation, factory, resolve, outcome, boundary),
-        )
+        crate::scoped_dispatch::scope(self.run_inner(
+            operation,
+            factory,
+            |result| resolve(result.map_err(TrackedOperationError::into_untracked)),
+            outcome,
+            boundary,
+        ))
     }
 
-    async fn run_inner<T, E, U, R, F, Fut, Resolve>(
+    async fn run_inner<T, E, O, F, Fut, Resolve>(
         &self,
         operation: &'static str,
         factory: F,
         resolve: Resolve,
-        outcome: fn(&Result<U, OperationError<R>>) -> Outcome,
+        outcome: fn(&O) -> Outcome,
         boundary: Boundary,
-    ) -> Result<U, OperationError<R>>
+    ) -> O
     where
         F: FnOnce(OperationContext) -> Fut,
         Fut: Future<Output = Result<T, E>>,
-        Resolve: FnOnce(Result<T, OperationError<E>>) -> Result<U, OperationError<R>>,
+        Resolve: FnOnce(Result<T, TrackedOperationError<E>>) -> O,
     {
         let mut observation = Observation::new(operation, boundary);
         let span = observation.context();
@@ -383,6 +489,7 @@ impl OperationContext {
         let cancellation = scope.cancellation.clone();
         let _cancel_on_exit = cancellation.clone().drop_guard();
         let result = async move {
+            let mut started = false;
             let boundary = async {
                 self.check()?;
                 tokio::select! {
@@ -393,13 +500,22 @@ impl OperationContext {
                     _ = tokio::time::sleep_until(self.deadline) => {
                         Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
                     }
-                    result = async move { factory(scope).await } => {
+                    result = async {
+                        started = true;
+                        factory(scope).await
+                    } => {
                         result.map_err(OperationError::Failed)
                     }
                 }
             }
             .await;
-            resolve(boundary)
+            resolve(boundary.map_err(|error| match error {
+                OperationError::Failed(error) => TrackedOperationError::Failed(error),
+                OperationError::Interrupted(reason) if !started => {
+                    TrackedOperationError::NotStarted(NotStarted { reason })
+                }
+                OperationError::Interrupted(reason) => TrackedOperationError::Interrupted(reason),
+            }))
         }
         .instrument(span)
         .await;

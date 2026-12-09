@@ -5,7 +5,7 @@ use super::{
 };
 use batter_core::operation::{OperationError, OperationOwner};
 use batter_sqlx::{
-    PgPolicyScope, PgProfiledPool, PgSessionProfile, run_atomic_fail_fast_with_in,
+    PgPolicyScope, PgSessionProfile, PgSessionTimeouts, run_atomic_fail_fast_with_in,
     run_atomic_profiled_fail_fast_with_in,
 };
 use std::time::Duration;
@@ -21,10 +21,9 @@ async fn fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellat
             login,
             login,
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            PgSessionTimeouts::disabled(),
         )?;
-        let database = PgProfiledPool::connect_lazy(
+        let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
             (*options).clone(),
             profile,
             sqlx::postgres::PgPoolOptions::new().max_connections(1),
@@ -44,11 +43,8 @@ async fn fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellat
                     assert!(matches!(error, Failure::Sql(sqlx::Error::Database(_))));
                     owner.cancel();
                     if completed {
-                        // A returned original error wins over fallback rollback evidence.
                         Err(error)
                     } else {
-                        // Cancellation after acknowledged rollback must retain disposition,
-                        // even if the callback catches the error and never finishes.
                         std::future::pending().await
                     }
                 };

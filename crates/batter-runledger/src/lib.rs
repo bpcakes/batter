@@ -10,6 +10,14 @@
 //! managed settlement and process cleanup classification. A native settlement
 //! cannot by itself prove remote effects or arbitrary detached work stopped.
 //!
+//! [`PhasedJob`] owns handler work/finalization with borrowed execution services.
+//! Its required failure classifier receives complete phase evidence.
+//! The adapter derives Batter work and finalization contexts internally
+//! from the native invocation: its deadline is the worker's own, and the
+//! invocation's exit cancels both phases without a guard or forwarding task.
+//! A test drives one handler without a worker, queue or database through
+//! `test_support::HandlerInvocation`, selected by the `test-support` feature.
+//!
 //! Direct adapter consumers can implement [`PgFailurePolicy`] using only this
 //! crate's exports, retaining the concrete causes and provisional outcomes:
 //!
@@ -47,6 +55,19 @@
 
 #![forbid(unsafe_code)]
 
+mod diagnostic;
+mod phased_handler;
+mod phases;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
+pub use phased_handler::{
+    JobFinalization, JobWork, LateJobFinalization, LateJobSettlement, PhasedJob, PhasedJobFailure,
+    PhasedJobHandler,
+};
+pub use phases::JobPhasesRejection;
+use phases::job_phases;
+
 use batter_core::{
     BoxError, RegistrationError,
     lifecycle::{ManagedComponent, ManagedSettlement, Supervisor},
@@ -63,14 +84,34 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Exact-role grant requirements for this Runledger schema version.
+///
+/// This is the native `runledger_postgres::grants` module itself, so one
+/// `batter` dependency reaches the same operation selections and the same
+/// `batter_sqlx::verification::GrantFragment` identity as a direct consumer.
+pub use runledger_postgres::grants;
+
 pub use runledger_postgres::{
-    AcceptedIntentOutcome, AcceptedIntentState, PgAtomicError, PgAtomicUncertainty,
+    AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob,
+    IntentCorrelationState, IntentReconciliation, PgAtomicError, PgAtomicUncertainty,
     PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
-    PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgTransactionError,
-    RequiredIntentError, RunledgerDatabase, SchemaCompatibilitySnapshot,
+    PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgSessionTimeouts,
+    PgTransactionError, RequiredIntentError, RetainedIntent, RunledgerDatabase,
+    SchemaCompatibilitySnapshot,
     ensure_schema_compatible_after_idempotency_cutover as verify_schema, run_atomic,
     run_atomic_fail_fast_with, run_atomic_with,
 };
+
+/// The error returned by non-policy [`PgIntentScope::application`] and
+/// [`PgQueueScope::application`]. Policy scopes' `sql` methods instead return
+/// the consumer error selected by [`PgFailurePolicy`].
+///
+/// This re-export needs no direct `batter-sqlx` import in consumer code and
+/// preserves the original type identity:
+/// ```
+/// let _: fn(batter_sqlx::PgScopeError<()>) -> batter_runledger::PgScopeError<()> = |e| e;
+/// ```
+pub use batter_sqlx::PgScopeError;
 
 /// The exact native Runledger packages this adapter resolves.
 ///

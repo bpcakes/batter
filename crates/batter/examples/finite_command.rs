@@ -1,20 +1,30 @@
-//! A finite native operation with independently owned work and cleanup.
-//! Run with --fail-work, --fail-cleanup, --fail-both, --cancel, or --deadline.
-//! The command owner cancels work on drop; its live-runtime coordinator still
-//! finalizes registered resources. Borrowed waiter cancellation changes no ownership.
+//! A finite native operation whose executable root owns SIGTERM and SIGINT.
+//! Run with --fail-work, --fail-cleanup, --fail-both, --cancel, --deadline or
+//! --until-signal. Every mode still awaits the registered socket cleanup; only
+//! the complete command contract moves the reply out and exits successfully.
+//! `--until-signal` waits after registration until Ctrl-C or `kill -TERM`.
 
 #[cfg(test)]
 #[path = "finite_command/tests.rs"]
 mod tests;
 
 use batter::{
-    RegistrationError,
-    cleanup::CleanupBudget,
-    command::{Command, RunningCommand},
-    operation::OperationContext,
+    BoxError, ConfigurationError, RegistrationError,
+    cleanup::{CleanupBudget, CleanupReport},
+    command::{Command, CommandCause, CommandFailure, CommandFuture, CommandScope},
+    operation::{OperationContext, OperationOwner},
 };
-use std::{future::pending, io, process::ExitCode, sync::Arc, time::Duration};
-use tokio::net::UdpSocket;
+use std::{
+    ffi::OsString,
+    future::pending,
+    io::{self, Write},
+    process::ExitCode,
+    time::Duration,
+};
+
+struct EchoReply {
+    bytes: Vec<u8>,
+}
 
 #[derive(Clone, Copy)]
 enum Work {
@@ -22,6 +32,22 @@ enum Work {
     Fail,
     Cancel,
     Deadline,
+    UntilSignal,
+}
+
+impl Work {
+    fn budget(self) -> Duration {
+        match self {
+            Self::UntilSignal => Duration::from_secs(30),
+            Self::Echo | Self::Fail | Self::Cancel | Self::Deadline => Duration::from_secs(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CleanupResult {
+    Success,
+    Failure,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,29 +62,35 @@ enum CommandError {
     Cleanup,
 }
 
-fn start(
+fn command(
     context: OperationContext,
     work: Work,
-    fail_cleanup: bool,
-) -> RunningCommand<Vec<u8>, CommandError> {
+    cleanup_result: CleanupResult,
+) -> Result<
+    Command<
+        impl for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, EchoReply, CommandError>
+        + Send
+        + 'static,
+    >,
+    ConfigurationError,
+> {
     let second = Duration::from_secs(1);
-    let cleanup =
-        CleanupBudget::new(second, second, second).expect("constant cleanup budget is valid");
-    Command::new(context, cleanup, move |scope| {
+    let cleanup = CleanupBudget::new(second, second, second)?;
+    Ok(Command::new(context, cleanup, move |scope| {
         Box::pin(async move {
             scope.stage("command.echo")?;
-            let slot = scope.reserve_cleanup("socket")?;
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-            let closing = socket.clone();
-            // Register immediately after acquisition, before another await.
-            slot.register(move || async move {
-                // Native pool/exporter close or flush would be awaited here.
-                drop(closing);
-                if fail_cleanup {
-                    return Err(CommandError::Cleanup.into());
-                }
-                Ok(())
-            });
+            scope
+                .reserve_cleanup("completion")?
+                .register(move || async move {
+                    match cleanup_result {
+                        CleanupResult::Success => Ok(()),
+                        CleanupResult::Failure => Err(CommandError::Cleanup.into()),
+                    }
+                });
+            let socket = scope
+                .reserve_cleanup("socket")?
+                .bind_udp(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await?;
             match work {
                 Work::Fail => return Err(CommandError::Work),
                 Work::Cancel => {
@@ -66,60 +98,82 @@ fn start(
                     pending::<()>().await;
                 }
                 Work::Deadline => pending::<()>().await,
+                Work::UntilSignal => {
+                    writeln!(
+                        io::stdout(),
+                        "finite_command: waiting for SIGINT or SIGTERM"
+                    )?;
+                    io::stdout().flush()?;
+                    pending::<()>().await;
+                }
                 Work::Echo => {}
             }
             socket.send_to(b"prepare", socket.local_addr()?).await?;
             let mut buffer = [0; 32];
             let (length, _) = socket.recv_from(&mut buffer).await?;
-            Ok(buffer[..length].to_vec())
+            Ok(EchoReply {
+                bytes: buffer[..length].to_vec(),
+            })
         })
-    })
-    .start()
+    }))
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let (work, fail_cleanup) = match arguments.as_slice() {
-        [] => (Work::Echo, false),
-        [arg] if arg == "--fail-work" => (Work::Fail, false),
-        [arg] if arg == "--fail-cleanup" => (Work::Echo, true),
-        [arg] if arg == "--fail-both" => (Work::Fail, true),
-        [arg] if arg == "--cancel" => (Work::Cancel, false),
-        [arg] if arg == "--deadline" => (Work::Deadline, false),
-        _ => {
-            eprintln!(
-                "usage: finite_command [--fail-work|--fail-cleanup|--fail-both|--cancel|--deadline]"
-            );
-            return ExitCode::FAILURE;
-        }
+fn parse(arguments: &[OsString]) -> Option<(Work, CleanupResult)> {
+    match arguments {
+        [] => Some((Work::Echo, CleanupResult::Success)),
+        [arg] if arg == "--fail-work" => Some((Work::Fail, CleanupResult::Success)),
+        [arg] if arg == "--fail-cleanup" => Some((Work::Echo, CleanupResult::Failure)),
+        [arg] if arg == "--fail-both" => Some((Work::Fail, CleanupResult::Failure)),
+        [arg] if arg == "--cancel" => Some((Work::Cancel, CleanupResult::Success)),
+        [arg] if arg == "--deadline" => Some((Work::Deadline, CleanupResult::Success)),
+        [arg] if arg == "--until-signal" => Some((Work::UntilSignal, CleanupResult::Success)),
+        _ => None,
+    }
+}
+
+async fn root(arguments: &[OsString]) -> Result<ExitCode, BoxError> {
+    let Some((work, cleanup_result)) = parse(arguments) else {
+        eprintln!(
+            "usage: finite_command \
+             [--fail-work|--fail-cleanup|--fail-both|--cancel|--deadline|--until-signal]"
+        );
+        return Ok(ExitCode::FAILURE);
     };
-    let context = batter::operation::OperationOwner::new(Duration::from_secs(1))
-        .map(|owner| owner.into_context())
-        .expect("constant command budget is valid");
-    let command = start(context, work, fail_cleanup);
-    let outcome = command.wait().await;
-    // Default command diagnostics retain causes without formatting their contents.
-    match outcome {
-        Ok(report) => {
+    let context = OperationOwner::new(work.budget())?.into_context();
+    let owner = command(context, work, cleanup_result)?.start_with_unix_signals()?;
+    Ok(match owner.finish().await {
+        Ok(success) => {
+            let cleanup_succeeded = success.cleanup().is_success();
+            let reply = success.into_value();
             println!(
-                "work succeeded: {}; cleanup succeeded: {}; command succeeded: {}",
+                "work succeeded: true; work interrupted: false; \
+                 cleanup succeeded: {cleanup_succeeded}; command succeeded: true"
+            );
+            println!("echoed {} bytes", reply.bytes.len());
+            ExitCode::SUCCESS
+        }
+        Err(CommandFailure::Report(report)) => {
+            let interrupted = matches!(report.work, Err(CommandCause::Interrupted(_)))
+                || report.interruption_after_work.is_some();
+            println!(
+                "work succeeded: {}; work interrupted: {interrupted}; \
+                 cleanup succeeded: {}; command succeeded: {}",
                 report.work.is_ok(),
-                report
-                    .cleanup
-                    .as_ref()
-                    .is_ok_and(batter::cleanup::CleanupReport::is_success),
+                report.cleanup.as_ref().is_ok_and(CleanupReport::is_success),
                 report.is_success()
             );
-            if report.is_success() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            ExitCode::FAILURE
         }
-        Err(_) => {
+        Err(CommandFailure::Coordinator(_)) => {
             eprintln!("command coordinator failed");
             ExitCode::FAILURE
         }
-    }
+    })
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<ExitCode, BoxError> {
+    std::panic::set_hook(batter::redacting_panic_hook());
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    root(&arguments).await
 }

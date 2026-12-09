@@ -1,3 +1,6 @@
+//! Which request or failure is recorded as the cause of a shutdown.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::lifecycle::ComponentExit;
 use batter_core::lifecycle::Fatal;
 use batter_core::{
@@ -71,7 +74,6 @@ async fn ready_request_precedes_an_unobserved_finite_error() {
             receipt.wait().await,
             Err(ProcessTaskError::Failed(_))
         ));
-        // The task completed while its coordinator was not polled.
         assert!(!handle.status().is_draining());
         handle.request();
         let report = driver.await;
@@ -101,8 +103,6 @@ async fn ready_request_precedes_an_unobserved_critical_error() {
         let driver = supervisor.run_until(pending());
         tokio::pin!(driver);
         poll_once(driver.as_mut()).await;
-        // On this current-thread runtime, the component returns before the
-        // receiver resumes. The coordinator has not observed that return.
         observed.await.unwrap();
         assert!(!handle.status().is_draining());
         handle.request();

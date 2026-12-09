@@ -79,8 +79,8 @@ impl ParameterCatalogBuilder {
     }
 }
 
-/// pg_settings visibility belongs to the effective role, not to SET-reachable
-/// identities or the originally authenticated role's dormant privileges.
+// pg_settings visibility belongs to the effective role, not to SET-reachable
+// identities or the originally authenticated role's dormant privileges.
 pub(super) fn settings_visible(
     roles: &[RoleInfo],
     memberships: &[Membership],
@@ -118,8 +118,9 @@ pub(super) fn settings_visible(
 pub(super) async fn load_parameters(
     transaction: &mut PgTransaction<'_>,
     requested: &[String],
-    settings_visible: bool,
+    settings_visible: SettingsVisibility,
 ) -> Result<ParameterCatalog, VerificationError> {
+    let settings_visible = settings_visible == SettingsVisibility::Visible;
     let rows = sqlx::query_as::<_, (Option<String>, i64, String, bool)>(
         "SELECT CASE WHEN octet_length(p.parname) <= 1024 THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text END, acl.grantee::bigint,
                 acl.privilege_type::text, acl.is_grantable
@@ -208,8 +209,6 @@ fn build_parameter_objects_with_work(
     work: ParameterWork,
 ) -> ParameterCatalog {
     let capacity = selected_names.len().max(grouped.len()).max(settings.len());
-    // Only this builder can finish a production catalog. Its private name set
-    // makes duplicate captured identities unrepresentable after the merge.
     let mut catalog = ParameterCatalogBuilder::with_capacity(capacity, work);
     for (name, acl) in grouped {
         let context = settings.get(&name).cloned();
@@ -376,8 +375,6 @@ mod tests {
         );
 
         assert_eq!(objects.len(), PARAMETER_COUNT);
-        // One deduplication decision per source name. Catalog scans also count
-        // each visited object; HashSet allocation and rehashing never count.
         assert_eq!(operations.load(Ordering::Relaxed), 17_500);
         let granted = objects
             .iter()
@@ -402,4 +399,10 @@ mod tests {
             .unwrap();
         assert!(!missing.exists && missing.observable && !missing.custom);
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SettingsVisibility {
+    Visible,
+    Hidden,
 }

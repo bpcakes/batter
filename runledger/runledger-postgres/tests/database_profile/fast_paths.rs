@@ -1,5 +1,5 @@
 use super::{OBSERVE, Observation};
-use runledger_postgres::{PgSessionProfile, RunledgerDatabase};
+use runledger_postgres::{PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
 use runledger_test_support::{
     EphemeralDatabase, setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool,
 };
@@ -31,17 +31,18 @@ impl Fixture {
         ))).execute(&admin).await.expect("provision profile fixture");
         let options = admin.connect_options();
         let login = options.get_username().to_owned();
-        let profile = PgSessionProfile::new(
-            &login,
-            &role,
-            vec![SCHEMA.into()],
+        let timeouts = PgSessionTimeouts::new(
             Duration::from_secs(2),
             Duration::from_millis(250),
+            Duration::ZERO,
+            Duration::ZERO,
         )
-        .expect("profile")
-        .with_setting("app.tenant", "tenant-one")
-        .expect("tenant");
-        let database = RunledgerDatabase::connect_lazy(
+        .expect("timeouts");
+        let profile = PgSessionProfile::new(&login, &role, vec![SCHEMA.into()], timeouts)
+            .expect("profile")
+            .with_setting("app.tenant", "tenant-one")
+            .expect("tenant");
+        let database = runledger_postgres::low_level::connect_database_lazy(
             (*options).clone(),
             profile,
             PgPoolOptions::new()
@@ -176,7 +177,6 @@ async fn check_fast_path(path: FastPath) {
                 .expect_err("abort raw transaction");
         }
         drop(connection);
-        // Do not repair the session through an asynchronous acquisition here.
         wait_for_state(pool, |pool| pool.num_idle() == 1).await;
         let (observed, pid) = observe_fast_path(pool, path).await;
         assert_eq!(
@@ -216,8 +216,6 @@ async fn failed_release_profile_verification_discards_connection() {
         .execute(&mut *connection)
         .await
         .expect("contaminate session");
-    // The socket is healthy, but applying the declared profile can no longer
-    // verify schema access. Only failed profile restoration should retire it.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE USAGE ON SCHEMA \"{SCHEMA}\" FROM {}",
         fixture.role,

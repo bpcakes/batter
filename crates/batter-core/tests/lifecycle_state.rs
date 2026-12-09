@@ -1,3 +1,6 @@
+//! Operation admission observes linearized lifecycle state and closes after stop.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::lifecycle::Fatal;
 use batter_core::{BoxError, lifecycle::ComponentExit};
 use batter_core::{
@@ -223,7 +226,7 @@ fn abandonment_signals_before_dropping_inert_application_captures() {
             .on_cleanup("inert-resource", move || {
                 let _capture = cleanup_capture;
                 panic!("abandonment must not run async cleanup");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 async {
                     Ok(())
                 }
@@ -264,7 +267,6 @@ async fn extracted_cleanup_completes_after_supervisor_signals_cancellation() {
     supervisor
         .on_cleanup("resource", move || async move {
             assert!(observed_shutdown.is_cancelled());
-            // Teardown has its own context; process cancellation cannot skip it.
             let cleanup =
                 batter_core::operation::OperationOwner::new(Duration::from_secs(1))?.into_context();
             cleanup
@@ -301,7 +303,7 @@ fn assert_rejections(process: &ProcessHandle, expected: ProcessAdmissionError) {
         let error = process
             .try_spawn(name, |_| {
                 panic!("rejected factory must remain inert");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "names the return type")]
                 async {
                     Ok::<_, Fatal<Infallible>>(())
                 }
@@ -330,7 +332,6 @@ async fn admission_precedence_covers_startup_capacity_drain_and_completion() {
     .await;
     assert_rejections(&process, ProcessAdmissionError::NotReady);
     let driver = pending_driver.approve_readiness();
-    // Keep the admitted task queued so its only permit cannot be released yet.
     let receipt = process
         .try_spawn("queued", |_| async { Ok::<_, Fatal<Infallible>>(7) })
         .unwrap();

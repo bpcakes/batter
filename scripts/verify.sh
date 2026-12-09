@@ -31,15 +31,19 @@ if [[ ! -f Cargo.lock ]]; then
   printf 'Cargo.lock is absent. Run this script with --bootstrap once; review and commit the result.\n' >&2
   exit 2
 fi
-printf 'Workspace tests require loopback TCP sockets and Unix subprocess permissions.\n'
+printf 'Workspace tests require loopback TCP sockets, Unix subprocess permissions and a host certificate store.\n'
 cargo fmt --all -- --check
 bash scripts/check_file_budget.sh
+python3 scripts/check_workspace_contracts.py
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::mod_module_files
 cargo clippy -p runlimit-core -p runlimit-memory -p runlimit-postgres -p runlimit-http -p runlimit-axum --all-targets --locked -- -D warnings
+# The quota recorder is optional when using native backends without HTTP.
+cargo clippy -p batter-runlimit --all-targets --no-default-features --features memory,postgres --locked -- -D warnings -D clippy::mod_module_files
 # The reference package's default build excludes its opt-in metrics exporter.
 cargo clippy -p batter-example-reference-service --all-targets --locked -- -D warnings -D clippy::mod_module_files
-for part in workspace no-default-features doctests consumers runlimit scripts; do
-  python3 scripts/test_matrix.py "$part"
-done
+python3 scripts/test_matrix.py workspace
+python3 scripts/test_matrix.py no-default-features
+python3 scripts/test_matrix.py doctests consumers runlimit
+python3 scripts/test_matrix.py scripts
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
 python3 scripts/check_http_smokes.py

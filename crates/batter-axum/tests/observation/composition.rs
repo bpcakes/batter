@@ -11,12 +11,14 @@ use axum::{
     routing::{any, get},
 };
 use batter_axum::{
-    RequestPolicy, ResponseConstructionBudget, liveness, observe_http, readiness, request_admission,
+    ReadinessPolicy, RequestPolicy, ResponseConstructionBudget,
+    low_level::{dependency_readiness, operational_http, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle, operation::OperationContext, telemetry::with_current_dispatch,
 };
 use std::{
+    convert::Infallible,
     io,
     sync::{
         Arc,
@@ -73,7 +75,6 @@ fn assemble(handle: ShutdownHandle, calls: Arc<AtomicUsize>) -> Router {
                 },
             ),
         )
-        // Adding an application route here needs no per-route observation layer.
         .route("/new", get(|| async { StatusCode::CREATED }))
         .route_layer(middleware::from_fn_with_state(
             RequestPolicy::new(
@@ -100,14 +101,14 @@ fn assemble(handle: ShutdownHandle, calls: Arc<AtomicUsize>) -> Router {
             response
         }));
     Router::new()
-        .route("/live", get(liveness))
-        .route("/ready", get(readiness))
-        .with_state(handle.status())
+        .route("/live", get(|| async { StatusCode::OK }))
+        .route("/ready", get(dependency_readiness::<Infallible>))
+        .with_state(ReadinessPolicy::lifecycle_only(handle.status()))
         .merge(guarded)
         .merge(denied)
         .merge(changed)
         .fallback(|| async { (StatusCode::NOT_FOUND, "missing") })
-        .layer(middleware::from_fn(observe_http))
+        .layer(middleware::from_fn(operational_http))
         .layer(middleware::from_fn(identity))
 }
 
@@ -183,7 +184,6 @@ async fn complete_router_observes_probes_rejections_fallback_and_new_routes_once
         } else {
             (503, "server_error", 503, "server_error")
         };
-        // Router::route_layer also gates a matched path's method fallback.
         for text in [
             check(
                 &router,

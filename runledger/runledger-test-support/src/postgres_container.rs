@@ -1,31 +1,32 @@
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
-use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{ContainerPort, Mount},
-    runners::AsyncRunner,
-};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-use crate::container_lifecycle::{
-    PROCESS_OWNER_LABEL, ProcessContainer, process_owner_label_value,
-};
+use crate::container_lifecycle::ProcessContainer;
+use crate::container_start::start_postgres;
+use crate::docker::{DockerContainer, PostgresImage};
 
 const DEFAULT_POSTGRES_IMAGE: &str = "postgres:18";
-const POSTGRES_USER: &str = "runledger";
-const POSTGRES_PASSWORD: &str = "runledger";
-const POSTGRES_DB: &str = "postgres";
+pub(crate) const POSTGRES_USER: &str = "runledger";
+pub(crate) const POSTGRES_PASSWORD: &str = "runledger";
+pub(crate) const POSTGRES_DB: &str = "postgres";
 const TEST_ADMIN_DATABASE_URL_ENV: &str = "RUNLEDGER_TEST_ADMIN_DATABASE_URL";
 const TEST_PG_IMAGE_ENV: &str = "RUNLEDGER_TEST_PG_IMAGE";
 const POSTGRES_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 const POSTGRES_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const POSTGRES_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const OWNED_POSTGRES_TMPFS_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 
 static SHARED_POSTGRES: tokio::sync::OnceCell<SharedPostgres> = tokio::sync::OnceCell::const_new();
 
 struct SharedPostgres {
     admin_url: String,
-    _container: Option<ProcessContainer>,
+    owned: Option<OwnedPostgres>,
+}
+
+struct OwnedPostgres {
+    _container: ProcessContainer,
+    migrated_template: tokio::sync::OnceCell<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -35,14 +36,42 @@ enum PostgresSource {
 }
 
 pub async fn admin_database_url() -> &'static str {
-    shared_admin_database_url().await
+    &shared_postgres().await.admin_url
 }
 
-async fn shared_admin_database_url() -> &'static str {
-    &SHARED_POSTGRES
+pub(super) async fn migrated_template_cell() -> Option<&'static tokio::sync::OnceCell<String>> {
+    shared_postgres()
+        .await
+        .owned
+        .as_ref()
+        .map(|owned| &owned.migrated_template)
+}
+
+#[derive(Clone, Copy)]
+enum HostAddressEnv {
+    Absent,
+    Present,
+}
+
+async fn shared_postgres() -> &'static SharedPostgres {
+    let env = if std::env::var_os("PGHOSTADDR").is_some() {
+        HostAddressEnv::Present
+    } else {
+        HostAddressEnv::Absent
+    };
+    reject_ambient_hostaddr(env);
+    SHARED_POSTGRES
         .get_or_init(initialize_shared_postgres)
         .await
-        .admin_url
+}
+
+// SQLx 0.9.1 populates unset `hostaddr` from ambient PGHOSTADDR and prefers
+// it over the URL host, which would silently misroute fixture pools.
+fn reject_ambient_hostaddr(env: HostAddressEnv) {
+    assert!(
+        matches!(env, HostAddressEnv::Absent),
+        "unset PGHOSTADDR for Runledger PostgreSQL fixtures"
+    );
 }
 
 async fn initialize_shared_postgres() -> SharedPostgres {
@@ -76,27 +105,22 @@ async fn initialize_postgres(source: PostgresSource) -> SharedPostgres {
 }
 
 async fn initialize_external_postgres(admin_url: String) -> SharedPostgres {
+    crate::db_lifecycle::validate_external_admin_url(&admin_url);
     wait_for_postgres(&admin_url).await;
     SharedPostgres {
         admin_url,
-        _container: None,
+        owned: None,
     }
 }
 
 async fn initialize_owned_postgres(image_ref: &str) -> SharedPostgres {
     let (repository, tag) = parse_image_ref(image_ref);
 
-    let image = GenericImage::new(repository, tag)
-        .with_exposed_port(ContainerPort::Tcp(5432))
-        .with_env_var("POSTGRES_USER", POSTGRES_USER)
-        .with_env_var("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
-        .with_env_var("POSTGRES_DB", POSTGRES_DB)
-        // These per-process clusters are disposable. Keep PostgreSQL's normal
-        // WAL/fsync settings while avoiding disk I/O for every test database.
-        // PostgreSQL 18 stores PGDATA below this version-independent parent.
-        .with_mount(Mount::tmpfs_mount("/var/lib/postgresql").with_size_bytes(2 * 1024 * 1024 * 1024))
-        .with_label(PROCESS_OWNER_LABEL, process_owner_label_value());
-    let container = image.start().await.expect("start postgres container");
+    let mut image = PostgresImage::new(repository, tag);
+    // Keep PostgreSQL's normal WAL/fsync settings while placing disposable
+    // per-process PGDATA (under /var/lib/postgresql on PostgreSQL 18) on tmpfs.
+    image.data_tmpfs_bytes = Some(OWNED_POSTGRES_TMPFS_BYTES);
+    let container = start_postgres(image).await;
     let process_container = ProcessContainer::new(container).await;
 
     let port = resolve_host_port(process_container.container(), 5432).await;
@@ -105,11 +129,14 @@ async fn initialize_owned_postgres(image_ref: &str) -> SharedPostgres {
     wait_for_postgres(&admin_url).await;
     SharedPostgres {
         admin_url,
-        _container: Some(process_container),
+        owned: Some(OwnedPostgres {
+            _container: process_container,
+            migrated_template: tokio::sync::OnceCell::new(),
+        }),
     }
 }
 
-async fn resolve_host_port(container: &ContainerAsync<GenericImage>, internal_port: u16) -> u16 {
+async fn resolve_host_port(container: &DockerContainer, internal_port: u16) -> u16 {
     // Docker can report a started container before its published mapping is visible.
     tokio::time::timeout(POSTGRES_BOOTSTRAP_TIMEOUT, async {
         loop {
@@ -128,7 +155,7 @@ async fn resolve_host_port(container: &ContainerAsync<GenericImage>, internal_po
     })
 }
 
-fn parse_image_ref(image_ref: &str) -> (String, String) {
+pub(crate) fn parse_image_ref(image_ref: &str) -> (String, String) {
     let (name_and_tag, digest) = image_ref
         .split_once('@')
         .map_or((image_ref, None), |(name_and_tag, digest)| {
@@ -159,24 +186,31 @@ fn parse_image_ref(image_ref: &str) -> (String, String) {
 }
 
 fn postgres_admin_url(port: u16) -> String {
-    format!("postgres://{POSTGRES_USER}:{POSTGRES_PASSWORD}@127.0.0.1:{port}/{POSTGRES_DB}")
+    format!(
+        "postgres://{POSTGRES_USER}:{POSTGRES_PASSWORD}@127.0.0.1:{port}/{POSTGRES_DB}?hostaddr=127.0.0.1"
+    )
 }
 
 async fn connect_postgres(admin_url: &str, timeout: Duration) -> Result<sqlx::PgPool, sqlx::Error> {
+    let options: PgConnectOptions = admin_url.parse()?;
+    connect_postgres_with(&options, timeout).await
+}
+
+async fn connect_postgres_with(
+    options: &PgConnectOptions,
+    timeout: Duration,
+) -> Result<sqlx::PgPool, sqlx::Error> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(remaining.min(POSTGRES_CONNECT_TIMEOUT))
-            .connect(admin_url)
+            .connect_with(options.clone())
             .await
         {
             Ok(pool) => return Ok(pool),
             Err(error) => {
-                // Fast connection resets must not exhaust readiness while
-                // initdb is still running. Bound slow handshakes and backoff
-                // by the same overall deadline.
                 let next_attempt = tokio::time::Instant::now() + POSTGRES_RETRY_INTERVAL;
                 tokio::time::sleep_until(next_attempt.min(deadline)).await;
                 if tokio::time::Instant::now() >= deadline {
@@ -220,6 +254,7 @@ async fn wait_for_postgres(admin_url: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -228,18 +263,46 @@ mod tests {
     use super::*;
     const CONCURRENT_CALLERS: usize = 8;
 
+    #[test]
+    fn owned_postgres_admin_url_pins_loopback_hostaddr() {
+        use sqlx::ConnectOptions as _;
+
+        let url = postgres_admin_url(55432);
+        let parsed: PgConnectOptions = url.parse().expect("parse owned admin URL");
+        assert_eq!(parsed.get_host(), "127.0.0.1");
+        assert_eq!(parsed.get_port(), 55432);
+        assert!(
+            parsed
+                .to_url_lossy()
+                .query_pairs()
+                .any(|(k, v)| k == "hostaddr" && v == "127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn ambient_pghostaddr_is_refused_before_fixture_startup() {
+        reject_ambient_hostaddr(HostAddressEnv::Absent);
+    }
+
+    #[test]
+    #[should_panic(expected = "unset PGHOSTADDR for Runledger PostgreSQL fixtures")]
+    fn present_pghostaddr_panics_before_fixture_startup() {
+        reject_ambient_hostaddr(HostAddressEnv::Present);
+    }
+
     #[tokio::test]
     async fn bootstrap_deadline_bounds_a_stalled_handshake() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stalled PostgreSQL listener");
-        let admin_url = postgres_admin_url(listener.local_addr().expect("listener address").port());
+        let address = listener.local_addr().expect("listener address");
+        let options = postgres_admin_url(address.port())
+            .parse::<PgConnectOptions>()
+            .expect("parse listener URL")
+            .hostaddr(address.ip());
         let (result, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
-            // Keep the accepted socket open without replying to SQLx. A
-            // connection attempt must respect the shorter bootstrap budget,
-            // rather than SQLx's default 30-second acquisition timeout.
             tokio::join!(
-                connect_postgres(&admin_url, Duration::from_millis(100)),
+                connect_postgres_with(&options, Duration::from_millis(100)),
                 listener.accept(),
             )
         })
@@ -257,20 +320,16 @@ mod tests {
             );
             return;
         }
-        // Exceed the former 40 x 250 ms retry window without depending on
-        // host load or Docker's image cache to make initialization slow.
         let (repository, tag) = parse_image_ref(
             &std::env::var(TEST_PG_IMAGE_ENV).unwrap_or_else(|_| DEFAULT_POSTGRES_IMAGE.to_owned()),
         );
-        let container = GenericImage::new(repository, tag)
-            .with_exposed_port(ContainerPort::Tcp(5432))
-            .with_env_var("POSTGRES_USER", POSTGRES_USER)
-            .with_env_var("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
-            .with_env_var("POSTGRES_DB", POSTGRES_DB)
-            .with_cmd(["sh", "-c", "sleep 12; exec docker-entrypoint.sh postgres"])
-            .start()
-            .await
-            .expect("start delayed PostgreSQL container");
+        let mut image = PostgresImage::new(repository, tag);
+        image.command = Some(
+            ["sh", "-c", "sleep 12; exec docker-entrypoint.sh postgres"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let container = start_postgres(image).await;
         let port = resolve_host_port(&container, 5432).await;
         let admin_url = postgres_admin_url(port);
 
@@ -287,6 +346,61 @@ mod tests {
             .expect("read delayed PostgreSQL server version");
         eprintln!("delayed startup: PostgreSQL server_version={server_version}");
         pool.close().await;
+        container
+            .rm()
+            .await
+            .expect("remove delayed startup container");
+    }
+
+    #[tokio::test]
+    async fn owned_postgres_leaves_an_existing_host_listener_untouched() {
+        if std::env::var_os(TEST_ADMIN_DATABASE_URL_ENV).is_some() {
+            return;
+        }
+        let occupied = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind unrelated host listener");
+        occupied
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let image_ref =
+            std::env::var(TEST_PG_IMAGE_ENV).unwrap_or_else(|_| DEFAULT_POSTGRES_IMAGE.to_owned());
+        let postgres = initialize_owned_postgres(&image_ref).await;
+        let container = &postgres
+            .owned
+            .as_ref()
+            .expect("owned PostgreSQL container")
+            ._container;
+        let port = resolve_host_port(container.container(), 5432).await;
+        let inspection = container
+            .container()
+            .docker()
+            .inspect_container(container.container().id(), None)
+            .await
+            .expect("inspect actual published mapping");
+        let ports = inspection
+            .network_settings
+            .and_then(|network| network.ports)
+            .expect("published ports");
+        let bindings = ports
+            .get("5432/tcp")
+            .and_then(Option::as_ref)
+            .expect("PostgreSQL bindings");
+        assert!(!bindings.is_empty());
+        assert!(bindings.iter().all(|binding| {
+            binding.host_ip.as_deref() == Some("127.0.0.1")
+                && binding.host_port.as_deref() == Some(port.to_string().as_str())
+        }));
+        assert_ne!(
+            port,
+            occupied.local_addr().expect("occupied host address").port()
+        );
+        assert_eq!(
+            occupied
+                .accept()
+                .expect_err("unrelated listener received no connection")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     async fn postgres_18_admin_url(test_name: &str) -> String {
@@ -423,6 +537,6 @@ mod tests {
         let cell = OnceCell::<SharedPostgres>::new();
         let initialized = cell.get_or_init(|| initialize_postgres(source)).await;
         assert_eq!(initialized.admin_url, admin_url);
-        assert!(initialized._container.is_none());
+        assert!(initialized.owned.is_none());
     }
 }

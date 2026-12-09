@@ -1,3 +1,9 @@
+use crate::ParameterAllowance;
+use crate::PublicTableAllowance;
+use crate::RoutineAllowance;
+use crate::SequenceAllowance;
+use crate::TableOwnerAllowance;
+
 use super::support::{Result, require};
 use super::{AuthorityFixture, exec, names_policy, quote};
 use batter_core::operation::{Interruption, OperationError};
@@ -13,7 +19,10 @@ use std::{str::FromStr, time::Duration};
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live scenario keeps its steps in execution order"
+)]
 async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
     let fixture = AuthorityFixture::create().await?;
     let names = fixture.names.clone();
@@ -22,8 +31,6 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
             Box::pin(async move {
                 let mut blocker = PgConnection::connect(&fixture.url).await?;
                 let mut mutator = PgConnection::connect(&fixture.url).await?;
-                // Ownership avoids a membership lookup during the early ledger
-                // lock; this barrier exercises the later catalog snapshot read.
                 exec(
                     &mut fixture.admin,
                     format!(
@@ -57,12 +64,12 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
                     &names.ledger_a,
                     &names.table_a,
                     RolePolicy::default(),
-                    vec![AllowedPrivilege::new(ObjectPrivilege::Select, false)],
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
+                    vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)],
+                    ParameterAllowance::Deny,
+                    PublicTableAllowance::Include,
+                    SequenceAllowance::Deny,
+                    TableOwnerAllowance::Deny,
+                    RoutineAllowance::Deny,
                 )?;
                 let task =
                     tokio::spawn(async move { crate::verify_policy(&verifier, &policy).await });
@@ -82,16 +89,13 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
                     if waiting {
                         break;
                     }
-                    require(
+                    require!(
                         tokio::time::Instant::now() < deadline,
                         "snapshot verifier did not reach the role membership catalog lock",
                     )?;
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
 
-                // Commit a new grant only after the verifier's repeatable-read
-                // snapshot exists. The report must not mix this ACL with its
-                // pre-change catalog view.
                 let table = format!("{}.{}", quote(&names.schema_a), quote(&names.table_a));
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "GRANT DELETE ON {table} TO {}",
@@ -104,7 +108,7 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
                     .await
                     .map_err(|_| std::io::Error::other("snapshot verifier did not finish"))?
                     .map_err(|_| std::io::Error::other("snapshot verifier task panicked"))??;
-                require(
+                require!(
                     !report.findings().iter().any(|finding| {
                         finding.kind == FindingKind::Privilege
                             && finding.privilege == Some(ObjectPrivilege::Delete)
@@ -144,16 +148,16 @@ async fn verification_keeps_many_declared_objects_set_oriented() -> Result {
                         ..RolePolicy::default()
                     },
                     vec![
-                        AllowedPrivilege::new(ObjectPrivilege::Select, true),
-                        AllowedPrivilege::new(ObjectPrivilege::Insert, true),
-                        AllowedPrivilege::new(ObjectPrivilege::Update, true),
-                        AllowedPrivilege::new(ObjectPrivilege::Delete, true),
+                        AllowedPrivilege::grantable(ObjectPrivilege::Select),
+                        AllowedPrivilege::grantable(ObjectPrivilege::Insert),
+                        AllowedPrivilege::grantable(ObjectPrivilege::Update),
+                        AllowedPrivilege::grantable(ObjectPrivilege::Delete),
                     ],
-                    true,
-                    true,
-                    true,
-                    false,
-                    true,
+                    ParameterAllowance::Allow,
+                    PublicTableAllowance::Include,
+                    SequenceAllowance::Allow,
+                    TableOwnerAllowance::Deny,
+                    RoutineAllowance::Allow,
                 )?;
                 for index in 0..48_u32 {
                     let table = format!("bulk_{index}");
@@ -171,18 +175,18 @@ async fn verification_keeps_many_declared_objects_set_oriented() -> Result {
                         privileges: Vec::new(),
                         columns: vec![batter_sqlx::verification::ColumnPolicy {
                             column: Identifier::new("c0")?,
-                            privileges: vec![AllowedPrivilege::new(ObjectPrivilege::Select, false)],
+                            privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)],
                         }],
                         allow_owner: false,
                         allow_row_type_public_usage: true,
                     });
                 }
                 let report = crate::verify_policy(&login_a, &policy).await?;
-                require(
+                require!(
                     report.status() == VerificationStatus::WithinDeclaredPolicy,
                     "many declared relations did not remain within their empty ACL policy",
                 )?;
-                require(
+                require!(
                     !report.findings().iter().any(|finding| {
                         finding.kind == FindingKind::MissingObject
                             || finding
@@ -200,7 +204,10 @@ async fn verification_keeps_many_declared_objects_set_oriented() -> Result {
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live scenario keeps its steps in execution order"
+)]
 async fn verification_cancellation_releases_one_slot_capacity() -> Result {
     let fixture = AuthorityFixture::create().await?;
     let names = fixture.names.clone();
@@ -232,11 +239,11 @@ async fn verification_cancellation_releases_one_slot_capacity() -> Result {
             &names.table_a,
             RolePolicy::default(),
             Vec::new(),
-            false,
-            true,
-            false,
-            false,
-            false,
+            ParameterAllowance::Deny,
+            PublicTableAllowance::Include,
+            SequenceAllowance::Deny,
+            TableOwnerAllowance::Deny,
+            RoutineAllowance::Deny,
         )?;
         let owner = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?;
         let context = owner.context().clone();
@@ -262,7 +269,7 @@ async fn verification_cancellation_releases_one_slot_capacity() -> Result {
             if waiting {
                 break;
             }
-            require(
+            require!(
                 tokio::time::Instant::now() < deadline,
                 "verification query did not reach the locked ledger",
             )?;
@@ -270,11 +277,11 @@ async fn verification_cancellation_releases_one_slot_capacity() -> Result {
         }
         owner.cancel();
         let result = tokio::time::timeout(Duration::from_secs(5), &mut task).await??;
-        require(
+        require!(
             matches!(result, Err(OperationError::Interrupted(Interruption::Cancelled))),
             "checker cancellation was not classified",
         )?;
-        require(
+        require!(
             pool.size() == 0,
             "cancelled checker retained one-slot local capacity",
         )?;
@@ -287,7 +294,7 @@ async fn verification_cancellation_releases_one_slot_capacity() -> Result {
         .bind(pid)
         .fetch_one(&mut observer)
         .await?;
-        require(
+        require!(
             waiting,
             "local capacity recovery was mistaken for remote query termination",
         )?;
@@ -303,7 +310,7 @@ async fn verification_cancellation_releases_one_slot_capacity() -> Result {
             if !present {
                 break;
             }
-            require(
+            require!(
                 tokio::time::Instant::now() < deadline,
                 "retired backend did not terminate after lock release",
             )?;

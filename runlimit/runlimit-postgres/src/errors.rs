@@ -3,6 +3,8 @@ use std::fmt;
 use runlimit_core::{BatchError, ConsumptionStatus};
 use thiserror::Error;
 
+use crate::SchemaPolicyError;
+
 /// A malformed persisted value or query response that violated Runlimit's
 /// storage protocol.
 ///
@@ -147,6 +149,15 @@ pub enum CheckError {
     /// by the migration and SQL protocol. The transaction was rolled back.
     #[error("PostgreSQL rate-limit storage invariant failed: {0}")]
     StorageInvariant(#[source] StorageInvariantError),
+
+    /// The limiter's schema failed its check at the start of the
+    /// transaction, before any quota statement ran. The transaction was
+    /// rolled back.
+    ///
+    /// Migration: a `match` over every `CheckError` variant gains this arm;
+    /// it consumed no quota.
+    #[error("PostgreSQL rate-limit check refused the limiter schema; quota was not consumed")]
+    InvalidSchema(#[source] SchemaPolicyError),
 }
 
 impl CheckError {
@@ -171,7 +182,8 @@ impl CheckError {
             }
             Self::DefinitelyNotConsumed(_)
             | Self::TimedOutBeforeCommit { .. }
-            | Self::StorageInvariant(_) => ConsumptionStatus::NotConsumed,
+            | Self::StorageInvariant(_)
+            | Self::InvalidSchema(_) => ConsumptionStatus::NotConsumed,
         }
     }
 }
@@ -224,6 +236,13 @@ pub enum MaintenanceError {
     /// The operation deadline elapsed after cleanup commit started.
     #[error("PostgreSQL expired-window cleanup commit timed out; rows may have been removed")]
     CommitTimedOut,
+    /// The limiter's schema failed its check at the start of the cleanup
+    /// transaction, so no rows were removed.
+    ///
+    /// Migration: a `match` over every `MaintenanceError` variant gains this
+    /// arm; it removed nothing.
+    #[error("PostgreSQL expired-window cleanup refused the limiter schema; no rows were removed")]
+    InvalidSchema(#[source] SchemaPolicyError),
 }
 
 impl MaintenanceError {
@@ -233,5 +252,26 @@ impl MaintenanceError {
     /// unknown, so a boolean describes them without loss.
     pub const fn may_have_removed_rows(&self) -> bool {
         matches!(self, Self::CommitOutcomeUnknown(_) | Self::CommitTimedOut)
+    }
+}
+
+/// Failure of a limiter's [`migrate`](crate::PostgresLimiter::migrate).
+///
+/// Migration: `migrate` used to return `sqlx::migrate::MigrateError`; that
+/// error is now [`MigrateError::Migration`], and [`MigrateError::InvalidSchema`]
+/// reports a schema that failed its check before anything was migrated.
+#[derive(Debug, Error)]
+pub enum MigrateError {
+    /// The limiter's schema failed its check, so nothing was migrated.
+    #[error("PostgreSQL limiter migration refused the limiter schema; nothing was migrated")]
+    InvalidSchema(#[source] SchemaPolicyError),
+    /// `SQLx` could not read the migration history or apply a migration.
+    #[error(transparent)]
+    Migration(#[from] sqlx::migrate::MigrateError),
+}
+
+impl From<sqlx::Error> for MigrateError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Migration(sqlx::migrate::MigrateError::Execute(error))
     }
 }

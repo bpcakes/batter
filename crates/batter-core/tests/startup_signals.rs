@@ -1,5 +1,10 @@
+//! Startup policies and Unix signal configuration from start through drain.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "startup_signals/service.rs"]
 mod owned_service;
+#[path = "startup_signals/scenario.rs"]
+mod scenario;
 
 use batter_core::{
     RegistrationError,
@@ -8,6 +13,7 @@ use batter_core::{
     operation::{OperationContext, OperationOwner},
     startup::{InitializationError, Startup, StartupCause, StartupError},
 };
+use scenario::{ChildInput, ComponentMode, SignalConfiguration, SignalExpectation, join_capture};
 use std::{
     future::pending,
     io::{self, BufRead, BufReader, Read, Write},
@@ -114,8 +120,8 @@ async fn invalid_occupied_and_repeated_policies_skip_the_initializer_and_clean_u
                 .with_unix_signals("other-signals"),
             _ => unreachable!(),
         };
-        let mut starting = specification.start();
-        let report = failure(starting.wait().await);
+        let starting = specification.start();
+        let report = failure(starting.finish().await);
         match case {
             "repeated" => assert!(matches!(
                 report.cause,
@@ -152,14 +158,14 @@ async fn repeated_policy_precedes_preexisting_cancellation() {
     let context = owner.into_context();
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
-    let mut starting = Startup::scoped(supervisor(), context, cleanup_budget(), move |_scope| {
+    let starting = Startup::scoped(supervisor(), context, cleanup_budget(), move |_scope| {
         called.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok::<_, RegistrationError>(()) })
     })
     .with_unix_signals("signals")
     .with_unix_signals("signals")
     .start();
-    let report = failure(starting.wait().await);
+    let report = failure(starting.finish().await);
     assert!(matches!(
         report.cause,
         StartupCause::Failed(InitializationError::SignalPolicyAlreadySelected)
@@ -175,27 +181,35 @@ fn configured_signals_cover_start_return_running_and_explicit_opt_out() {
     }
 
     for signal in ["TERM", "INT"] {
-        let output = run_signaled_child("service", signal, true);
+        let output = run_signaled_child("service", signal, SignalExpectation::Survives);
         assert!(output.contains("service-cleaned"), "{output:?}");
-        let output = run_signaled_child("startup", signal, true);
+        let output = run_signaled_child("startup", signal, SignalExpectation::Survives);
         assert!(output.contains("startup-cleanup"), "{output:?}");
         assert!(output.contains("startup-draining"), "{output:?}");
 
-        let output = run_signaled_child("held", signal, true);
+        let output = run_signaled_child("held", signal, SignalExpectation::Survives);
         assert!(output.contains("held-cleanup"), "{output:?}");
         assert!(output.contains("held-draining"), "{output:?}");
 
-        let output = run_signaled_child("waiter", signal, true);
+        let output = run_signaled_child("waiter", signal, SignalExpectation::Survives);
         assert!(output.contains("waiter-draining"), "{output:?}");
 
-        let output = run_signaled_child("running", signal, true);
+        let output = run_signaled_child("running", signal, SignalExpectation::Survives);
         assert!(output.contains("running-complete"), "{output:?}");
 
-        let output = run_signaled_child("unapproved", signal, true);
+        let output = run_signaled_child("unapproved", signal, SignalExpectation::Survives);
         assert!(output.contains("unapproved-complete"), "{output:?}");
 
-        run_signaled_child("configured-unstarted", signal, false);
-        run_signaled_child("started-unconfigured", signal, false);
+        run_signaled_child(
+            "configured-unstarted",
+            signal,
+            SignalExpectation::Terminates,
+        );
+        run_signaled_child(
+            "started-unconfigured",
+            signal,
+            SignalExpectation::Terminates,
+        );
     }
 
     let output = run_child_to_completion("reserved-name");
@@ -234,10 +248,10 @@ fn run_child(mode: &str) {
         "waiter" => run_waiter_child(),
         "running" => run_running_child(),
         "unapproved" => run_unapproved_child(),
-        "configured-unstarted" => run_default_termination_child(true),
-        "started-unconfigured" => run_default_termination_child(false),
-        "reserved-name" => run_reserved_name_child(false),
-        "reserved-managed-name" => run_reserved_name_child(true),
+        "configured-unstarted" => run_default_termination_child(SignalConfiguration::Configured),
+        "started-unconfigured" => run_default_termination_child(SignalConfiguration::Default),
+        "reserved-name" => run_reserved_name_child(ComponentMode::Direct),
+        "reserved-managed-name" => run_reserved_name_child(ComponentMode::Managed),
         "owner-loss" => run_owner_loss_child(),
         "repeat-cleanup" => run_repeated_cleanup_child(),
         "stderr-flood" => {
@@ -257,7 +271,7 @@ fn run_repeated_cleanup_child() {
         let called = calls.clone();
         let cleanup_started = Arc::new(Mutex::new(None));
         let started = cleanup_started.clone();
-        let mut starting = Startup::scoped(
+        let starting = Startup::scoped(
             supervisor(),
             context(5),
             CleanupBudget::new(
@@ -300,7 +314,7 @@ fn run_repeated_cleanup_child() {
         .with_unix_signals("signals")
         .start();
 
-        let report = failure(starting.wait().await);
+        let report = failure(starting.finish().await);
         assert!(matches!(report.cause, StartupCause::Draining));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(report.cleanup.records.len(), 1);
@@ -322,7 +336,7 @@ fn run_held_child() {
     runtime().block_on(async {
         let process = supervisor();
         let handle = process.handle();
-        let mut starting = Startup::scoped(process, context(5), cleanup_budget(), |scope| {
+        let starting = Startup::scoped(process, context(5), cleanup_budget(), |scope| {
             Box::pin(async move {
                 scope.reserve_cleanup("resource")?.register(|| async {
                     println!("held-cleanup");
@@ -335,7 +349,7 @@ fn run_held_child() {
         })
         .with_unix_signals("signals")
         .start();
-        let report = failure(starting.wait().await);
+        let report = failure(starting.finish().await);
         assert!(matches!(report.cause, StartupCause::Draining));
         assert_eq!(handle.status().readiness(), Readiness::Draining);
         assert!(report.cleanup.is_success());
@@ -346,28 +360,29 @@ fn run_held_child() {
 fn run_waiter_child() {
     runtime().block_on(async {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let mut starting =
-            Startup::scoped(supervisor(), context(5), cleanup_budget(), move |scope| {
-                Box::pin(async move {
-                    scope
-                        .reserve_cleanup("resource")?
-                        .register(|| async { Ok(()) });
-                    entered_tx.send(()).unwrap();
-                    std::future::pending::<Result<(), RegistrationError>>().await
-                })
+        let starting = Startup::scoped(supervisor(), context(5), cleanup_budget(), move |scope| {
+            Box::pin(async move {
+                scope
+                    .reserve_cleanup("resource")?
+                    .register(|| async { Ok(()) });
+                entered_tx.send(()).unwrap();
+                std::future::pending::<Result<(), RegistrationError>>().await
             })
-            .with_unix_signals("signals")
-            .start();
+        })
+        .with_unix_signals("signals")
+        .start();
         entered_rx.await.unwrap();
+        let finish = starting.finish();
+        tokio::pin!(finish);
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), starting.wait())
+            tokio::time::timeout(Duration::from_millis(1), &mut finish)
                 .await
                 .is_err()
         );
         println!("waiter-cancelled");
         std::io::stdout().flush().unwrap();
         wait_for_parent();
-        let report = failure(starting.wait().await);
+        let report = failure(finish.await);
         assert!(matches!(report.cause, StartupCause::Draining));
         assert!(report.cleanup.is_success());
         println!("waiter-draining");
@@ -386,7 +401,8 @@ fn wait_for_parent() {
     std::io::stdin().read_exact(&mut release).unwrap();
 }
 
-fn run_reserved_name_child(managed: bool) {
+fn run_reserved_name_child(managed: ComponentMode) {
+    let managed = managed == ComponentMode::Managed;
     runtime().block_on(async {
         let calls = Arc::new(AtomicUsize::new(0));
         let called = calls.clone();
@@ -395,7 +411,7 @@ fn run_reserved_name_child(managed: bool) {
             .reserve_cleanup("signals")
             .unwrap()
             .register(|| async { Ok(()) });
-        let mut starting = Startup::scoped(process, context(5), cleanup_budget(), move |scope| {
+        let starting = Startup::scoped(process, context(5), cleanup_budget(), move |scope| {
             Box::pin(async move {
                 if managed {
                     scope.registration().register_managed(
@@ -422,7 +438,7 @@ fn run_reserved_name_child(managed: bool) {
         })
         .with_unix_signals("signals")
         .start();
-        let report = failure(starting.wait().await);
+        let report = failure(starting.finish().await);
         assert!(matches!(
             report.cause,
             StartupCause::Failed(InitializationError::Application(
@@ -440,29 +456,28 @@ fn run_running_child() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let stopped = events.clone();
         let cleaned = events.clone();
-        let mut starting =
-            Startup::scoped(supervisor(), context(5), cleanup_budget(), move |scope| {
-                Box::pin(async move {
-                    scope
-                        .reserve_cleanup("resource")?
-                        .register(move || async move {
-                            cleaned.lock().unwrap().push("cleanup");
-                            Ok(())
-                        });
-                    scope
-                        .registration()
-                        .register("worker", move |shutdown| async move {
-                            let shutdown = shutdown.acknowledge_started();
-                            shutdown.draining().await;
-                            stopped.lock().unwrap().push("worker");
-                            Ok(shutdown.stopped())
-                        })?;
-                    Ok::<_, RegistrationError>(())
-                })
+        let starting = Startup::scoped(supervisor(), context(5), cleanup_budget(), move |scope| {
+            Box::pin(async move {
+                scope
+                    .reserve_cleanup("resource")?
+                    .register(move || async move {
+                        cleaned.lock().unwrap().push("cleanup");
+                        Ok(())
+                    });
+                scope
+                    .registration()
+                    .register("worker", move |shutdown| async move {
+                        let shutdown = shutdown.acknowledge_started();
+                        shutdown.draining().await;
+                        stopped.lock().unwrap().push("worker");
+                        Ok(shutdown.stopped())
+                    })?;
+                Ok::<_, RegistrationError>(())
             })
-            .with_unix_signals("signals")
-            .start();
-        let running = starting.wait().await.unwrap();
+        })
+        .with_unix_signals("signals")
+        .start();
+        let running = starting.finish().await.unwrap();
         running.status().wait_ready().await.unwrap();
         println!("running-ready");
         std::io::stdout().flush().unwrap();
@@ -478,7 +493,7 @@ fn run_unapproved_child() {
     runtime().block_on(async {
         let process = supervisor();
         let handle = process.handle();
-        let mut starting = Startup::scoped(process, context(5), cleanup_budget(), |scope| {
+        let starting = Startup::scoped(process, context(5), cleanup_budget(), |scope| {
             Box::pin(async move {
                 scope
                     .registration()
@@ -493,7 +508,7 @@ fn run_unapproved_child() {
         .without_readiness_approval()
         .with_unix_signals("signals")
         .start();
-        let running = starting.wait().await.unwrap();
+        let running = starting.finish().await.unwrap();
         assert_eq!(handle.status().readiness(), Readiness::Starting);
         println!("unapproved-running");
         std::io::stdout().flush().unwrap();
@@ -538,7 +553,8 @@ fn run_owner_loss_child() {
     });
 }
 
-fn run_default_termination_child(configured: bool) {
+fn run_default_termination_child(configured: SignalConfiguration) {
+    let configured = configured == SignalConfiguration::Configured;
     runtime().block_on(async {
         let specification = Startup::scoped(supervisor(), context(5), cleanup_budget(), |_scope| {
             Box::pin(std::future::pending::<Result<(), RegistrationError>>())
@@ -556,8 +572,9 @@ fn run_default_termination_child(configured: bool) {
     });
 }
 
-fn run_signaled_child(mode: &str, signal: &str, survives: bool) -> String {
-    let mut child = CapturedChild::spawn(mode, true);
+fn run_signaled_child(mode: &str, signal: &str, survives: SignalExpectation) -> String {
+    let survives = survives == SignalExpectation::Survives;
+    let mut child = CapturedChild::spawn(mode, ChildInput::Piped);
     let marker_deadline = Instant::now() + Duration::from_secs(5);
     let expected = match mode {
         "running" => "running-ready",
@@ -619,7 +636,7 @@ fn run_signaled_child(mode: &str, signal: &str, survives: bool) -> String {
 }
 
 fn run_repeated_signals_during_cleanup(first: &str, repeated: &str) -> String {
-    let child = CapturedChild::spawn("repeat-cleanup", false);
+    let child = CapturedChild::spawn("repeat-cleanup", ChildInput::Null);
     let child = wait_for_child_marker(child, "repeat-ready");
     let child = send_signal(child, first);
     let child = wait_for_child_marker(child, "repeat-cleanup-started");
@@ -678,7 +695,7 @@ fn run_child_to_completion(mode: &str) -> String {
 }
 
 fn run_child_to_completion_with_limit(mode: &str, limit: Duration) -> String {
-    let output = CapturedChild::spawn(mode, false).finish(Instant::now() + limit);
+    let output = CapturedChild::spawn(mode, ChildInput::Null).finish(Instant::now() + limit);
     assert!(!output.timed_out, "child timed out: mode={mode}");
     assert!(
         output.status.success(),
@@ -705,7 +722,8 @@ struct CapturedOutput {
 }
 
 impl CapturedChild {
-    fn spawn(mode: &str, piped_stdin: bool) -> Self {
+    fn spawn(mode: &str, piped_stdin: ChildInput) -> Self {
+        let piped_stdin = piped_stdin == ChildInput::Piped;
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -773,13 +791,5 @@ impl CapturedChild {
             stderr,
             timed_out,
         }
-    }
-}
-
-fn join_capture(name: &str, capture: JoinHandle<io::Result<String>>) -> String {
-    match capture.join() {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => format!("<{name} capture failed: {error}>"),
-        Err(_) => format!("<{name} capture panicked>"),
     }
 }

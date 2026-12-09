@@ -1,20 +1,16 @@
-//! Feature-independent recording hooks for foundation boundaries.
-//!
-//! With the `metrics` feature these forward to `telemetry::metrics`. Without
-//! it every hook is an inlined no-op and every guard is zero-sized, so call
-//! sites carry no configuration attributes and cannot drift between builds.
-
 use crate::cleanup::CleanupOutcome;
 
-/// How a registered cleanup hook ended.
-#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "metrics"),
+    expect(
+        dead_code,
+        reason = "only metric recording reads cleanup hook outcomes"
+    )
+)]
 pub(crate) enum CleanupHook {
     Observed(CleanupOutcome),
     Skipped,
-    /// Taken by a close driver that was destroyed before observing it; the
-    /// hook may have started.
     Abandoned,
-    /// Still registered when its stack was destroyed; the hook never ran.
     Dropped,
 }
 
@@ -48,7 +44,7 @@ mod disabled {
     pub(crate) fn root(_: Readiness) {}
 
     #[inline]
-    pub(crate) fn task(_: bool, _: &'static str, _: TaskOutcome) {}
+    pub(crate) fn task(_: super::TaskCategory, _: &'static str, _: TaskOutcome) {}
 
     #[inline]
     pub(crate) fn process_admitted() {}
@@ -101,6 +97,17 @@ mod disabled {
         pub(crate) fn draining(&mut self, _: ShutdownCause) {}
 
         #[inline]
-        pub(crate) fn finish(&mut self, _: bool, _: impl FnOnce() -> Instant) {}
+        pub(crate) fn finish(
+            &mut self,
+            _: &crate::lifecycle::ShutdownReport,
+            _: impl FnOnce() -> Instant,
+        ) {
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskCategory {
+    Process,
+    Component,
 }

@@ -1,13 +1,12 @@
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag, aead::AeadInPlace};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInOut};
 use hkdf::Hkdf;
-use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::{
     ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId, Keyring,
     MAX_PLAINTEXT_BYTES, NONCE_BYTES, SECRET_KEY_BYTES, SealedPayload, SealedPayloadRef, TAG_BYTES,
-    WrappedKey, key::SecretKey,
+    WrappedKey, format::WRAPPED_DATA_KEY_BYTES, key::SecretKey,
 };
 
 const HKDF_SALT: &[u8] = b"at-rest:envelope:v1:wrapping-key:salt";
@@ -152,14 +151,7 @@ impl Keyring {
             &payload_aad(context, &descriptor),
             plaintext,
         )?;
-        let wrapped_key = self.wrap_data_key(
-            context,
-            &descriptor,
-            &self.current_id,
-            self.current_key()?,
-            wrapping_nonce,
-            &data_key,
-        )?;
+        let wrapped_key = self.wrap_data_key(context, &descriptor, wrapping_nonce, &data_key)?;
         SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key), body)
     }
 
@@ -178,8 +170,6 @@ impl Keyring {
         self.wrap_data_key(
             context,
             envelope.content_descriptor(),
-            &self.current_id,
-            self.current_key()?,
             wrapping_nonce,
             &data_key,
         )
@@ -189,19 +179,14 @@ impl Keyring {
         &self,
         context: &Context,
         descriptor: &ContentDescriptor,
-        key_id: &KeyId,
-        master_key: &SecretKey,
         wrapping_nonce: [u8; NONCE_BYTES],
         data_key: &[u8; SECRET_KEY_BYTES],
     ) -> Result<WrappedKey, Error> {
-        let wrapping_key = derive_wrapping_key(master_key, context)?;
-        let aad = wrapping_aad(context, descriptor, key_id);
-        let encrypted = encrypt_bytes(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
-        let encrypted_data_key = encrypted
-            .try_into()
-            .map_err(|_| Error::CryptographicFailure)?;
+        let wrapping_key = derive_wrapping_key(self.current_key()?, context)?;
+        let aad = wrapping_aad(context, descriptor, &self.current_id);
+        let encrypted_data_key = encrypt_data_key(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
         Ok(WrappedKey::new(
-            key_id.clone(),
+            self.current_id.clone(),
             wrapping_nonce,
             encrypted_data_key,
         ))
@@ -216,18 +201,12 @@ impl Keyring {
         let master_key = self.key(wrapped_key.key_id())?;
         let wrapping_key = derive_wrapping_key(master_key, context)?;
         let aad = wrapping_aad(context, envelope.content_descriptor(), wrapped_key.key_id());
-        let plaintext = decrypt_bytes(
+        decrypt_data_key(
             &wrapping_key,
             wrapped_key.nonce(),
             &aad,
             wrapped_key.encrypted_data_key(),
-        )?;
-        if plaintext.len() != SECRET_KEY_BYTES {
-            return Err(Error::AuthenticationFailed);
-        }
-        let mut data_key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
-        data_key.copy_from_slice(&plaintext);
-        Ok(data_key)
+        )
     }
 }
 
@@ -239,9 +218,7 @@ struct SystemRandom;
 
 impl RandomSource for SystemRandom {
     fn fill(&mut self, destination: &mut [u8]) -> Result<(), Error> {
-        OsRng
-            .try_fill_bytes(destination)
-            .map_err(|_| Error::RandomnessUnavailable)
+        getrandom::fill(destination).map_err(|_| Error::RandomnessUnavailable)
     }
 }
 
@@ -306,13 +283,17 @@ fn push_frame(target: &mut Vec<u8>, bytes: &[u8]) {
     target.extend_from_slice(bytes);
 }
 
+fn cipher(key: &[u8; SECRET_KEY_BYTES]) -> Result<Aes256Gcm, Error> {
+    Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)
+}
+
 fn encrypt_bytes(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)?;
+    let cipher = cipher(key)?;
     let capacity = plaintext
         .len()
         .checked_add(TAG_BYTES)
@@ -320,7 +301,7 @@ fn encrypt_bytes(
     let mut encrypted = Zeroizing::new(Vec::with_capacity(capacity));
     encrypted.extend_from_slice(plaintext);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut encrypted)
+        .encrypt_inout_detached(nonce.into(), aad, encrypted.as_mut_slice().into())
         .map_err(|_| Error::CryptographicFailure)?;
     encrypted.extend_from_slice(&tag);
     Ok(std::mem::take(&mut *encrypted))
@@ -337,17 +318,55 @@ fn decrypt_bytes(
     }
     let split = ciphertext_and_tag.len() - TAG_BYTES;
     let (ciphertext, tag) = ciphertext_and_tag.split_at(split);
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)?;
+    let cipher = cipher(key)?;
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
+        .decrypt_inout_detached(
+            nonce.into(),
             aad,
-            &mut plaintext,
-            Tag::from_slice(tag),
+            plaintext.as_mut_slice().into(),
+            tag.try_into().map_err(|_| Error::AuthenticationFailed)?,
         )
         .map_err(|_| Error::AuthenticationFailed)?;
     Ok(plaintext)
+}
+
+fn encrypt_data_key(
+    key: &[u8; SECRET_KEY_BYTES],
+    nonce: &[u8; NONCE_BYTES],
+    aad: &[u8],
+    data_key: &[u8; SECRET_KEY_BYTES],
+) -> Result<[u8; WRAPPED_DATA_KEY_BYTES], Error> {
+    let cipher = cipher(key)?;
+    let mut wrapped = Zeroizing::new([0_u8; WRAPPED_DATA_KEY_BYTES]);
+    let (body, tag_slot) = wrapped.split_at_mut(SECRET_KEY_BYTES);
+    body.copy_from_slice(data_key);
+    let tag = cipher
+        .encrypt_inout_detached(nonce.into(), aad, body.into())
+        .map_err(|_| Error::CryptographicFailure)?;
+    tag_slot.copy_from_slice(&tag);
+    Ok(*wrapped)
+}
+
+fn decrypt_data_key(
+    key: &[u8; SECRET_KEY_BYTES],
+    nonce: &[u8; NONCE_BYTES],
+    aad: &[u8],
+    wrapped: &[u8; WRAPPED_DATA_KEY_BYTES],
+) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
+    let (ciphertext, tag) = wrapped.split_at(SECRET_KEY_BYTES);
+    let cipher = cipher(key)?;
+    let mut data_key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
+    data_key.copy_from_slice(ciphertext);
+    cipher
+        .decrypt_inout_detached(
+            nonce.into(),
+            aad,
+            (&mut data_key[..]).into(),
+            tag.try_into().map_err(|_| Error::AuthenticationFailed)?,
+        )
+        .map_err(|_| Error::AuthenticationFailed)?;
+    Ok(data_key)
 }
 
 #[cfg(test)]

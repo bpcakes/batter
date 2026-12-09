@@ -42,8 +42,8 @@ fn dependencies() -> [(HealthStatus, DependencyReadiness); 6] {
     ]
 }
 
-/// A condition with a fixed answer that counts how often it is asked.
-fn counted(name: &'static str, satisfied: bool, asked: &Arc<AtomicUsize>) -> Condition {
+fn counted(name: &'static str, satisfied: ConditionState, asked: &Arc<AtomicUsize>) -> Condition {
+    let satisfied = satisfied == ConditionState::Satisfied;
     let asked = asked.clone();
     Condition {
         name: ReadinessCondition::new(name).unwrap(),
@@ -115,8 +115,6 @@ fn every_lifecycle_and_health_state_has_an_explicit_decision() {
 fn conditions_only_narrow_a_ready_lifecycle_and_dependency() {
     let first = ReadinessCondition::new("first").unwrap();
     let second = ReadinessCondition::new("second").unwrap();
-    // Each set lists its answers in the order added, then the condition an
-    // otherwise ready decision must report.
     let sets: [(&[bool], Option<ReadinessCondition>); 5] = [
         (&[], None),
         (&[true, true], None),
@@ -130,7 +128,17 @@ fn conditions_only_narrow_a_ready_lifecycle_and_dependency() {
             let conditions: Vec<_> = answers
                 .iter()
                 .zip(["first", "second"])
-                .map(|(&satisfied, name)| counted(name, satisfied, &asked))
+                .map(|(&satisfied, name)| {
+                    counted(
+                        name,
+                        if satisfied {
+                            ConditionState::Satisfied
+                        } else {
+                            ConditionState::Unsatisfied
+                        },
+                        &asked,
+                    )
+                })
                 .collect();
             let observed = observe(dependency, &conditions);
             let expected_asks = match dependency {
@@ -151,8 +159,6 @@ fn conditions_only_narrow_a_ready_lifecycle_and_dependency() {
                     });
                     assert_eq!(decision, expected);
                 } else {
-                    // No condition answer can make an unready lifecycle or
-                    // dependency ready or replace its reason.
                     assert_eq!(
                         decision, without,
                         "{lifecycle:?} {dependency:?} {answers:?}"
@@ -182,8 +188,6 @@ fn conditions_accumulate_in_order_and_clones_share_them() {
             }
         });
 
-    // Adding a condition leaves the evaluator it extends unchanged, and clones
-    // share one list.
     assert!(base.conditions.is_empty());
     let names: Vec<_> = evaluator
         .conditions
@@ -199,8 +203,6 @@ fn conditions_accumulate_in_order_and_clones_share_them() {
         observe(DependencyReadiness::Ready, &evaluator.conditions),
         Observed::Condition(ReadinessCondition::new("second").unwrap()),
     );
-    // Nothing has probed the dependency yet, so the decision reports the
-    // lifecycle without asking any condition.
     let asked_before = asked.load(Ordering::SeqCst);
     assert_eq!(
         evaluator.decision(),
@@ -297,4 +299,10 @@ fn lifecycle_only_conditions_narrow_and_lifecycle_is_sampled_last() {
         ReadinessDecision::Unready(ReadinessUnreadyReason::Draining)
     );
     assert_eq!(closed.decision(), draining.decision());
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConditionState {
+    Satisfied,
+    Unsatisfied,
 }

@@ -1,9 +1,14 @@
-//! Explicit live checks: external provisioning, no schema changes or test bypass.
-//! Each pool is created inside protected startup through the example's owner.
+use crate::tests::ComponentResult;
+
 use super::*;
+use batter::sqlx::verification::FindingKind;
 use tokio::sync::oneshot;
 
 fn connection() -> PgConnectOptions {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running postgres-lifecycle live tests"
+    );
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         panic!("live checks require DATABASE_URL for an externally provisioned test database")
     });
@@ -51,7 +56,7 @@ fn assert_division_error(error: &BoxError) {
 async fn success_closes_the_live_pool_before_exit() {
     let connection = connection();
     let (publish, published) = oneshot::channel();
-    let result = owned_startup(supervisor(false), move |scope| {
+    let result = owned_startup(supervisor(ComponentResult::Success), move |scope| {
         Box::pin(async move {
             let result: Result<(), BoxError> = async {
                 let pool = database_pool(scope, connection)?;
@@ -80,7 +85,7 @@ async fn success_closes_the_live_pool_before_exit() {
 async fn startup_database_error_retains_failed_cleanup_and_closes_the_pool() {
     let connection = connection();
     let (publish, published) = oneshot::channel();
-    let result = owned_startup(supervisor(false), move |scope| {
+    let result = owned_startup(supervisor(ComponentResult::Success), move |scope| {
         Box::pin(async move {
             let result: Result<(), BoxError> = async {
                 let pool = database_pool(scope, connection)?;
@@ -154,4 +159,111 @@ async fn task_database_error_survives_shutdown_and_pool_close() {
     let pool = owned_pool(published).await;
     assert_closed(&pool).await;
     assert_exit(result, ExitCode::FAILURE);
+}
+
+async fn note_checked_at_commit(pool: &sqlx::PgPool) -> Result<(), BoxError> {
+    let mut transaction = pool.begin().await?;
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO lifecycle.records (note) VALUES ('') RETURNING id")
+            .fetch_one(&mut *transaction)
+            .await?;
+    sqlx::query("UPDATE lifecycle.records SET note = 'corrected' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    for moves_key in [false, true] {
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO lifecycle.records (note) VALUES (' ')")
+            .execute(&mut *transaction)
+            .await?;
+        if moves_key {
+            sqlx::query("UPDATE lifecycle.records SET id = DEFAULT WHERE btrim(note) = ''")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let refused = transaction
+            .commit()
+            .await
+            .expect_err("a blank note must fail when its transaction commits");
+        if refused
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref()
+            != Some("23514")
+        {
+            return Err("the managed constraint trigger did not reject a blank note".into());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an externally provisioned DATABASE_URL; run tests::live:: -- --ignored"]
+async fn schema_stage_applies_managed_objects_and_gates_readiness() {
+    let connection = connection();
+    let (publish, published) = oneshot::channel();
+    let result = owned_startup(supervisor(ComponentResult::Success), move |scope| {
+        Box::pin(async move {
+            let result: Result<(), BoxError> = async {
+                let pool = database_pool(scope, connection)?;
+                let _ = publish.send(pool.clone());
+                let context =
+                    batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
+                let objects = schema::managed_objects()?;
+                let _ = schema::apply(&pool, &context, &objects).await?;
+                schema::verify_release(&pool, &context, &objects).await?;
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO lifecycle.records (note, updated_at)
+                     VALUES ('created', '2000-01-01') RETURNING id",
+                )
+                .fetch_one(&pool)
+                .await?;
+                let touched: bool = sqlx::query_scalar(
+                    "UPDATE lifecycle.records SET note = 'updated' WHERE id = $1
+                     RETURNING updated_at > '2000-01-01'",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+                if !touched {
+                    return Err("managed trigger did not run".into());
+                }
+                note_checked_at_commit(&pool).await?;
+                let again = schema::apply(&pool, &context, &objects).await?;
+                if again.created_or_replaced() != 0 {
+                    return Err("an unchanged startup re-executed managed objects".into());
+                }
+                sqlx::query("DROP TRIGGER records_touch_updated_at ON lifecycle.records")
+                    .execute(&pool)
+                    .await?;
+                let refused = schema::verify_release(&pool, &context, &objects)
+                    .await
+                    .expect_err("drift must fail the readiness gate");
+                let mismatch = refused
+                    .downcast_ref::<schema::SchemaMismatch>()
+                    .ok_or("readiness gate failed for another reason")?;
+                if !mismatch
+                    .report
+                    .findings()
+                    .iter()
+                    .any(|finding| finding.kind == FindingKind::ManagedObjectDrift)
+                {
+                    return Err("dropped managed trigger was not reported as drift".into());
+                }
+                let repaired = schema::apply(&pool, &context, &objects).await?;
+                if repaired.created_or_replaced() != 1 {
+                    return Err("apply did not restore exactly the dropped trigger".into());
+                }
+                schema::verify_release(&pool, &context, &objects).await
+            }
+            .await;
+            process_result(result)
+        })
+    })
+    .await;
+    assert_success_before_pool_inspection(&result);
+    let pool = owned_pool(published).await;
+    assert_closed(&pool).await;
+    assert_exit(result, ExitCode::SUCCESS);
 }

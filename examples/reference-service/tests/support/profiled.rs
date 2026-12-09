@@ -1,5 +1,3 @@
-//! Explicit reference-policy pools for compatibility fixtures. Close every new
-//! pool before returning to the outer fixture owner, including ordinary errors.
 use runledger_postgres::RunledgerDatabase;
 use sqlx::PgPool;
 
@@ -22,7 +20,7 @@ pub async fn submit(
 }
 
 pub fn configured(pool: &PgPool) -> RunledgerDatabase {
-    batter_example_reference_service::database::configured(
+    batter_example_reference_service::database::low_level_configured(
         (*pool.connect_options()).clone(),
         pool.options().clone(),
     )

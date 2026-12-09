@@ -15,8 +15,8 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// Native APIs take a pool; this private owner permits only its first physical
-/// connection. A failed connection cannot silently move maintenance to a new one.
+// Native APIs take a pool; this private owner permits only its first physical
+// connection. A failed connection cannot silently move maintenance to a new one.
 pub(super) struct Session {
     pub pool: PgPool,
     replaced: Arc<AtomicBool>,
@@ -54,8 +54,7 @@ impl Session {
                     }
                 })
             });
-        // Native close is published before the lazy pool is returned.
-        let pool = batter::sqlx::pool_in(
+        let pool = batter::sqlx::low_level::pool_in(
             slot,
             pool_options,
             options.options([("search_path", "public")]),

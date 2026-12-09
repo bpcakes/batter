@@ -107,7 +107,6 @@ async fn one_capacity(pool: &PgPool, limit: usize) -> ProbeResult {
         Ok(witnessed)
     }
     .await;
-    // Release every actual handler even when an assertion prerequisite failed.
     release.add_permits(total);
     let body: ProbeResult = async {
         let mut witnessed = observed?;

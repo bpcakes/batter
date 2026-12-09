@@ -1,4 +1,6 @@
 //! The process-wide name table is bounded; this binary owns it exclusively.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "metrics")]
 
 #[path = "metrics/capture.rs"]
@@ -16,8 +18,6 @@ async fn distinct_names_beyond_capacity_coalesce_without_eviction() {
     let context = OperationOwner::new(Duration::from_secs(5))
         .unwrap()
         .into_context();
-    // Leaked runtime strings model the worst case: names that fit the
-    // vocabulary but are not developer constants.
     let names: Vec<&'static str> = (0..NAMES)
         .map(|index| &*String::leak(format!("generated.n{index}")))
         .collect();
@@ -38,7 +38,6 @@ async fn distinct_names_beyond_capacity_coalesce_without_eviction() {
         .collect();
     assert_eq!(operations.len(), NAME_CAPACITY + 1);
     assert!(operations.contains(OVERFLOW_NAME));
-    // The first admitted names keep their slots on every later observation.
     assert_eq!(
         capture.count(OPERATION_COMPLETIONS, &[("operation", names[0])]),
         2.0

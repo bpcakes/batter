@@ -3,7 +3,7 @@ name = "batter-example-postgres-lifecycle"
 description = "Native SQLx composition with Batter lifecycle and explicit startup cleanup"
 version = "0.1.0"
 edition.workspace = true
-rust-version = "1.94"
+rust-version = "1.100.0"
 license.workspace = true
 publish = false
 readme = "README.md"
@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 batter = { workspace = true, features = ["sqlx"] }
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 thiserror.workspace = true
 tracing.workspace = true

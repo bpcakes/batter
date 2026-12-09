@@ -1,3 +1,6 @@
+//! Startups without components or reserved capacity still report a complete lifetime.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::lifecycle::Fatal;
 use batter_core::{
     cleanup::{CleanupBudget, CleanupOutcome},
@@ -18,7 +21,7 @@ fn budget() -> ShutdownBudget {
 }
 
 async fn initialize(supervisor: Supervisor, capacity: Arc<Semaphore>) -> RunningSupervisor {
-    let mut starting = Startup::new(
+    let starting = Startup::new(
         supervisor,
         batter_core::operation::OperationOwner::new(Duration::from_secs(1))
             .unwrap()
@@ -37,14 +40,13 @@ async fn initialize(supervisor: Supervisor, capacity: Arc<Semaphore>) -> Running
         },
     )
     .start();
-    starting.wait().await.unwrap()
+    starting.finish().await.unwrap()
 }
 
 #[tokio::test]
 async fn successful_startup_without_components_or_capacity_reports_empty_after_cleanup() {
     let capacity = Arc::new(Semaphore::new(1));
     let running = initialize(Supervisor::new(budget()), capacity.clone()).await;
-    // Successful initialization is not a successful running-service report.
     let report = running.shutdown().await.unwrap();
     assert_eq!(report.cause, ShutdownCause::EmptySupervisor);
     assert!(!report.is_success());

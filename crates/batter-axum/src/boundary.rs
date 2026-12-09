@@ -1,13 +1,12 @@
-//! Library-owned HTTP composition with a fixed layer order.
-
-use crate::{ReadinessDecision, ReadinessPolicy, dependency_readiness, liveness, serving};
+use crate::{ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy};
 use assembly::Assembling;
-use axum::{Router, http::request::Parts, response::Response, routing::get, serve::Listener};
-use batter_core::{RegistrationError, registration::RegistrationTarget};
+use axum::{http::request::Parts, response::Response};
 use group::DEFAULT_GROUP;
-use std::{error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt};
 
+mod assembled;
 mod assembly;
+mod client;
 mod declared;
 mod fallback;
 mod group;
@@ -15,13 +14,17 @@ mod guarded;
 mod inventory;
 mod pattern;
 mod probe;
+mod probes_only;
 #[cfg(test)]
 mod tests;
 
+pub use assembled::AssembledHttp;
+pub use client::{InProcessClient, InProcessRefusal};
 pub use declared::{RouteInventory, RouteInventoryError};
-pub use group::{BrowserPolicy, GroupPolicy, RouteGroup, RouteGroupError};
+pub use group::{BrowserPolicy, GroupPolicy, MutationCheckWaiver, RouteGroup, RouteGroupError};
 pub use guarded::GuardedRouter;
 pub use probe::{ProbePath, ProbePathError, ProbeRegistrationError};
+pub use probes_only::ProbeBoundary;
 
 /// Sanitized failure to combine probes with guarded application routes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,11 +104,14 @@ impl Error for BoundaryAssemblyError {}
 /// of two groups. A probe renderer chooses the probe's body and headers, never
 /// its status or readiness decision. Guarded handlers extract the
 /// [`AdmittedRequest`](crate::AdmittedRequest) that their group's admission
-/// recorded. This is the canonical path.
-/// [`crate::observe_http`], [`crate::request_admission`],
-/// [`crate::request_scope`] and [`crate::operational_http`] remain available for
-/// compositions the boundary cannot express; each documents the ordering it
-/// then leaves with the caller.
+/// recorded. This is the canonical path for servers with guarded routes; for a
+/// probes-only server with no guarded application routes (such as a background
+/// worker's health and diagnostics server), use [`ProbeBoundary`], which needs
+/// no [`RequestPolicy`](crate::RequestPolicy) or
+/// [`GuardedRouter`].
+/// [`crate::low_level`] keeps `request_admission` and `operational_http`
+/// available for compositions the boundary cannot express; each documents the
+/// ordering it then leaves with the caller.
 ///
 /// ```
 /// use axum::routing::get;
@@ -141,7 +147,7 @@ impl Error for BoundaryAssemblyError {}
 ///     .assemble(guarded)
 ///     .await?;
 /// // Inside protected startup: assembled.register_in(scope, "http", listener)?;
-/// # let _ = assembled.into_router();
+/// # let _ = assembled.in_process();
 /// # drop(monitor);
 /// # Ok(()) }
 /// ```
@@ -149,8 +155,7 @@ impl Error for BoundaryAssemblyError {}
 pub struct HttpBoundary {
     policy: GroupPolicy,
     groups: Vec<RouteGroup>,
-    probes: Router,
-    probe_paths: Vec<ProbePath>,
+    probes: probe::Probes,
     fallback: Option<fallback::RenderedFallback>,
 }
 
@@ -160,14 +165,82 @@ impl HttpBoundary {
     ///
     /// A [`RequestPolicy`](crate::RequestPolicy) is a policy without browser
     /// policy; pass [`GroupPolicy::browser`] to give the default group one.
+    /// For a probes-only server with no guarded routes, use [`ProbeBoundary`].
     pub fn new(policy: impl Into<GroupPolicy>) -> Self {
         Self {
             policy: policy.into(),
             groups: Vec::new(),
-            probes: Router::new(),
-            probe_paths: Vec::new(),
+            probes: probe::Probes::new(),
             fallback: None,
         }
+    }
+
+    /// Give every probe response the selected private-response policy,
+    /// including the method rejections no renderer sees.
+    ///
+    /// A probe is mounted outside every route group, so a group's
+    /// [`BrowserPolicy`] does not reach it, and an unsupported method on a
+    /// probe path is answered by the probe's own method fallback before any
+    /// renderer runs. Without this selection those `405` responses carry no
+    /// `Cache-Control`, `Referrer-Policy` or `X-Content-Type-Options`, which a
+    /// private administrative surface cannot allow. The boundary therefore
+    /// installs the policy around the probes itself, so a caller needs no
+    /// post-assembly layer and keeps the sealed [`AssembledHttp`] through
+    /// registration.
+    ///
+    /// This selects response headers only. Probe status, the readiness
+    /// decision, the `Allow` header of a method rejection, observation,
+    /// correlation and the rule that probes stay outside application
+    /// admission are all unchanged, and the policy applies to empty-body and
+    /// application-rendered probes alike. A renderer may still apply the same
+    /// policy itself; the values are set, not appended, so the headers stay
+    /// single-valued either way.
+    ///
+    /// The selection is deliberately opt-in and covers probes only: a boundary
+    /// without it keeps probe responses exactly as before, unmatched paths
+    /// remain the fallback's concern — a guarded fallback inside its group's
+    /// policy, or [`Self::with_rendered_fallback`]'s renderer — and guarded
+    /// routes keep their own group's [`BrowserPolicy`]. For a probes-only
+    /// server where one policy should cover probes, `405` rejections and
+    /// unmatched `404` responses together, use
+    /// [`ProbeBoundary::with_response_policy`]. Selecting twice keeps
+    /// the last policy.
+    ///
+    /// ```
+    /// use axum::{body::Body, extract::Request, http::Method, routing::get};
+    /// use batter_core::lifecycle::ShutdownHandle;
+    /// use batter_axum::{
+    ///     GuardedRouter, HttpBoundary, ProbePath, RequestPolicy,
+    ///     ResponseConstructionBudget, browser::PrivateResponsePolicy,
+    /// };
+    /// use std::time::Duration;
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (control, approval) = ShutdownHandle::new_with_readiness_approval();
+    /// approval.approve();
+    /// let budget = ResponseConstructionBudget::new(Duration::from_secs(1))?;
+    /// let client = HttpBoundary::new(RequestPolicy::new(control.operation_admission(), budget))
+    ///     .with_probe_response_policy(PrivateResponsePolicy::NoReferrer)
+    ///     .with_liveness(ProbePath::new("/live")?)?
+    ///     .assemble(GuardedRouter::new().route("/work", get(|| async { "ok" })))
+    ///     .await?
+    ///     .in_process();
+    /// let rejected = client
+    ///     .request(
+    ///         Request::builder()
+    ///             .method(Method::POST)
+    ///             .uri("/live")
+    ///             .body(Body::empty())?,
+    ///     )
+    ///     .await;
+    /// // The method rejection keeps its own status and gains the policy.
+    /// assert_eq!(rejected.status(), 405);
+    /// assert_eq!(rejected.headers()["cache-control"], "no-store");
+    /// assert_eq!(rejected.headers()["referrer-policy"], "no-referrer");
+    /// # Ok(()) }
+    /// ```
+    pub fn with_probe_response_policy(mut self, policy: PrivateResponsePolicy) -> Self {
+        self.probes.set_policy(policy);
+        self
     }
 
     /// Add a named route group with its own request and browser policy.
@@ -198,26 +271,33 @@ impl HttpBoundary {
     /// boundary.with_liveness("/{*path}");
     /// # }
     /// ```
+    ///
+    /// Migration: `batter_axum::low_level::liveness` is removed; mount
+    /// liveness here, outside admission.
     pub fn with_liveness(mut self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
-        self.reserve_probe(path)?;
-        self.probes = self.probes.route(path.as_str(), get(liveness));
+        self.probes = self.probes.add_liveness(path)?;
         Ok(self)
     }
 
-    /// Mount the process liveness probe at a validated literal path outside
-    /// admission, with the application's response.
+    /// Mount an always-200 synchronous probe — a rendered liveness probe or a
+    /// fixed-shape diagnostics / capabilities report — at a validated literal
+    /// path outside admission, with the application's response.
     ///
     /// `render` receives the request metadata, including the generated
-    /// [`CorrelationId`](crate::CorrelationId) but not the body or private
-    /// quota/observation/operational ownership state, and returns
+    /// [`CorrelationId`](crate::CorrelationId) but not the body or a private
+    /// record [`InProcessClient::request`] lists, and returns
     /// the application's response, for example a documented JSON body and its
-    /// headers. Answering at all is the liveness signal, so the boundary then
+    /// headers sampled synchronously from in-memory lifecycle or lease
+    /// observers. Answering at all is the liveness signal, so the boundary then
     /// sets status 200, replacing any status the renderer chose, and removes
     /// any [`HttpObservationLevel`](crate::HttpObservationLevel) override, so
-    /// the completion event keeps the empty-body probe's default INFO. The
+    /// the completion event keeps the empty-body probe's default INFO. Any
+    /// probe whose HTTP status reflects readiness belongs on
+    /// [`Self::with_readiness`] or [`Self::with_rendered_readiness`]. The
     /// path is reserved and checked exactly as for [`Self::with_liveness`].
     /// `render` runs synchronously for every probe request and must not block
-    /// the runtime. See [`Self::with_rendered_readiness`] for an example.
+    /// the runtime. See [`Self::with_rendered_readiness`] and
+    /// [`ProbeBoundary`] for examples.
     pub fn with_rendered_liveness<F>(
         mut self,
         path: ProbePath,
@@ -226,10 +306,7 @@ impl HttpBoundary {
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
-        self.reserve_probe(path)?;
-        self.probes = self
-            .probes
-            .route(path.as_str(), probe::rendered_liveness(Arc::new(render)));
+        self.probes = self.probes.add_rendered_liveness(path, render)?;
         Ok(self)
     }
 
@@ -242,11 +319,7 @@ impl HttpBoundary {
         path: ProbePath,
         policy: ReadinessPolicy<E>,
     ) -> Result<Self, ProbeRegistrationError> {
-        self.reserve_probe(path)?;
-        self.probes = self.probes.route(
-            path.as_str(),
-            get(dependency_readiness::<E>).with_state(policy),
-        );
+        self.probes = self.probes.add_readiness(path, policy)?;
         Ok(self)
     }
 
@@ -256,8 +329,8 @@ impl HttpBoundary {
     /// Each request takes one fresh decision from `policy`, including any
     /// application conditions added with [`ReadinessPolicy::with_condition`],
     /// and passes it to `render` with the request metadata, including the
-    /// generated [`CorrelationId`](crate::CorrelationId) but not the body or
-    /// private quota/observation/operational ownership state. Cloned renderer
+    /// generated [`CorrelationId`](crate::CorrelationId) but not the body or a
+    /// private record [`InProcessClient::request`] lists. Cloned renderer
     /// metadata cannot rewrite the original request's observation on redispatch.
     /// `render` chooses the body and headers, for example an
     /// OpenAPI-documented JSON document, and cannot alter the decision: the
@@ -334,7 +407,7 @@ impl HttpBoundary {
     ///     .assemble(GuardedRouter::new().route("/work", get(|| async { "ok" })))
     ///     .await?;
     /// // Inside protected startup: assembled.register_in(scope, "http", listener)?;
-    /// # let _ = (assembled.into_router(), leases_valid);
+    /// # let _ = (assembled.in_process(), leases_valid);
     /// # drop(monitor);
     /// # Ok(()) }
     /// ```
@@ -348,20 +421,8 @@ impl HttpBoundary {
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
     {
-        self.reserve_probe(path)?;
-        self.probes = self.probes.route(
-            path.as_str(),
-            probe::rendered_readiness(policy, Arc::new(render)),
-        );
+        self.probes = self.probes.add_rendered_readiness(path, policy, render)?;
         Ok(self)
-    }
-
-    fn reserve_probe(&mut self, path: ProbePath) -> Result<(), ProbeRegistrationError> {
-        if self.probe_paths.contains(&path) {
-            return Err(ProbeRegistrationError::DuplicatePath);
-        }
-        self.probe_paths.push(path);
-        Ok(())
     }
 
     /// Validate probes and route groups, install each group's policy around its
@@ -374,7 +435,7 @@ impl HttpBoundary {
     /// A rendered fallback cannot coexist with a guarded fallback. Named
     /// groups keep unsupported methods on their routes inside their own
     /// policy. Routes added to the result afterward would sit outside the
-    /// boundary, so the result is not a bare [`Router`].
+    /// boundary, so the result is not a bare [`Router`](axum::Router).
     /// Route validation polls only library-owned inert inventories and
     /// inspection copies. It does not poll guarded handlers, fallbacks, or
     /// their middleware. A probe path reserves the complete route identity in
@@ -396,7 +457,6 @@ impl HttpBoundary {
             policy,
             groups,
             probes,
-            probe_paths,
             fallback,
         } = self;
         if fallback.is_some() && guarded.declares_fallback {
@@ -409,87 +469,9 @@ impl HttpBoundary {
                     .map(|group| Assembling::new(group.name, group.policy, group.routes)),
             )
             .collect();
-        let router = assembly::assemble(probes, &probe_paths, groups, fallback).await?;
+        let (probes, probe_paths, probe_policy) = probes.into_parts();
+        let router =
+            assembly::assemble(probes, probe_policy, &probe_paths, groups, fallback).await?;
         Ok(AssembledHttp { router })
-    }
-}
-
-/// A router with the boundary applied.
-///
-/// It is served only through Batter's registration helpers, so no layer can be
-/// added outside the observer by accident. A bare [`Router`] cannot be passed
-/// where this is expected:
-///
-/// ```compile_fail,E0308
-/// fn serve(assembled: batter_axum::AssembledHttp) -> axum::Router {
-///     assembled
-/// }
-/// ```
-#[must_use = "register the assembled boundary or take its router explicitly"]
-pub struct AssembledHttp {
-    router: Router,
-}
-
-impl AssembledHttp {
-    /// Register the assembled server through constrained registration authority.
-    ///
-    /// `listener` is any bound [`axum::serve::Listener`]: a
-    /// [`tokio::net::TcpListener`], a Unix listener, or an application-owned
-    /// listener that completes its own TLS handshakes. Certificates, protocol
-    /// versions and handshake policy stay with that listener; the boundary,
-    /// listener transfer, startup acknowledgement, graceful drain and
-    /// conservative cleanup after wrapper abortion are unchanged.
-    /// See [`crate::register_http_in`] for the serving contract.
-    ///
-    /// ```no_run
-    /// use axum::serve::Listener;
-    /// use batter_axum::AssembledHttp;
-    /// use batter_core::registration::RegistrationTarget;
-    /// use std::fmt::Debug;
-    ///
-    /// fn serve<T, L>(assembled: AssembledHttp, scope: &mut T, listener: L)
-    ///     -> Result<(), batter_core::BoxError>
-    /// where
-    ///     T: RegistrationTarget + ?Sized,
-    ///     L: Listener,
-    ///     L::Addr: Debug,
-    /// {
-    ///     assembled.register_in::<T>(scope, "http", listener)?;
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn register_in<T: RegistrationTarget + ?Sized>(
-        self,
-        target: &mut T,
-        name: &'static str,
-        listener: impl Listener<Addr: fmt::Debug>,
-    ) -> Result<(), RegistrationError> {
-        serving::register_http_in(target, name, listener, self.router)
-    }
-
-    /// Register with the listener's own direct peer available to handlers.
-    ///
-    /// A [`tokio::net::TcpListener`] and a TLS listener over TCP both supply
-    /// [`ConnectInfo<SocketAddr>`](axum::extract::ConnectInfo) holding the
-    /// accepted socket's address and port; another listener supplies its own
-    /// address type. Forwarded headers are never interpreted.
-    /// See [`crate::register_http_with_connect_info_in`] for the contract and
-    /// for a worked generic-listener signature.
-    pub fn register_with_connect_info_in<T: RegistrationTarget + ?Sized>(
-        self,
-        target: &mut T,
-        name: &'static str,
-        listener: impl Listener<Addr: Clone + fmt::Debug + Sync + 'static>,
-    ) -> Result<(), RegistrationError> {
-        serving::register_http_with_connect_info_in(target, name, listener, self.router)
-    }
-
-    /// Take the router for in-process tests with `tower::ServiceExt::oneshot`.
-    ///
-    /// Layers or routes added afterward sit outside the boundary; a nested
-    /// observer added this way observes nothing because the outermost observer
-    /// already owns the request.
-    pub fn into_router(self) -> Router {
-        self.router
     }
 }

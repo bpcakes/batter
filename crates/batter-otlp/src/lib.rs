@@ -17,6 +17,7 @@
 //! retained before the exporter and provider are closed exactly once on normal
 //! finalization. Panics, non-yielding SDK calls and runtime death do not carry
 //! that closure guarantee.
+#![forbid(unsafe_code)]
 
 mod config;
 pub mod diagnostics;
@@ -54,17 +55,13 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 use transport::{AttemptSlot, BoundedClient, Evidence, Phase};
 
-/// Fixed bucket boundaries, in seconds, for both catalog histograms: twelve
-/// boundaries and therefore thirteen buckets per histogram series.
 pub(crate) const HISTOGRAM_BOUNDS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
-/// Instrumentation scope and the only resource attribute value.
 #[cfg(test)]
 const SERVICE_NAME: &str = "batter-example-reference-service";
 const ENDPOINT: &str = "metrics.endpoint";
 
-/// Shares one manual reader between the provider and the export owner.
 #[derive(Debug, Clone)]
 struct SharedReader(Arc<ManualReader>);
 
@@ -90,7 +87,6 @@ impl MetricReader for SharedReader {
     }
 }
 
-/// Resources closed exactly once by consuming them.
 struct Resources {
     state: Arc<GuardState>,
     provider: SdkMeterProvider,
@@ -217,17 +213,12 @@ pub fn prepare(
     })
 }
 
-/// Result of the one process-wide installation attempt.
 enum Installation {
     Installed(Box<Session>),
-    /// Another recorder was already installed; resources were closed.
     Rejected(DiagnosticClosure),
 }
 
 impl Prepared {
-    /// Install through Batter's canonical path, which publishes the catalog
-    /// descriptions after the recorder exists. Installation is process-global,
-    /// happens once and cannot be reset or reloaded.
     fn install_pipeline(self) -> Installation {
         match batter_core::telemetry::metrics::install(self.recorder) {
             Ok(()) => {
@@ -246,7 +237,6 @@ impl Prepared {
     }
 }
 
-/// The single serial export owner after installation.
 struct Session {
     resources: Resources,
     schedule: Schedule,
@@ -254,8 +244,6 @@ struct Session {
     history: ExportHistory,
 }
 
-/// An allowance checked during preparation can stop fitting as the clock
-/// advances. Only in that extreme case, shorten it until the deadline fits.
 fn deadline_after(start: Instant, allowance: Duration) -> Instant {
     let mut bounded = allowance;
     loop {
@@ -276,8 +264,6 @@ impl Session {
         }
     }
 
-    /// Collect one cumulative snapshot into the retained buffer and export it
-    /// under `deadline`. Cancelling the network future proves no remote rollback.
     async fn attempt(&mut self, deadline: Instant) -> ExportOutcome {
         if self.resources.reader.collect(&mut self.snapshot).is_err() {
             return ExportOutcome::Failed(ExportFailure::Collection);
@@ -285,17 +271,16 @@ impl Session {
         self.resources.slot.begin(deadline);
         let exported =
             tokio::time::timeout_at(deadline, self.resources.exporter.export(&self.snapshot)).await;
-        classify(exported.is_err(), self.resources.slot.finish())
+        classify(
+            if exported.is_err() {
+                ExportTiming::TimedOut
+            } else {
+                ExportTiming::Returned
+            },
+            self.resources.slot.finish(),
+        )
     }
 
-    /// Drive `service` to completion while exporting periodically, then export
-    /// the final snapshot and close the pipeline exactly once.
-    ///
-    /// Scheduling stops only after `service` returns; an in-flight periodic
-    /// attempt settles under its own deadline before the final snapshot is
-    /// collected. Nothing inside `service` can begin finalization, so readiness,
-    /// drain and cleanup hooks cannot flush early. `coverage` classifies the
-    /// retained service output before the final export.
     async fn around<T>(
         self,
         service: impl Future<Output = T>,
@@ -320,8 +305,6 @@ impl Session {
             .1
     }
 
-    /// Export periodically until `stop`; an in-flight attempt always settles
-    /// under its own deadline before this returns.
     async fn periodic(mut self, mut stop: watch::Receiver<bool>) -> Self {
         let interval = self.schedule.interval;
         let mut next = deadline_after(Instant::now(), interval);
@@ -354,8 +337,6 @@ impl Session {
         }
     }
 
-    /// Export the final snapshot under the separate allowance, then close the
-    /// exporter and provider exactly once.
     async fn finish(mut self, coverage: FinalCoverage) -> ExportReport {
         let deadline = deadline_after(Instant::now(), self.schedule.final_allowance);
         let final_export = self.attempt(deadline).await;
@@ -372,9 +353,8 @@ impl Session {
     }
 }
 
-/// Combine the typed transport evidence with the outer deadline. Upstream
-/// error text is never inspected.
-fn classify(expired: bool, evidence: Evidence) -> ExportOutcome {
+fn classify(expired: ExportTiming, evidence: Evidence) -> ExportOutcome {
+    let expired = expired == ExportTiming::TimedOut;
     match (evidence.outcome, evidence.phase) {
         (Some(Ok(())), _) => ExportOutcome::Acknowledged,
         (Some(Err(failure)), _) => ExportOutcome::Failed(failure),
@@ -423,4 +403,10 @@ impl batter_core::service::Diagnostics for Prepared {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportTiming {
+    TimedOut,
+    Returned,
 }

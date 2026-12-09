@@ -1,4 +1,8 @@
 //! Bounded process-contained exploration; seeds do not control Tokio scheduling.
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+
+use crate::closure_races::ClosureCause;
 
 #[path = "scheduling/admission.rs"]
 mod admission;
@@ -42,15 +46,11 @@ fn fixture_watchdog(schedule: &str) -> Option<std::time::Duration> {
     let observation = std::time::Duration::from_secs(FIXTURE_WATCHDOG_SECONDS);
     match schedule {
         "stuck" => Some(observation),
-        "unjoined" | "unjoined-delayed-start" => {
-            // This fixture must finish its entire bounded case before runtime
-            // destruction becomes the hang that the external owner observes.
-            Some(
-                std::time::Duration::from_secs(PROCESS_STARTUP_SLACK_SECONDS)
-                    + support::CASE_LIMIT
-                    + observation,
-            )
-        }
+        "unjoined" | "unjoined-delayed-start" => Some(
+            std::time::Duration::from_secs(PROCESS_STARTUP_SLACK_SECONDS)
+                + support::CASE_LIMIT
+                + observation,
+        ),
         _ => None,
     }
 }
@@ -153,8 +153,6 @@ async fn cooperative_escalation_after_deadline_retains_abort_evidence() {
         let case = escalation_case(mode);
         let report = case
             .bounded(escalation::outcomes(case, mode, async {
-                // Advancing Tokio time past both allowances is a legitimate
-                // unfinished-task abort, even for otherwise cooperative work.
                 tokio::time::sleep(escalation::PHASE_ALLOWANCE * 4).await;
             }))
             .await;
@@ -186,7 +184,11 @@ async fn descendant_closure_before_deadline_requires_completion() {
         let report = case
             .bounded(closure_races::descendant_closure(
                 case,
-                failure,
+                if failure {
+                    ClosureCause::Failure
+                } else {
+                    ClosureCause::Drain
+                },
                 0,
                 std::future::ready(()),
             ))
@@ -207,9 +209,18 @@ async fn descendant_closure_after_deadline_reconciles_termination() {
             family: "controlled-closure",
         };
         let report = case
-            .bounded(closure_races::descendant_closure(case, failure, 0, async {
-                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
-            }))
+            .bounded(closure_races::descendant_closure(
+                case,
+                if failure {
+                    ClosureCause::Failure
+                } else {
+                    ClosureCause::Drain
+                },
+                0,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+                },
+            ))
             .await;
         assert!(!report.is_success());
         assert!(report.forced_cancellation);
@@ -270,8 +281,6 @@ fn assert_unjoined_watchdog(output: &Output) {
     assert!(text.contains("\"status\": -9"), "{text}");
     assert!(text.contains("\"watchdog\": true"), "{text}");
     assert!(!text.contains("PROFILE_OK"), "{text}");
-    // Independent of fixture_watchdog(): omitting its override must not let
-    // the 140-second default satisfy this fixture's 12-second contract.
     assert_watchdog_elapsed(reported_watchdog_elapsed(&text), 12, &text);
 }
 

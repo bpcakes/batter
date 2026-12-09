@@ -1,9 +1,9 @@
 use super::policy::{Failure, Policy};
 use super::*;
 use batter_sqlx::{
-    PgSessionProfile, run_atomic_fail_fast_with, run_atomic_profiled_fail_fast_with,
+    PgSessionProfile, PgSessionTimeouts, run_atomic_fail_fast_with,
+    run_atomic_profiled_fail_fast_with,
 };
-use std::time::Duration;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
@@ -11,14 +11,11 @@ async fn fail_fast_scopes_have_no_per_operation_savepoint() -> Result {
     let fixture = fixture().await?;
     let body = async {
         let login = fixture.pool.connect_options().get_username().to_owned();
-        let profile = PgSessionProfile::with_timeouts(
+        let profile = PgSessionProfile::new(
             &login,
             &login,
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
+            PgSessionTimeouts::disabled(),
         )?;
         for profiled in [false, true] {
             let work = async |mut scope: batter_sqlx::PgPolicyScope<'_, i64, Policy>| {
@@ -34,7 +31,6 @@ async fn fail_fast_scopes_have_no_per_operation_savepoint() -> Result {
                     .await?;
                     assert_eq!(value, 42);
                 }
-                // Recovery is an explicit choice, including inside a fast workflow.
                 let error = super::validation::counted(
                     if profiled { 6 } else { 5 },
                     scope.recoverable_sql(async |sql| {
@@ -85,8 +81,6 @@ async fn fail_fast_rejection_rolls_back_prior_writes_and_refuses_caught_success(
                     let original =
                         scope
                             .sql(async |sql| {
-                                // Nested application savepoints may survive fast calls;
-                                // the transaction guard still rolls back every write.
                                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                                     "INSERT INTO {table} VALUES (1); SAVEPOINT application_guard"
                                 )))
@@ -123,7 +117,7 @@ async fn fail_fast_rejection_rolls_back_prior_writes_and_refuses_caught_success(
                         let refusal = scope
                             .sql(async |_| {
                                 panic!("closed scope must not invoke SQL work");
-                                #[allow(unreachable_code)]
+                                #[expect(unreachable_code, reason = "names the return type")]
                                 Ok(())
                             })
                             .await
@@ -132,7 +126,7 @@ async fn fail_fast_rejection_rolls_back_prior_writes_and_refuses_caught_success(
                         let refusal = scope
                             .recoverable_sql(async |_| {
                                 panic!("recovery cannot resurrect a closed scope");
-                                #[allow(unreachable_code)]
+                                #[expect(unreachable_code, reason = "names the return type")]
                                 Ok(())
                             })
                             .await

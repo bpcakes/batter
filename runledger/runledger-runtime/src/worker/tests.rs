@@ -12,11 +12,12 @@ use runledger_core::jobs::{
     WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobLeaseIdentity,
-    JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs, complete_job_failure,
-    complete_job_success, enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job,
-    list_job_events, list_workflow_steps, mark_job_running, reap_expired_leases,
-    release_unstarted_job_claim, update_job_ordinary_progress, upsert_job_definition_tx,
+    JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry, JobFailureUpdate,
+    JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate,
+    claim_prestart_jobs, complete_job_failure_with_outcome_for_lease, complete_job_success,
+    enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events,
+    list_workflow_steps, mark_job_running, reap_expired_leases, release_unstarted_job_claim,
+    update_job_ordinary_progress, upsert_job_definition_tx,
 };
 use runledger_test_support::{
     setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
@@ -49,6 +50,7 @@ use crate::registry::{JobHandler, JobRegistry};
 mod capacity;
 mod completion_and_retry;
 mod execution_services;
+mod failure_persistence;
 mod heartbeat_progress;
 mod lease_fencing;
 mod observer_tasks;
@@ -572,7 +574,7 @@ impl JobHandler for PanickingHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        panic!("panic from main job handler");
+        panic!("provider token: {:?}", "handler-panic-secret");
     }
 }
 
@@ -938,6 +940,7 @@ struct RetryDelayOverrideObservation {
     retry_event_requested_retry_at: Option<DateTime<Utc>>,
     retry_event_count: usize,
     failed_event_error_code: Option<String>,
+    attempt_outcome: Option<String>,
     attempt_retry_delay_ms: Option<i32>,
     default_retry_delay_ms: i32,
     db_now_before: DateTime<Utc>,

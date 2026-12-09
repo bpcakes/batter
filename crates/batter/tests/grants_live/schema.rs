@@ -1,0 +1,111 @@
+use super::policy::{APPLICATION_RELATION, APPLICATION_ROUTINE};
+use super::support::{Fixture, Result, exec, limiter_schema, quote};
+use batter::runledger::{PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
+use batter::runlimit::postgres::attempts::PostgresAttemptLimiter;
+use batter::runlimit::postgres::{PostgresGcraLimiter, PostgresLimiter};
+use std::time::Duration;
+
+pub(crate) async fn install(fixture: &mut Fixture) -> Result {
+    let owner = fixture.names.owner.clone();
+    let jobs = fixture.names.jobs.clone();
+    let quotas = fixture.names.quotas.clone();
+    let application = fixture.names.application.clone();
+    let shadow = fixture.names.shadow.clone();
+
+    let database = runledger_database(fixture, &owner, &jobs, 2)?;
+    batter::runledger::native::postgres::migrate_after_idempotency_cutover(&database).await?;
+    fixture.track(database.pool().clone());
+
+    let quota_pool = fixture.pool(&owner, &[&quotas]).await?;
+    PostgresLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
+        .migrate()
+        .await?;
+    PostgresGcraLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
+        .migrate()
+        .await?;
+    PostgresAttemptLimiter::new(quota_pool, limiter_schema(&quotas))
+        .migrate()
+        .await?;
+
+    let owner_pool = fixture.pool(&owner, &[&application]).await?;
+    let mut owned = owner_pool.acquire().await?;
+    for statement in [
+        format!(
+            "CREATE TABLE {}.{} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), note text NOT NULL)",
+            quote(&application),
+            quote(APPLICATION_RELATION)
+        ),
+        format!(
+            "CREATE FUNCTION {}.{}(value text) RETURNS text LANGUAGE sql IMMUTABLE \
+             AS $$ SELECT lower(value) $$",
+            quote(&application),
+            quote(APPLICATION_ROUTINE)
+        ),
+        format!(
+            "CREATE TABLE {}.job_enqueue_intents (id uuid PRIMARY KEY, enqueue_request jsonb)",
+            quote(&shadow)
+        ),
+        format!(
+            "CREATE TABLE {}.runlimit_gcra (config_fingerprint bytea, subject_key bytea)",
+            quote(&shadow)
+        ),
+    ] {
+        exec(&mut owned, statement).await?;
+    }
+    drop(owned);
+
+    for schema in [&jobs, &quotas, &application] {
+        exec(
+            &mut fixture.admin,
+            format!(
+                "REVOKE ALL ON ALL ROUTINES IN SCHEMA {} FROM PUBLIC",
+                quote(schema)
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn runledger_database(
+    fixture: &Fixture,
+    role: &str,
+    schema: &str,
+    connections: u32,
+) -> Result<RunledgerDatabase> {
+    let profile = PgSessionProfile::new(
+        role,
+        role,
+        vec![schema.to_owned()],
+        PgSessionTimeouts::disabled(),
+    )?;
+    Ok(
+        batter::runledger::native::postgres::low_level::connect_database_lazy(
+            fixture.options(role)?,
+            profile,
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(connections)
+                .min_connections(0)
+                .acquire_timeout(Duration::from_secs(20)),
+        )?,
+    )
+}
+
+pub(crate) async fn permit_public_application_delivery(fixture: &mut Fixture) -> Result {
+    let application = fixture.names.application.clone();
+    for statement in [
+        format!(
+            "GRANT SELECT (id, note) ON {}.{} TO PUBLIC",
+            quote(&application),
+            quote(APPLICATION_RELATION)
+        ),
+        format!(
+            "GRANT EXECUTE ON FUNCTION {}.{}(text) TO PUBLIC",
+            quote(&application),
+            quote(APPLICATION_ROUTINE)
+        ),
+    ] {
+        exec(&mut fixture.admin, statement).await?;
+    }
+    Ok(())
+}

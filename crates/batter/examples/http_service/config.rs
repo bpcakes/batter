@@ -10,14 +10,15 @@ const NAMES: &[&str] = &[
     "BATTER_REQUEST_TIMEOUT_MS",
     "BATTER_BULKHEAD_CAPACITY",
     "RUST_LOG",
+    "BATTER_OTLP_ENDPOINT",
 ];
 
-// Application names, defaults and precedence live at this root.
 pub(super) struct Config {
     pub bind: SocketAddr,
     pub request_budget: ResponseConstructionBudget,
     pub bulkhead_capacity: BulkheadCapacity,
     pub log_filter: Option<String>,
+    pub otlp_endpoint: Option<String>,
 }
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -44,12 +45,12 @@ impl Config {
             ("BATTER_BULKHEAD_CAPACITY".into(), "32".into()),
         ])?;
         if let Some(file) = file {
-            values.overlay(file.select(NAMES, &[], false)?);
+            values.overlay(file.select_dedicated(NAMES)?);
         }
         let mut env_names = NAMES.to_vec();
         env_names.push("BATTER_ENV_FILE");
-        values.overlay(environment.select(&env_names, &["BATTER_"], true)?);
-        values.overlay(overrides.select(NAMES, &[], false)?);
+        values.overlay(environment.select_environment(&env_names, &["BATTER_"])?);
+        values.overlay(overrides.select_dedicated(NAMES)?);
         let bind = values
             .required("BATTER_BIND")?
             .parse()
@@ -76,6 +77,7 @@ impl Config {
             request_budget,
             bulkhead_capacity,
             log_filter: values.text("RUST_LOG")?.map(str::to_owned),
+            otlp_endpoint: values.text("BATTER_OTLP_ENDPOINT")?.map(str::to_owned),
         })
     }
 }

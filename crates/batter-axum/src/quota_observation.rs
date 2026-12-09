@@ -1,4 +1,5 @@
-//! Adapter-facing retained quota facts for [`crate::operational_http_with_quota`].
+//! Adapter-facing retained quota facts for
+//! [`crate::low_level::operational_http_with_quota`].
 //!
 //! This is an observation capability, never authentication or quota authority.
 //! The quota operational middleware creates a fresh private record, replacing
@@ -7,7 +8,8 @@
 //! retains its own reader through response construction or drop even when the
 //! quota wrapper is nested inside another supported Batter HTTP wrapper.
 //! No caller callback runs from a destructor and no subject or error text fits
-//! this interface. Ordinary [`crate::operational_http`] allocates no quota record.
+//! this interface. Ordinary [`crate::low_level::operational_http`] allocates no quota
+//! record.
 
 use axum::extract::Request;
 use std::sync::{Arc, Mutex};
@@ -94,10 +96,7 @@ pub(crate) struct QuotaObservation(Arc<Mutex<QuotaRecord>>);
 
 impl QuotaObservation {
     pub(crate) fn snapshot(&self) -> QuotaFacts {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts
+        crate::lock(&self.0).facts
     }
 }
 
@@ -189,10 +188,7 @@ impl QuotaRecorder {
     pub fn take(request: &mut Request) -> Option<Self> {
         let observation = request.extensions_mut().remove::<QuotaObservation>()?;
         {
-            let mut record = observation
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut record = crate::lock(&observation.0);
             if record.writer_taken {
                 return None;
             }
@@ -205,11 +201,7 @@ impl QuotaRecorder {
     ///
     /// Dropping the returned writer before completion retains `Unresolved`.
     pub fn start(self) -> StartedQuotaRecorder {
-        self.0
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts = QuotaFacts::Unresolved;
+        crate::lock(&self.0.0).facts = QuotaFacts::Unresolved;
         StartedQuotaRecorder(self.0)
     }
 }
@@ -220,11 +212,7 @@ impl StartedQuotaRecorder {
     /// Consumes the only writer. A later nonterminal update cannot be expressed.
     /// This does not prove that the adapter's fact matches the native result.
     pub fn finish(self, facts: QuotaTerminalFacts) {
-        self.0
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts = facts.into();
+        crate::lock(&self.0.0).facts = facts.into();
     }
 }
 
@@ -247,7 +235,6 @@ mod tests {
         writer.finish(QuotaTerminalFacts::Allowed);
         assert!(QuotaRecorder::take(&mut original).is_none());
 
-        // This clone still contains the extension, unlike the original request.
         let mut after = Request::new(Body::empty());
         *after.extensions_mut() = before.extensions().clone();
         assert!(QuotaRecorder::take(&mut before).is_none());
@@ -274,7 +261,6 @@ mod tests {
                         return false;
                     };
                     writer.start().finish(QuotaTerminalFacts::Allowed);
-                    // A later claimant must not be allowed to replace a dropped writer.
                     true
                 })
             })
@@ -312,7 +298,9 @@ mod tests {
                     StatusCode::OK
                 }),
             )
-            .layer(middleware::from_fn(crate::operational_http_with_quota));
+            .layer(middleware::from_fn(
+                crate::low_level::operational_http_with_quota,
+            ));
         let mut request = Request::new(Body::empty());
         request.extensions_mut().insert(previous.clone());
         assert_eq!(
@@ -332,7 +320,7 @@ mod tests {
                     StatusCode::OK
                 }),
             )
-            .layer(middleware::from_fn(crate::operational_http));
+            .layer(middleware::from_fn(crate::low_level::operational_http));
         let mut request = Request::new(Body::empty());
         request.extensions_mut().insert(QuotaObservation::default());
         assert_eq!(

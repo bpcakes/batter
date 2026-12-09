@@ -1,7 +1,3 @@
-//! Handlers extract the admitted request as one value that only admission
-//! inside server correlation records; everywhere else the extractor answers a
-//! sanitized rejection, and raw extensions can neither supply nor replace it.
-
 use crate::capture::Capture;
 use axum::{
     Extension, Router,
@@ -14,8 +10,8 @@ use axum::{
 };
 use batter_axum::{
     AdmittedRequest, AdmittedRequestRejection, CorrelationId, GuardedRouter, HttpBoundary,
-    RequestPolicy, ResponseConstructionBudget, RouteGroup, operational_http, request_admission,
-    request_scope,
+    RequestPolicy, ResponseConstructionBudget, RouteGroup,
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle,
@@ -61,8 +57,6 @@ fn header_text(response: &Response, name: &str) -> String {
     response.headers()[name].to_str().unwrap().to_owned()
 }
 
-/// The response of a handler that extracted an admitted request outside
-/// admission: the fixed Problem JSON of an internal failure and nothing else.
 async fn assert_rejected(response: Response) {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
@@ -75,7 +69,6 @@ async fn assert_rejected(response: Response) {
 
 type Seen = Arc<Mutex<Vec<OperationContext>>>;
 
-/// Report what a guarded handler extracted, keeping its context for later checks.
 async fn report(
     State(seen): State<Seen>,
     admitted: AdmittedRequest,
@@ -128,10 +121,10 @@ fn boundary_handlers_extract_their_groups_admission_and_generated_identity() {
                 .assemble(default)
                 .await
                 .unwrap()
-                .into_router();
+                .in_process();
             let mut responses = Vec::new();
             for path in ["/work", "/missing", "/uploads", "/interrupt"] {
-                responses.push(app.clone().oneshot(get_request(path)).await.unwrap());
+                responses.push(app.request(get_request(path)).await);
             }
             responses
         }
@@ -150,18 +143,15 @@ fn boundary_handlers_extract_their_groups_admission_and_generated_identity() {
         assert_eq!(header_text(&response, "x-native-deadline"), "true");
         let remaining =
             Duration::from_millis(header_text(&response, "x-remaining-ms").parse().unwrap());
-        // Each group's own budget: only the upload group's exceeds 2 s.
         assert!(remaining <= budget, "{remaining:?}");
         assert_eq!(remaining > 2 * SECOND, budget > 2 * SECOND, "{remaining:?}");
         ids.push(id);
     }
-    // Admission cancels each request's context once its response is built.
     for context in seen.lock().unwrap().iter() {
         assert_eq!(context.check(), Err(Interruption::Cancelled));
     }
     assert_eq!(seen.lock().unwrap().len(), 3);
 
-    // The responder renders with the admission policy's envelope and identity.
     assert_eq!(interrupt.status(), StatusCode::SERVICE_UNAVAILABLE);
     let id = header_text(&interrupt, "x-request-id");
     assert_eq!(
@@ -190,15 +180,8 @@ fn boundary_handlers_extract_their_groups_admission_and_generated_identity() {
 fn handlers_outside_admission_receive_the_sanitized_rejection() {
     let capture = Capture::new();
     let (late, correlated, (native_status, native_body), typed) = capture.block_on(async {
-        let handle = ready();
         let unreachable = |_: AdmittedRequest| async { StatusCode::IM_A_TEAPOT };
-        let boundary = HttpBoundary::new(policy(&handle, SECOND))
-            .assemble(GuardedRouter::new().route("/work", get(|| async { "admitted" })))
-            .await
-            .unwrap()
-            .into_router()
-            // Routes added to the assembled router sit outside the boundary.
-            .route("/late", get(unreachable));
+        let uncorrelated = Router::new().route("/late", get(unreachable));
         let correlated = Router::new()
             .route("/correlated", get(unreachable))
             .route(
@@ -214,7 +197,7 @@ fn handlers_outside_admission_receive_the_sanitized_rejection() {
                 ),
             )
             .layer(middleware::from_fn(operational_http));
-        let late = boundary.oneshot(get_request("/late")).await.unwrap();
+        let late = uncorrelated.oneshot(get_request("/late")).await.unwrap();
         let mut responses = Vec::new();
         for path in ["/correlated", "/native", "/typed"] {
             responses.push(correlated.clone().oneshot(get_request(path)).await.unwrap());
@@ -232,7 +215,6 @@ fn handlers_outside_admission_receive_the_sanitized_rejection() {
     let id = header_text(&correlated, "x-request-id");
     capture.block_on(assert_rejected(correlated));
 
-    // Axum's own extension rejection, which the extractor replaces, names the type.
     assert_eq!(native_status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
         native_body.contains("batter_core::operation::OperationContext"),
@@ -264,8 +246,6 @@ fn identity_route() -> Router {
 async fn lower_level_admission_records_the_request_only_inside_server_correlation() {
     let handle = ready();
     let admission = || middleware::from_fn_with_state(policy(&handle, SECOND), request_admission);
-    // The identity comes from the wrapper that generated it, not from the
-    // public extension that an application layer in between can remove.
     let remove_public_identity = || {
         middleware::from_fn(|mut request: Request, next: Next| async move {
             request.extensions_mut().remove::<CorrelationId>();
@@ -275,12 +255,6 @@ async fn lower_level_admission_records_the_request_only_inside_server_correlatio
     let supported = [
         identity_route()
             .route_layer(admission())
-            .layer(middleware::from_fn(operational_http)),
-        identity_route()
-            .route_layer(middleware::from_fn_with_state(
-                policy(&handle, SECOND),
-                request_scope,
-            ))
             .layer(middleware::from_fn(operational_http)),
         identity_route()
             .route_layer(admission())
@@ -296,7 +270,6 @@ async fn lower_level_admission_records_the_request_only_inside_server_correlatio
 
     let without_correlation = [
         identity_route().route_layer(admission()),
-        // Correlation inside admission is the documented unsupported order.
         identity_route()
             .route_layer(middleware::from_fn(operational_http))
             .layer(admission()),
@@ -311,8 +284,6 @@ async fn raw_extensions_cannot_supply_or_replace_the_admitted_request() {
     let handle = ready();
     let forged = OperationOwner::new(600 * SECOND).unwrap().into_context();
 
-    // Outside admission a native context from an application layer satisfies
-    // `Extension<OperationContext>` but not the admitted request.
     let outside = Router::new()
         .route("/admitted", get(|_: AdmittedRequest| async { "forged" }))
         .route(
@@ -334,8 +305,6 @@ async fn raw_extensions_cannot_supply_or_replace_the_admitted_request() {
     assert!(text(native).await.parse::<u64>().unwrap() > 500);
     assert_rejected(outside.oneshot(get_request("/admitted")).await.unwrap()).await;
 
-    // Inside admission an application layer can replace or remove the native
-    // extensions, but the admitted request keeps admission's own values.
     let guarded = GuardedRouter::new()
         .route(
             "/work",
@@ -369,10 +338,9 @@ async fn raw_extensions_cannot_supply_or_replace_the_admitted_request() {
         .assemble(guarded)
         .await
         .unwrap()
-        .into_router()
-        .oneshot(get_request("/work"))
-        .await
-        .unwrap();
+        .in_process()
+        .request(get_request("/work"))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         header_text(&response, "x-admitted-id"),
