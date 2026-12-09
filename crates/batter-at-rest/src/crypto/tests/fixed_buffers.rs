@@ -1,8 +1,9 @@
 use super::*;
+use crate::format::WRAPPED_DATA_KEY_BYTES;
 
 const WRAPPING_KEY: [u8; SECRET_KEY_BYTES] = [0x11; SECRET_KEY_BYTES];
 const WRAPPING_NONCE: [u8; NONCE_BYTES] = [0x22; NONCE_BYTES];
-const AAD: &[u8] = b"ATRA\x02\x01wrapper aad under test";
+const AAD: &[u8] = b"ATRA\x02\x02wrapper aad under test";
 const DATA_KEY: [u8; SECRET_KEY_BYTES] = [0x33; SECRET_KEY_BYTES];
 
 #[test]

@@ -39,8 +39,11 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
         .encode();
 
     let mut inflated_descriptor_len = envelope_bytes.clone();
-    inflated_descriptor_len[4..6]
-        .copy_from_slice(&u16::try_from(DESCRIPTOR_BYTES + 1).unwrap().to_be_bytes());
+    inflated_descriptor_len[4..6].copy_from_slice(
+        &u16::try_from(V1_DESCRIPTOR_BYTES + 1)
+            .unwrap()
+            .to_be_bytes(),
+    );
     assert_eq!(
         Envelope::decode(&inflated_descriptor_len).unwrap_err(),
         Error::MalformedEncoding
@@ -58,8 +61,11 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
     );
 
     let mut composite_inflated_descriptor = composite.clone();
-    composite_inflated_descriptor[10..12]
-        .copy_from_slice(&u16::try_from(DESCRIPTOR_BYTES + 1).unwrap().to_be_bytes());
+    composite_inflated_descriptor[10..12].copy_from_slice(
+        &u16::try_from(V1_DESCRIPTOR_BYTES + 1)
+            .unwrap()
+            .to_be_bytes(),
+    );
     assert_composite_error(&composite_inflated_descriptor, Error::MalformedEncoding);
     assert_composite_error(
         &encode_composite_frame(&padded_descriptor_envelope, &body),
@@ -78,7 +84,7 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
     );
 
     let mut short_wrapper_len = envelope_bytes.clone();
-    let wrapper_len_offset = 4 + 2 + DESCRIPTOR_BYTES;
+    let wrapper_len_offset = 4 + 2 + V1_DESCRIPTOR_BYTES;
     short_wrapper_len[wrapper_len_offset..wrapper_len_offset + 2].copy_from_slice(
         &u16::try_from(wrapped_bytes.len() - 1)
             .unwrap()
@@ -121,9 +127,9 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
 
 #[test]
 fn unknown_version_descriptor_with_different_length_reports_unsupported_version() {
-    let mut future_descriptor = vec![FORMAT_VERSION + 1, 24];
+    let mut future_descriptor = vec![FORMAT_VERSION_V2 + 1, 24];
     future_descriptor.extend_from_slice(&[0x55; 24]);
-    assert_ne!(future_descriptor.len(), DESCRIPTOR_BYTES);
+    assert_ne!(future_descriptor.len(), V1_DESCRIPTOR_BYTES);
     assert_eq!(
         ContentDescriptor::decode(&future_descriptor).unwrap_err(),
         Error::UnsupportedVersion

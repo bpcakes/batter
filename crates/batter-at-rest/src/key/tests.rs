@@ -104,17 +104,37 @@ fn keyring_rejects_empty_missing_current_and_duplicate_ids() {
 }
 
 #[test]
-fn cloned_keyrings_share_long_lived_secret_ownership() {
+fn cloned_keyrings_share_long_lived_secret_ownership_and_default_to_v2_only() {
     let current = KeyId::new("current").unwrap();
     let keyring = Keyring::new(current.clone(), [(current, key(9))]).unwrap();
     let cloned = keyring.clone();
 
     assert!(Arc::ptr_eq(&keyring.keys, &cloned.keys));
     assert_eq!(keyring.current_key_id().as_str(), "current");
+    assert_eq!(keyring.format_policy(), FormatPolicy::V2Only);
     assert_eq!(
         format!("{keyring:?}"),
-        "Keyring { current_id: \"<redacted>\", key_count: 1 }"
+        "Keyring { current_id: \"<redacted>\", key_count: 1, format_policy: V2Only }"
     );
+}
+
+#[test]
+fn explicit_migration_policies_are_preserved_by_test_helpers() {
+    let old = KeyId::new("old").unwrap();
+    let new_id = KeyId::new("new").unwrap();
+    for policy in [
+        FormatPolicy::V2Only,
+        FormatPolicy::MigrateReadV2SealV1,
+        FormatPolicy::MigrateReadV1SealV2,
+    ] {
+        let keyring =
+            Keyring::new_with_policy(old.clone(), [(old.clone(), key(1))], policy).unwrap();
+        assert_eq!(keyring.format_policy(), policy);
+        let rotated = keyring.with_current_key_for_test(new_id.clone(), key(2));
+        assert_eq!(rotated.format_policy(), policy);
+        let retired = rotated.without_historical_key_for_test(&old);
+        assert_eq!(retired.format_policy(), policy);
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@ use std::error::Error as StdError;
 use super::*;
 use crate::MacKey;
 
-const ERROR_VARIANT_COUNT: usize = 14;
+const ERROR_VARIANT_COUNT: usize = 17;
 
 const fn error_metadata(error: Error) -> (usize, &'static str, &'static str) {
     match error {
@@ -25,17 +25,32 @@ const fn error_metadata(error: Error) -> (usize, &'static str, &'static str) {
             "unsupported at-rest format version",
             "UnsupportedVersion",
         ),
-        Error::TrailingData => (10, "trailing data after at-rest encoding", "TrailingData"),
+        Error::VersionMismatch => (
+            10,
+            "mismatched at-rest envelope component versions",
+            "VersionMismatch",
+        ),
+        Error::LegacyFormatDisabled => (
+            11,
+            "legacy at-rest format version 1 is disabled",
+            "LegacyFormatDisabled",
+        ),
+        Error::LegacyFormatRequiresReseal => (
+            12,
+            "legacy at-rest format version 1 requires open-and-reseal under the active policy",
+            "LegacyFormatRequiresReseal",
+        ),
+        Error::TrailingData => (13, "trailing data after at-rest encoding", "TrailingData"),
         Error::AuthenticationFailed => {
-            (11, "at-rest authentication failed", "AuthenticationFailed")
+            (14, "at-rest authentication failed", "AuthenticationFailed")
         }
         Error::RandomnessUnavailable => (
-            12,
+            15,
             "operating-system randomness is unavailable",
             "RandomnessUnavailable",
         ),
         Error::CryptographicFailure => (
-            13,
+            16,
             "at-rest cryptographic operation failed",
             "CryptographicFailure",
         ),
@@ -89,7 +104,18 @@ fn collect_real_errors() -> Vec<Error> {
     .unwrap();
     let duplicate_id = key_id("sensitive-key-id");
     let mut unsupported_descriptor = sealed.envelope().content_descriptor().encode();
-    unsupported_descriptor[0] = FORMAT_VERSION + 1;
+    unsupported_descriptor[0] = crate::FORMAT_VERSION_V2 + 1;
+    let phase1 = keyring_with_policy(
+        "sensitive-key-id",
+        &[("sensitive-key-id", 7)],
+        FormatPolicy::MigrateReadV2SealV1,
+    );
+    let phase2 = keyring_with_policy(
+        "sensitive-key-id",
+        &[("sensitive-key-id", 7)],
+        FormatPolicy::MigrateReadV1SealV2,
+    );
+    let legacy_v1 = phase1.seal(&context, b"sensitive-plaintext").unwrap();
     let trailing_envelope = [
         sealed.envelope().encode().as_slice(),
         b"sensitive-trailing-bytes",
@@ -133,6 +159,15 @@ fn collect_real_errors() -> Vec<Error> {
         Error::PlaintextTooLarge,
         Envelope::decode(b"sensitive-malformed-encoding").unwrap_err(),
         ContentDescriptor::decode(&unsupported_descriptor).unwrap_err(),
+        Envelope::from_parts(
+            legacy_v1.envelope().content_descriptor().clone(),
+            sealed.envelope().wrapped_key().clone(),
+        )
+        .unwrap_err(),
+        source.open(&context, legacy_v1.as_ref()).unwrap_err(),
+        phase2
+            .rewrap_envelope(&context, legacy_v1.envelope())
+            .unwrap_err(),
         Envelope::decode(&trailing_envelope).unwrap_err(),
         source.open(&wrong_context, sealed.as_ref()).unwrap_err(),
         mac_key

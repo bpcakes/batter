@@ -1,14 +1,17 @@
 use super::*;
+use crate::{FORMAT_VERSION_V1, FORMAT_VERSION_V2, MAX_BODY_BYTES, MAX_KEY_ID_BYTES};
+
+mod v2;
 
 mod framing;
 mod redaction;
 
 fn descriptor() -> ContentDescriptor {
-    ContentDescriptor::new([0x11; NONCE_BYTES])
+    ContentDescriptor::new_v1([0x11; NONCE_BYTES])
 }
 
 fn wrapped_key() -> WrappedKey {
-    WrappedKey::new(
+    WrappedKey::new_v1(
         KeyId::new("primary-2026").unwrap(),
         [0x22; NONCE_BYTES],
         [0x33; WRAPPED_DATA_KEY_BYTES],
@@ -16,33 +19,33 @@ fn wrapped_key() -> WrappedKey {
 }
 
 fn envelope() -> Envelope {
-    Envelope::from_parts(descriptor(), wrapped_key())
+    Envelope::from_parts(descriptor(), wrapped_key()).unwrap()
 }
 
 #[test]
 fn descriptor_codec_is_exact_and_canonical() {
-    let mut expected = [0_u8; DESCRIPTOR_BYTES];
-    expected[0] = FORMAT_VERSION;
+    let mut expected = [0_u8; V1_DESCRIPTOR_BYTES];
+    expected[0] = FORMAT_VERSION_V1;
     expected[1] = NONCE_BYTES as u8;
     expected[2..].fill(0x11);
 
     assert_eq!(descriptor().encode(), expected);
-    assert_eq!(descriptor().format_version(), FORMAT_VERSION);
+    assert_eq!(descriptor().format_version(), FormatVersion::V1);
     assert_eq!(descriptor().payload_nonce(), &[0x11; NONCE_BYTES]);
     let decoded = ContentDescriptor::decode(&expected).unwrap();
     assert_eq!(decoded, descriptor());
-    assert_eq!(decoded.format_version(), FORMAT_VERSION);
+    assert_eq!(decoded.format_version(), FormatVersion::V1);
     assert_eq!(decoded.payload_nonce(), &[0x11; NONCE_BYTES]);
 
     let distinct_nonce: [u8; NONCE_BYTES] =
         std::array::from_fn(|index| 0x10_u8.wrapping_add(index as u8));
-    let distinct = ContentDescriptor::new(distinct_nonce);
+    let distinct = ContentDescriptor::new_v1(distinct_nonce);
     let decoded_distinct = ContentDescriptor::decode(&distinct.encode()).unwrap();
-    assert_eq!(decoded_distinct.format_version(), FORMAT_VERSION);
+    assert_eq!(decoded_distinct.format_version(), FormatVersion::V1);
     assert_eq!(decoded_distinct.payload_nonce(), &distinct_nonce);
 
     let mut unknown = expected;
-    unknown[0] = FORMAT_VERSION + 1;
+    unknown[0] = FORMAT_VERSION_V2 + 1;
     assert_eq!(
         ContentDescriptor::decode(&unknown).unwrap_err(),
         Error::UnsupportedVersion
@@ -129,7 +132,7 @@ fn envelope_codec_round_trips_nested_parts_and_rejects_bad_boundaries() {
     let envelope = envelope();
     let encoded = envelope.encode();
     assert_eq!(&encoded[..4], ENVELOPE_MAGIC);
-    assert_eq!(&encoded[4..6], &(DESCRIPTOR_BYTES as u16).to_be_bytes());
+    assert_eq!(&encoded[4..6], &(V1_DESCRIPTOR_BYTES as u16).to_be_bytes());
     assert_eq!(Envelope::decode(&encoded).unwrap(), envelope);
 
     let mut bad_magic = encoded.clone();
@@ -140,7 +143,7 @@ fn envelope_codec_round_trips_nested_parts_and_rejects_bad_boundaries() {
     );
 
     let mut bad_descriptor_length = encoded.clone();
-    bad_descriptor_length[5] = (DESCRIPTOR_BYTES - 1) as u8;
+    bad_descriptor_length[5] = (V1_DESCRIPTOR_BYTES - 1) as u8;
     assert_eq!(
         Envelope::decode(&bad_descriptor_length).unwrap_err(),
         Error::MalformedEncoding
@@ -165,19 +168,19 @@ fn envelope_codec_round_trips_nested_parts_and_rejects_bad_boundaries() {
 #[test]
 fn maximum_valid_key_id_produces_a_decodable_bounded_envelope() {
     assert_eq!(MAX_KEY_ID_BYTES, 128);
-    assert_eq!(MAX_ENVELOPE_BYTES, 256);
+    assert_eq!(MAX_ENVELOPE_BYTES, 384);
     assert_eq!(crate::MAX_PLAINTEXT_BYTES, 64 * 1024 * 1024);
     assert_eq!(MAX_BODY_BYTES, 64 * 1024 * 1024 + TAG_BYTES);
 
-    let wrapper = WrappedKey::new(
+    let wrapper = WrappedKey::new_v1(
         KeyId::new(&"k".repeat(MAX_KEY_ID_BYTES)).unwrap(),
         [0x22; NONCE_BYTES],
         [0x33; WRAPPED_DATA_KEY_BYTES],
     );
-    let envelope = Envelope::from_parts(descriptor(), wrapper);
+    let envelope = Envelope::from_parts(descriptor(), wrapper).unwrap();
     let encoded = envelope.encode();
 
-    assert_eq!(encoded.len(), MAX_CANONICAL_ENVELOPE_BYTES);
+    assert_eq!(encoded.len(), MAX_V1_CANONICAL_ENVELOPE_BYTES);
     assert!(encoded.len() <= MAX_ENVELOPE_BYTES);
     assert_eq!(Envelope::decode(&encoded).unwrap(), envelope);
     let composite = SealedPayload::from_parts(envelope, vec![0_u8; TAG_BYTES])
@@ -251,11 +254,11 @@ fn composite_decoder_preserves_specific_nested_and_body_errors() {
         .encode();
     let envelope_len = envelope().encode().len();
     let descriptor_offset = 6 + 4 + 2;
-    let wrapper_offset = descriptor_offset + DESCRIPTOR_BYTES + 2;
+    let wrapper_offset = descriptor_offset + V1_DESCRIPTOR_BYTES + 2;
     let body_len_offset = 6 + envelope_len;
 
     let mut unknown_version = encoded.clone();
-    unknown_version[descriptor_offset] = FORMAT_VERSION + 1;
+    unknown_version[descriptor_offset] = FORMAT_VERSION_V2 + 1;
     assert_composite_error(&unknown_version, Error::UnsupportedVersion);
 
     let mut invalid_id = encoded.clone();
@@ -263,7 +266,7 @@ fn composite_decoder_preserves_specific_nested_and_body_errors() {
     assert_composite_error(&invalid_id, Error::InvalidKeyId);
 
     let mut descriptor_length = encoded.clone();
-    descriptor_length[6 + 5] = (DESCRIPTOR_BYTES - 1) as u8;
+    descriptor_length[6 + 5] = (V1_DESCRIPTOR_BYTES - 1) as u8;
     assert_composite_error(&descriptor_length, Error::MalformedEncoding);
 
     let mut nonce_length = encoded.clone();

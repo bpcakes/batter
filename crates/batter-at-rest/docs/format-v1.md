@@ -1,5 +1,9 @@
 # batter-at-rest envelope format version 1
 
+> **Status:** Legacy format retained for controlled migration reads and Phase-1
+> rollout (`FormatPolicy::MigrateReadV2SealV1` / `FormatPolicy::MigrateReadV1SealV2`).
+> New deployments use [version 2](format-v2.md) (`FormatPolicy::V2Only`).
+
 Dependency upgrades preserve these bytes. The RustCrypto 0.11 AES-GCM / 0.13
 HKDF and HMAC implementation is checked against the same independent version-1
 fixture. System randomness comes from `getrandom::fill`; any error, including

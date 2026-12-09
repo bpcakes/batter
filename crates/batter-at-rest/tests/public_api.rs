@@ -1,15 +1,17 @@
 //! Exercises the public API as an external consumer of the crate.
 
 use batter_at_rest::{
-    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId,
-    Keyring, MAC_BYTES, MacKey, SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
-    constant_time_eq,
+    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, FormatPolicy,
+    FormatVersion, KeyId, Keyring, MAC_BYTES, MAC_SHA384_BYTES, MAC_SHA512_BYTES,
+    MAX_ENVELOPE_BYTES, MacKey, MacKeySha384, MacKeySha512, SealedPayload, SealedPayloadRef,
+    SecretKey, TAG_BYTES, WrappedKey, constant_time_eq,
 };
 
-const FIXTURE: &str = include_str!("fixtures/envelope-v1.txt");
+const FIXTURE_V1: &str = include_str!("fixtures/envelope-v1.txt");
+const FIXTURE_V2: &str = include_str!("fixtures/envelope-v2.txt");
 
-fn fixture_bytes(name: &str) -> Vec<u8> {
-    let hex = FIXTURE
+fn fixture_bytes(source: &str, name: &str) -> Vec<u8> {
+    let hex = source
         .lines()
         .filter_map(|line| line.split_once('='))
         .find_map(|(key, value)| (key == name).then_some(value))
@@ -34,7 +36,7 @@ fn assert_split_rotation_opens(
 ) -> Result<(), Error> {
     let descriptor = ContentDescriptor::decode(descriptor_bytes)?;
     let wrapper = WrappedKey::decode_for(&descriptor, &envelope.wrapped_key().encode())?;
-    let reconstructed = Envelope::from_parts(descriptor, wrapper);
+    let reconstructed = Envelope::from_parts(descriptor, wrapper)?;
     assert_eq!(
         reconstructed, *envelope,
         "decoding the split fields must reconstruct the rotated envelope"
@@ -51,6 +53,7 @@ fn assert_split_rotation_opens(
 
 #[test]
 fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Result<(), Error> {
+    assert_eq!(MAX_ENVELOPE_BYTES, 384);
     let old_key_id = KeyId::new("wrapping-2025")?;
     let old_keyring = Keyring::new(
         old_key_id.clone(),
@@ -64,11 +67,11 @@ fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Resu
         "record-bytes-v1",
     )?;
 
-    let identity_mac = MacKey::from_bytes([41_u8; 32]);
-    let identity = b"\x00\x00\x00\x0aaccount-42\x00\x00\x00\x09record-17";
-    let stable_tag = identity_mac.sign(identity);
-
     let sealed = old_keyring.seal(&context, b"portable secret")?;
+    assert_eq!(
+        sealed.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
     let stored_bytes = sealed.encode();
     let stored = SealedPayload::decode(&stored_bytes)?;
     let borrowed = BorrowedSealedPayload::decode(&stored_bytes)?;
@@ -149,13 +152,36 @@ fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Resu
         &body_before,
     )?;
 
+    Ok(())
+}
+
+#[test]
+fn independent_consumer_can_sign_and_verify_all_stable_mac_variants() -> Result<(), Error> {
+    let identity_mac = MacKey::from_bytes([41_u8; 32]);
+    let identity_mac_384 = MacKeySha384::from_bytes([42_u8; MAC_SHA384_BYTES]);
+    let identity_mac_512 = MacKeySha512::from_bytes([43_u8; MAC_SHA512_BYTES]);
+    let identity = b"\x00\x00\x00\x0aaccount-42\x00\x00\x00\x09record-17";
+
+    let stable_tag = identity_mac.sign(identity);
+    let stable_tag_384 = identity_mac_384.sign(identity);
+    let stable_tag_512 = identity_mac_512.sign(identity);
+
     assert_eq!(identity_mac.sign(identity), stable_tag);
     identity_mac.verify(identity, &stable_tag)?;
     assert_eq!(
         identity_mac.verify(b"different-record", &stable_tag),
         Err(Error::AuthenticationFailed)
     );
-
+    identity_mac_384.verify(identity, &stable_tag_384)?;
+    assert_eq!(
+        identity_mac_384.verify(b"different-record", &stable_tag_384),
+        Err(Error::AuthenticationFailed)
+    );
+    identity_mac_512.verify(identity, &stable_tag_512)?;
+    assert_eq!(
+        identity_mac_512.verify(b"different-record", &stable_tag_512),
+        Err(Error::AuthenticationFailed)
+    );
     Ok(())
 }
 
@@ -184,13 +210,13 @@ fn empty_plaintext_opens_from_both_composite_decoders() -> Result<(), Error> {
 }
 
 #[test]
-fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Error> {
-    let encoded = fixture_bytes("sealed_payload");
-    let expected_body = fixture_bytes("body");
-    let expected_plaintext = fixture_bytes("plaintext");
+fn independent_v2_fixture_opens_and_rejects_tampering() -> Result<(), Error> {
+    let encoded = fixture_bytes(FIXTURE_V2, "sealed_payload");
+    let expected_body = fixture_bytes(FIXTURE_V2, "body");
+    let expected_plaintext = fixture_bytes(FIXTURE_V2, "plaintext");
     let key_id = KeyId::try_from("primary-2026")?;
     assert_eq!(key_id.as_ref(), "primary-2026");
-    let master_key = SecretKey::try_from_slice(&fixture_bytes("master_key"))?;
+    let master_key = SecretKey::try_from_slice(&fixture_bytes(FIXTURE_V2, "master_key"))?;
     let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)])?;
     let context = Context::for_row(
         "example-service",
@@ -204,11 +230,11 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     let owned = SealedPayload::decode(&encoded)?;
     assert_eq!(
         borrowed.envelope().content_descriptor().format_version(),
-        FORMAT_VERSION
+        FormatVersion::V2
     );
     assert_eq!(
         borrowed.envelope().content_descriptor().payload_nonce(),
-        fixture_bytes("payload_nonce").as_slice()
+        fixture_bytes(FIXTURE_V2, "payload_nonce").as_slice()
     );
     let body_offset = encoded.len() - expected_body.len();
     assert!(expected_body.len() > TAG_BYTES);
@@ -258,6 +284,77 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     assert_eq!(
         missing_keyring.open(&context, borrowed.as_ref()).err(),
         Some(Error::KeyUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), Error> {
+    let encoded_v1 = fixture_bytes(FIXTURE_V1, "sealed_payload");
+    let expected_plaintext = fixture_bytes(FIXTURE_V1, "plaintext");
+    let key_id = KeyId::new("primary-2026")?;
+    let master_bytes = fixture_bytes(FIXTURE_V1, "master_key");
+    let context = Context::for_row(
+        "example-service",
+        "private-record",
+        b"account-42",
+        b"record-17",
+        "record-bytes-v1",
+    )?;
+
+    let decoded_v1 = BorrowedSealedPayload::decode(&encoded_v1)?;
+    assert_eq!(
+        decoded_v1.envelope().content_descriptor().format_version(),
+        FormatVersion::V1
+    );
+
+    // Phase 1: readers accept v1 + v2 while continuing to seal v1.
+    let phase1 = Keyring::new_with_policy(
+        key_id.clone(),
+        [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
+        FormatPolicy::MigrateReadV2SealV1,
+    )?;
+    assert_eq!(
+        phase1.open(&context, decoded_v1.as_ref())?.as_slice(),
+        expected_plaintext
+    );
+    let still_v1 = phase1.seal(&context, b"phase1 write")?;
+    assert_eq!(
+        still_v1.envelope().content_descriptor().format_version(),
+        FormatVersion::V1
+    );
+
+    // Phase 2: writers emit v2 and reseal v1 -> v2; v1 rewrap is rejected.
+    let phase2 = Keyring::new_with_policy(
+        key_id.clone(),
+        [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
+        FormatPolicy::MigrateReadV1SealV2,
+    )?;
+    assert_eq!(
+        phase2
+            .rewrap_envelope(&context, decoded_v1.envelope())
+            .err(),
+        Some(Error::LegacyFormatRequiresReseal)
+    );
+    let plaintext = phase2.open(&context, decoded_v1.as_ref())?;
+    let resealed_v2 = phase2.seal(&context, &plaintext)?;
+    assert_eq!(
+        resealed_v2.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
+
+    // Phase 3: default V2Only opens resealed v2 and rejects legacy v1.
+    let phase3 = Keyring::new(
+        key_id.clone(),
+        [(key_id, SecretKey::try_from_slice(&master_bytes)?)],
+    )?;
+    assert_eq!(
+        phase3.open(&context, decoded_v1.as_ref()).err(),
+        Some(Error::LegacyFormatDisabled)
+    );
+    assert_eq!(
+        phase3.open(&context, resealed_v2.as_ref())?.as_slice(),
+        expected_plaintext
     );
     Ok(())
 }
@@ -345,9 +442,9 @@ fn independent_consumer_derives_mac_key_and_frames_segments() -> Result<(), Erro
 
 #[test]
 fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(), Error> {
-    let raw_key = fixture_bytes("mac_key");
-    let message = fixture_bytes("mac_message");
-    let expected_tag = fixture_bytes("mac_tag");
+    let raw_key = fixture_bytes(FIXTURE_V1, "mac_key");
+    let message = fixture_bytes(FIXTURE_V1, "mac_message");
+    let expected_tag = fixture_bytes(FIXTURE_V1, "mac_tag");
     let key = MacKey::try_from_slice(&raw_key)?;
     assert_eq!(key.sign(&message).as_slice(), expected_tag.as_slice());
     key.verify(&message, &expected_tag)?;
@@ -369,13 +466,13 @@ fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(
         );
     }
 
-    let ikm = fixture_bytes("mac_hkdf_ikm");
-    let salt = fixture_bytes("mac_hkdf_salt");
-    let info = fixture_bytes("mac_hkdf_info");
+    let ikm = fixture_bytes(FIXTURE_V1, "mac_hkdf_ikm");
+    let salt = fixture_bytes(FIXTURE_V1, "mac_hkdf_salt");
+    let info = fixture_bytes(FIXTURE_V1, "mac_hkdf_info");
     let salted = MacKey::derive_hkdf(&ikm, Some(&salt), &info)?;
     let unsalted = MacKey::derive_hkdf(&ikm, None, &info)?;
-    let expected_salted_tag = fixture_bytes("mac_hkdf_tag");
-    let expected_unsalted_tag = fixture_bytes("mac_hkdf_unsalted_tag");
+    let expected_salted_tag = fixture_bytes(FIXTURE_V1, "mac_hkdf_tag");
+    let expected_unsalted_tag = fixture_bytes(FIXTURE_V1, "mac_hkdf_unsalted_tag");
     assert_eq!(
         salted.sign(&message).as_slice(),
         expected_salted_tag.as_slice()

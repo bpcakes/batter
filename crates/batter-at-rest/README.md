@@ -1,15 +1,15 @@
 # batter-at-rest
 
-`batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. It encrypts every payload with a random 32-byte data key, encrypts that data key under a purpose-derived master key, and authenticates an explicit application context. The same header-plus-body contract works for relational columns and object storage.
+`batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. By default (`FormatPolicy::V2Only`), it seals every payload with format version 2: AES-256-GCM, HKDF-SHA384 with a 32-byte per-wrap random salt, and a 32-byte CMT-4 payload key commitment authenticating an explicit application context. Format version 1 remains readable behind explicit migration policies (`FormatPolicy`) for zero-downtime rollouts. The same header-plus-body contract works for relational columns and object storage.
 
-The envelope side deliberately has one format and three operations: seal, open, and metadata-only rewrap. `MacKey` separately signs stable application identities with HMAC-SHA256; it does not define their message encoding or rotation policy. The API is synchronous and has no SQL, object-store, configuration, network, serde, or application dependency. Its only Batter dependency is `batter-core`, for `RedactedDiagnostic` on `Error`; the crate is supported only as part of Batter.
+The envelope side deliberately has fixed versioned suites (no in-band algorithm selector) and three operations: seal, open, and metadata-only rewrap. Separately, `MacKeySha384` (HMAC-SHA384, CNSA 1.0/2.0), `MacKeySha512` (HMAC-SHA512, CNSA 2.0), and `MacKey` (HMAC-SHA256, legacy/existing tags) sign stable application identities without defining their message encoding or rotation policy. The API is synchronous and has no SQL, object-store, configuration, network, serde, or application dependency. Its only Batter dependency is `batter-core`, for `RedactedDiagnostic` on `Error`; the crate is supported only as part of Batter.
 
 The fixed-byte encryption and MAC keys below are **demonstration-only**. Provision
 independent high-entropy keys using an operating-system cryptographic random
 source and load them through your application's protected key-management path.
 
 ```rust
-use batter_at_rest::{Context, KeyId, Keyring, SecretKey};
+use batter_at_rest::{Context, FormatVersion, KeyId, Keyring, SecretKey};
 
 let key_id = KeyId::new("primary-2026")?;
 let keyring = Keyring::new(
@@ -25,6 +25,10 @@ let context = Context::for_row(
 )?;
 
 let sealed = keyring.seal(&context, b"sensitive bytes")?;
+assert_eq!(
+    sealed.envelope().content_descriptor().format_version(),
+    FormatVersion::V2
+);
 let plaintext = keyring.open(&context, sealed.as_ref())?;
 assert_eq!(plaintext.as_slice(), b"sensitive bytes");
 # Ok::<(), batter_at_rest::Error>(())
@@ -57,10 +61,57 @@ assert_eq!(rotating.open(&context, stored_view)?.as_slice(), b"payload");
 
 Replace an existing `rewrap` plus `with_wrapped_key` pair with this one call.
 Existing wrapper-only and split-storage APIs remain for compatibility and
-explicit reconstruction. Old and new callers use the same version 1 bytes, so
-rollback needs no data conversion. Storage must compare-and-swap the complete
-old header or a revision covering every header change, and must fence stale key
-policy; the returned value does not prove those remote effects.
+explicit reconstruction (`Envelope::from_parts` and `with_wrapped_key` return
+`Result` and reject cross-version descriptor/wrapper pairs). Storage must
+compare-and-swap the complete old header or a revision covering every header
+change, and must fence stale key policy; the returned value does not prove
+those remote effects.
+
+Services migrating live version-1 records advance through three explicit
+`FormatPolicy` phases via `Keyring::new_with_policy`:
+
+1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** deploy readers
+   accepting `MAX_ENVELOPE_BYTES` (384 bytes) and both v1 and v2 while writers
+   continue sealing v1 (preserving instant rollback for older readers).
+2. **Cutover and backfill (`FormatPolicy::MigrateReadV1SealV2`):** seal new
+   records as v2 while continuing to open v1; `rewrap_envelope` rejects v1
+   headers with `Error::LegacyFormatRequiresReseal` so legacy records are
+   upgraded via open-and-reseal.
+3. **Sunset (`Keyring::new` / `FormatPolicy::V2Only`):** reject v1 once live
+   stores and required backups no longer contain version-1 records.
+
+```rust
+use batter_at_rest::{Context, FormatPolicy, FormatVersion, KeyId, Keyring, SecretKey};
+
+let id = KeyId::new("primary-2026")?;
+let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
+let phase1 = Keyring::new_with_policy(
+    id.clone(),
+    [(id.clone(), SecretKey::from_bytes([7; 32]))],
+    FormatPolicy::MigrateReadV2SealV1,
+)?;
+let legacy_v1 = phase1.seal(&context, b"live secret")?;
+assert_eq!(
+    legacy_v1.envelope().content_descriptor().format_version(),
+    FormatVersion::V1
+);
+
+let phase2 = Keyring::new_with_policy(
+    id.clone(),
+    [(id.clone(), SecretKey::from_bytes([7; 32]))],
+    FormatPolicy::MigrateReadV1SealV2,
+)?;
+let plaintext = phase2.open(&context, legacy_v1.as_ref())?;
+let upgraded_v2 = phase2.seal(&context, &plaintext)?;
+assert_eq!(
+    upgraded_v2.envelope().content_descriptor().format_version(),
+    FormatVersion::V2
+);
+
+let phase3 = Keyring::new(id.clone(), [(id, SecretKey::from_bytes([7; 32]))])?;
+assert_eq!(phase3.open(&context, upgraded_v2.as_ref())?.as_slice(), b"live secret");
+# Ok::<(), batter_at_rest::Error>(())
+```
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
@@ -69,7 +120,36 @@ concatenation so the consuming application must supply canonical framing
 [`MacKey::sign_segments`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
 for an executable length-prefixed framing example and
 [`MacKey::derive_hkdf`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
-for explicit HKDF-SHA256 key derivation.
+for explicit HKDF key derivation. Prefer `MacKeySha384` (48-byte, CNSA 1.0/2.0)
+or `MacKeySha512` (64-byte, CNSA 2.0) for new identities; retain `MacKey`
+(32-byte HMAC-SHA256) for existing SHA-256 identity contracts:
+
+```rust
+use batter_at_rest::{MAC_SHA384_BYTES, MAC_SHA512_BYTES, MacKeySha384, MacKeySha512};
+
+let key384 = MacKeySha384::from_bytes([9_u8; MAC_SHA384_BYTES]);
+let purpose = b"purpose";
+let message = b"message";
+let purpose_len = u32::try_from(purpose.len())
+    .expect("purpose fits u32")
+    .to_be_bytes();
+let message_len = u32::try_from(message.len())
+    .expect("message fits u32")
+    .to_be_bytes();
+let framed = [
+    purpose_len.as_slice(),
+    purpose.as_slice(),
+    message_len.as_slice(),
+    message.as_slice(),
+];
+let tag384 = key384.sign_segments(framed);
+key384.verify_segments(framed, &tag384)?;
+
+let key512 = MacKeySha512::from_bytes([11_u8; MAC_SHA512_BYTES]);
+let tag512 = key512.sign(b"message");
+key512.verify(b"message", &tag512)?;
+# Ok::<(), batter_at_rest::Error>(())
+```
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
 two byte slices without an HMAC key; see its rustdoc for the target-dependent
@@ -84,11 +164,13 @@ assert!(constant_time_eq(&stored_digest, &candidate_digest));
 ```
 
 The encoded `Envelope` contains metadata covered by authentication tags. Decoding
-and construction validate structure only; `open` authenticates the wrapper and
-body, while `rewrap_envelope` and the wrapper-only `rewrap` authenticate only
-the input wrapper. Its `ContentDescriptor` is
-immutable across rewrap and contains the format version and payload nonce. Its
-`WrappedKey` contains the wrapping-key ID, wrapping nonce, and encrypted data key.
+and construction validate structure only; `open` authenticates the wrapper,
+version-2 key commitment, and body, while `rewrap_envelope` and the
+wrapper-only `rewrap` authenticate the input wrapper (and version-2 key
+commitment) without reading the body. `ContentDescriptor` is immutable across
+rewrap and contains the format version, payload nonce, and (in version 2) the
+32-byte key commitment. `WrappedKey` contains the wrapping-key ID, (in version
+2) the 32-byte wrapping salt, the wrapping nonce, and the encrypted data key.
 `SealedPayload` combines an envelope with the ciphertext body. Its owned decoder
 copies the body after validating the complete encoding. For a stored composite,
 `BorrowedSealedPayload::decode(&encoded)` owns the decoded header and borrows the
@@ -102,11 +184,26 @@ fixed-size data key use zeroized stack scratch rather than heap buffers; the
 AAD and HKDF info buffers, the wrapper's key-ID copy and the owned outputs still
 allocate, so `seal`, `open` and rewrap are not allocation-free.
 
-The [version 1 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md) defines the normative bytes and limits.
+The [version 2 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v2.md)
+and [version 1 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md)
+define the normative bytes and limits.
+
 
 ## Security and lifecycle boundary
 
-The protected data is recoverable secrets and sensitive consumer content persisted in PostgreSQL, object storage, or backups. The in-scope attacker can read one of those stores or accidentally substitute ciphertext, wrappers, or descriptors between application owners, resources, purposes, and payload schemas. The trust boundary is the trusted application process, which holds keys and plaintext, to storage adapters, which hold authenticated metadata and ciphertext. AES-256-GCM prevents plaintext recovery from a read-only disclosure and rejects accidental cross-context or cross-part substitution. HKDF-SHA256 separates wrapping keys by namespace and purpose.
+The protected data is recoverable secrets and sensitive consumer content persisted in PostgreSQL, object storage, or backups. The in-scope attacker can read one of those stores or accidentally substitute ciphertext, wrappers, or descriptors between application owners, resources, purposes, and payload schemas. The trust boundary is the trusted application process, which holds keys and plaintext, to storage adapters, which hold authenticated metadata and ciphertext. AES-256-GCM prevents plaintext recovery from a read-only disclosure and rejects accidental cross-context or cross-part substitution. Version 2 derives single-use wrapping keys and key-committed payload encryption keys via HKDF-SHA384; version 1 derives wrapping keys by namespace and purpose via HKDF-SHA256.
+
+**Post-quantum, CNSA 2.0, and FIPS boundary:** `batter-at-rest` uses purely
+symmetric cryptography (no RSA, ECC, DH, or lattice primitives). Format version
+2 (`AES-256-GCM` + `HKDF-SHA384`), `MacKeySha384` (`HMAC-SHA384`), and
+`MacKeySha512` (`HMAC-SHA512`) align with CNSA 2.0 symmetric and hash
+algorithms. However, this pure-Rust crate is **not** a FIPS 140-3 validated
+cryptographic module or a NIAP-evaluated National Security System component;
+deployments requiring CNSSP 11 / FIPS 140-3 module validation must execute
+primitives inside a validated cryptographic module or HSM. In addition,
+symmetric at-rest encryption does not protect master keys in transit: operators
+must provision master keys and transport plaintext over post-quantum-protected
+TLS / KMS / HSM channels to mitigate harvest-now-decrypt-later collection.
 
 Authorization must succeed before decryption. Database constraints, transactions, retention, deletion, access control, and storage encryption remain necessary; this crate does not replace them. Storage-only encryption cannot authenticate the application's owner/resource/schema meaning and does not mitigate a store disclosure at the application boundary, which is why this control exists.
 
@@ -141,6 +238,6 @@ A key ID is a permanent name for one exact master-key value. Never replace the b
 
 Rewrap is routine key-rotation metadata work, not master-key compromise recovery: it preserves the existing data key and ciphertext body. If a master key is disclosed, an attacker with an old wrapper copy can still recover that data key after rewrap. Recovery therefore requires authorized open-and-reseal under an uncompromised master, producing a fresh data key and body, plus explicit handling of replicas, snapshots, and backups that retain old wrappers or plaintext.
 
-Version 1 uses random 96-bit GCM nonces. A consuming system must keep wrapper encryptions below `2^32` for each derived wrapping key—that is, each master-key, namespace, and purpose combination—and rotate the master key before reaching that bound. Aliases containing identical master bytes share one budget. Seal and different-key rewrap each perform one wrapper encryption; same-key rewrap performs none. This is an operational counter across every process using the same derived key, not a per-process allowance. The crate does not keep durable counts: the consuming key-configuration and provisioning boundary must assign and enforce a conservative lifetime or traffic ceiling before enabling writers. Payload encryption uses a fresh random data key for each seal.
+Version 2 derives a fresh single-use wrapping key per wrap using a 32-byte random salt, removing version 1's `2^32` wrapping-nonce ceiling. While migrating or sealing version 1 (`FormatPolicy::MigrateReadV2SealV1`), version 1's fixed-salt random 96-bit wrapping nonces still require keeping wrapper encryptions below `2^32` for each `(master-key, namespace, purpose)` derived wrapping key across all processes sharing those master bytes. Payload encryption uses a fresh random data key for each seal in both versions.
 
 This crate does not protect against a compromised application process, live-memory or allocator forensics, a root-equivalent host or deployment operator, a malicious database superuser able to rewrite the complete graph and observe application behavior, a compromised build/dependency path, or data already sent to an external provider. Zeroizing directly owned buffers does not claim erasure of copies in callers, crypto libraries, allocators, kernels, storage drivers, or backups.

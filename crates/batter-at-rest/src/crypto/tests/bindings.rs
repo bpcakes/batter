@@ -66,7 +66,7 @@ fn tenant_token_binding_authenticates_tenant_and_schema_and_differs_from_row_bin
     )
     .unwrap();
     let sealed = keyring.seal(&context, b"bearer-token").unwrap();
-    assert_eq!(context.encoded(), fixture()["tenant_context"]);
+    assert_eq!(context.encoded(), fixture_v1()["tenant_context"]);
     assert_eq!(
         keyring.open(&context, sealed.as_ref()).unwrap().as_slice(),
         b"bearer-token"
@@ -121,7 +121,7 @@ fn wrapper_key_id_substitution_fails_even_when_both_ids_have_identical_key_bytes
     wrapped_bytes[1..8].copy_from_slice(b"another");
     let substituted =
         WrappedKey::decode_for(sealed.envelope().content_descriptor(), &wrapped_bytes).unwrap();
-    let substituted_envelope = sealed.envelope().with_wrapped_key(substituted);
+    let substituted_envelope = sealed.envelope().with_wrapped_key(substituted).unwrap();
 
     assert_eq!(
         keyring
@@ -241,7 +241,7 @@ fn key_id_case_sensitivity_is_enforced_during_open_and_wrapping_aad() {
     wrapped_bytes[1..4].copy_from_slice(b"key");
     let substituted =
         WrappedKey::decode_for(sealed.envelope().content_descriptor(), &wrapped_bytes).unwrap();
-    let substituted_envelope = sealed.envelope().with_wrapped_key(substituted);
+    let substituted_envelope = sealed.envelope().with_wrapped_key(substituted).unwrap();
     assert_eq!(
         mixed_same_bytes
             .open(

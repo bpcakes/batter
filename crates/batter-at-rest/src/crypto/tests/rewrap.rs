@@ -42,7 +42,7 @@ fn same_key_rewrap_authenticates_and_returns_the_exact_envelope() {
     encoded[last] ^= 1;
     let tampered =
         WrappedKey::decode_for(sealed.envelope().content_descriptor(), &encoded).unwrap();
-    let tampered_envelope = sealed.envelope().with_wrapped_key(tampered);
+    let tampered_envelope = sealed.envelope().with_wrapped_key(tampered).unwrap();
     assert_eq!(
         keyring
             .rewrap_envelope(&context, &tampered_envelope)
@@ -53,7 +53,7 @@ fn same_key_rewrap_authenticates_and_returns_the_exact_envelope() {
     descriptor_bytes[2] ^= 1;
     let tampered_descriptor = ContentDescriptor::decode(&descriptor_bytes).unwrap();
     let tampered_envelope =
-        Envelope::from_parts(tampered_descriptor, sealed.envelope().wrapped_key().clone());
+        Envelope::from_parts(tampered_descriptor, sealed.envelope().wrapped_key().clone()).unwrap();
     assert_eq!(
         keyring
             .rewrap_envelope(&context, &tampered_envelope)
@@ -150,7 +150,7 @@ fn different_key_rewrap_changes_only_metadata_and_supports_split_storage() {
         &rotated_envelope.wrapped_key().encode(),
     )
     .unwrap();
-    let decoded_envelope = Envelope::from_parts(decoded_descriptor, decoded_wrapper);
+    let decoded_envelope = Envelope::from_parts(decoded_descriptor, decoded_wrapper).unwrap();
     assert_eq!(
         new_only
             .open(
@@ -163,7 +163,10 @@ fn different_key_rewrap_changes_only_metadata_and_supports_split_storage() {
     );
 
     let low_level_wrapper = rotating.rewrap(&context, sealed.envelope()).unwrap();
-    let low_level_envelope = sealed.envelope().with_wrapped_key(low_level_wrapper);
+    let low_level_envelope = sealed
+        .envelope()
+        .with_wrapped_key(low_level_wrapper)
+        .unwrap();
     assert_eq!(
         new_only
             .open(
@@ -177,20 +180,26 @@ fn different_key_rewrap_changes_only_metadata_and_supports_split_storage() {
 }
 
 #[test]
-fn canonical_rewrap_uses_one_fresh_nonce_and_rejects_extracted_cross_descriptor_wrapper() {
+fn canonical_rewrap_uses_fresh_salt_and_nonce_and_rejects_cross_descriptor_wrapper() {
     let old = keyring("old", &[("old", 1)]);
     let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
     let first = old.seal(&context, b"first").unwrap();
     let second = old.seal(&context, b"second").unwrap();
     let first_before = first.encode();
+    let salt = [0xC5; WRAPPING_SALT_BYTES];
     let nonce = [0xA5; NONCE_BYTES];
-    let mut random = FixedRandom::new(nonce.to_vec());
+    let mut random = FixedRandom::new([salt.as_slice(), nonce.as_slice()].concat());
 
     let rotated = rotating
         .rewrap_envelope_with_random(&context, first.envelope(), &mut random)
         .unwrap();
     assert!(random.is_exhausted());
+    assert_eq!(rotated.wrapped_key().salt(), Some(&salt));
+    assert_ne!(
+        rotated.wrapped_key().salt(),
+        first.envelope().wrapped_key().salt()
+    );
     assert_eq!(rotated.wrapped_key().nonce(), &nonce);
     assert_eq!(
         rotated.content_descriptor(),
@@ -201,7 +210,8 @@ fn canonical_rewrap_uses_one_fresh_nonce_and_rejects_extracted_cross_descriptor_
     let mismatched = Envelope::from_parts(
         second.envelope().content_descriptor().clone(),
         rotated.wrapped_key().clone(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         rotating
             .open(
@@ -214,11 +224,112 @@ fn canonical_rewrap_uses_one_fresh_nonce_and_rejects_extracted_cross_descriptor_
 }
 
 #[test]
+fn v1_rewrap_under_phase1_policy_uses_one_fresh_nonce() {
+    let old = keyring_with_policy("old", &[("old", 1)], FormatPolicy::MigrateReadV2SealV1);
+    let rotating = keyring_with_policy(
+        "new",
+        &[("old", 1), ("new", 2)],
+        FormatPolicy::MigrateReadV2SealV1,
+    );
+    let context = row_context();
+    let sealed = old.seal(&context, b"legacy payload").unwrap();
+    let nonce = [0x99; NONCE_BYTES];
+    let mut random = FixedRandom::new(nonce.to_vec());
+
+    let rotated = rotating
+        .rewrap_envelope_with_random(&context, sealed.envelope(), &mut random)
+        .unwrap();
+    assert!(random.is_exhausted());
+    assert_eq!(rotated.wrapped_key().salt(), None);
+    assert_eq!(rotated.wrapped_key().nonce(), &nonce);
+    assert_eq!(
+        rotating
+            .open(
+                &context,
+                SealedPayloadRef::new(&rotated, sealed.ciphertext()).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        b"legacy payload"
+    );
+}
+
+#[test]
+fn v1_same_key_rewrap_under_phase1_policy_authenticates_before_returning() {
+    let phase1 = keyring_with_policy(
+        "primary",
+        &[("primary", 7)],
+        FormatPolicy::MigrateReadV2SealV1,
+    );
+    let context = row_context();
+    let sealed = phase1.seal(&context, b"legacy payload").unwrap();
+
+    let replacement = phase1.rewrap_envelope(&context, sealed.envelope()).unwrap();
+    assert_eq!(replacement, *sealed.envelope());
+    assert_eq!(replacement.encode(), sealed.envelope().encode());
+    assert_eq!(
+        phase1
+            .rewrap_envelope_with_random(&context, sealed.envelope(), &mut FailingRandom)
+            .unwrap(),
+        *sealed.envelope()
+    );
+    assert_eq!(
+        phase1.rewrap(&context, sealed.envelope()).unwrap(),
+        *sealed.envelope().wrapped_key()
+    );
+
+    let wrong_context = Context::for_row(
+        "example-service",
+        "private-record",
+        b"account-42",
+        b"record-18",
+        "record-bytes-v1",
+    )
+    .unwrap();
+    assert_eq!(
+        phase1
+            .rewrap_envelope(&wrong_context, sealed.envelope())
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+
+    let mut encoded = sealed.envelope().wrapped_key().encode();
+    let last = encoded.len() - 1;
+    encoded[last] ^= 1;
+    let tampered =
+        WrappedKey::decode_for(sealed.envelope().content_descriptor(), &encoded).unwrap();
+    let tampered_envelope = sealed.envelope().with_wrapped_key(tampered).unwrap();
+    assert_eq!(
+        phase1
+            .rewrap_envelope(&context, &tampered_envelope)
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+
+    let mut descriptor_bytes = sealed.envelope().content_descriptor().encode();
+    descriptor_bytes[2] ^= 1;
+    let tampered_descriptor = ContentDescriptor::decode(&descriptor_bytes).unwrap();
+    let tampered_envelope =
+        Envelope::from_parts(tampered_descriptor, sealed.envelope().wrapped_key().clone()).unwrap();
+    assert_eq!(
+        phase1
+            .rewrap_envelope(&context, &tampered_envelope)
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+#[test]
 fn later_randomness_failures_and_changed_key_rewrap_return_only_errors() {
     let old = keyring("old", &[("old", 1)]);
     let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
-    for available in [0, SECRET_KEY_BYTES, SECRET_KEY_BYTES + NONCE_BYTES] {
+    for available in [
+        0,
+        SECRET_KEY_BYTES,
+        SECRET_KEY_BYTES + NONCE_BYTES,
+        SECRET_KEY_BYTES + NONCE_BYTES + WRAPPING_SALT_BYTES,
+    ] {
         let mut random = FixedRandom::new(vec![0x42; available]);
         assert_eq!(
             old.seal_with_random(&context, b"payload", &mut random)

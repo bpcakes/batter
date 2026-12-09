@@ -1,108 +1,221 @@
-use std::{fmt, str};
+use std::fmt;
 
-use crate::{
-    Error, FORMAT_VERSION, MAX_BODY_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_ID_BYTES, NONCE_BYTES,
-    SECRET_KEY_BYTES, TAG_BYTES, key::KeyId,
+mod codec;
+
+use codec::{
+    Decoder, MAX_V1_WRAPPED_KEY_BYTES, MAX_V2_WRAPPED_KEY_BYTES, V1_DESCRIPTOR_BYTES,
+    V2_DESCRIPTOR_BYTES, decode_descriptor, decode_wrapped_key, encode_descriptor,
+    encode_wrapped_key, push_u16_length, validate_body, validate_body_length,
 };
 
-const DESCRIPTOR_BYTES: usize = 2 + NONCE_BYTES;
+use crate::{
+    Error, FORMAT_VERSION_V1, FORMAT_VERSION_V2, KEY_COMMITMENT_BYTES, MAX_ENVELOPE_BYTES,
+    NONCE_BYTES, SECRET_KEY_BYTES, TAG_BYTES, WRAPPING_SALT_BYTES, key::KeyId,
+};
+
 pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
-const MAX_WRAPPED_KEY_BYTES: usize =
-    1 + MAX_KEY_ID_BYTES + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
-const MAX_CANONICAL_ENVELOPE_BYTES: usize = 4 + 2 + DESCRIPTOR_BYTES + 2 + MAX_WRAPPED_KEY_BYTES;
+const MAX_V1_CANONICAL_ENVELOPE_BYTES: usize =
+    4 + 2 + V1_DESCRIPTOR_BYTES + 2 + MAX_V1_WRAPPED_KEY_BYTES;
+const MAX_V2_CANONICAL_ENVELOPE_BYTES: usize =
+    4 + 2 + V2_DESCRIPTOR_BYTES + 2 + MAX_V2_WRAPPED_KEY_BYTES;
 const _: () = assert!(
-    MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
-    "the largest canonical header must fit the envelope limit"
+    MAX_V1_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES
+        && MAX_V2_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
+    "the largest canonical v1 and v2 headers must fit the envelope limit"
 );
 const ENVELOPE_MAGIC: &[u8; 4] = b"ATRE";
 const SEALED_MAGIC: &[u8; 4] = b"ATRS";
 
-/// Structurally validated content metadata: cryptographic format and payload nonce.
-/// Decoding does not authenticate these values; successful cryptographic operations do.
+/// Cryptographic envelope format version.
+///
+/// Migration: `FORMAT_VERSION` was replaced by [`FormatVersion`],
+/// [`FORMAT_VERSION_V1`], and [`FORMAT_VERSION_V2`];
+/// [`ContentDescriptor::format_version`] now returns this exhaustive enum
+/// instead of a raw `u8`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FormatVersion {
+    /// Legacy format version 1: AES-256-GCM, HKDF-SHA256, fixed wrapping salt.
+    V1 = FORMAT_VERSION_V1,
+    /// Current CNSA 2.0 format version 2: AES-256-GCM, HKDF-SHA384, 32-byte
+    /// per-wrap random salt, and 32-byte CMT-4 payload key commitment.
+    V2 = FORMAT_VERSION_V2,
+}
+
+impl FormatVersion {
+    /// Returns the wire-format version byte (`1` or `2`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) const fn from_u8(byte: u8) -> Result<Self, Error> {
+        match byte {
+            FORMAT_VERSION_V1 => Ok(Self::V1),
+            FORMAT_VERSION_V2 => Ok(Self::V2),
+            _ => Err(Error::UnsupportedVersion),
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum DescriptorBody {
+    V1 {
+        payload_nonce: [u8; NONCE_BYTES],
+    },
+    V2 {
+        payload_nonce: [u8; NONCE_BYTES],
+        key_commitment: [u8; KEY_COMMITMENT_BYTES],
+    },
+}
+
+/// Structurally validated content metadata: cryptographic format, payload
+/// nonce, and (in version 2) payload key commitment.
+///
+/// Decoding does not authenticate these values; successful cryptographic
+/// operations do.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ContentDescriptor {
-    format_version: u8,
-    payload_nonce: [u8; NONCE_BYTES],
+    body: DescriptorBody,
 }
 
 impl ContentDescriptor {
-    pub(crate) fn new(payload_nonce: [u8; NONCE_BYTES]) -> Self {
+    pub(crate) fn new_v1(payload_nonce: [u8; NONCE_BYTES]) -> Self {
         Self {
-            format_version: FORMAT_VERSION,
-            payload_nonce,
+            body: DescriptorBody::V1 { payload_nonce },
         }
     }
 
-    /// Decodes one exact canonical descriptor.
+    pub(crate) fn new_v2(
+        payload_nonce: [u8; NONCE_BYTES],
+        key_commitment: [u8; KEY_COMMITMENT_BYTES],
+    ) -> Self {
+        Self {
+            body: DescriptorBody::V2 {
+                payload_nonce,
+                key_commitment,
+            },
+        }
+    }
+
+    pub(crate) fn from_body(body: DescriptorBody) -> Self {
+        Self { body }
+    }
+
+    /// Decodes one exact canonical descriptor (version 1 or version 2).
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut decoder = Decoder::new(bytes);
-        let format_version = decoder.byte()?;
-        if format_version != FORMAT_VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
-        if usize::from(decoder.byte()?) != NONCE_BYTES {
-            return Err(Error::MalformedEncoding);
-        }
-        let payload_nonce = decoder.array()?;
-        decoder.finish()?;
-        Ok(Self {
-            format_version,
-            payload_nonce,
-        })
+        decode_descriptor(bytes)
     }
 
-    /// Encodes the descriptor as exactly 14 canonical bytes.
+    /// Encodes the descriptor canonically (14 bytes for version 1, 47 bytes for
+    /// version 2).
+    ///
+    /// Migration: `ContentDescriptor::encode` previously returned `[u8; 14]`
+    /// for version 1 only; it now returns `Vec<u8>` to carry both versions.
     #[must_use]
-    pub fn encode(&self) -> [u8; DESCRIPTOR_BYTES] {
-        let mut encoded = [0_u8; DESCRIPTOR_BYTES];
-        encoded[0] = self.format_version;
-        encoded[1] = NONCE_BYTES as u8;
-        encoded[2..].copy_from_slice(&self.payload_nonce);
-        encoded
+    pub fn encode(&self) -> Vec<u8> {
+        encode_descriptor(&self.body)
     }
 
     /// Returns the cryptographic format version.
+    ///
+    /// Migration: `ContentDescriptor::format_version` previously returned a raw
+    /// `u8`; it now returns the exhaustive [`FormatVersion`] enum.
     #[must_use]
-    pub fn format_version(&self) -> u8 {
-        self.format_version
+    pub fn format_version(&self) -> FormatVersion {
+        match self.body {
+            DescriptorBody::V1 { .. } => FormatVersion::V1,
+            DescriptorBody::V2 { .. } => FormatVersion::V2,
+        }
     }
 
     /// Returns the payload nonce; decoding alone does not authenticate it.
     #[must_use]
     pub fn payload_nonce(&self) -> &[u8; NONCE_BYTES] {
-        &self.payload_nonce
+        match &self.body {
+            DescriptorBody::V1 { payload_nonce } | DescriptorBody::V2 { payload_nonce, .. } => {
+                payload_nonce
+            }
+        }
+    }
+
+    pub(crate) fn body(&self) -> &DescriptorBody {
+        &self.body
     }
 }
 
 impl fmt::Debug for ContentDescriptor {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContentDescriptor")
-            .field("format_version", &self.format_version)
-            .field("payload_nonce", &"<redacted>")
-            .finish()
+        match self.body {
+            DescriptorBody::V1 { .. } => formatter
+                .debug_struct("ContentDescriptor")
+                .field("format_version", &FormatVersion::V1)
+                .field("payload_nonce", &"<redacted>")
+                .finish(),
+            DescriptorBody::V2 { .. } => formatter
+                .debug_struct("ContentDescriptor")
+                .field("format_version", &FormatVersion::V2)
+                .field("payload_nonce", &"<redacted>")
+                .field("key_commitment", &"<redacted>")
+                .finish(),
+        }
     }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum WrappedKeyBody {
+    V1 {
+        key_id: KeyId,
+        nonce: [u8; NONCE_BYTES],
+        encrypted_data_key: [u8; WRAPPED_DATA_KEY_BYTES],
+    },
+    V2 {
+        key_id: KeyId,
+        salt: [u8; WRAPPING_SALT_BYTES],
+        nonce: [u8; NONCE_BYTES],
+        encrypted_data_key: [u8; WRAPPED_DATA_KEY_BYTES],
+    },
 }
 
 /// Structurally validated metadata containing an encrypted data key and its tag.
 #[derive(Clone, Eq, PartialEq)]
 pub struct WrappedKey {
-    key_id: KeyId,
-    nonce: [u8; NONCE_BYTES],
-    encrypted_data_key: [u8; WRAPPED_DATA_KEY_BYTES],
+    body: WrappedKeyBody,
 }
 
 impl WrappedKey {
-    pub(crate) fn new(
+    pub(crate) fn new_v1(
         key_id: KeyId,
         nonce: [u8; NONCE_BYTES],
         encrypted_data_key: [u8; WRAPPED_DATA_KEY_BYTES],
     ) -> Self {
         Self {
-            key_id,
-            nonce,
-            encrypted_data_key,
+            body: WrappedKeyBody::V1 {
+                key_id,
+                nonce,
+                encrypted_data_key,
+            },
         }
+    }
+
+    pub(crate) fn new_v2(
+        key_id: KeyId,
+        salt: [u8; WRAPPING_SALT_BYTES],
+        nonce: [u8; NONCE_BYTES],
+        encrypted_data_key: [u8; WRAPPED_DATA_KEY_BYTES],
+    ) -> Self {
+        Self {
+            body: WrappedKeyBody::V2 {
+                key_id,
+                salt,
+                nonce,
+                encrypted_data_key,
+            },
+        }
+    }
+
+    pub(crate) fn from_body(body: WrappedKeyBody) -> Self {
+        Self { body }
     }
 
     /// Low-level reconstruction: decodes one exact canonical wrapper for the
@@ -113,71 +226,77 @@ impl WrappedKey {
     /// split-storage readers must keep the decoded descriptor, wrapper, and body
     /// from the same authoritative record before authenticating them with `open`.
     pub fn decode_for(descriptor: &ContentDescriptor, bytes: &[u8]) -> Result<Self, Error> {
-        if descriptor.format_version != FORMAT_VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
-        let mut decoder = Decoder::new(bytes);
-        let key_id_length = usize::from(decoder.byte()?);
-        let key_id_bytes = decoder.take(key_id_length)?;
-        let key_id = KeyId::new(str::from_utf8(key_id_bytes).map_err(|_| Error::InvalidKeyId)?)?;
-        if usize::from(decoder.byte()?) != NONCE_BYTES {
-            return Err(Error::MalformedEncoding);
-        }
-        let nonce = decoder.array()?;
-        if usize::from(decoder.u16()?) != WRAPPED_DATA_KEY_BYTES {
-            return Err(Error::MalformedEncoding);
-        }
-        let encrypted_data_key = decoder.array()?;
-        decoder.finish()?;
-        Ok(Self {
-            key_id,
-            nonce,
-            encrypted_data_key,
-        })
+        decode_wrapped_key(descriptor.format_version(), bytes)
     }
 
     /// Encodes this wrapper without duplicating the descriptor's format version.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let key_id = self.key_id.as_str().as_bytes();
-        let mut encoded =
-            Vec::with_capacity(1 + key_id.len() + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES);
-        encoded.push(u8::try_from(key_id.len()).expect("validated key ID fits u8"));
-        encoded.extend_from_slice(key_id);
-        encoded.push(NONCE_BYTES as u8);
-        encoded.extend_from_slice(&self.nonce);
-        encoded.extend_from_slice(&(WRAPPED_DATA_KEY_BYTES as u16).to_be_bytes());
-        encoded.extend_from_slice(&self.encrypted_data_key);
-        encoded
+        encode_wrapped_key(&self.body)
+    }
+
+    /// Returns the format version for which this wrapper was decoded or built.
+    #[must_use]
+    pub fn format_version(&self) -> FormatVersion {
+        match self.body {
+            WrappedKeyBody::V1 { .. } => FormatVersion::V1,
+            WrappedKeyBody::V2 { .. } => FormatVersion::V2,
+        }
     }
 
     /// Returns the configured master-key ID needed to open this wrapper.
     #[must_use]
     pub fn key_id(&self) -> &KeyId {
-        &self.key_id
+        match &self.body {
+            WrappedKeyBody::V1 { key_id, .. } | WrappedKeyBody::V2 { key_id, .. } => key_id,
+        }
     }
 
+    pub(crate) fn body(&self) -> &WrappedKeyBody {
+        &self.body
+    }
+
+    #[cfg(test)]
+    pub(crate) fn salt(&self) -> Option<&[u8; WRAPPING_SALT_BYTES]> {
+        match &self.body {
+            WrappedKeyBody::V1 { .. } => None,
+            WrappedKeyBody::V2 { salt, .. } => Some(salt),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn nonce(&self) -> &[u8; NONCE_BYTES] {
-        &self.nonce
-    }
-
-    pub(crate) fn encrypted_data_key(&self) -> &[u8; WRAPPED_DATA_KEY_BYTES] {
-        &self.encrypted_data_key
+        match &self.body {
+            WrappedKeyBody::V1 { nonce, .. } | WrappedKeyBody::V2 { nonce, .. } => nonce,
+        }
     }
 }
 
 impl fmt::Debug for WrappedKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WrappedKey")
-            .field("key_id", &"<redacted>")
-            .field("nonce", &"<redacted>")
-            .field("encrypted_data_key", &"<redacted>")
-            .finish()
+        match self.body {
+            WrappedKeyBody::V1 { .. } => formatter
+                .debug_struct("WrappedKey")
+                .field("format_version", &FormatVersion::V1)
+                .field("key_id", &"<redacted>")
+                .field("nonce", &"<redacted>")
+                .field("encrypted_data_key", &"<redacted>")
+                .finish(),
+            WrappedKeyBody::V2 { .. } => formatter
+                .debug_struct("WrappedKey")
+                .field("format_version", &FormatVersion::V2)
+                .field("key_id", &"<redacted>")
+                .field("salt", &"<redacted>")
+                .field("nonce", &"<redacted>")
+                .field("encrypted_data_key", &"<redacted>")
+                .finish(),
+        }
     }
 }
 
-/// A structurally validated header with immutable content and rotatable key metadata.
+/// A structurally validated header with immutable content and rotatable key
+/// metadata guaranteed to share one [`FormatVersion`].
+///
 /// Construction and decoding do not verify authentication tags.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Envelope {
@@ -186,21 +305,32 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Low-level reconstruction: combines independently validated parts.
+    /// Low-level reconstruction: combines independently validated parts of the
+    /// same [`FormatVersion`].
     ///
-    /// This does not authenticate their pairing. Prefer
+    /// Rejects cross-version pairs with [`Error::VersionMismatch`]. This does
+    /// not authenticate descriptor/wrapper pairing. Prefer
     /// [`crate::Keyring::rewrap_envelope`] when rotating a complete header;
     /// split-storage callers must retain the original descriptor and wrapper
     /// association and authenticate before using the resulting envelope.
-    #[must_use]
-    pub fn from_parts(descriptor: ContentDescriptor, wrapped_key: WrappedKey) -> Self {
-        Self {
+    ///
+    /// Migration: `Envelope::from_parts` now returns `Result<Self, Error>` and
+    /// rejects cross-version descriptor/wrapper pairs with
+    /// [`Error::VersionMismatch`].
+    pub fn from_parts(
+        descriptor: ContentDescriptor,
+        wrapped_key: WrappedKey,
+    ) -> Result<Self, Error> {
+        if descriptor.format_version() != wrapped_key.format_version() {
+            return Err(Error::VersionMismatch);
+        }
+        Ok(Self {
             descriptor,
             wrapped_key,
-        }
+        })
     }
 
-    /// Decodes one exact canonical envelope header.
+    /// Decodes one exact canonical envelope header (version 1 or version 2).
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_ENVELOPE_BYTES {
             return Err(Error::MalformedEncoding);
@@ -246,17 +376,17 @@ impl Envelope {
     }
 
     /// Low-level compatibility: returns a header with this descriptor and the
-    /// supplied replacement wrapper.
+    /// supplied replacement wrapper of the same [`FormatVersion`].
     ///
-    /// The wrapper may belong to another descriptor; the mismatch is rejected
-    /// only when authentication runs. Prefer
+    /// Rejects cross-version wrappers with [`Error::VersionMismatch`]. A
+    /// same-version wrapper may still belong to another descriptor; that
+    /// mismatch is rejected only when authentication runs. Prefer
     /// [`crate::Keyring::rewrap_envelope`] for ordinary key rotation.
-    #[must_use]
-    pub fn with_wrapped_key(&self, wrapped_key: WrappedKey) -> Self {
-        Self {
-            descriptor: self.descriptor.clone(),
-            wrapped_key,
-        }
+    ///
+    /// Migration: `Envelope::with_wrapped_key` now returns `Result<Self, Error>`
+    /// and rejects cross-version wrappers with [`Error::VersionMismatch`].
+    pub fn with_wrapped_key(&self, wrapped_key: WrappedKey) -> Result<Self, Error> {
+        Self::from_parts(self.descriptor.clone(), wrapped_key)
     }
 }
 
@@ -505,86 +635,6 @@ impl fmt::Debug for SealedPayloadRef<'_> {
             .field("ciphertext", &"<redacted>")
             .field("ciphertext_len", &self.ciphertext.len())
             .finish()
-    }
-}
-
-fn validate_body(ciphertext: &[u8]) -> Result<(), Error> {
-    validate_body_length(ciphertext.len())
-}
-
-fn validate_body_length(length: usize) -> Result<(), Error> {
-    if !(TAG_BYTES..=MAX_BODY_BYTES).contains(&length) {
-        return Err(Error::MalformedEncoding);
-    }
-    Ok(())
-}
-
-fn push_u16_length(target: &mut Vec<u8>, value: &[u8]) {
-    let length = u16::try_from(value.len()).expect("validated encoding component fits u16");
-    target.extend_from_slice(&length.to_be_bytes());
-    target.extend_from_slice(value);
-}
-
-struct Decoder<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> Decoder<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn byte(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Error> {
-        Ok(u16::from_be_bytes(self.array()?))
-    }
-
-    fn u32(&mut self) -> Result<u32, Error> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| Error::MalformedEncoding)
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
-        if length > self.remaining.len() {
-            return Err(Error::MalformedEncoding);
-        }
-        let (value, remaining) = self.remaining.split_at(length);
-        self.remaining = remaining;
-        Ok(value)
-    }
-
-    fn magic(&mut self, expected: &[u8]) -> Result<(), Error> {
-        if self.take(expected.len())? != expected {
-            return Err(Error::MalformedEncoding);
-        }
-        Ok(())
-    }
-
-    fn decode_length_prefixed_u16<T>(
-        &mut self,
-        decode: impl FnOnce(&'a [u8]) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let length = usize::from(self.u16()?);
-        let bytes = self.take(length)?;
-        decode(bytes).map_err(|error| match error {
-            Error::TrailingData => Error::MalformedEncoding,
-            other => other,
-        })
-    }
-
-    fn finish(self) -> Result<(), Error> {
-        if !self.remaining.is_empty() {
-            return Err(Error::TrailingData);
-        }
-        Ok(())
     }
 }
 

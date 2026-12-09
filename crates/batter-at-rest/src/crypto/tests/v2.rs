@@ -1,0 +1,289 @@
+use super::*;
+
+#[test]
+fn deterministic_v2_envelope_matches_the_independent_node_fixture() {
+    let fixture = fixture_v2();
+    let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
+    let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
+    let keyring = Keyring::new(
+        KeyId::new(key_id).unwrap(),
+        [(
+            KeyId::new(key_id).unwrap(),
+            SecretKey::from_bytes(master_key),
+        )],
+    )
+    .unwrap();
+    let context = row_context();
+    assert_eq!(context.encoded(), fixture["context"]);
+    let mut random = FixedRandom::new(
+        [
+            fixture["data_key"].as_slice(),
+            fixture["payload_nonce"].as_slice(),
+            fixture["wrapping_salt"].as_slice(),
+            fixture["wrapping_nonce"].as_slice(),
+        ]
+        .concat(),
+    );
+
+    let sealed = keyring
+        .seal_with_random(&context, &fixture["plaintext"], &mut random)
+        .unwrap();
+    assert!(random.is_exhausted());
+    assert_eq!(
+        sealed.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
+    assert_eq!(
+        sealed.envelope().content_descriptor().encode().as_slice(),
+        fixture["descriptor"]
+    );
+    assert_eq!(
+        sealed.envelope().wrapped_key().encode(),
+        fixture["wrapped_key"]
+    );
+    assert_eq!(sealed.envelope().encode(), fixture["envelope"]);
+    assert_eq!(sealed.ciphertext(), fixture["body"]);
+    assert_eq!(sealed.encode(), fixture["sealed_payload"]);
+
+    let stored_descriptor = ContentDescriptor::decode(&fixture["descriptor"]).unwrap();
+    let stored_wrapper =
+        WrappedKey::decode_for(&stored_descriptor, &fixture["wrapped_key"]).unwrap();
+    let stored_envelope = Envelope::from_parts(stored_descriptor, stored_wrapper).unwrap();
+    assert_eq!(
+        keyring
+            .open(
+                &context,
+                SealedPayloadRef::new(&stored_envelope, &fixture["body"]).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+
+    let stored_composite = SealedPayload::decode(&fixture["sealed_payload"]).unwrap();
+    assert_eq!(
+        keyring
+            .open(&context, stored_composite.as_ref())
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+    let borrowed_composite = BorrowedSealedPayload::decode(&fixture["sealed_payload"]).unwrap();
+    assert_eq!(borrowed_composite.envelope(), stored_composite.envelope());
+    assert_eq!(borrowed_composite.ciphertext(), fixture["body"]);
+    assert_eq!(
+        keyring
+            .open(&context, borrowed_composite.as_ref())
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+}
+
+#[test]
+fn three_phase_rollout_policies_enforce_v1_and_v2_boundaries() {
+    let context = row_context();
+    let phase1_old = keyring_with_policy("old", &[("old", 7)], FormatPolicy::MigrateReadV2SealV1);
+    let phase1_rotating = keyring_with_policy(
+        "new",
+        &[("old", 7), ("new", 9)],
+        FormatPolicy::MigrateReadV2SealV1,
+    );
+    let phase2 = keyring_with_policy(
+        "new",
+        &[("old", 7), ("new", 9)],
+        FormatPolicy::MigrateReadV1SealV2,
+    );
+    let phase3 = keyring("new", &[("old", 7), ("new", 9)]);
+
+    // Phase 1 seals v1, opens v1 and v2, and preserves each version on rewrap.
+    let v1_record = phase1_old.seal(&context, b"live v1 secret").unwrap();
+    assert_eq!(
+        v1_record.envelope().content_descriptor().format_version(),
+        FormatVersion::V1
+    );
+    let v1_rotated = phase1_rotating
+        .rewrap_envelope(&context, v1_record.envelope())
+        .unwrap();
+    assert_eq!(
+        v1_rotated.content_descriptor().format_version(),
+        FormatVersion::V1
+    );
+    assert_eq!(v1_rotated.wrapped_key().key_id().as_str(), "new");
+    assert_eq!(
+        phase1_rotating
+            .open(
+                &context,
+                SealedPayloadRef::new(&v1_rotated, v1_record.ciphertext()).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        b"live v1 secret"
+    );
+
+    // Phase 2 seals v2, still opens v1, and rejects v1 rewrap so callers reseal.
+    let v2_record = phase2.seal(&context, b"fresh v2 secret").unwrap();
+    assert_eq!(
+        v2_record.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
+    assert_eq!(
+        phase1_rotating
+            .open(&context, v2_record.as_ref())
+            .unwrap()
+            .as_slice(),
+        b"fresh v2 secret"
+    );
+    assert_eq!(
+        phase2
+            .open(&context, v1_record.as_ref())
+            .unwrap()
+            .as_slice(),
+        b"live v1 secret"
+    );
+    assert_eq!(
+        phase2
+            .rewrap_envelope(&context, v1_record.envelope())
+            .unwrap_err(),
+        Error::LegacyFormatRequiresReseal
+    );
+    assert_eq!(
+        phase2.rewrap(&context, v1_record.envelope()).unwrap_err(),
+        Error::LegacyFormatRequiresReseal
+    );
+
+    // Reseal upgrades v1 -> v2, which Phase 3 (V2Only) opens while rejecting v1.
+    let plaintext = phase2.open(&context, v1_record.as_ref()).unwrap();
+    let resealed = phase2.seal(&context, &plaintext).unwrap();
+    assert_eq!(
+        resealed.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
+
+    assert_eq!(
+        phase3.open(&context, v1_record.as_ref()).unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        phase3
+            .rewrap_envelope(&context, v1_record.envelope())
+            .unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        phase3.rewrap(&context, v1_record.envelope()).unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        phase3.open(&context, resealed.as_ref()).unwrap().as_slice(),
+        b"live v1 secret"
+    );
+    assert_eq!(
+        phase3
+            .open(&context, v2_record.as_ref())
+            .unwrap()
+            .as_slice(),
+        b"fresh v2 secret"
+    );
+}
+
+#[test]
+fn forged_wrapper_with_wrong_key_commitment_is_rejected_on_open_and_rewrap() {
+    let context = row_context();
+    let ring = keyring("primary", &[("primary", 7)]);
+    let sealed = ring.seal(&context, b"committed payload").unwrap();
+
+    // Unwrap the real data key, forge a valid wrapper over a descriptor whose
+    // key commitment was flipped, and verify the explicit CMT-4 check rejects it.
+    let data_key = ring
+        .unwrap_v2_data_key(&context, sealed.envelope())
+        .unwrap();
+    let DescriptorBody::V2 {
+        payload_nonce,
+        mut key_commitment,
+    } = *sealed.envelope().content_descriptor().body()
+    else {
+        panic!("expected v2 descriptor");
+    };
+    key_commitment[0] ^= 0x80;
+    let forged_descriptor = ContentDescriptor::new_v2(payload_nonce, key_commitment);
+    let forged_wrapper = ring
+        .wrap_v2_data_key(
+            &context,
+            &forged_descriptor,
+            [0x66; WRAPPING_SALT_BYTES],
+            [0x77; NONCE_BYTES],
+            &data_key,
+        )
+        .unwrap();
+    let forged_envelope = Envelope::from_parts(forged_descriptor, forged_wrapper).unwrap();
+
+    assert_eq!(
+        ring.open(
+            &context,
+            SealedPayloadRef::new(&forged_envelope, sealed.ciphertext()).unwrap(),
+        )
+        .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+    assert_eq!(
+        ring.rewrap_envelope(&context, &forged_envelope)
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+    let rotating = keyring("new", &[("primary", 7), ("new", 9)]);
+    assert_eq!(
+        rotating
+            .rewrap_envelope(&context, &forged_envelope)
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+#[test]
+fn v2_randomness_exhaustion_fails_cleanly_at_every_draw_boundary() {
+    let old = keyring("old", &[("old", 1)]);
+    let rotating = keyring("new", &[("old", 1), ("new", 2)]);
+    let context = row_context();
+
+    // v2 seal draws data_key (32), payload_nonce (12), wrapping_salt (32), wrapping_nonce (12).
+    for available in [
+        0,
+        SECRET_KEY_BYTES,
+        SECRET_KEY_BYTES + NONCE_BYTES,
+        SECRET_KEY_BYTES + NONCE_BYTES + WRAPPING_SALT_BYTES,
+    ] {
+        let mut random = FixedRandom::new(vec![0x42; available]);
+        assert_eq!(
+            old.seal_with_random(&context, b"payload", &mut random)
+                .unwrap_err(),
+            Error::RandomnessUnavailable
+        );
+        assert!(random.is_exhausted());
+    }
+
+    // v2 changed-key rewrap draws wrapping_salt (32) then wrapping_nonce (12).
+    let sealed = old.seal(&context, b"payload").unwrap();
+    for available in [0, WRAPPING_SALT_BYTES] {
+        let mut random = FixedRandom::new(vec![0x33; available]);
+        assert_eq!(
+            rotating
+                .rewrap_envelope_with_random(&context, sealed.envelope(), &mut random)
+                .unwrap_err(),
+            Error::RandomnessUnavailable
+        );
+        assert!(random.is_exhausted());
+    }
+}
+
+#[test]
+fn same_master_key_serves_v1_and_v2_concurrently_with_independent_wrapping_keys() {
+    let context = row_context();
+    let master = SecretKey::from_bytes([0x5a; SECRET_KEY_BYTES]);
+    let v1_key = derive_v1_wrapping_key(&master, &context).unwrap();
+    let v2_key_a = derive_v2_wrapping_key(&master, &[0x11; WRAPPING_SALT_BYTES], &context).unwrap();
+    let v2_key_b = derive_v2_wrapping_key(&master, &[0x22; WRAPPING_SALT_BYTES], &context).unwrap();
+
+    assert_ne!(&*v1_key, &*v2_key_a);
+    assert_ne!(&*v2_key_a, &*v2_key_b);
+}

@@ -1,58 +1,92 @@
-use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInOut};
-use hkdf::Hkdf;
-use sha2::Sha256;
+mod primitives;
+
 use zeroize::Zeroizing;
 
 use crate::{
-    ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId, Keyring,
-    MAX_PLAINTEXT_BYTES, NONCE_BYTES, SECRET_KEY_BYTES, SealedPayload, SealedPayloadRef, TAG_BYTES,
-    WrappedKey, format::WRAPPED_DATA_KEY_BYTES, key::SecretKey,
+    ContentDescriptor, Context, Envelope, Error, FormatPolicy, Keyring, MAX_PLAINTEXT_BYTES,
+    NONCE_BYTES, SECRET_KEY_BYTES, SealedPayload, SealedPayloadRef, WRAPPING_SALT_BYTES,
+    WrappedKey, constant_time_eq,
+    format::{DescriptorBody, WrappedKeyBody},
 };
 
-const HKDF_SALT: &[u8] = b"at-rest:envelope:v1:wrapping-key:salt";
-const AAD_MAGIC: &[u8; 4] = b"ATRA";
-const HKDF_MAGIC: &[u8; 4] = b"ATRK";
-const PAYLOAD_ROLE: u8 = 1;
-const WRAPPING_ROLE: u8 = 2;
-const HKDF_WRAPPING_ROLE: u8 = 3;
+use primitives::{
+    decrypt_bytes, decrypt_data_key, derive_v1_wrapping_key, derive_v2_payload_keys,
+    derive_v2_wrapping_key, encrypt_bytes, encrypt_data_key, payload_aad, v1_wrapping_aad,
+    v2_wrapping_aad,
+};
 
 impl Keyring {
-    /// Seals bounded bytes under the current wrapping key and explicit context.
+    /// Seals bounded bytes under the current wrapping key, explicit context,
+    /// and active [`FormatPolicy`].
+    ///
+    /// [`FormatPolicy::V2Only`] and [`FormatPolicy::MigrateReadV1SealV2`] seal
+    /// format version 2; [`FormatPolicy::MigrateReadV2SealV1`] seals format
+    /// version 1.
     pub fn seal(&self, context: &Context, plaintext: &[u8]) -> Result<SealedPayload, Error> {
         let mut random = SystemRandom;
         self.seal_with_random(context, plaintext, &mut random)
     }
 
-    /// Authenticates and opens a borrowed header/body view under the supplied context.
+    /// Authenticates and opens a borrowed header/body view under the supplied
+    /// context and active [`FormatPolicy`].
     ///
-    /// No plaintext is returned until both the data-key wrapper and body tags
-    /// authenticate successfully.
+    /// No plaintext is returned until wrapper authentication, version-2 key
+    /// commitment verification, and body authentication all succeed.
     pub fn open(
         &self,
         context: &Context,
         sealed: SealedPayloadRef<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let envelope = sealed.envelope();
-        let data_key = self.unwrap_data_key(context, envelope)?;
-        let aad = payload_aad(context, envelope.content_descriptor());
-        decrypt_bytes(
-            &data_key,
-            envelope.content_descriptor().payload_nonce(),
-            &aad,
-            sealed.ciphertext(),
-        )
+        let descriptor = envelope.content_descriptor();
+        match (descriptor.body(), envelope.wrapped_key().body()) {
+            (DescriptorBody::V1 { payload_nonce }, WrappedKeyBody::V1 { .. }) => {
+                if self.policy == FormatPolicy::V2Only {
+                    return Err(Error::LegacyFormatDisabled);
+                }
+                let data_key = self.unwrap_v1_data_key(context, envelope)?;
+                let aad = payload_aad(context, descriptor);
+                decrypt_bytes(&data_key, payload_nonce, &aad, sealed.ciphertext())
+            }
+            (
+                DescriptorBody::V2 {
+                    payload_nonce,
+                    key_commitment,
+                },
+                WrappedKeyBody::V2 { .. },
+            ) => {
+                let data_key = self.unwrap_v2_data_key(context, envelope)?;
+                let (payload_enc_key, expected_commitment) =
+                    derive_v2_payload_keys(&data_key, payload_nonce, context)?;
+                if !constant_time_eq(key_commitment, &expected_commitment) {
+                    return Err(Error::AuthenticationFailed);
+                }
+                let aad = payload_aad(context, descriptor);
+                decrypt_bytes(&payload_enc_key, payload_nonce, &aad, sealed.ciphertext())
+            }
+            _ => Err(Error::VersionMismatch),
+        }
     }
 
     /// Authenticates the input wrapper and returns its descriptor paired with a
     /// current-key replacement wrapper.
     ///
     /// This metadata-only operation does not read or authenticate a ciphertext
-    /// body. Persist the returned complete header with the original body using
-    /// a compare-and-swap against the complete input envelope or a revision
+    /// body. For version 2 envelopes, it additionally verifies the descriptor's
+    /// key commitment against the unwrapped data key and context. Policy checks
+    /// precede key lookup and wrapper authentication: under
+    /// [`FormatPolicy::V2Only`], version-1 envelopes fail with
+    /// [`Error::LegacyFormatDisabled`]; under
+    /// [`FormatPolicy::MigrateReadV1SealV2`], version-1 envelopes fail with
+    /// [`Error::LegacyFormatRequiresReseal`] so callers upgrade them via
+    /// open-and-reseal. Neither policy error authenticates the input wrapper.
+    ///
+    /// Persist the returned complete header with the original body using a
+    /// compare-and-swap against the complete input envelope or a revision
     /// covering every header change. The storage owner must also fence obsolete
-    /// key policies and enforce the per-derived-key wrapper-encryption budget.
-    /// A decoded or reconstructed [`Envelope`] is only structurally validated;
-    /// this method does not turn the type into a general body-authentication proof.
+    /// key policies. A decoded or reconstructed [`Envelope`] is only
+    /// structurally validated; this method does not turn the type into a
+    /// general body-authentication proof.
     ///
     /// If the wrapper already uses the current key, it is authenticated first
     /// and the exact original envelope is returned without requesting randomness.
@@ -105,16 +139,14 @@ impl Keyring {
     /// current-key replacement metadata.
     ///
     /// This operation deliberately does not inspect or attest to any ciphertext
-    /// body. The caller must preserve and reattach the exact input descriptor and
+    /// body. Format-policy checks precede key lookup and wrapper authentication:
+    /// version-1 envelopes fail with [`Error::LegacyFormatDisabled`] under
+    /// [`FormatPolicy::V2Only`] and [`Error::LegacyFormatRequiresReseal`] under
+    /// [`FormatPolicy::MigrateReadV1SealV2`] without authenticating the wrapper.
+    /// The caller must preserve and reattach the exact input descriptor and
     /// body. Prefer [`Keyring::rewrap_envelope`] when persisting a complete header.
-    /// If the wrapper is
-    /// already current, the authenticated original wrapper is returned exactly.
-    /// A returned wrapper belongs only to the input descriptor; persistence must
-    /// compare-and-swap against the complete input envelope or a storage revision
-    /// covering every envelope change. Descriptor-only comparison cannot detect
-    /// another rewrap. Persistence must also fence obsolete key policies, either
-    /// with a checked policy generation or exclusive maintenance that excludes
-    /// stale writers. On conflict, reload both the record and active key policy.
+    /// When allowed by policy and already current, the authenticated original
+    /// wrapper is returned exactly.
     pub fn rewrap(&self, context: &Context, envelope: &Envelope) -> Result<WrappedKey, Error> {
         let mut random = SystemRandom;
         self.rewrap_with_random(context, envelope, &mut random)
@@ -127,7 +159,7 @@ impl Keyring {
         random: &mut R,
     ) -> Result<Envelope, Error> {
         let wrapped_key = self.rewrap_with_random(context, envelope, random)?;
-        Ok(envelope.with_wrapped_key(wrapped_key))
+        envelope.with_wrapped_key(wrapped_key)
     }
 
     fn seal_with_random<R: RandomSource>(
@@ -140,10 +172,26 @@ impl Keyring {
             return Err(Error::PlaintextTooLarge);
         }
 
+        match self.policy {
+            FormatPolicy::MigrateReadV2SealV1 => {
+                self.seal_v1_with_random(context, plaintext, random)
+            }
+            FormatPolicy::V2Only | FormatPolicy::MigrateReadV1SealV2 => {
+                self.seal_v2_with_random(context, plaintext, random)
+            }
+        }
+    }
+
+    fn seal_v1_with_random<R: RandomSource>(
+        &self,
+        context: &Context,
+        plaintext: &[u8],
+        random: &mut R,
+    ) -> Result<SealedPayload, Error> {
         let data_key = random_secret(random)?;
         let payload_nonce = random_array(random)?;
         let wrapping_nonce = random_array(random)?;
-        let descriptor = ContentDescriptor::new(payload_nonce);
+        let descriptor = ContentDescriptor::new_v1(payload_nonce);
 
         let body = encrypt_bytes(
             &data_key,
@@ -151,8 +199,39 @@ impl Keyring {
             &payload_aad(context, &descriptor),
             plaintext,
         )?;
-        let wrapped_key = self.wrap_data_key(context, &descriptor, wrapping_nonce, &data_key)?;
-        SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key), body)
+        let wrapped_key = self.wrap_v1_data_key(context, &descriptor, wrapping_nonce, &data_key)?;
+        SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key)?, body)
+    }
+
+    fn seal_v2_with_random<R: RandomSource>(
+        &self,
+        context: &Context,
+        plaintext: &[u8],
+        random: &mut R,
+    ) -> Result<SealedPayload, Error> {
+        let data_key = random_secret(random)?;
+        let payload_nonce = random_array(random)?;
+        let wrapping_salt = random_array(random)?;
+        let wrapping_nonce = random_array(random)?;
+
+        let (payload_enc_key, key_commitment) =
+            derive_v2_payload_keys(&data_key, &payload_nonce, context)?;
+        let descriptor = ContentDescriptor::new_v2(payload_nonce, key_commitment);
+
+        let body = encrypt_bytes(
+            &payload_enc_key,
+            descriptor.payload_nonce(),
+            &payload_aad(context, &descriptor),
+            plaintext,
+        )?;
+        let wrapped_key = self.wrap_v2_data_key(
+            context,
+            &descriptor,
+            wrapping_salt,
+            wrapping_nonce,
+            &data_key,
+        )?;
+        SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key)?, body)
     }
 
     fn rewrap_with_random<R: RandomSource>(
@@ -161,52 +240,133 @@ impl Keyring {
         envelope: &Envelope,
         random: &mut R,
     ) -> Result<WrappedKey, Error> {
-        let data_key = self.unwrap_data_key(context, envelope)?;
-        if envelope.wrapped_key().key_id() == &self.current_id {
-            return Ok(envelope.wrapped_key().clone());
+        match (
+            envelope.content_descriptor().body(),
+            envelope.wrapped_key().body(),
+        ) {
+            (DescriptorBody::V1 { .. }, WrappedKeyBody::V1 { .. }) => {
+                match self.policy {
+                    FormatPolicy::V2Only => return Err(Error::LegacyFormatDisabled),
+                    FormatPolicy::MigrateReadV1SealV2 => {
+                        return Err(Error::LegacyFormatRequiresReseal);
+                    }
+                    FormatPolicy::MigrateReadV2SealV1 => {}
+                }
+                let data_key = self.unwrap_v1_data_key(context, envelope)?;
+                if envelope.wrapped_key().key_id() == &self.current_id {
+                    return Ok(envelope.wrapped_key().clone());
+                }
+                let wrapping_nonce = random_array(random)?;
+                self.wrap_v1_data_key(
+                    context,
+                    envelope.content_descriptor(),
+                    wrapping_nonce,
+                    &data_key,
+                )
+            }
+            (
+                DescriptorBody::V2 {
+                    payload_nonce,
+                    key_commitment,
+                },
+                WrappedKeyBody::V2 { .. },
+            ) => {
+                let data_key = self.unwrap_v2_data_key(context, envelope)?;
+                let (_, expected_commitment) =
+                    derive_v2_payload_keys(&data_key, payload_nonce, context)?;
+                if !constant_time_eq(key_commitment, &expected_commitment) {
+                    return Err(Error::AuthenticationFailed);
+                }
+                if envelope.wrapped_key().key_id() == &self.current_id {
+                    return Ok(envelope.wrapped_key().clone());
+                }
+                let wrapping_salt = random_array(random)?;
+                let wrapping_nonce = random_array(random)?;
+                self.wrap_v2_data_key(
+                    context,
+                    envelope.content_descriptor(),
+                    wrapping_salt,
+                    wrapping_nonce,
+                    &data_key,
+                )
+            }
+            _ => Err(Error::VersionMismatch),
         }
-
-        let wrapping_nonce = random_array(random)?;
-        self.wrap_data_key(
-            context,
-            envelope.content_descriptor(),
-            wrapping_nonce,
-            &data_key,
-        )
     }
 
-    fn wrap_data_key(
+    fn wrap_v1_data_key(
         &self,
         context: &Context,
         descriptor: &ContentDescriptor,
         wrapping_nonce: [u8; NONCE_BYTES],
         data_key: &[u8; SECRET_KEY_BYTES],
     ) -> Result<WrappedKey, Error> {
-        let wrapping_key = derive_wrapping_key(self.current_key()?, context)?;
-        let aad = wrapping_aad(context, descriptor, &self.current_id);
+        let wrapping_key = derive_v1_wrapping_key(self.current_key()?, context)?;
+        let aad = v1_wrapping_aad(context, descriptor, &self.current_id);
         let encrypted_data_key = encrypt_data_key(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
-        Ok(WrappedKey::new(
+        Ok(WrappedKey::new_v1(
             self.current_id.clone(),
             wrapping_nonce,
             encrypted_data_key,
         ))
     }
 
-    fn unwrap_data_key(
+    fn wrap_v2_data_key(
+        &self,
+        context: &Context,
+        descriptor: &ContentDescriptor,
+        wrapping_salt: [u8; WRAPPING_SALT_BYTES],
+        wrapping_nonce: [u8; NONCE_BYTES],
+        data_key: &[u8; SECRET_KEY_BYTES],
+    ) -> Result<WrappedKey, Error> {
+        let wrapping_key = derive_v2_wrapping_key(self.current_key()?, &wrapping_salt, context)?;
+        let aad = v2_wrapping_aad(context, descriptor, &self.current_id, &wrapping_salt);
+        let encrypted_data_key = encrypt_data_key(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
+        Ok(WrappedKey::new_v2(
+            self.current_id.clone(),
+            wrapping_salt,
+            wrapping_nonce,
+            encrypted_data_key,
+        ))
+    }
+
+    fn unwrap_v1_data_key(
         &self,
         context: &Context,
         envelope: &Envelope,
     ) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
-        let wrapped_key = envelope.wrapped_key();
-        let master_key = self.key(wrapped_key.key_id())?;
-        let wrapping_key = derive_wrapping_key(master_key, context)?;
-        let aad = wrapping_aad(context, envelope.content_descriptor(), wrapped_key.key_id());
-        decrypt_data_key(
-            &wrapping_key,
-            wrapped_key.nonce(),
-            &aad,
-            wrapped_key.encrypted_data_key(),
-        )
+        let WrappedKeyBody::V1 {
+            key_id,
+            nonce,
+            encrypted_data_key,
+        } = envelope.wrapped_key().body()
+        else {
+            return Err(Error::VersionMismatch);
+        };
+        let master_key = self.key(key_id)?;
+        let wrapping_key = derive_v1_wrapping_key(master_key, context)?;
+        let aad = v1_wrapping_aad(context, envelope.content_descriptor(), key_id);
+        decrypt_data_key(&wrapping_key, nonce, &aad, encrypted_data_key)
+    }
+
+    fn unwrap_v2_data_key(
+        &self,
+        context: &Context,
+        envelope: &Envelope,
+    ) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
+        let WrappedKeyBody::V2 {
+            key_id,
+            salt,
+            nonce,
+            encrypted_data_key,
+        } = envelope.wrapped_key().body()
+        else {
+            return Err(Error::VersionMismatch);
+        };
+        let master_key = self.key(key_id)?;
+        let wrapping_key = derive_v2_wrapping_key(master_key, salt, context)?;
+        let aad = v2_wrapping_aad(context, envelope.content_descriptor(), key_id, salt);
+        decrypt_data_key(&wrapping_key, nonce, &aad, encrypted_data_key)
     }
 }
 
@@ -234,139 +394,6 @@ fn random_array<R: RandomSource, const N: usize>(random: &mut R) -> Result<[u8; 
     let mut bytes = [0_u8; N];
     random.fill(&mut bytes)?;
     Ok(bytes)
-}
-
-fn derive_wrapping_key(
-    master_key: &SecretKey,
-    context: &Context,
-) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
-    let hkdf = Hkdf::<Sha256>::new(Some(HKDF_SALT), master_key.as_bytes());
-    let mut info = Zeroizing::new(Vec::with_capacity(64));
-    info.extend_from_slice(HKDF_MAGIC);
-    info.extend_from_slice(&[FORMAT_VERSION, HKDF_WRAPPING_ROLE]);
-    push_frame(&mut info, context.namespace());
-    push_frame(&mut info, context.purpose());
-
-    let mut key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
-    hkdf.expand(&info, &mut key[..])
-        .map_err(|_| Error::CryptographicFailure)?;
-    Ok(key)
-}
-
-fn payload_aad(context: &Context, descriptor: &ContentDescriptor) -> Zeroizing<Vec<u8>> {
-    let mut aad = Zeroizing::new(Vec::with_capacity(8 + context.encoded().len()));
-    aad.extend_from_slice(AAD_MAGIC);
-    aad.extend_from_slice(&[PAYLOAD_ROLE, descriptor.format_version()]);
-    push_frame(&mut aad, context.encoded());
-    aad
-}
-
-fn wrapping_aad(
-    context: &Context,
-    descriptor: &ContentDescriptor,
-    key_id: &KeyId,
-) -> Zeroizing<Vec<u8>> {
-    let mut aad = Zeroizing::new(Vec::with_capacity(
-        24 + key_id.as_str().len() + context.encoded().len(),
-    ));
-    aad.extend_from_slice(AAD_MAGIC);
-    aad.extend_from_slice(&[WRAPPING_ROLE, descriptor.format_version()]);
-    push_frame(&mut aad, key_id.as_str().as_bytes());
-    push_frame(&mut aad, descriptor.payload_nonce());
-    push_frame(&mut aad, context.encoded());
-    aad
-}
-
-fn push_frame(target: &mut Vec<u8>, bytes: &[u8]) {
-    let length = u16::try_from(bytes.len()).expect("validated AAD component fits u16");
-    target.extend_from_slice(&length.to_be_bytes());
-    target.extend_from_slice(bytes);
-}
-
-fn cipher(key: &[u8; SECRET_KEY_BYTES]) -> Result<Aes256Gcm, Error> {
-    Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)
-}
-
-fn encrypt_bytes(
-    key: &[u8; SECRET_KEY_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    aad: &[u8],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, Error> {
-    let cipher = cipher(key)?;
-    let capacity = plaintext
-        .len()
-        .checked_add(TAG_BYTES)
-        .ok_or(Error::CryptographicFailure)?;
-    let mut encrypted = Zeroizing::new(Vec::with_capacity(capacity));
-    encrypted.extend_from_slice(plaintext);
-    let tag = cipher
-        .encrypt_inout_detached(nonce.into(), aad, encrypted.as_mut_slice().into())
-        .map_err(|_| Error::CryptographicFailure)?;
-    encrypted.extend_from_slice(&tag);
-    Ok(std::mem::take(&mut *encrypted))
-}
-
-fn decrypt_bytes(
-    key: &[u8; SECRET_KEY_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    aad: &[u8],
-    ciphertext_and_tag: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if ciphertext_and_tag.len() < TAG_BYTES {
-        return Err(Error::AuthenticationFailed);
-    }
-    let split = ciphertext_and_tag.len() - TAG_BYTES;
-    let (ciphertext, tag) = ciphertext_and_tag.split_at(split);
-    let cipher = cipher(key)?;
-    let mut plaintext = Zeroizing::new(ciphertext.to_vec());
-    cipher
-        .decrypt_inout_detached(
-            nonce.into(),
-            aad,
-            plaintext.as_mut_slice().into(),
-            tag.try_into().map_err(|_| Error::AuthenticationFailed)?,
-        )
-        .map_err(|_| Error::AuthenticationFailed)?;
-    Ok(plaintext)
-}
-
-fn encrypt_data_key(
-    key: &[u8; SECRET_KEY_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    aad: &[u8],
-    data_key: &[u8; SECRET_KEY_BYTES],
-) -> Result<[u8; WRAPPED_DATA_KEY_BYTES], Error> {
-    let cipher = cipher(key)?;
-    let mut wrapped = Zeroizing::new([0_u8; WRAPPED_DATA_KEY_BYTES]);
-    let (body, tag_slot) = wrapped.split_at_mut(SECRET_KEY_BYTES);
-    body.copy_from_slice(data_key);
-    let tag = cipher
-        .encrypt_inout_detached(nonce.into(), aad, body.into())
-        .map_err(|_| Error::CryptographicFailure)?;
-    tag_slot.copy_from_slice(&tag);
-    Ok(*wrapped)
-}
-
-fn decrypt_data_key(
-    key: &[u8; SECRET_KEY_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    aad: &[u8],
-    wrapped: &[u8; WRAPPED_DATA_KEY_BYTES],
-) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
-    let (ciphertext, tag) = wrapped.split_at(SECRET_KEY_BYTES);
-    let cipher = cipher(key)?;
-    let mut data_key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
-    data_key.copy_from_slice(ciphertext);
-    cipher
-        .decrypt_inout_detached(
-            nonce.into(),
-            aad,
-            (&mut data_key[..]).into(),
-            tag.try_into().map_err(|_| Error::AuthenticationFailed)?,
-        )
-        .map_err(|_| Error::AuthenticationFailed)?;
-    Ok(data_key)
 }
 
 #[cfg(test)]

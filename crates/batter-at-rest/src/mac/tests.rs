@@ -338,6 +338,128 @@ fn length_prefixed_segments_prevent_boundary_collisions() {
 }
 
 #[test]
+fn sha384_mac_key_matches_known_hmac_and_hkdf_answers() {
+    // SHA-384 uses a 128-byte HMAC block, so zero-padding "key" to 48 bytes
+    // yields the same effective key block as the unpadded "key".
+    let mut bytes = [0_u8; MAC_SHA384_BYTES];
+    bytes[..3].copy_from_slice(b"key");
+    let key = MacKeySha384::from_bytes(bytes);
+    let expected_tag = decode_hex::<MAC_SHA384_BYTES>(
+        "d7f4727e2c0b39ae0f1e40cc96f60242d5b7801841cea6fc592c5d3e1ae50700582a96cf35e1e554995fe4e03381c237",
+    );
+    assert_eq!(
+        key.sign(b"The quick brown fox jumps over the lazy dog"),
+        expected_tag
+    );
+    key.verify(
+        b"The quick brown fox jumps over the lazy dog",
+        &expected_tag,
+    )
+    .expect("published SHA-384 tag must verify");
+
+    let ikm = [0x0b_u8; 22];
+    let salt = decode_hex::<13>("000102030405060708090a0b0c");
+    let info = decode_hex::<10>("f0f1f2f3f4f5f6f7f8f9");
+    let expected_derived = decode_hex::<MAC_SHA384_BYTES>(
+        "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e625",
+    );
+    let derived = MacKeySha384::derive_hkdf(&ikm, Some(&salt), &info)
+        .expect("non-empty HKDF-SHA384 IKM must derive");
+    assert_eq!(derived.bytes.as_ref().as_ref(), &expected_derived);
+    assert_eq!(
+        MacKeySha384::derive_hkdf(b"", Some(&salt), &info).err(),
+        Some(Error::InvalidMacKey)
+    );
+
+    let segmented = derived.sign_segments([b"alpha".as_slice(), b"beta".as_slice()]);
+    assert_eq!(segmented, derived.sign(b"alphabeta"));
+    derived
+        .verify_segments([b"alpha".as_slice(), b"beta".as_slice()], &segmented)
+        .expect("SHA-384 segments must verify");
+    assert_eq!(
+        derived.verify_segments([b"alpha".as_slice(), b"betA".as_slice()], &segmented),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        derived.verify(b"alphabeta", &segmented[..MAC_SHA384_BYTES - 1]),
+        Err(Error::AuthenticationFailed)
+    );
+    assert!(matches!(
+        MacKeySha384::try_from_slice(&[1_u8; MAC_SHA384_BYTES - 1]),
+        Err(Error::InvalidMacKey)
+    ));
+    assert!(matches!(
+        MacKeySha384::try_from_slice(&[1_u8; MAC_SHA384_BYTES + 1]),
+        Err(Error::InvalidMacKey)
+    ));
+    let imported = MacKeySha384::try_from_slice(&[0xa5_u8; MAC_SHA384_BYTES]).unwrap();
+    let cloned = imported.clone();
+    assert!(Arc::ptr_eq(&imported.bytes, &cloned.bytes));
+    assert_eq!(format!("{imported:?}"), "MacKeySha384(<redacted>)");
+}
+
+#[test]
+fn sha512_mac_key_matches_known_hmac_and_hkdf_answers() {
+    // SHA-512 uses a 128-byte HMAC block, so zero-padding "key" to 64 bytes
+    // yields the same effective key block as the unpadded "key".
+    let mut bytes = [0_u8; MAC_SHA512_BYTES];
+    bytes[..3].copy_from_slice(b"key");
+    let key = MacKeySha512::from_bytes(bytes);
+    let expected_tag = decode_hex::<MAC_SHA512_BYTES>(
+        "b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a",
+    );
+    assert_eq!(
+        key.sign(b"The quick brown fox jumps over the lazy dog"),
+        expected_tag
+    );
+    key.verify(
+        b"The quick brown fox jumps over the lazy dog",
+        &expected_tag,
+    )
+    .expect("published SHA-512 tag must verify");
+
+    let ikm = [0x0b_u8; 22];
+    let salt = decode_hex::<13>("000102030405060708090a0b0c");
+    let info = decode_hex::<10>("f0f1f2f3f4f5f6f7f8f9");
+    let expected_derived = decode_hex::<MAC_SHA512_BYTES>(
+        "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137",
+    );
+    let derived = MacKeySha512::derive_hkdf(&ikm, Some(&salt), &info)
+        .expect("non-empty HKDF-SHA512 IKM must derive");
+    assert_eq!(derived.bytes.as_ref().as_ref(), &expected_derived);
+    assert_eq!(
+        MacKeySha512::derive_hkdf(b"", Some(&salt), &info).err(),
+        Some(Error::InvalidMacKey)
+    );
+
+    let segmented = derived.sign_segments([b"alpha".as_slice(), b"beta".as_slice()]);
+    assert_eq!(segmented, derived.sign(b"alphabeta"));
+    derived
+        .verify_segments([b"alpha".as_slice(), b"beta".as_slice()], &segmented)
+        .expect("SHA-512 segments must verify");
+    assert_eq!(
+        derived.verify_segments([b"alpha".as_slice(), b"betA".as_slice()], &segmented),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        derived.verify(b"alphabeta", &segmented[..MAC_SHA512_BYTES - 1]),
+        Err(Error::AuthenticationFailed)
+    );
+    assert!(matches!(
+        MacKeySha512::try_from_slice(&[1_u8; MAC_SHA512_BYTES - 1]),
+        Err(Error::InvalidMacKey)
+    ));
+    assert!(matches!(
+        MacKeySha512::try_from_slice(&[1_u8; MAC_SHA512_BYTES + 1]),
+        Err(Error::InvalidMacKey)
+    ));
+    let imported = MacKeySha512::try_from_slice(&[0xa5_u8; MAC_SHA512_BYTES]).unwrap();
+    let cloned = imported.clone();
+    assert!(Arc::ptr_eq(&imported.bytes, &cloned.bytes));
+    assert_eq!(format!("{imported:?}"), "MacKeySha512(<redacted>)");
+}
+
+#[test]
 fn segments_are_exact_concatenation_and_verification_rejects_changes() {
     let key = MacKey::from_bytes([7_u8; MAC_BYTES]);
     let tag = key.sign_segments([b"alpha".as_slice(), b"beta".as_slice()]);
