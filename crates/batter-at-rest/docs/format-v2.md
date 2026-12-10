@@ -175,14 +175,16 @@ rewrap with `Error::LegacyFormatDisabled`.
 Services with live version-1 records migrate in three explicit phases via
 `Keyring::new`:
 
-1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** Deploy readers
-   accepting `MAX_ENVELOPE_BYTES` (384 bytes) and both version-1 and version-2
-   envelopes while writers continue sealing version 1. `rewrap_envelope`
-   preserves each envelope's version (`v1 -> v1`, `v2 -> v2`).
+1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** Widen persisted
+   header/descriptor columns and size checks for version 2 (47-byte
+   `ContentDescriptor` in split storage and up to `MAX_ENVELOPE_BYTES` = 384
+   bytes for encoded `Envelope` headers), and deploy readers accepting both
+   version-1 and version-2 envelopes while writers continue sealing version 1.
+   `rewrap_envelope` preserves each envelope's version (`v1 -> v1`, `v2 -> v2`).
 2. **Writer cutover and backfill (`FormatPolicy::MigrateReadV1SealV2`):** Once
-   every reader supports version 2, writers emit version 2 while readers still
-   open version 1 and version 2. `rewrap_envelope` rejects version-1 headers
-   with `Error::LegacyFormatRequiresReseal` so legacy records are upgraded via
-   open-and-reseal instead of remaining on version 1.
+   storage schemas and every reader support version 2, writers emit version 2
+   while readers still open version 1 and version 2. `rewrap_envelope` rejects
+   version-1 headers with `Error::LegacyFormatRequiresReseal` so legacy records
+   are upgraded via open-and-reseal instead of remaining on version 1.
 3. **Sunset (`FormatPolicy::V2Only`):** Once live storage and recoverable
    backups no longer require version 1, switch to `FormatPolicy::V2Only`.

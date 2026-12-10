@@ -342,6 +342,16 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
             .err(),
         Some(Error::LegacyFormatRequiresReseal)
     );
+    let body_offset = encoded_v1.len() - decoded_v1.ciphertext().len();
+    for offset in [body_offset, encoded_v1.len() - 1] {
+        let mut tampered = encoded_v1.clone();
+        tampered[offset] ^= 1;
+        let borrowed_tampered = BorrowedSealedPayload::decode(&tampered)?;
+        assert_eq!(
+            phase2.open(&context, borrowed_tampered.as_ref()).err(),
+            Some(Error::AuthenticationFailed)
+        );
+    }
     let plaintext = phase2.open(&context, decoded_v1.as_ref())?;
     let resealed_v2 = phase2.seal(&context, &plaintext)?;
     assert_eq!(
