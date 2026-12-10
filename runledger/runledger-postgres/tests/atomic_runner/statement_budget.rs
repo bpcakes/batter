@@ -298,17 +298,18 @@ async fn measure_fresh(
 async fn measure_idle(admin: &PgPool, kind: ProfileKind) -> StatementBreakdown {
     let body_sql = "SELECT pg_backend_pid(), pg_catalog.pg_current_xact_id_if_assigned()::text, to_regclass('pg_temp.rl_idle_temp')::text, current_setting('app.tenant', true)";
     let db = lazy_database(admin, kind);
-    let idle_pid: i32 = {
+    let (idle_pid, baseline_tenant): (i32, Option<String>) = {
         let mut conn = db.pool().acquire().await.expect("seed idle connection");
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *conn)
-            .await
-            .expect("seed pid");
+        let baseline: (i32, Option<String>) =
+            sqlx::query_as("SELECT pg_backend_pid(), current_setting('app.tenant', true)")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("seed baseline");
         sqlx::raw_sql("CREATE TEMP TABLE rl_idle_temp(id int); SET app.tenant = 'stale'")
             .execute(&mut *conn)
             .await
             .expect("contaminate idle session");
-        pid
+        baseline
     };
     wait_for_idle(&db).await;
 
@@ -327,9 +328,10 @@ async fn measure_idle(admin: &PgPool, kind: ProfileKind) -> StatementBreakdown {
     assert!(xid.is_some());
     assert_eq!(temp, None);
     let expected_tenant = match kind {
-        ProfileKind::Plain => "",
+        ProfileKind::Plain => baseline_tenant.as_deref().unwrap_or(""),
         ProfileKind::WithSetting => "expected",
     };
+    assert_ne!(tenant.as_deref(), Some("stale"));
     assert_eq!(tenant.as_deref(), Some(expected_tenant));
     assert_retired(&db, admin, used_pid).await;
     db.pool().close().await;

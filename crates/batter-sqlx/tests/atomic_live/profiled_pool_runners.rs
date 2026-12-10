@@ -109,9 +109,10 @@ enum ProfileKind {
 
 async fn check_idle(database: &PgProfiledPool, kind: ProfileKind) -> Result {
     let mut seed = bounded(database.pool().acquire()).await??;
-    let idle_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *seed)
-        .await?;
+    let (idle_pid, baseline_tenant): (i32, Option<String>) =
+        sqlx::query_as("SELECT pg_backend_pid(), current_setting('app.tenant', true)")
+            .fetch_one(&mut *seed)
+            .await?;
     sqlx::raw_sql("CREATE TEMP TABLE pool_runner_temp(id int); SET app.tenant = 'stale'")
         .execute(&mut *seed)
         .await?;
@@ -134,9 +135,10 @@ async fn check_idle(database: &PgProfiledPool, kind: ProfileKind) -> Result {
     assert_eq!(used_pid, idle_pid);
     assert_eq!(temp, None);
     let expected_tenant = match kind {
-        ProfileKind::Plain => "",
+        ProfileKind::Plain => baseline_tenant.as_deref().unwrap_or(""),
         ProfileKind::WithSetting => "expected",
     };
+    assert_ne!(tenant.as_deref(), Some("stale"));
     assert_eq!(tenant.as_deref(), Some(expected_tenant));
     let revalidates = usize::from(kind == ProfileKind::WithSetting);
     assert_breakdown(
@@ -209,6 +211,7 @@ async fn check_guards(
             cause: PgScopeLoss::Transaction(_),
         } if matches!(**failure, PgScopeFailure::Recovery { application: Failure::Rejected(_), .. })
     ));
+    assert_eq!(database.pool().size(), 0);
     assert_eq!(database.pool().num_idle(), 0);
     Ok(())
 }

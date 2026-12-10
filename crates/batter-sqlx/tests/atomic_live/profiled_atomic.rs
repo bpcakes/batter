@@ -75,7 +75,7 @@ impl<S: Subscriber> Layer<S> for RecordedQueries {
 
 pub(super) async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
     let queries = RecordedQueries::default();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
+    let dispatch = super::test_dispatch::new(tracing_subscriber::registry().with(queries.clone()));
     let future = tracing::dispatcher::with_default(&dispatch, || {
         batter_core::telemetry::with_current_dispatch(future)
     });

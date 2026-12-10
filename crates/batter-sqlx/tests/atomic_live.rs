@@ -68,6 +68,8 @@ mod session_state;
 #[path = "atomic_live/snapshots.rs"]
 mod snapshots;
 mod support;
+#[path = "../../../test-support/dispatch.rs"]
+mod test_dispatch;
 #[path = "atomic_live/transactions.rs"]
 mod transactions;
 #[path = "atomic_live/validation.rs"]
