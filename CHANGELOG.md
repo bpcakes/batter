@@ -11,10 +11,11 @@ HKDF-SHA384, 32-byte per-wrap random salt, 32-byte CMT-4 key commitment) and
 raises `MAX_ENVELOPE_BYTES` from `256` to `384`. `FORMAT_VERSION` was replaced
 by `FormatVersion`, `FORMAT_VERSION_V1`, and `FORMAT_VERSION_V2`;
 `ContentDescriptor::format_version` now returns `FormatVersion`,
-`ContentDescriptor::encode` now returns `Vec<u8>`, and `Envelope::from_parts` /
-`Envelope::with_wrapped_key` now return `Result<Envelope, Error>`. See
-[batter-at-rest README](crates/batter-at-rest/README.md) and
-[format-v2.md](crates/batter-at-rest/docs/format-v2.md).
+`ContentDescriptor::encode` now returns `Vec<u8>`, `Envelope::from_parts` /
+`Envelope::with_wrapped_key` now return `Result<Envelope, Error>`, and the
+exhaustive `Error` enum adds `VersionMismatch`, `LegacyFormatDisabled`, and
+`LegacyFormatRequiresReseal`. See [batter-at-rest README](crates/batter-at-rest/README.md)
+and [format-v2.md](crates/batter-at-rest/docs/format-v2.md).
 
 **Added:** `batter_at_rest::MacKeySha384` (`MAC_SHA384_BYTES = 48`) and
 `batter_at_rest::MacKeySha512` (`MAC_SHA512_BYTES = 64`), re-exported under

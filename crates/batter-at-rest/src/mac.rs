@@ -160,37 +160,37 @@ macro_rules! define_mac_key {
             /// (for example, big-endian length prefixes) so distinct field boundaries
             /// cannot collide.
             ///
-            /// ```
-            /// use batter_at_rest::{Error, MacKey};
-            ///
-            /// let key = MacKey::from_bytes([9_u8; 32]);
-            /// let purpose = b"purpose";
-            /// let message = b"message";
-            /// let purpose_len = u32::try_from(purpose.len())?.to_be_bytes();
-            /// let message_len = u32::try_from(message.len())?.to_be_bytes();
-            /// let framed = [
-            ///     purpose_len.as_slice(),
-            ///     purpose.as_slice(),
-            ///     message_len.as_slice(),
-            ///     message.as_slice(),
-            /// ];
-            ///
-            /// let tag = key.sign_segments(framed);
-            /// key.verify_segments(framed, &tag)?;
-            /// assert_eq!(
-            ///     key.verify_segments(
-            ///         [
-            ///             3_u32.to_be_bytes().as_slice(),
-            ///             b"pur",
-            ///             11_u32.to_be_bytes().as_slice(),
-            ///             b"posemessage",
-            ///         ],
-            ///         &tag,
-            ///     ),
-            ///     Err(Error::AuthenticationFailed)
-            /// );
-            /// # Ok::<(), Box<dyn std::error::Error>>(())
-            /// ```
+            #[doc = concat!(
+                "```rust\n",
+                "use batter_at_rest::{", stringify!($bytes), ", Error, ", stringify!($name), "};\n\n",
+                "let key = ", stringify!($name), "::from_bytes([9_u8; ", stringify!($bytes), "]);\n",
+                "let purpose = b\"purpose\";\n",
+                "let message = b\"message\";\n",
+                "let purpose_len = u32::try_from(purpose.len())?.to_be_bytes();\n",
+                "let message_len = u32::try_from(message.len())?.to_be_bytes();\n",
+                "let framed = [\n",
+                "    purpose_len.as_slice(),\n",
+                "    purpose.as_slice(),\n",
+                "    message_len.as_slice(),\n",
+                "    message.as_slice(),\n",
+                "];\n\n",
+                "let tag = key.sign_segments(framed);\n",
+                "key.verify_segments(framed, &tag)?;\n",
+                "assert_eq!(\n",
+                "    key.verify_segments(\n",
+                "        [\n",
+                "            3_u32.to_be_bytes().as_slice(),\n",
+                "            b\"pur\",\n",
+                "            11_u32.to_be_bytes().as_slice(),\n",
+                "            b\"posemessage\",\n",
+                "        ],\n",
+                "        &tag,\n",
+                "    ),\n",
+                "    Err(Error::AuthenticationFailed)\n",
+                ");\n",
+                "# Ok::<(), Box<dyn std::error::Error>>(())\n",
+                "```"
+            )]
             #[must_use]
             pub fn sign_segments<'a, I>(&self, segments: I) -> [u8; $bytes]
             where

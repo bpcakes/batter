@@ -1,6 +1,6 @@
 # batter-at-rest
 
-`batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. By default (`FormatPolicy::V2Only`), it seals every payload with format version 2: AES-256-GCM, HKDF-SHA384 with a 32-byte per-wrap random salt, and a 32-byte CMT-4 payload key commitment authenticating an explicit application context. Format version 1 remains readable behind explicit migration policies (`FormatPolicy`) for zero-downtime rollouts. The same header-plus-body contract works for relational columns and object storage.
+`batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. With `FormatPolicy::V2Only` (recommended for new stores), it seals every payload with format version 2: AES-256-GCM, HKDF-SHA384 with a 32-byte per-wrap random salt, and a 32-byte CMT-4 payload key commitment authenticating an explicit application context. Format version 1 remains readable behind explicit migration policies (`FormatPolicy`) for zero-downtime rollouts. The same header-plus-body contract works for relational columns and object storage.
 
 The envelope side deliberately has fixed versioned suites (no in-band algorithm selector) and three operations: seal, open, and metadata-only rewrap. Separately, `MacKeySha384` (HMAC-SHA384, CNSA 1.0/2.0), `MacKeySha512` (HMAC-SHA512, CNSA 2.0), and `MacKey` (HMAC-SHA256, legacy/existing tags) sign stable application identities without defining their message encoding or rotation policy. The API is synchronous and has no SQL, object-store, configuration, network, serde, or application dependency. Its only Batter dependency is `batter-core`, for `RedactedDiagnostic` on `Error`; the crate is supported only as part of Batter.
 
@@ -126,6 +126,13 @@ let phase3 = Keyring::new(
 assert_eq!(phase3.open(&context, upgraded_v2.as_ref())?.as_slice(), b"live secret");
 # Ok::<(), batter_at_rest::Error>(())
 ```
+
+Unlike metadata-only rewrap, resealing produces a fresh data key, nonce, header,
+and ciphertext body. Persist both the replacement header and replacement body
+atomically (for example, in one row update or by writing a new immutable object
+before flipping the pointer) and compare-and-swap against the observed record
+revision or complete old header so a stale backfill read cannot overwrite a
+newer application write or expose a mismatched header/body pair.
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact

@@ -396,6 +396,29 @@ fn sha384_mac_key_matches_known_hmac_and_hkdf_answers() {
     let cloned = imported.clone();
     assert!(Arc::ptr_eq(&imported.bytes, &cloned.bytes));
     assert_eq!(format!("{imported:?}"), "MacKeySha384(<redacted>)");
+
+    let full_key_bytes = decode_hex::<MAC_SHA384_BYTES>(
+        "071a2d405366798c9fb2c5d8ebfe1124374a5d708396a9bccfe2f5081b2e4154677a8da0b3c6d9ecff1225384b5e7184",
+    );
+    assert_ne!(full_key_bytes[MAC_SHA384_BYTES - 1], 0);
+    let expected_full_tag = decode_hex::<MAC_SHA384_BYTES>(
+        "4e8e1262d09829e43896ff9b98bdb69c739b00271966bbbf487e4485a6f3b0a8731914e39f053dae774d0f00de0acdd8",
+    );
+    let full_key = MacKeySha384::from_bytes(full_key_bytes);
+    assert_eq!(
+        full_key.sign(b"full-width-key-mac-message"),
+        expected_full_tag
+    );
+    full_key
+        .verify(b"full-width-key-mac-message", &expected_full_tag)
+        .expect("full-width 48-byte HMAC-SHA384 tag must verify");
+    let mut tail_mutated = full_key_bytes;
+    tail_mutated[MAC_SHA384_BYTES - 1] ^= 0x01;
+    assert_eq!(
+        MacKeySha384::from_bytes(tail_mutated)
+            .verify(b"full-width-key-mac-message", &expected_full_tag),
+        Err(Error::AuthenticationFailed)
+    );
 }
 
 #[test]
@@ -457,6 +480,29 @@ fn sha512_mac_key_matches_known_hmac_and_hkdf_answers() {
     let cloned = imported.clone();
     assert!(Arc::ptr_eq(&imported.bytes, &cloned.bytes));
     assert_eq!(format!("{imported:?}"), "MacKeySha512(<redacted>)");
+
+    let full_key_bytes = decode_hex::<MAC_SHA512_BYTES>(
+        "0b223950677e95acc3daf1081f364d647b92a9c0d7ee051c334a61788fa6bdd4eb021930475e758ca3bad1e8ff162d445b7289a0b7cee5fc132a41586f869db4",
+    );
+    assert_ne!(full_key_bytes[MAC_SHA512_BYTES - 1], 0);
+    let expected_full_tag = decode_hex::<MAC_SHA512_BYTES>(
+        "a9fa77a9ac84c1263cf5a1f3630a5f4793efd215c90e929e3ef334a8e9bc8b9c86bca61adf2354827e7ec19a736666843dcb05a6d8b18368c15136f46ec7ac14",
+    );
+    let full_key = MacKeySha512::from_bytes(full_key_bytes);
+    assert_eq!(
+        full_key.sign(b"full-width-key-mac-message"),
+        expected_full_tag
+    );
+    full_key
+        .verify(b"full-width-key-mac-message", &expected_full_tag)
+        .expect("full-width 64-byte HMAC-SHA512 tag must verify");
+    let mut tail_mutated = full_key_bytes;
+    tail_mutated[MAC_SHA512_BYTES - 1] ^= 0x01;
+    assert_eq!(
+        MacKeySha512::from_bytes(tail_mutated)
+            .verify(b"full-width-key-mac-message", &expected_full_tag),
+        Err(Error::AuthenticationFailed)
+    );
 }
 
 #[test]

@@ -189,6 +189,96 @@ fn three_phase_rollout_policies_enforce_v1_and_v2_boundaries() {
 }
 
 #[test]
+fn v2_envelopes_rotate_under_both_migration_policies() {
+    let context = row_context();
+    let v2_from_old = keyring("old", &[("old", 7)])
+        .seal(&context, b"v2 rotated during migration")
+        .unwrap();
+    for (policy, label) in [
+        (FormatPolicy::MigrateReadV2SealV1, "phase1"),
+        (FormatPolicy::MigrateReadV1SealV2, "phase2"),
+    ] {
+        let rotating = keyring_with_policy("new", &[("old", 7), ("new", 9)], policy);
+        let new_only = keyring_with_policy("new", &[("new", 9)], policy);
+        let rotated = rotating
+            .rewrap_envelope(&context, v2_from_old.envelope())
+            .unwrap();
+        assert_eq!(
+            rotated.content_descriptor().format_version(),
+            FormatVersion::V2,
+            "{label} rewrap preserves v2"
+        );
+        assert_eq!(rotated.wrapped_key().key_id().as_str(), "new");
+        assert_eq!(
+            new_only
+                .open(
+                    &context,
+                    SealedPayloadRef::new(&rotated, v2_from_old.ciphertext()).unwrap(),
+                )
+                .unwrap()
+                .as_slice(),
+            b"v2 rotated during migration"
+        );
+    }
+}
+
+#[test]
+fn policy_rejection_precedes_key_lookup_and_authentication_on_v1_rewrap() {
+    let context = row_context();
+    let phase1_old = keyring_with_policy("old", &[("old", 7)], FormatPolicy::MigrateReadV2SealV1);
+    let v1_record = phase1_old.seal(&context, b"live v1 secret").unwrap();
+
+    let mut damaged_v1_wrapper_bytes = v1_record.envelope().wrapped_key().encode();
+    let last = damaged_v1_wrapper_bytes.len() - 1;
+    damaged_v1_wrapper_bytes[last] ^= 0x01;
+    let damaged_v1_wrapper = WrappedKey::decode_for(
+        v1_record.envelope().content_descriptor(),
+        &damaged_v1_wrapper_bytes,
+    )
+    .unwrap();
+    let damaged_v1_envelope = v1_record
+        .envelope()
+        .with_wrapped_key(damaged_v1_wrapper)
+        .unwrap();
+    let wrong_context = Context::for_row(
+        "example-service",
+        "private-record",
+        b"account-99",
+        b"record-17",
+        "record-bytes-v1",
+    )
+    .unwrap();
+    for (policy, expected_error) in [
+        (
+            FormatPolicy::MigrateReadV1SealV2,
+            Error::LegacyFormatRequiresReseal,
+        ),
+        (FormatPolicy::V2Only, Error::LegacyFormatDisabled),
+    ] {
+        let missing_key_ring = keyring_with_policy("unrelated", &[("unrelated", 11)], policy);
+        let same_key_ring = keyring_with_policy("old", &[("old", 7)], policy);
+        assert_eq!(
+            missing_key_ring
+                .rewrap_envelope(&context, v1_record.envelope())
+                .unwrap_err(),
+            expected_error
+        );
+        assert_eq!(
+            same_key_ring
+                .rewrap_envelope(&context, &damaged_v1_envelope)
+                .unwrap_err(),
+            expected_error
+        );
+        assert_eq!(
+            same_key_ring
+                .rewrap(&wrong_context, &damaged_v1_envelope)
+                .unwrap_err(),
+            expected_error
+        );
+    }
+}
+
+#[test]
 fn forged_wrapper_with_wrong_key_commitment_is_rejected_on_open_and_rewrap() {
     let context = row_context();
     let ring = keyring("primary", &[("primary", 7)]);

@@ -10,8 +10,8 @@ use crate::{Error, MAX_KEY_ID_BYTES, SECRET_KEY_BYTES};
 /// while refusing to open version 2 cannot be constructed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FormatPolicy {
-    /// Canonical default: seal version 2, open and rewrap version 2 only, and
-    /// reject version 1 with [`Error::LegacyFormatDisabled`].
+    /// Recommended policy for new stores: seal version 2, open and rewrap
+    /// version 2 only, and reject version 1 with [`Error::LegacyFormatDisabled`].
     V2Only,
     /// Rollout Phase 1 (readers before writers): open version 1 and version 2
     /// (accepting headers up to [`crate::MAX_ENVELOPE_BYTES`]), continue sealing
