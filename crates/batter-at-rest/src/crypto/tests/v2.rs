@@ -11,6 +11,7 @@ fn deterministic_v2_envelope_matches_the_independent_node_fixture() {
             KeyId::new(key_id).unwrap(),
             SecretKey::from_bytes(master_key),
         )],
+        FormatPolicy::V2Only,
     )
     .unwrap();
     let context = row_context();

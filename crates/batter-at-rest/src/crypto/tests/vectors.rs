@@ -47,7 +47,7 @@ fn deterministic_envelope_matches_the_independent_node_fixture() {
     let fixture = fixture_v1();
     let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
     let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
-    let keyring = Keyring::new_with_policy(
+    let keyring = Keyring::new(
         KeyId::new(key_id).unwrap(),
         [(
             KeyId::new(key_id).unwrap(),
@@ -123,7 +123,7 @@ fn deterministic_binary_tenant_body_matches_independent_node_fixture() {
     let fixture = fixture_v1();
     let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
     let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
-    let original = Keyring::new_with_policy(
+    let original = Keyring::new(
         KeyId::new(key_id).unwrap(),
         [(
             KeyId::new(key_id).unwrap(),

@@ -58,6 +58,7 @@ fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Resu
     let old_keyring = Keyring::new(
         old_key_id.clone(),
         [(old_key_id.clone(), SecretKey::from_bytes([7_u8; 32]))],
+        FormatPolicy::V2Only,
     )?;
     let context = Context::for_row(
         "example",
@@ -116,6 +117,7 @@ fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Resu
             (old_key_id.clone(), SecretKey::from_bytes([7_u8; 32])),
             (new_key_id.clone(), SecretKey::from_bytes([19_u8; 32])),
         ],
+        FormatPolicy::V2Only,
     )?;
     let rotated_envelope = rotation_keyring.rewrap_envelope(&context, stored.envelope())?;
     assert_eq!(rotated_envelope.wrapped_key().key_id(), &new_key_id);
@@ -132,12 +134,14 @@ fn independent_consumer_can_persist_open_rewrap_and_verify_stable_macs() -> Resu
     let new_only_keyring = Keyring::new(
         new_key_id.clone(),
         [(new_key_id, SecretKey::from_bytes([19_u8; 32]))],
+        FormatPolicy::V2Only,
     )?;
     let opened_after_rotation = new_only_keyring.open(&context, rotated.as_ref())?;
     assert_eq!(opened_after_rotation.as_slice(), b"portable secret");
     let old_only_keyring = Keyring::new(
         old_key_id.clone(),
         [(old_key_id, SecretKey::from_bytes([7_u8; 32]))],
+        FormatPolicy::V2Only,
     )?;
     assert_eq!(
         old_only_keyring.open(&context, rotated.as_ref()).err(),
@@ -191,6 +195,7 @@ fn empty_plaintext_opens_from_both_composite_decoders() -> Result<(), Error> {
     let keyring = Keyring::new(
         key_id.clone(),
         [(key_id, SecretKey::from_bytes([7_u8; 32]))],
+        FormatPolicy::V2Only,
     )?;
     let context = Context::for_row(
         "example",
@@ -217,7 +222,7 @@ fn independent_v2_fixture_opens_and_rejects_tampering() -> Result<(), Error> {
     let key_id = KeyId::try_from("primary-2026")?;
     assert_eq!(key_id.as_ref(), "primary-2026");
     let master_key = SecretKey::try_from_slice(&fixture_bytes(FIXTURE_V2, "master_key"))?;
-    let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)])?;
+    let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)], FormatPolicy::V2Only)?;
     let context = Context::for_row(
         "example-service",
         "private-record",
@@ -280,6 +285,7 @@ fn independent_v2_fixture_opens_and_rejects_tampering() -> Result<(), Error> {
     let missing_keyring = Keyring::new(
         missing_id.clone(),
         [(missing_id, SecretKey::from_bytes([9_u8; 32]))],
+        FormatPolicy::V2Only,
     )?;
     assert_eq!(
         missing_keyring.open(&context, borrowed.as_ref()).err(),
@@ -309,7 +315,7 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
     );
 
     // Phase 1: readers accept v1 + v2 while continuing to seal v1.
-    let phase1 = Keyring::new_with_policy(
+    let phase1 = Keyring::new(
         key_id.clone(),
         [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
         FormatPolicy::MigrateReadV2SealV1,
@@ -325,7 +331,7 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
     );
 
     // Phase 2: writers emit v2 and reseal v1 -> v2; v1 rewrap is rejected.
-    let phase2 = Keyring::new_with_policy(
+    let phase2 = Keyring::new(
         key_id.clone(),
         [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
         FormatPolicy::MigrateReadV1SealV2,
@@ -347,6 +353,7 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
     let phase3 = Keyring::new(
         key_id.clone(),
         [(key_id, SecretKey::try_from_slice(&master_bytes)?)],
+        FormatPolicy::V2Only,
     )?;
     assert_eq!(
         phase3.open(&context, decoded_v1.as_ref()).err(),

@@ -92,16 +92,25 @@ impl Keyring {
     /// and the exact original envelope is returned without requesting randomness.
     ///
     /// ```
-    /// use batter_at_rest::{Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey};
+    /// use batter_at_rest::{
+    ///     Context, Envelope, FormatPolicy, KeyId, Keyring, SealedPayloadRef, SecretKey,
+    /// };
     ///
     /// let old_id = KeyId::new("old")?;
     /// let new_id = KeyId::new("new")?;
-    /// let old = Keyring::new(old_id.clone(),
-    ///     [(old_id.clone(), SecretKey::from_bytes([7; 32]))])?;
-    /// let rotating = Keyring::new(new_id.clone(), [
-    ///     (old_id, SecretKey::from_bytes([7; 32])),
-    ///     (new_id, SecretKey::from_bytes([9; 32])),
-    /// ])?;
+    /// let old = Keyring::new(
+    ///     old_id.clone(),
+    ///     [(old_id.clone(), SecretKey::from_bytes([7; 32]))],
+    ///     FormatPolicy::V2Only,
+    /// )?;
+    /// let rotating = Keyring::new(
+    ///     new_id.clone(),
+    ///     [
+    ///         (old_id, SecretKey::from_bytes([7; 32])),
+    ///         (new_id, SecretKey::from_bytes([9; 32])),
+    ///     ],
+    ///     FormatPolicy::V2Only,
+    /// )?;
     /// let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
     /// let original = old.seal(&context, b"payload")?;
     /// let replacement = rotating.rewrap_envelope(&context, original.envelope())?;
@@ -116,9 +125,13 @@ impl Keyring {
     /// composer for a different envelope:
     ///
     /// ```compile_fail,E0308
-    /// use batter_at_rest::{Context, KeyId, Keyring, SecretKey};
+    /// use batter_at_rest::{Context, FormatPolicy, KeyId, Keyring, SecretKey};
     /// let id = KeyId::new("current")?;
-    /// let keyring = Keyring::new(id.clone(), [(id, SecretKey::from_bytes([7; 32]))])?;
+    /// let keyring = Keyring::new(
+    ///     id.clone(),
+    ///     [(id, SecretKey::from_bytes([7; 32]))],
+    ///     FormatPolicy::V2Only,
+    /// )?;
     /// let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
     /// let first = keyring.seal(&context, b"first")?;
     /// let second = keyring.seal(&context, b"second")?;

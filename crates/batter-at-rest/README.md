@@ -9,12 +9,13 @@ independent high-entropy keys using an operating-system cryptographic random
 source and load them through your application's protected key-management path.
 
 ```rust
-use batter_at_rest::{Context, FormatVersion, KeyId, Keyring, SecretKey};
+use batter_at_rest::{Context, FormatPolicy, FormatVersion, KeyId, Keyring, SecretKey};
 
 let key_id = KeyId::new("primary-2026")?;
 let keyring = Keyring::new(
     key_id.clone(),
     [(key_id, SecretKey::from_bytes([7_u8; 32]))],
+    FormatPolicy::V2Only,
 )?;
 let context = Context::for_row(
     "example-service",
@@ -39,16 +40,25 @@ contains the original content descriptor paired with the new wrapper; store its
 encoded bytes as one replacement header while leaving the body untouched:
 
 ```rust
-use batter_at_rest::{Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey};
+use batter_at_rest::{
+    Context, Envelope, FormatPolicy, KeyId, Keyring, SealedPayloadRef, SecretKey,
+};
 
 let old_id = KeyId::new("old")?;
 let new_id = KeyId::new("new")?;
-let old = Keyring::new(old_id.clone(),
-    [(old_id.clone(), SecretKey::from_bytes([7; 32]))])?;
-let rotating = Keyring::new(new_id.clone(), [
-    (old_id, SecretKey::from_bytes([7; 32])),
-    (new_id, SecretKey::from_bytes([9; 32])),
-])?;
+let old = Keyring::new(
+    old_id.clone(),
+    [(old_id.clone(), SecretKey::from_bytes([7; 32]))],
+    FormatPolicy::V2Only,
+)?;
+let rotating = Keyring::new(
+    new_id.clone(),
+    [
+        (old_id, SecretKey::from_bytes([7; 32])),
+        (new_id, SecretKey::from_bytes([9; 32])),
+    ],
+    FormatPolicy::V2Only,
+)?;
 let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
 let original = old.seal(&context, b"payload")?;
 let replacement = rotating.rewrap_envelope(&context, original.envelope())?;
@@ -68,7 +78,7 @@ change, and must fence stale key policy; the returned value does not prove
 those remote effects.
 
 Services migrating live version-1 records advance through three explicit
-`FormatPolicy` phases via `Keyring::new_with_policy`:
+`FormatPolicy` phases via `Keyring::new`:
 
 1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** deploy readers
    accepting `MAX_ENVELOPE_BYTES` (384 bytes) and both v1 and v2 while writers
@@ -77,15 +87,15 @@ Services migrating live version-1 records advance through three explicit
    records as v2 while continuing to open v1; `rewrap_envelope` rejects v1
    headers with `Error::LegacyFormatRequiresReseal` so legacy records are
    upgraded via open-and-reseal.
-3. **Sunset (`Keyring::new` / `FormatPolicy::V2Only`):** reject v1 once live
-   stores and required backups no longer contain version-1 records.
+3. **Sunset (`FormatPolicy::V2Only`):** reject v1 once live stores and required
+   backups no longer contain version-1 records.
 
 ```rust
 use batter_at_rest::{Context, FormatPolicy, FormatVersion, KeyId, Keyring, SecretKey};
 
 let id = KeyId::new("primary-2026")?;
 let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
-let phase1 = Keyring::new_with_policy(
+let phase1 = Keyring::new(
     id.clone(),
     [(id.clone(), SecretKey::from_bytes([7; 32]))],
     FormatPolicy::MigrateReadV2SealV1,
@@ -96,7 +106,7 @@ assert_eq!(
     FormatVersion::V1
 );
 
-let phase2 = Keyring::new_with_policy(
+let phase2 = Keyring::new(
     id.clone(),
     [(id.clone(), SecretKey::from_bytes([7; 32]))],
     FormatPolicy::MigrateReadV1SealV2,
@@ -108,7 +118,11 @@ assert_eq!(
     FormatVersion::V2
 );
 
-let phase3 = Keyring::new(id.clone(), [(id, SecretKey::from_bytes([7; 32]))])?;
+let phase3 = Keyring::new(
+    id.clone(),
+    [(id, SecretKey::from_bytes([7; 32]))],
+    FormatPolicy::V2Only,
+)?;
 assert_eq!(phase3.open(&context, upgraded_v2.as_ref())?.as_slice(), b"live secret");
 # Ok::<(), batter_at_rest::Error>(())
 ```

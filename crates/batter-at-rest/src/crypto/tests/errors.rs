@@ -135,11 +135,13 @@ fn collect_real_errors() -> Vec<Error> {
                 (duplicate_id.clone(), SecretKey::from_bytes([1; 32])),
                 (duplicate_id, SecretKey::from_bytes([2; 32])),
             ],
+            FormatPolicy::V2Only,
         )
         .unwrap_err(),
         Keyring::new(
             key_id("sensitive-current-id"),
             [(key_id("other-id"), SecretKey::from_bytes([1; 32]))],
+            FormatPolicy::V2Only,
         )
         .unwrap_err(),
         keyring("another", &[("another", 8)])

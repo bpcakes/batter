@@ -122,28 +122,16 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    /// Builds a keyring enforcing [`FormatPolicy::V2Only`] and proves that the
-    /// current ID is present and unique.
-    ///
-    /// Migration: `Keyring::new` now defaults to [`FormatPolicy::V2Only`]
-    /// (sealing version 2 and rejecting version 1). Callers migrating live
-    /// version-1 records should use [`Keyring::new_with_policy`] with
-    /// [`FormatPolicy::MigrateReadV2SealV1`] during Phase 1 (readers first) and
-    /// [`FormatPolicy::MigrateReadV1SealV2`] during Phase 2 (cutover and reseal).
-    pub fn new<I>(current_id: KeyId, entries: I) -> Result<Self, Error>
-    where
-        I: IntoIterator<Item = (KeyId, SecretKey)>,
-    {
-        Self::new_with_policy(current_id, entries, FormatPolicy::V2Only)
-    }
-
     /// Builds a keyring with an explicit [`FormatPolicy`] and proves that the
     /// current ID is present and unique.
-    pub fn new_with_policy<I>(
-        current_id: KeyId,
-        entries: I,
-        policy: FormatPolicy,
-    ) -> Result<Self, Error>
+    ///
+    /// Migration: `Keyring::new` now requires an explicit [`FormatPolicy`]
+    /// parameter so existing consumers cannot silently cut over to
+    /// [`FormatPolicy::V2Only`]. Pass [`FormatPolicy::V2Only`] for new stores,
+    /// [`FormatPolicy::MigrateReadV2SealV1`] during Phase 1 (readers first),
+    /// and [`FormatPolicy::MigrateReadV1SealV2`] during Phase 2 (cutover and
+    /// reseal).
+    pub fn new<I>(current_id: KeyId, entries: I, policy: FormatPolicy) -> Result<Self, Error>
     where
         I: IntoIterator<Item = (KeyId, SecretKey)>,
     {

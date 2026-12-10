@@ -483,12 +483,15 @@ impl fmt::Debug for SealedPayload {
 /// decoding does not copy the ciphertext body.
 ///
 /// ```
-/// use batter_at_rest::{BorrowedSealedPayload, Context, KeyId, Keyring, SecretKey};
+/// use batter_at_rest::{
+///     BorrowedSealedPayload, Context, FormatPolicy, KeyId, Keyring, SecretKey,
+/// };
 /// # fn example() -> Result<(), batter_at_rest::Error> {
 /// let key_id = KeyId::new("primary-2026")?;
 /// let keyring = Keyring::new(
 ///     key_id.clone(),
 ///     [(key_id, SecretKey::from_bytes([7_u8; 32]))],
+///     FormatPolicy::V2Only,
 /// )?;
 /// let context = Context::for_row(
 ///     "example", "private-record", b"owner", b"record", "record-v1",

@@ -21,17 +21,11 @@ fn key_id(value: &str) -> KeyId {
 }
 
 fn keyring(current: &str, entries: &[(&str, u8)]) -> Keyring {
-    Keyring::new(
-        key_id(current),
-        entries
-            .iter()
-            .map(|(id, byte)| (key_id(id), SecretKey::from_bytes([*byte; SECRET_KEY_BYTES]))),
-    )
-    .unwrap()
+    keyring_with_policy(current, entries, FormatPolicy::V2Only)
 }
 
 fn keyring_with_policy(current: &str, entries: &[(&str, u8)], policy: FormatPolicy) -> Keyring {
-    Keyring::new_with_policy(
+    Keyring::new(
         key_id(current),
         entries
             .iter()
@@ -244,6 +238,7 @@ fn maximum_context_and_key_id_seal_decode_and_open() {
             KeyId::new(&key_id).unwrap(),
             SecretKey::from_bytes([7_u8; SECRET_KEY_BYTES]),
         )],
+        FormatPolicy::V2Only,
     )
     .unwrap();
     let label = "x".repeat(crate::MAX_CONTEXT_LABEL_BYTES);

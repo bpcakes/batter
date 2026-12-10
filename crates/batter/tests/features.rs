@@ -17,7 +17,11 @@ fn at_rest_facade_rotates_a_complete_direct_package_envelope() -> Result<(), bat
     };
 
     let id = KeyId::new("current")?;
-    let keyring = Keyring::new(id.clone(), [(id, SecretKey::from_bytes([7; 32]))])?;
+    let keyring = Keyring::new(
+        id.clone(),
+        [(id, SecretKey::from_bytes([7; 32]))],
+        FormatPolicy::V2Only,
+    )?;
     assert_eq!(keyring.format_policy(), FormatPolicy::V2Only);
     let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
     let sealed = keyring.seal(&context, b"payload")?;

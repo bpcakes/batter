@@ -168,11 +168,12 @@ Then expand two independent 32-byte outputs:
 
 ## Rollout policy and version-1 sunset
 
-`Keyring::new` enforces `FormatPolicy::V2Only`: it seals version 2 and rejects
-version 1 on open and rewrap with `Error::LegacyFormatDisabled`.
+`Keyring::new` requires an explicit `FormatPolicy`. New stores should pass
+`FormatPolicy::V2Only`, which seals version 2 and rejects version 1 on open and
+rewrap with `Error::LegacyFormatDisabled`.
 
-Services with live version-1 records migrate in three explicit phases using
-`Keyring::new_with_policy`:
+Services with live version-1 records migrate in three explicit phases via
+`Keyring::new`:
 
 1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** Deploy readers
    accepting `MAX_ENVELOPE_BYTES` (384 bytes) and both version-1 and version-2
@@ -183,5 +184,5 @@ Services with live version-1 records migrate in three explicit phases using
    open version 1 and version 2. `rewrap_envelope` rejects version-1 headers
    with `Error::LegacyFormatRequiresReseal` so legacy records are upgraded via
    open-and-reseal instead of remaining on version 1.
-3. **Sunset (`Keyring::new` / `FormatPolicy::V2Only`):** Once live storage and
-   recoverable backups no longer require version 1, remove the migration policy.
+3. **Sunset (`FormatPolicy::V2Only`):** Once live storage and recoverable
+   backups no longer require version 1, switch to `FormatPolicy::V2Only`.
