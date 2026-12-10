@@ -1,5 +1,5 @@
 use super::fast::{self, RollbackSlot};
-use super::{PgFailurePolicy, PgPolicyScope, with};
+use super::{PgFailurePolicy, PgPolicyScope, with, with_profiled_pool};
 use crate::{
     PgProfiledPool,
     atomic_context::{retain, retain_with_fallback},
@@ -75,7 +75,7 @@ pub async fn run_atomic_profiled_with_in<T, P: PgFailurePolicy<T>>(
     work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
 ) -> Result<T, OperationError<P::Error>> {
     Box::pin(retain(context, operation, || {
-        with(database.pool(), Some(database.profile()), policy, work)
+        with_profiled_pool(database, policy, work)
     }))
     .await
 }
@@ -121,15 +121,7 @@ where
     Box::pin(retain_with_fallback(
         context,
         operation,
-        || {
-            fast::run(
-                database.pool(),
-                Some(database.profile()),
-                policy,
-                work,
-                retained,
-            )
-        },
+        || fast::run_profiled_pool(database, policy, work, retained),
         || rollback.get().map(|confirmed| Err(confirmed.into())),
     ))
     .await
