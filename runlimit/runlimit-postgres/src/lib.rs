@@ -292,17 +292,13 @@ impl PostgresLimiter {
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
-    ///
-    /// A denied decision does not change the stored counter. A single check
-    /// has no batch structure to validate, so it goes straight to the
-    /// database and its error type carries no batch-only variants.
+    /// A denied decision leaves the stored counter unchanged.
     ///
     /// # Errors
     ///
-    /// Pool-acquisition or operation timeout before commit is
-    /// [`CheckError::TimedOutBeforeCommit`]. Other database failures before
-    /// commit are [`CheckError::DefinitelyNotConsumed`]. Any commit error is
-    /// conservatively classified as [`CheckError::CommitOutcomeUnknown`].
+    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
