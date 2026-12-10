@@ -2,6 +2,25 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Breaking:** `batter_at_rest::Keyring::new` (also via `batter::at_rest`) now
+requires an explicit `FormatPolicy` argument (`FormatPolicy::V2Only` for new
+stores; `MigrateReadV2SealV1`, then `MigrateReadV1SealV2`, then `V2Only` when
+migrating live version-1 records) so existing deployments cannot silently cut
+over to v2-only. Format version 2 uses CNSA 2.0 primitives (AES-256-GCM,
+HKDF-SHA384, 32-byte per-wrap random salt, 32-byte CMT-4 key commitment) and
+raises `MAX_ENVELOPE_BYTES` from `256` to `384`. `FORMAT_VERSION` was replaced
+by `FormatVersion`, `FORMAT_VERSION_V1`, and `FORMAT_VERSION_V2`;
+`ContentDescriptor::format_version` now returns `FormatVersion`,
+`ContentDescriptor::encode` now returns `Vec<u8>`, `Envelope::from_parts` /
+`Envelope::with_wrapped_key` now return `Result<Envelope, Error>`, and the
+exhaustive `Error` enum adds `VersionMismatch`, `LegacyFormatDisabled`, and
+`LegacyFormatRequiresReseal`. See [batter-at-rest README](crates/batter-at-rest/README.md)
+and [format-v2.md](crates/batter-at-rest/docs/format-v2.md).
+
+**Added:** `batter_at_rest::MacKeySha384` (`MAC_SHA384_BYTES = 48`) and
+`batter_at_rest::MacKeySha512` (`MAC_SHA512_BYTES = 64`), re-exported under
+`batter::at_rest`, for CNSA 2.0-aligned HMAC-SHA384 and HMAC-SHA512 identities.
+
 **Added:** `batter_at_rest::Error`, every public `runlimit-core` error and
 `runledger_core::jobs::JobExecutionError` implement `batter::RedactedDiagnostic`.
 The facade exposes these error types under `batter::at_rest`,

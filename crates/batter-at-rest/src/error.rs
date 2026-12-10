@@ -10,8 +10,8 @@ use std::fmt;
 pub enum Error {
     /// A master key did not contain exactly 32 bytes.
     InvalidSecretKey,
-    /// An imported MAC key did not contain exactly 32 bytes, or HKDF input key
-    /// material was empty.
+    /// An imported MAC key did not match the algorithm's required byte length,
+    /// or HKDF input key material was empty.
     InvalidMacKey,
     /// A wrapping-key identifier was empty, oversized, or noncanonical.
     InvalidKeyId,
@@ -27,11 +27,19 @@ pub enum Error {
     PlaintextTooLarge,
     /// Encoded data is truncated, inconsistent, oversized, or noncanonical.
     MalformedEncoding,
-    /// Encoded data names a cryptographic format this crate does not support.
+    /// Encoded data names a cryptographic format version this crate does not support.
     UnsupportedVersion,
+    /// A descriptor and wrapped key came from different cryptographic format versions.
+    VersionMismatch,
+    /// A version-1 envelope was rejected because this keyring enforces version 2 only.
+    LegacyFormatDisabled,
+    /// A version-1 envelope cannot be metadata-rewrapped under the active cutover policy;
+    /// upgrade it via open-and-reseal instead.
+    LegacyFormatRequiresReseal,
     /// Bytes remain after an otherwise complete canonical value.
     TrailingData,
-    /// Ciphertext, associated data, a wrapped data key, or a MAC failed authentication.
+    /// Ciphertext, associated data, a wrapped data key, a key commitment, or a MAC
+    /// failed authentication.
     AuthenticationFailed,
     /// The operating-system random source could not fill a required value.
     RandomnessUnavailable,
@@ -63,6 +71,18 @@ impl Error {
             Self::UnsupportedVersion => (
                 "at_rest.unsupported_version",
                 "unsupported at-rest format version",
+            ),
+            Self::VersionMismatch => (
+                "at_rest.version_mismatch",
+                "mismatched at-rest envelope component versions",
+            ),
+            Self::LegacyFormatDisabled => (
+                "at_rest.legacy_format_disabled",
+                "legacy at-rest format version 1 is disabled",
+            ),
+            Self::LegacyFormatRequiresReseal => (
+                "at_rest.legacy_format_requires_reseal",
+                "legacy at-rest format version 1 requires open-and-reseal under the active policy",
             ),
             Self::TrailingData => (
                 "at_rest.trailing_data",
@@ -118,6 +138,9 @@ mod tests {
             Error::PlaintextTooLarge,
             Error::MalformedEncoding,
             Error::UnsupportedVersion,
+            Error::VersionMismatch,
+            Error::LegacyFormatDisabled,
+            Error::LegacyFormatRequiresReseal,
             Error::TrailingData,
             Error::AuthenticationFailed,
             Error::RandomnessUnavailable,

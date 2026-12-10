@@ -1,26 +1,36 @@
 use std::collections::BTreeMap;
 
+use hkdf::Hkdf;
+use sha2::{Sha256, Sha384};
+
 use super::*;
-use crate::BorrowedSealedPayload;
+use crate::{BorrowedSealedPayload, FormatVersion, KeyId, SecretKey, TAG_BYTES};
 
 mod bindings;
 mod errors;
 mod fixed_buffers;
 mod rewrap;
+mod v2;
 mod vectors;
 
-const FIXTURE: &str = include_str!("../../tests/fixtures/envelope-v1.txt");
+const FIXTURE_V1: &str = include_str!("../../tests/fixtures/envelope-v1.txt");
+const FIXTURE_V2: &str = include_str!("../../tests/fixtures/envelope-v2.txt");
 
 fn key_id(value: &str) -> KeyId {
     KeyId::new(value).unwrap()
 }
 
 fn keyring(current: &str, entries: &[(&str, u8)]) -> Keyring {
+    keyring_with_policy(current, entries, FormatPolicy::V2Only)
+}
+
+fn keyring_with_policy(current: &str, entries: &[(&str, u8)], policy: FormatPolicy) -> Keyring {
     Keyring::new(
         key_id(current),
         entries
             .iter()
             .map(|(id, byte)| (key_id(id), SecretKey::from_bytes([*byte; SECRET_KEY_BYTES]))),
+        policy,
     )
     .unwrap()
 }
@@ -45,6 +55,10 @@ fn seal_open_round_trip_empty_and_nonempty_plaintext_with_fresh_randomness() {
         let first = keyring.seal(&context, plaintext).unwrap();
         let second = keyring.seal(&context, plaintext).unwrap();
 
+        assert_eq!(
+            first.envelope().content_descriptor().format_version(),
+            FormatVersion::V2
+        );
         assert_ne!(first.encode(), second.encode());
         assert_eq!(
             keyring.open(&context, first.as_ref()).unwrap().as_slice(),
@@ -87,7 +101,8 @@ fn descriptor_wrapper_and_body_substitution_or_tampering_is_rejected() {
     let descriptor_swap = Envelope::from_parts(
         second.envelope().content_descriptor().clone(),
         first.envelope().wrapped_key().clone(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         keyring
             .open(
@@ -101,7 +116,8 @@ fn descriptor_wrapper_and_body_substitution_or_tampering_is_rejected() {
     let wrapper_swap = Envelope::from_parts(
         first.envelope().content_descriptor().clone(),
         second.envelope().wrapped_key().clone(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         keyring
             .open(
@@ -121,36 +137,43 @@ fn descriptor_wrapper_and_body_substitution_or_tampering_is_rejected() {
         Error::AuthenticationFailed
     );
 
-    let mut descriptor_bytes = first.envelope().content_descriptor().encode();
-    descriptor_bytes[2] ^= 1;
-    let tampered_descriptor = ContentDescriptor::decode(&descriptor_bytes).unwrap();
-    let tampered_envelope =
-        Envelope::from_parts(tampered_descriptor, first.envelope().wrapped_key().clone());
-    assert_eq!(
-        keyring
-            .open(
-                &context,
-                SealedPayloadRef::new(&tampered_envelope, first.ciphertext()).unwrap(),
-            )
-            .unwrap_err(),
-        Error::AuthenticationFailed
-    );
+    for offset in [2, 15] {
+        let mut descriptor_bytes = first.envelope().content_descriptor().encode();
+        descriptor_bytes[offset] ^= 1;
+        let tampered_descriptor = ContentDescriptor::decode(&descriptor_bytes).unwrap();
+        let tampered_envelope =
+            Envelope::from_parts(tampered_descriptor, first.envelope().wrapped_key().clone())
+                .unwrap();
+        assert_eq!(
+            keyring
+                .open(
+                    &context,
+                    SealedPayloadRef::new(&tampered_envelope, first.ciphertext()).unwrap(),
+                )
+                .unwrap_err(),
+            Error::AuthenticationFailed
+        );
+    }
 
     let mut wrapped_bytes = first.envelope().wrapped_key().encode();
     let last = wrapped_bytes.len() - 1;
-    wrapped_bytes[last] ^= 1;
-    let tampered_wrapper =
-        WrappedKey::decode_for(first.envelope().content_descriptor(), &wrapped_bytes).unwrap();
-    let tampered_envelope = first.envelope().with_wrapped_key(tampered_wrapper);
-    assert_eq!(
-        keyring
-            .open(
-                &context,
-                SealedPayloadRef::new(&tampered_envelope, first.ciphertext()).unwrap(),
-            )
-            .unwrap_err(),
-        Error::AuthenticationFailed
-    );
+    for offset in [1 + 7 + 1, last] {
+        let mut mutated = wrapped_bytes.clone();
+        mutated[offset] ^= 1;
+        let tampered_wrapper =
+            WrappedKey::decode_for(first.envelope().content_descriptor(), &mutated).unwrap();
+        let tampered_envelope = first.envelope().with_wrapped_key(tampered_wrapper).unwrap();
+        assert_eq!(
+            keyring
+                .open(
+                    &context,
+                    SealedPayloadRef::new(&tampered_envelope, first.ciphertext()).unwrap(),
+                )
+                .unwrap_err(),
+            Error::AuthenticationFailed
+        );
+    }
+    wrapped_bytes.clear();
 
     let mut tampered_body = first.ciphertext().to_vec();
     tampered_body[0] ^= 1;
@@ -215,6 +238,7 @@ fn maximum_context_and_key_id_seal_decode_and_open() {
             KeyId::new(&key_id).unwrap(),
             SecretKey::from_bytes([7_u8; SECRET_KEY_BYTES]),
         )],
+        FormatPolicy::V2Only,
     )
     .unwrap();
     let label = "x".repeat(crate::MAX_CONTEXT_LABEL_BYTES);
@@ -267,8 +291,16 @@ impl RandomSource for FixedRandom {
     }
 }
 
-fn fixture() -> BTreeMap<&'static str, Vec<u8>> {
-    FIXTURE
+fn fixture_v1() -> BTreeMap<&'static str, Vec<u8>> {
+    parse_fixture(FIXTURE_V1)
+}
+
+fn fixture_v2() -> BTreeMap<&'static str, Vec<u8>> {
+    parse_fixture(FIXTURE_V2)
+}
+
+fn parse_fixture(source: &'static str) -> BTreeMap<&'static str, Vec<u8>> {
+    source
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {

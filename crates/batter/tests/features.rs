@@ -12,14 +12,27 @@ fn foundation_paths_remain_available_with_any_facade_feature_set() {
 #[test]
 fn at_rest_facade_rotates_a_complete_direct_package_envelope() -> Result<(), batter::at_rest::Error>
 {
-    use batter::at_rest::{Context, KeyId, Keyring, SecretKey};
+    use batter::at_rest::{
+        Context, FormatPolicy, FormatVersion, KeyId, Keyring, MacKeySha384, MacKeySha512, SecretKey,
+    };
 
     let id = KeyId::new("current")?;
-    let keyring = Keyring::new(id.clone(), [(id, SecretKey::from_bytes([7; 32]))])?;
+    let keyring = Keyring::new(
+        id.clone(),
+        [(id, SecretKey::from_bytes([7; 32]))],
+        FormatPolicy::V2Only,
+    )?;
+    assert_eq!(keyring.format_policy(), FormatPolicy::V2Only);
     let context = Context::for_row("example", "record", b"owner", b"item", "bytes-v1")?;
     let sealed = keyring.seal(&context, b"payload")?;
+    assert_eq!(
+        sealed.envelope().content_descriptor().format_version(),
+        FormatVersion::V2
+    );
     let replacement: batter_at_rest::Envelope =
         keyring.rewrap_envelope(&context, sealed.envelope())?;
+    let _: Option<batter_at_rest::MacKeySha384> = Option::<MacKeySha384>::None;
+    let _: Option<batter_at_rest::MacKeySha512> = Option::<MacKeySha512>::None;
 
     assert_eq!(replacement, *sealed.envelope());
     Ok(())
