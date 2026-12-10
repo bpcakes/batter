@@ -15,8 +15,8 @@ use sqlx::PgPool;
 /// Every SQL scope consumes the owner. Cancellation, panic, boundary loss and
 /// all completion paths retire the physical connection; retirement does not
 /// confirm server rollback. Acquisition resets session state before BEGIN. The
-/// top-level XID is assigned at birth and checked after every scope and before
-/// completion. Use PostgreSQL 18 or later.
+/// top-level XID is assigned at birth and checked after every scope. Use
+/// PostgreSQL 18 or later.
 ///
 /// ```no_run
 /// use batter_sqlx::low_level::PgAtomicTransaction;
@@ -95,6 +95,13 @@ impl PgAtomicTransaction {
         birth.await
     }
 
+    pub(crate) async fn begin_profiled_pool(
+        database: &crate::PgProfiledPool,
+    ) -> Result<Self, PgTransactionError> {
+        let birth: crate::SendFuture<'_, _> = Box::pin(Self::birth_profiled_pool(database));
+        birth.await
+    }
+
     async fn birth(
         pool: &PgPool,
         profile: Option<&crate::PgSessionProfile>,
@@ -106,6 +113,24 @@ impl PgAtomicTransaction {
         if let Some(profile) = profile {
             profile.apply(lease.connection_mut()).await?;
         }
+        Self::begin_on_lease(lease, profile).await
+    }
+
+    async fn birth_profiled_pool(
+        database: &crate::PgProfiledPool,
+    ) -> Result<Self, PgTransactionError> {
+        // PgProfiledPool owns after_connect, before_acquire, and after_release, so
+        // every checked-out session is already reset, profiled, and verified.
+        let lease = PgLease {
+            connection: Some(database.pool().acquire().await?),
+        };
+        Self::begin_on_lease(lease, Some(database.profile())).await
+    }
+
+    async fn begin_on_lease(
+        mut lease: PgLease,
+        profile: Option<&crate::PgSessionProfile>,
+    ) -> Result<Self, PgTransactionError> {
         command(
             lease.connection_mut(),
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
@@ -201,11 +226,12 @@ impl PgAtomicTransaction {
         }
     }
 
-    /// Validate continuity, then commit with no intervening application code.
+    /// Commit with no intervening application code after the last validated scope.
     /// There is no await after the acknowledged COMMIT before returning evidence.
     /// Dropping this future may lose acknowledgement even if PostgreSQL commits.
     pub async fn commit(mut self) -> Result<PgCommitConfirmed, CommitUnconfirmed> {
-        self.validate().await.map_err(CommitUnconfirmed)?;
+        // Every returning scope already validated continuity and profile state,
+        // and no raw connection escapes this owner between that check and COMMIT.
         command(self.lease.connection_mut(), "COMMIT")
             .await
             .map_err(CommitUnconfirmed)?;
@@ -214,9 +240,8 @@ impl PgAtomicTransaction {
         Ok(PgCommitConfirmed(()))
     }
 
-    /// Validate continuity and acknowledge rollback of this exact transaction.
+    /// Acknowledge rollback of this validated transaction.
     pub async fn rollback(mut self) -> Result<PgRollbackConfirmed, PgTransactionError> {
-        self.validate().await?;
         command(self.lease.connection_mut(), "ROLLBACK").await?;
         Ok(PgRollbackConfirmed(()))
     }

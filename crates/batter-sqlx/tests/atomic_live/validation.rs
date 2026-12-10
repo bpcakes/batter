@@ -128,7 +128,19 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
                     .application(async |sql| sqlx::query("SELECT 1").execute(sql.executor()).await),
             )
             .await?;
-            let _ = counted(2, owner.commit()).await?;
+            let _ = counted(1, owner.commit()).await?;
+
+            let tx = if let Some(profile) = profile {
+                PgAtomicTransaction::begin_profiled(&fixture.pool, profile).await?
+            } else {
+                PgAtomicTransaction::begin(&fixture.pool).await?
+            };
+            let (owner, _) = counted(
+                count,
+                tx.application(async |sql| sqlx::query("SELECT 1").execute(sql.executor()).await),
+            )
+            .await?;
+            let _ = counted(1, owner.rollback()).await?;
         }
         Ok(())
     }

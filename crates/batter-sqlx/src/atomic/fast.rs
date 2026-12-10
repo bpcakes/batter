@@ -39,6 +39,9 @@ impl PgAtomicTransaction {
             Err(application) => {
                 let rollback = async {
                     guard.rollback(self.lease.connection_mut()).await?;
+                    // Work SQL ran since the last check; validate continuity and
+                    // profile state before acknowledging rollback.
+                    self.validate().await?;
                     self.rollback().await
                 }
                 .await;

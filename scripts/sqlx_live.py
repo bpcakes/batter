@@ -61,6 +61,8 @@ TARGETS = {
         "combined_validation_rejects_each_setting_and_recovers_local_changes",
         "combined_validation_rejects_role_and_schema_privilege_drift",
         "atomic_scope_statement_counts_include_recovery_and_completion",
+        "profiled_pool_atomic_trims_fresh_reset_and_commit_validation",
+        "profiled_pool_atomic_keeps_continuity_retirement_and_fail_fast_rollback_check",
         "profiled_scope_checks_external_schema_loss_before_work",
         "profiled_schema_lookup_remains_index_eligible",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",

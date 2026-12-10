@@ -47,6 +47,10 @@ mod profile_timeout_drift;
 mod profile_timeout_expiry;
 #[path = "atomic_live/profile_timeouts.rs"]
 mod profile_timeouts;
+#[path = "atomic_live/profiled_atomic.rs"]
+mod profiled_atomic;
+#[path = "atomic_live/profiled_atomic_guards.rs"]
+mod profiled_atomic_guards;
 #[path = "atomic_live/profiled_pool.rs"]
 mod profiled_pool;
 #[path = "atomic_live/profiled_pool_drift.rs"]
