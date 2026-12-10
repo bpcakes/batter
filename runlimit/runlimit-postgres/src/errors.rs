@@ -125,6 +125,10 @@ impl fmt::Display for CleanupPhase {
 /// failed operation may already have consumed quota.
 #[derive(Debug, Error)]
 pub enum CheckError {
+    /// The process-local admission limit was full before pool acquisition. No quota was consumed.
+    #[error("PostgreSQL admission limit reached")]
+    Overloaded,
+
     /// `PostgreSQL` did not commit the transaction, so no quota was consumed.
     #[error("PostgreSQL rate-limit check failed before commit; quota was not consumed")]
     DefinitelyNotConsumed(#[source] sqlx::Error),
@@ -180,7 +184,8 @@ impl CheckError {
             Self::CommitOutcomeUnknown(_) | Self::CommitTimedOut => {
                 ConsumptionStatus::PossiblyConsumed
             }
-            Self::DefinitelyNotConsumed(_)
+            Self::Overloaded
+            | Self::DefinitelyNotConsumed(_)
             | Self::TimedOutBeforeCommit { .. }
             | Self::StorageInvariant(_)
             | Self::InvalidSchema(_) => ConsumptionStatus::NotConsumed,

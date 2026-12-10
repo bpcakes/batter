@@ -10,7 +10,7 @@ use sqlx::{
 
 use crate::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
-    PostgresConfig, PostgresSchema,
+    PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
@@ -100,6 +100,13 @@ impl PostgresGcraLimiter {
     #[must_use]
     pub const fn with_config(mut self, config: PostgresConfig) -> Self {
         self.base.set_config(config);
+        self
+    }
+
+    /// Caps concurrent checks before pool acquisition. Saturation returns [`CheckError::Overloaded`].
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.base.set_admission_limit(limit);
         self
     }
 

@@ -25,7 +25,7 @@
 //! the same; `batter-ctk7.22` tracks evaluating against an instant that never
 //! decreases.
 use crate::{
-    CheckError, CheckPhase, MigrateError, PostgresConfig, PostgresSchema,
+    CheckError, CheckPhase, MigrateError, PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
     base::{BundledHistory, PgLimiterBase},
     protocol::{ATTEMPT_LOCK_NAMESPACE, capacity_shard, shard_admits_new_row},
     statements::attempts as sql,
@@ -133,6 +133,12 @@ impl PostgresAttemptLimiter {
         self.base.set_config(config);
         self
     }
+    /// Caps new reservations before pool acquisition. Completing a receipt uses no permit.
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.base.set_admission_limit(limit);
+        self
+    }
     /// Installs a panic-isolated lifecycle observer.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
@@ -208,14 +214,19 @@ impl PostgresAttemptLimiter {
         &self,
         subject: AttemptSubject<'_>,
     ) -> Result<AttemptAdmission<PgAttemptReceipt>, CheckError> {
-        let mut connection = self.base.check_connection().await?;
-        let result = admit_transaction(
-            &mut connection,
-            subject,
-            self.base.config().maximum_rows_per_shard(),
-        )
-        .await;
-        let result = connection.finish(result);
+        let result = self
+            .base
+            .run_admission(|| async {
+                let mut connection = self.base.check_connection().await?;
+                let result = admit_transaction(
+                    &mut connection,
+                    subject,
+                    self.base.config().maximum_rows_per_shard(),
+                )
+                .await;
+                connection.finish(result)
+            })
+            .await;
         match &result {
             Ok(AttemptAdmission::Admitted(_)) => self.observe(AttemptObservation::Admitted),
             Ok(AttemptAdmission::Denied(denial)) => {

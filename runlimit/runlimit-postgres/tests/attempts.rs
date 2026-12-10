@@ -5,6 +5,8 @@
     clippy::disallowed_types,
     reason = "tests provision and inspect database state with their own SQL"
 )]
+#[path = "attempts/admission_limit.rs"]
+mod admission_limit;
 #[path = "attempts/cleanup.rs"]
 mod cleanup;
 mod support;

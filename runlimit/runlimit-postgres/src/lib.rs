@@ -95,6 +95,7 @@ use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, 
 use sqlx::{PgPool, migrate::Migrator};
 
 mod admission;
+mod admission_limit;
 pub mod attempts;
 mod base;
 mod gcra;
@@ -111,6 +112,7 @@ mod schema;
 mod statements;
 mod transaction;
 
+pub use admission_limit::{InvalidAdmissionLimit, PostgresAdmissionLimit};
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
@@ -231,6 +233,13 @@ impl PostgresLimiter {
     #[must_use]
     pub const fn with_config(mut self, config: PostgresConfig) -> Self {
         self.base.set_config(config);
+        self
+    }
+
+    /// Caps concurrent checks before pool acquisition. Saturation returns [`CheckError::Overloaded`].
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.base.set_admission_limit(limit);
         self
     }
 
