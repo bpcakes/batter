@@ -1,0 +1,70 @@
+# file	count	exact text	model element that depends on it
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	*started = started.earliest(candidate);	CoreRequestSince: the stop clock only moves earlier
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	.is_some_and(|interruption| interruption >= started.lower_bound())	CoreRequestSince: overlap after tightening
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	updated >= started.lower_bound()	DriveFinishes: overlap when a prior interruption is recorded
+crates/batter-core/src/lifecycle/state.rs	1	Some(at) => sample.earliest(ClockSample::Current(at)),	CoreRequestSince: Min(t, now)
+crates/batter-core/src/lifecycle/state.rs	1	if self.stop_clock.tighten(started) {	CoreRequestSince: sets failed
+crates/batter-core/src/lifecycle/state.rs	1	&& state.stop_clock.record_prior_interruption(at)	DriveFinishes: sets failed
+crates/batter-core/src/lifecycle/managed/report.rs	1	.is_some_and(|latest_at| latest_at >= stop_started)	Reconcile
+crates/batter-core/src/lifecycle/managed/report.rs	3	snapshot.reconcile_stop_clock(started);	Reconcile is applied by ManagedObserver::snapshot and ::wait
+crates/batter-core/src/lifecycle/managed/report.rs	2	| Self::CleanupPermittedAfterEarlierInterruptions { .. }	AllowsCleanup and StoppedCooperatively
+crates/batter-core/src/lifecycle/managed/report.rs	1	| Self::FailedWithCleanupPermitted { .. }	AllowsCleanup
+crates/batter-core/src/lifecycle/managed/report.rs	1	| Self::CleanupSkippedAfterEarlierInterruptions { .. }	StoppedCooperatively
+crates/batter-core/src/lifecycle/managed/drive.rs	2	coordinator.shared.request();	DriveRequestsDrain
+crates/batter-core/src/lifecycle/managed/drive.rs	1	.stop_started()	DriveRequestsDrain: reads the clock after its own request
+crates/batter-core/src/lifecycle/managed/drive.rs	1	coordinator.shared.request_since(native_started);	DrivePublishesNativeClock
+crates/batter-core/src/lifecycle/managed/drive.rs	1	Some(native_started.min(started))	DrivePublishesNativeClock: dAck
+crates/batter-core/src/lifecycle/managed/drive.rs	1	earlier = coordinator.shared.stop_before(	DriveSeesEarlierClock
+crates/batter-core/src/lifecycle/managed/drive.rs	1	shared.record_managed_exit(outcome);	DriveFinishes
+crates/batter-core/src/lifecycle/managed.rs	1	.until(timer.elapsed(&coordinator.shared, allowance))	UnfinishedWrappersAborted: freeze waits before it reads
+crates/batter-core/src/lifecycle/managed.rs	1	let outcome = observer.completion.borrow().clone();	FreezeCaptures
+crates/batter-core/src/lifecycle/managed.rs	1	if outcome.clean_stop_disposition().is_some() {	WrapperReturns
+crates/batter-core/src/lifecycle/tasks.rs	1	&& tasks.ordinary_work_settled(coordinator)	SupportCheckBegins
+crates/batter-core/src/lifecycle/tasks.rs	1	.all(|(_, observer)| observer.snapshot().allows_dependency_cleanup())	SupportCheckReads
+crates/batter-core/src/lifecycle.rs	1	let unsafe_exit = !abort_requested.is_empty()	FinalizersDecided
+crates/batter-core/src/lifecycle.rs	1	.any(|record| !record.outcome.allows_dependency_cleanup());	FinalizersDecided
+crates/batter-core/src/lifecycle.rs	1	_ = self.coordinator.shared.draining() => break ShutdownCause::Requested,	Classify: the cause is always Requested
+crates/batter-core/src/lifecycle/report.rs	1	_ if *cause != ShutdownCause::Requested || *forced_cancellation =>	Classify
+crates/batter-core/src/lifecycle/report.rs	1	.all(|hook| hook.reason == SkipReason::UnsafeTaskExit)	Classify
+crates/batter-runledger/src/lib.rs	1	async move { stopping.requested().await },	DriveLeavesWait
+crates/batter-runledger/src/lib.rs	1	move |started| runledger_runtime::low_level::request_shutdown_since(&stop, started),	DriveCallsNativeStop
+crates/batter-runledger/src/lib.rs	1	CallbackCleanupPolicy::Conservative => native.classify(),	NativeClassifies: policy
+runledger/runledger-runtime/src/shutdown.rs	1	state.interruption_time(|| self.clock.sample())	CallbackInterrupted: instant and phase sampled together under the request lock
+runledger/runledger-runtime/src/shutdown.rs	1	request.observed_at = request.observed_at.earliest(candidate.observed_at);	DriveCallsNativeStop: acknowledge the earliest observed stop or unsampled lower bound
+runledger/runledger-runtime/src/shutdown.rs	1	EnclosingClock::Since(current.min(parent_started))	DriveCallsNativeStop
+runledger/runledger-runtime/src/settlement.rs	2	shutdown.interruption_time()	CallbackInterrupted
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	enclosing_stop_started.is_some_and(|stop| at >= stop)	Historical: promote timestamped interruptions at or after the enclosing clock
+runledger/runledger-runtime/src/settlement/report.rs	1	&& matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)	NativeDisposition: policyAllows
+runledger/runledger-runtime/src/settlement/report.rs	1	RuntimeCallbackHistory::UncertainBoundary { .. } => false,	scope: lossy history always denies cleanup
+runledger/runledger-runtime/src/settlement/report.rs	1	&& self.callback_failures().is_empty()	NativeDisposition: permits
+runledger/runledger-runtime/src/task_group/report.rs	2	descendants.settlement_snapshot();	NativeSnapshots: both terminal paths harvest before reading the clock
+crates/batter-core/src/lifecycle/managed.rs	1	.expect("freeze follows drain");	FreezeReconciles: one stop clock after capture
+crates/batter-core/src/lifecycle/managed.rs	1	record.outcome.reconcile_stop_clock(started);	FreezeReconciles: all frozen dispositions
+runledger/runledger-runtime/src/settlement.rs	1	.snapshot(state.shutdown.as_ref(), &state.records);	NativeSnapshots: inventory under registry lock
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	prior.reconcile(clock.started_at(), &mut observed);	NativeSnapshots: clock under registry lock
+runledger/runledger-runtime/src/settlement/report.rs	1	self.descendants.finalize();	NativeClassifies: both policies consume frozen evidence
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	prior.reconcile(clock.started_at(), self);	NativeClassifies: final cutoff
+runledger/runledger-runtime/src/supervisor/preparation.rs	1	ShutdownSignal::channel_on(clock)	CallbackInterrupted: captured runtime owns the clock
+runledger/runledger-runtime/src/shutdown/clock.rs	1	let _entered = runtime.enter();	CallbackInterrupted: timestamp domain for every registry insertion
+crates/batter-core/src/lifecycle/capability.rs	1	self.shared.request();	ShutdownRequested: root handle forwards to Shared
+runledger/runledger-runtime/src/supervisor.rs	1	self.handle.request();	NativeStopsOnItsOwn: SupervisorShutdown forwards to ShutdownHandle
+runledger/runledger-runtime/src/shutdown.rs	1	self.signal.request();	NativeStopsOnItsOwn: ShutdownHandle forwards to ShutdownSignal
+crates/batter-core/src/lifecycle/tasks.rs	1	self.names.values().any(|task| !task.abort.is_finished())	DrainPhaseEnds: completion sampled independently of support admission
+crates/batter-core/src/lifecycle/tasks.rs	1	coordinator.shared.close_support();	SupportCheckReads: signal support work
+crates/batter-core/src/lifecycle/tasks.rs	1	if !task.abort.is_finished() {	UnfinishedWrappersAborted: only request abort for unfinished work
+crates/batter-core/src/lifecycle/tasks.rs	1	.remove(&id)	WrapperJoinObserved: collected results leave the direct inventory
+crates/batter-core/src/lifecycle/tasks.rs	1	let unsafe_exit = !unjoined.is_empty()	DirectTasksFrozen: unobserved joins deny cleanup
+crates/batter-core/src/lifecycle.rs	1	|| summary.unsafe_exit	FinalizersDecided: final direct-task join evidence
+crates/batter-core/src/lifecycle/state.rs	1	if forwarded.is_none() && self.stop_clock.started().is_some() {	ShutdownRequested: sample ordinary requests under admission lock
+crates/batter-core/src/lifecycle/state/timer.rs	1	let _entered = runtime.enter();	CoreRequestSince: driver clock domain on a foreign thread
+crates/batter-runledger/src/lib.rs	1	let (native, stop) = prepared.start_with_enclosing_clock()?;	DriveCallsNativeStop: common clock domain at startup
+runledger/runledger-runtime/src/supervisor/preparation.rs	1	if !self.clock.shares_domain(&parent) {	Clock-domain validation before native work starts
+runledger/runledger-runtime/src/low_level.rs	1	enclosing.handle.request_since(started)	DriveCallsNativeStop: EnclosingSupervisorShutdown forwards parent stop instant
+crates/batter-core/src/lifecycle/driver.rs	1	self.coordinator.shared.bind_driver_timer();	Clock domain at synchronous owned launch
+crates/batter-core/src/lifecycle/driver.rs	2	let handle = self.owned_shutdown_handle();	Both owned process launches bind the timer
+crates/batter-core/src/startup/driver.rs	2	let handle = supervisor.owned_shutdown_handle();	Both startup owners bind the timer before exposing control
+crates/batter-core/src/startup.rs	1	self.supervisor.owned_shutdown_handle()	Service startup obtains the bound handle
+crates/batter-core/src/service/driver.rs	1	let handle = startup.owned_shutdown_handle();	Service binds the timer before installing its readiness deadline
+crates/batter-core/src/lifecycle/state.rs	1	self.0.as_mut().reset(deadline);	DrainPhaseEnds: phase wait belongs to the bound driver timer
+crates/batter-core/src/lifecycle/state.rs	1	            || state.failed	ActiveDescendantAdmitted: failed lifecycle denies active descendants
+crates/batter-core/src/lifecycle/state.rs	1	if outcome.clean_stop_disposition().is_none() {	DriveFinishes: failed managed exit closes admission before join collection

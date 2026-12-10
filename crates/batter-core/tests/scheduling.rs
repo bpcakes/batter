@@ -28,7 +28,7 @@ mod profile;
 mod readiness;
 #[path = "scheduling/support.rs"]
 mod support;
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 #[path = "scheduling/transitions.rs"]
 mod transitions;

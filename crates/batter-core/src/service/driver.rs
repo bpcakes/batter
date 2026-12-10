@@ -168,7 +168,7 @@ where
     D: Diagnostics,
 {
     tokio::runtime::Handle::try_current().expect("service startup requires a Tokio runtime");
-    let handle = startup.shutdown_handle();
+    let handle = startup.owned_shutdown_handle();
     let status = handle.status();
     if let Some(deadline) = deadline {
         handle.readiness_deadline(deadline);

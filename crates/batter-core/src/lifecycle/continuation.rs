@@ -147,7 +147,7 @@ impl OperationContinuation {
         // The forced transition is published before its token wakes waiters.
         // Spending a proof during that notification must see the same cutoff
         // as finite and periodic admission, even if the request token is live.
-        if self.shared.cancelled_at().is_some() {
+        if self.shared.is_forced_cancelled() {
             return None;
         }
         self.admitted.check().ok()?;
@@ -253,7 +253,7 @@ mod tests {
         impl Wake for Spend {
             fn wake(self: Arc<Self>) {
                 let proof = self.0.lock().unwrap().take().unwrap();
-                assert!(proof.shared.cancelled_at().is_some());
+                assert!(proof.shared.is_forced_cancelled());
                 assert!(proof.admitted.check().is_ok());
                 assert!(
                     proof

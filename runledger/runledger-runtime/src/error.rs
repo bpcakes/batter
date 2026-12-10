@@ -162,6 +162,15 @@ pub enum RuntimeError {
         #[source]
         source: tokio::runtime::TryCurrentError,
     },
+    /// The enclosing supervisor and native runtime have independently adjustable clocks.
+    #[error("enclosing and native supervisors require comparable shutdown clocks")]
+    IncompatibleShutdownClocks,
+    /// The requested shutdown allowance is too large to represent as a deadline.
+    /// Use a smaller [`RuntimeShutdownBudget`]. Per-task and per-loop outcomes
+    /// are reported by [`RuntimeShutdownFailure`], not by this type.
+    ///
+    /// [`RuntimeShutdownBudget`]: crate::RuntimeShutdownBudget
+    /// [`RuntimeShutdownFailure`]: crate::RuntimeShutdownFailure
     #[error("jobs runtime shutdown timeout {timeout:?} is too large to represent")]
     ShutdownTimeoutTooLarge { timeout: std::time::Duration },
     #[error("jobs runtime shutdown budget overflows: graceful {graceful:?}, abort {abort:?}")]

@@ -4,13 +4,21 @@ mod tests;
 mod readiness;
 pub(crate) use readiness::ReadinessProgress;
 
-use super::{ProcessAdmissionError, Readiness};
+use super::{AbortDeadline, ProcessAdmissionError, Readiness};
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
+
+mod stop_clock;
+pub(super) use stop_clock::DeadlineEpoch;
+use stop_clock::{StopClock, StopWindow};
+
+mod timer;
+use timer::DriverState;
+pub(super) use timer::{ClockSample, DriverClock};
 
 pub(super) struct Shared {
     admission: Mutex<AdmissionState>,
@@ -35,79 +43,23 @@ struct AdmissionState {
     readiness: Readiness,
     progress: ReadinessProgress,
     supervision: Supervision,
-    driver_started: bool,
+    driver: DriverState,
     ready_requested: bool,
     pending_startups: usize,
     finite_active: usize,
     failed: bool,
     support_closed: bool,
-    clock: StopClock,
-}
-
-#[derive(Clone, Copy)]
-enum StopClock {
-    Running,
-    Draining {
-        started: Instant,
-    },
-    Forced {
-        started: Instant,
-        cancelled: Instant,
-    },
-}
-
-impl StopClock {
-    fn started(self) -> Option<Instant> {
-        match self {
-            Self::Running => None,
-            Self::Draining { started } | Self::Forced { started, .. } => Some(started),
-        }
-    }
-
-    fn cancelled(self) -> Option<Instant> {
-        match self {
-            Self::Forced { cancelled, .. } => Some(cancelled),
-            Self::Running | Self::Draining { .. } => None,
-        }
-    }
-
-    fn drain(&mut self, since: Instant) {
-        let since = since.min(Instant::now());
-        match self {
-            Self::Running => *self = Self::Draining { started: since },
-            Self::Draining { started } | Self::Forced { started, .. } => {
-                *started = (*started).min(since)
-            }
-        }
-    }
-
-    fn force(&mut self, now: Instant) {
-        match *self {
-            Self::Running => {
-                *self = Self::Forced {
-                    started: now,
-                    cancelled: now,
-                }
-            }
-            Self::Draining { started } => {
-                *self = Self::Forced {
-                    started,
-                    cancelled: now,
-                }
-            }
-            Self::Forced { .. } => {}
-        }
-    }
+    stop_clock: StopClock,
 }
 
 impl AdmissionState {
     fn publish_ready(&mut self) {
         if self.readiness == Readiness::Starting
             && self.ready_requested
-            && (self.supervision == Supervision::Standalone || self.driver_started)
+            && (self.supervision == Supervision::Standalone || self.driver.running())
             && self.pending_startups == 0
         {
-            if !self.progress.may_become_ready() {
+            if !self.progress.may_become_ready(|| self.driver.sample()) {
                 return;
             }
             self.readiness = Readiness::Ready;
@@ -115,9 +67,50 @@ impl AdmissionState {
         }
     }
 
-    fn request_drain(&mut self, started: Instant) {
-        self.progress.stop();
-        self.clock.drain(started);
+    fn bind_driver_timer(&mut self) -> bool {
+        let previous = match &self.driver {
+            DriverState::PrelaunchStop(timer) => Some(timer),
+            DriverState::Unbound => None,
+            DriverState::Owned(_) | DriverState::Running(_) => return false,
+        };
+        let owner = DriverClock::capture();
+        let changed = if let Some(previous) = previous.filter(|clock| !clock.shares_domain(&owner))
+        {
+            self.stop_clock.rebind(previous, &owner);
+            true
+        } else {
+            false
+        };
+        self.driver = DriverState::Owned(owner);
+        changed
+    }
+
+    fn request_drain(&mut self, forwarded: Option<Instant>) {
+        // The first drain transition already stopped readiness. Only forwarded
+        // evidence can tighten its clock on subsequent requests.
+        if forwarded.is_none() && self.stop_clock.started().is_some() {
+            return;
+        }
+        let now = self.sample_stop_clock();
+        self.request_drain_at(now, forwarded);
+    }
+
+    fn sample_stop_clock(&mut self) -> ClockSample {
+        if matches!(self.driver, DriverState::Unbound) {
+            self.driver = DriverState::PrelaunchStop(DriverClock::capture());
+        }
+        self.driver.sample()
+    }
+
+    fn request_drain_at(&mut self, sample: ClockSample, forwarded: Option<Instant>) {
+        self.progress.stop(|| sample);
+        let started = match forwarded {
+            Some(at) => sample.earliest(ClockSample::Current(at)),
+            None => sample,
+        };
+        if self.stop_clock.tighten(started) {
+            self.failed = true;
+        }
         if self.readiness != Readiness::Stopped {
             self.readiness = Readiness::Draining;
         }
@@ -131,13 +124,13 @@ impl Shared {
                 readiness: Readiness::Starting,
                 progress: ReadinessProgress::Pending(None),
                 supervision,
-                driver_started: false,
+                driver: DriverState::Unbound,
                 ready_requested: false,
                 pending_startups: 0,
                 finite_active: 0,
                 failed: false,
                 support_closed: false,
-                clock: StopClock::Running,
+                stop_clock: StopClock::default(),
             }),
             published_readiness: AtomicU8::new(Readiness::Starting as u8),
             drain: CancellationToken::new(),
@@ -147,12 +140,26 @@ impl Shared {
         }
     }
 
-    pub(super) fn abort_deadline(&self) -> Option<Instant> {
+    pub(super) fn abort_deadline(self: &Arc<Self>) -> Option<AbortDeadline> {
         let state = self.lock();
         let Supervision::Driven(allowance) = state.supervision else {
             return None;
         };
-        state.clock.started()?.checked_add(allowance)
+        let window = state.stop_clock.window()?;
+        let clock = state.driver.clock()?.clone();
+        Some(AbortDeadline::new(
+            self.clone(),
+            clock,
+            window.deadline(allowance)?,
+            window.epoch(),
+        ))
+    }
+
+    pub(super) fn is_current_deadline_epoch(&self, epoch: DeadlineEpoch) -> bool {
+        self.lock()
+            .stop_clock
+            .window()
+            .is_some_and(|window| window.epoch() == epoch)
     }
 
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
@@ -218,34 +225,59 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
-    pub(super) fn start_driver(&self) {
+    pub(super) fn bind_driver_timer(&self) {
+        let changed = self.lock().bind_driver_timer();
+        if changed {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(super) fn start_driver(&self) -> PhaseTimer {
+        // Construct the owner's timer before any readiness transition or task
+        // admission. Tokio checks the current runtime and its timer driver here.
+        let timer = PhaseTimer::new();
         {
             let mut state = self.lock();
-            state.driver_started = true;
+            state.bind_driver_timer();
+            state.driver = DriverState::Running(
+                state
+                    .driver
+                    .clock()
+                    .expect("launch bound the timer")
+                    .clone(),
+            );
             state.publish_ready();
             self.publish_readiness(&state);
         }
         self.changed.notify_waiters();
+        timer
     }
 
     pub(super) fn stop_driver(&self) {
         {
             let mut state = self.lock();
             state.readiness = Readiness::Stopped;
-            state.progress.stop();
+            let AdmissionState {
+                driver, progress, ..
+            } = &mut *state;
+            progress.stop(|| driver.sample());
             self.publish_readiness(&state);
         }
         self.changed.notify_waiters();
     }
 
     pub(super) fn request(&self) {
-        self.request_since(Instant::now());
+        self.request_drain(None);
     }
 
     pub(super) fn request_since(&self, started: Instant) {
+        self.request_drain(Some(started));
+    }
+
+    fn request_drain(&self, forwarded: Option<Instant>) {
         {
             let mut state = self.lock();
-            state.request_drain(started);
+            state.request_drain(forwarded);
             self.publish_readiness(&state);
         }
         // Waking arbitrary application futures must happen outside our mutex.
@@ -254,55 +286,100 @@ impl Shared {
     }
 
     pub(super) fn stop_started(&self) -> Option<Instant> {
-        self.lock().clock.started()
+        self.lock().stop_clock.started()
     }
 
+    pub(super) fn shutdown_duration(&self) -> Option<std::time::Duration> {
+        let state = self.lock();
+        let Some(StopWindow::Recorded {
+            started: ClockSample::Current(started),
+            ..
+        }) = state.stop_clock.window()
+        else {
+            return None;
+        };
+        match state.driver.sample() {
+            ClockSample::Current(end) => Some(end.saturating_duration_since(started)),
+            ClockSample::LowerBound(_) => None,
+        }
+    }
+
+    pub(super) fn record_managed_exit(&self, outcome: &super::ManagedOutcome) {
+        let mut state = self.lock();
+        if let Some(at) = outcome
+            .settlement
+            .as_ref()
+            .and_then(|e| e.disposition().latest_prior_interruption_at())
+            && state.stop_clock.record_prior_interruption(at)
+        {
+            state.failed = true;
+        }
+        if outcome.clean_stop_disposition().is_none() {
+            state.failed = true;
+        }
+    }
+
+    pub(super) fn is_forced_cancelled(&self) -> bool {
+        self.lock().stop_clock.is_forced()
+    }
+
+    #[cfg(test)]
     pub(super) fn cancelled_at(&self) -> Option<Instant> {
-        self.lock().clock.cancelled()
+        self.lock().stop_clock.cancelled()
+    }
+
+    pub(super) fn cancelled_at_on_current_clock(&self) -> Option<Instant> {
+        let state = self.lock();
+        let clock = state.driver.clock()?;
+        if !clock.shares_domain(&DriverClock::capture()) {
+            return None;
+        }
+        state.stop_clock.cancelled()
     }
 
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
-        self.earlier_than(known, Self::stop_started).await
-    }
-
-    pub(super) async fn abort_before(&self, known: Instant) -> Instant {
-        self.earlier_than(known, Self::abort_deadline).await
-    }
-
-    // Enable notification before each read so changes between read and wait are
-    // never missed.
-    async fn earlier_than(&self, known: Instant, read: fn(&Self) -> Option<Instant>) -> Instant {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(instant) = read(self).filter(|instant| *instant < known) {
+            if let Some(instant) = self.stop_started().filter(|instant| *instant < known) {
                 return instant;
             }
             changed.await;
         }
     }
 
-    pub(super) async fn phase_elapsed(&self, allowance: std::time::Duration) {
+    pub(super) async fn abort_deadline_changed(
+        self: &Arc<Self>,
+        known: &AbortDeadline,
+    ) -> AbortDeadline {
+        debug_assert!(
+            known.belongs_to(self),
+            "abort deadline must belong to the waited coordinator"
+        );
         loop {
-            let started = self.stop_started().expect("phase wait follows drain");
-            let deadline = started.checked_add(allowance).unwrap_or_else(Instant::now);
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline) => return,
-                _ = self.stop_before(started) => {},
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(current) = self.abort_deadline()
+                && (current.epoch() != known.epoch() || current.raw_instant() < known.raw_instant())
+            {
+                return current;
             }
+            changed.await;
         }
     }
 
     pub(super) fn force_cancel(&self) {
         {
             let mut state = self.lock();
-            let now = Instant::now();
-            state.request_drain(now);
-            // Recorded before the token fires, so whoever observes the
-            // cancellation finds when it began.
-            state.clock.force(now);
+            if !state.stop_clock.is_forced() {
+                let now = state.sample_stop_clock();
+                if state.stop_clock.started().is_none() {
+                    state.request_drain_at(now, None);
+                }
+                state.stop_clock.force(now);
+            }
             state.support_closed = true;
             self.publish_readiness(&state);
         }
@@ -338,7 +415,7 @@ impl Shared {
     ) -> PeriodicAdmission {
         let support = support == PeriodicRole::Support;
         let state = self.lock();
-        if state.clock.cancelled().is_some() || !state.driver_started {
+        if state.stop_clock.is_forced() || !state.driver.running() {
             return PeriodicAdmission::Stopped;
         }
         let draining = matches!(state.readiness, Readiness::Draining | Readiness::Stopped);
@@ -351,7 +428,7 @@ impl Shared {
         }
         PeriodicAdmission::Admitted {
             forced_at: draining.then(|| {
-                let started = state.clock.started().unwrap_or_else(Instant::now);
+                let started = state.stop_clock.started().unwrap_or_else(Instant::now);
                 started.checked_add(graceful).unwrap_or(started)
             }),
         }
@@ -404,6 +481,38 @@ impl Shared {
     }
 }
 
+// Keeps one Tokio timer-wheel registration even if a caller-owned future moves runtimes.
+pub(super) struct PhaseTimer(std::pin::Pin<Box<tokio::time::Sleep>>);
+
+impl PhaseTimer {
+    fn new() -> Self {
+        Self(Box::pin(tokio::time::sleep(std::time::Duration::ZERO)))
+    }
+
+    pub(super) async fn elapsed(&mut self, shared: &Shared, allowance: std::time::Duration) {
+        loop {
+            let window = shared
+                .lock()
+                .stop_clock
+                .window()
+                .expect("phase wait follows drain");
+            let StopWindow::Recorded { started, .. } = window else {
+                return;
+            };
+            let started = started.lower_bound();
+            let Some(deadline) = window.deadline(allowance) else {
+                return;
+            };
+            self.0.as_mut().reset(deadline);
+            tokio::select! {
+                biased;
+                _ = self.0.as_mut() => return,
+                _ = shared.stop_before(started) => {},
+            }
+        }
+    }
+}
+
 pub(super) struct Admission<'a>(MutexGuard<'a, AdmissionState>);
 
 impl Admission<'_> {
@@ -414,7 +523,7 @@ impl Admission<'_> {
     ) -> Result<(), ProcessAdmissionError> {
         let queue_closed = queue_closed == QueueState::Closed;
         let state = &self.0;
-        if state.clock.cancelled().is_some()
+        if state.stop_clock.is_forced()
             || state.failed
             || queue_closed
             || ancestor.is_some_and(|active| !active.load(Ordering::Acquire))
@@ -423,7 +532,7 @@ impl Admission<'_> {
         {
             return Err(ProcessAdmissionError::Closed);
         }
-        if !state.driver_started {
+        if !state.driver.running() {
             return Err(ProcessAdmissionError::NotRunning);
         }
         if ancestor.is_none() && state.readiness != Readiness::Ready {

@@ -1,0 +1,162 @@
+use super::{RuntimeShutdownFailure, RuntimeShutdownReport};
+
+/// Consuming, non-clonable shutdown and cleanup-authority classification.
+/// Match all three variants; opaque payloads cannot be forged or relabeled, and
+/// only cleanup-safe payloads consume into a permit.
+///
+/// ```compile_fail
+/// use runledger_runtime::{RuntimeSettlement, RuntimeStoppedWithFailures};
+/// fn relabel(failed: RuntimeStoppedWithFailures) -> RuntimeSettlement {
+///     RuntimeSettlement::Clean(failed)
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "match the settlement before releasing dependencies or choosing process status"]
+pub enum RuntimeSettlement {
+    /// Shutdown succeeded and dependency cleanup is permitted.
+    Clean(RuntimeCleanSettlement),
+    /// Shutdown failed, but dependency cleanup is permitted.
+    StoppedWithFailures(RuntimeStoppedWithFailures),
+    /// Cleanup cannot be proven safe. Tracked tasks may all have joined, but an
+    /// earlier interrupted callback can have left untracked application children.
+    Unsettled(RuntimeUnsettled),
+}
+
+impl RuntimeSettlement {
+    /// Retained evidence for diagnostics. Borrowing cannot reclassify the report
+    /// or issue additional permits.
+    pub fn report(&self) -> &RuntimeShutdownReport {
+        match self {
+            Self::Clean(outcome) => outcome.report(),
+            Self::StoppedWithFailures(outcome) => outcome.report(),
+            Self::Unsettled(outcome) => outcome.report(),
+        }
+    }
+}
+
+/// Proof of successful shutdown, with one owned cleanup capability.
+///
+/// ```compile_fail
+/// use runledger_runtime::RuntimeCleanSettlement;
+/// fn extract_twice(clean: RuntimeCleanSettlement) {
+///     let first = clean.into_cleanup_permit();
+///     let second = clean.into_cleanup_permit();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use runledger_runtime::{RuntimeCleanSettlement, RuntimeShutdownReport, RuntimeShutdownCleanupPermit};
+/// fn forge(report: RuntimeShutdownReport, cleanup: RuntimeShutdownCleanupPermit) -> RuntimeCleanSettlement {
+///     RuntimeCleanSettlement { report, cleanup }
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "consume the clean settlement at the dependency cleanup boundary"]
+pub struct RuntimeCleanSettlement {
+    pub(super) report: RuntimeShutdownReport,
+    pub(super) cleanup: RuntimeShutdownCleanupPermit,
+}
+
+impl RuntimeCleanSettlement {
+    pub fn report(&self) -> &RuntimeShutdownReport {
+        &self.report
+    }
+
+    /// Transfer the sole cleanup capability for this report to an application
+    /// adapter. Inspect or log the borrowed evidence before consuming this value.
+    pub fn into_cleanup_permit(self) -> RuntimeShutdownCleanupPermit {
+        self.cleanup
+    }
+}
+
+/// Failed shutdown whose dependency cleanup is authorized by
+/// [`RuntimeShutdownReport::classify`] or
+/// [`crate::low_level::classify_assuming_owned_callbacks`].
+///
+/// ```compile_fail
+/// use runledger_runtime::RuntimeStoppedWithFailures;
+/// fn duplicate(stopped: RuntimeStoppedWithFailures) {
+///     let copy = stopped.clone();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "retain the failure and consume the cleanup capability"]
+pub struct RuntimeStoppedWithFailures {
+    pub(super) report: RuntimeShutdownReport,
+    pub(super) failure: RuntimeShutdownFailure,
+    pub(super) cleanup: RuntimeShutdownCleanupPermit,
+}
+
+impl RuntimeStoppedWithFailures {
+    pub fn report(&self) -> &RuntimeShutdownReport {
+        &self.report
+    }
+
+    /// The primary process failure; inspect the report for all retained evidence.
+    #[must_use]
+    pub fn failure(&self) -> &RuntimeShutdownFailure {
+        &self.failure
+    }
+
+    /// Consume this outcome into its cleanup authority and process failure.
+    /// The required failure cannot be lost through a success-shaped return value.
+    pub fn into_parts(self) -> (RuntimeShutdownCleanupPermit, RuntimeShutdownFailure) {
+        (self.cleanup, self.failure)
+    }
+}
+
+/// Evidence insufficient to authorize dependency cleanup. No operation on this
+/// payload yields a cleanup permit or an owned report that could be reclassified.
+///
+/// ```compile_fail
+/// use runledger_runtime::RuntimeUnsettled;
+/// fn release(outcome: RuntimeUnsettled) {
+///     let permit = outcome.into_cleanup_permit();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "inspect the unsettled evidence and retain dependencies"]
+pub struct RuntimeUnsettled {
+    pub(super) report: RuntimeShutdownReport,
+    pub(super) failure: RuntimeShutdownFailure,
+}
+
+impl RuntimeUnsettled {
+    pub fn report(&self) -> &RuntimeShutdownReport {
+        &self.report
+    }
+
+    #[must_use]
+    pub fn failure(&self) -> &RuntimeShutdownFailure {
+        &self.failure
+    }
+
+    /// Consume the evidence into its primary process failure, without authorizing
+    /// dependency cleanup.
+    #[must_use]
+    pub fn into_failure(self) -> RuntimeShutdownFailure {
+        self.failure
+    }
+}
+
+/// Unforgeable, non-cloneable capability to release dependencies after shutdown.
+/// Minted only by [`RuntimeShutdownReport::classify`] or
+/// [`crate::low_level::classify_assuming_owned_callbacks`]; cannot observe later peer stops.
+///
+/// ```compile_fail
+/// use runledger_runtime::RuntimeShutdownCleanupPermit;
+///
+/// let _ = RuntimeShutdownCleanupPermit { _private: () };
+/// ```
+///
+/// ```compile_fail
+/// use runledger_runtime::RuntimeShutdownCleanupPermit;
+/// fn duplicate(permit: RuntimeShutdownCleanupPermit) {
+///     let copy = permit.clone();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "pass the cleanup permit to the dependency-release boundary"]
+pub struct RuntimeShutdownCleanupPermit {
+    pub(super) _private: (),
+}

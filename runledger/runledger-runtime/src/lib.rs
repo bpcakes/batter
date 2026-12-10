@@ -136,6 +136,7 @@ mod dead_letter_hook;
 mod diagnostic;
 pub mod error;
 pub mod intent_promoter;
+pub mod low_level;
 pub mod observer;
 mod panic_payload;
 pub mod reaper;
@@ -149,6 +150,8 @@ pub mod supervisor;
 mod task_group;
 #[cfg(test)]
 mod test_logs;
+#[cfg(test)]
+mod test_subprocess;
 pub mod worker;
 
 pub use error::{Error, ReaperError, Result, RuntimeError, SchedulerError, WorkerError};
@@ -159,8 +162,8 @@ pub use observer::{
     JobSucceededEvent, ObservedJob,
 };
 pub use settlement::{
-    RuntimeCallbackFailure, RuntimeCleanSettlement, RuntimeLoopRecord, RuntimeSettlement,
-    RuntimeShutdownBudget, RuntimeShutdownCause, RuntimeShutdownCleanupPermit,
+    RuntimeCallbackFailure, RuntimeCallbackHistory, RuntimeCleanSettlement, RuntimeLoopRecord,
+    RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCause, RuntimeShutdownCleanupPermit,
     RuntimeShutdownFailure, RuntimeShutdownReport, RuntimeShutdownSettlement,
     RuntimeStoppedWithFailures, RuntimeTaskRecord, RuntimeUnsettled, UnjoinedRuntimeTasks,
     UnsettledRuntimeTask,
@@ -170,7 +173,8 @@ pub use shutdown_signal::{
 };
 pub use startup::{RuntimeStartup, RuntimeStartupObserver, RuntimeStartupStopped};
 pub use supervisor::{
-    PreparedSupervisor, RuntimeShutdownDriver, Supervisor, SupervisorBuilder, SupervisorShutdown,
+    EnclosingSupervisorShutdown, PreparedSupervisor, RuntimeShutdownDriver, Supervisor,
+    SupervisorBuilder, SupervisorShutdown,
 };
 
 /// Common `runledger-runtime` imports for worker-process integration.
@@ -199,10 +203,11 @@ pub mod prelude {
         SupervisorShutdown,
     };
     pub use crate::{
-        RuntimeCleanSettlement, RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCause,
-        RuntimeShutdownCleanupPermit, RuntimeShutdownFailure, RuntimeShutdownReport,
-        RuntimeShutdownSettlement, RuntimeShutdownSignal, RuntimeShutdownSignalError,
-        RuntimeShutdownSignalPanic, RuntimeStoppedWithFailures, RuntimeUnsettled,
+        RuntimeCallbackHistory, RuntimeCleanSettlement, RuntimeSettlement, RuntimeShutdownBudget,
+        RuntimeShutdownCause, RuntimeShutdownCleanupPermit, RuntimeShutdownFailure,
+        RuntimeShutdownReport, RuntimeShutdownSettlement, RuntimeShutdownSignal,
+        RuntimeShutdownSignalError, RuntimeShutdownSignalPanic, RuntimeStoppedWithFailures,
+        RuntimeUnsettled,
     };
 }
 

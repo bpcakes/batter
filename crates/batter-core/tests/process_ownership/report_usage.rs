@@ -5,12 +5,10 @@ use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome, CleanupStack},
     lifecycle::{
-        RunningSupervisor, ShutdownFailure, ShutdownReport, Supervisor, SupervisorObserver,
-        TaskOutcome,
+        CoordinatorFailure, RunningSupervisor, ShutdownFailure, ShutdownReport, Supervisor,
+        SupervisorObserver, TaskOutcome,
     },
 };
-use std::sync::Arc;
-use tokio::task::JoinError;
 
 #[expect(dead_code, reason = "typechecked lint control, never called")]
 async fn ignored_raw_reports(stack: CleanupStack, budget: CleanupBudget, supervisor: Supervisor) {
@@ -49,7 +47,7 @@ async fn ignored_after_unwrap(running: RunningSupervisor, observer: SupervisorOb
 async fn ignored_after_question_mark(
     running: RunningSupervisor,
     observer: SupervisorObserver,
-) -> Result<(), Arc<JoinError>> {
+) -> Result<(), CoordinatorFailure> {
     #[expect(
         unused_must_use,
         reason = "discarding this result is the must_use control"

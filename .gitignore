@@ -30,3 +30,4 @@ __pycache__/
 .agent/tmp/
 .agent/state/
 .agent/plans/
+.claude/worktrees/

@@ -43,6 +43,7 @@ cargo clippy -p batter-runlimit --all-targets --no-default-features --features m
 cargo clippy -p batter-example-reference-service --all-targets --locked -- -D warnings -D clippy::mod_module_files
 python3 scripts/test_matrix.py workspace
 python3 scripts/test_matrix.py no-default-features
+bash scripts/check_shutdown_packages.sh
 python3 scripts/test_matrix.py doctests consumers runlimit
 python3 scripts/test_matrix.py scripts
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked

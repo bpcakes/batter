@@ -200,9 +200,9 @@ impl TaskSet {
         &mut self,
         queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
-        allowance: std::time::Duration,
+        elapsed: impl std::future::Future<Output = ()>,
     ) {
-        self.collect_while(queued, coordinator, allowance, |_, _| {})
+        self.collect_while(queued, coordinator, elapsed, |_, _| {})
             .await;
     }
 
@@ -210,10 +210,10 @@ impl TaskSet {
         &mut self,
         queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
-        allowance: std::time::Duration,
+        elapsed: impl std::future::Future<Output = ()>,
         managed: &[(&'static str, ManagedObserver)],
     ) {
-        self.collect_while(queued, coordinator, allowance, |tasks, coordinator| {
+        self.collect_while(queued, coordinator, elapsed, |tasks, coordinator| {
             if !coordinator.shared.is_support_stopping()
                 && tasks.ordinary_work_settled(coordinator)
                 && managed
@@ -230,9 +230,10 @@ impl TaskSet {
         &mut self,
         queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
-        allowance: std::time::Duration,
+        elapsed: impl std::future::Future<Output = ()>,
         mut each: impl FnMut(&Self, &LifecycleCoordinator),
     ) {
+        tokio::pin!(elapsed);
         loop {
             each(self, coordinator);
             if !self.pending(coordinator) {
@@ -240,7 +241,7 @@ impl TaskSet {
             }
             tokio::select! {
                 biased;
-                _ = coordinator.shared.phase_elapsed(allowance) => break,
+                _ = &mut elapsed => break,
                 _ = self.next_exit(coordinator), if !self.is_empty() => {}
                 Some(task) = receive_process(queued) => self.spawn_process(task),
             }

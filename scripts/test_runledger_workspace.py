@@ -83,7 +83,7 @@ class GraphTests(unittest.TestCase):
 
 
 class AssetTests(unittest.TestCase):
-    def test_migration_and_cache_drift_are_rejected(self):
+    def test_bundled_asset_drift_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for suffix, folders in [('.sql', ['migrations', 'runledger-postgres/migrations',
@@ -94,14 +94,23 @@ class AssetTests(unittest.TestCase):
                     directory = root / 'runledger' / folder
                     directory.mkdir(parents=True, exist_ok=True)
                     (directory / ('fixture' + suffix)).write_text('original')
+            shared = root / 'test-support/process/watchdog.rs'
+            bundled = root / 'runledger/runledger-runtime/src/test_subprocess/watchdog.rs'
+            for helper in (shared, bundled):
+                helper.parent.mkdir(parents=True)
+                helper.write_text('original')
             validate_assets(root)
             for path in ['runledger-postgres/migrations/fixture.sql',
-                         'runledger-runtime/.sqlx/fixture.json']:
+                         'runledger-runtime/.sqlx/fixture.json',
+                         'runledger-runtime/src/test_subprocess/watchdog.rs']:
                 target = root / 'runledger' / path
                 target.write_text('changed')
                 with self.assertRaisesRegex(ValueError, 'differs|differ'):
                     validate_assets(root)
                 target.write_text('original')
+            bundled.unlink()
+            with self.assertRaisesRegex(ValueError, 'test helpers differ'):
+                validate_assets(root)
 
 
 class ArchiveAssetTests(unittest.TestCase):

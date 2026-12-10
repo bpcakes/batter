@@ -2,7 +2,10 @@ use super::*;
 use batter_core::{
     BoxError,
     cleanup::CleanupBudget,
-    lifecycle::{ComponentExit, ManagedComponent, ManagedSettlement, ShutdownBudget, Supervisor},
+    lifecycle::{
+        ComponentExit, ManagedComponent, ManagedDisposition, ManagedSettlement, ShutdownBudget,
+        Supervisor,
+    },
     operation::OperationOwner,
 };
 use std::{future::poll_fn, time::Duration};
@@ -61,6 +64,8 @@ impl ManualClock {
 }
 
 impl StopClock for ManualClock {
+    type Deadline = Instant;
+
     fn cancelled(&self) -> impl Future<Output = ()> + Send {
         let mut state = self.0.subscribe();
         async move {
@@ -72,11 +77,19 @@ impl StopClock for ManualClock {
         self.0.borrow().0
     }
 
-    fn abort_deadline(&self) -> Option<Instant> {
+    fn abort_deadline(&self) -> Option<Self::Deadline> {
         self.0.borrow().1
     }
 
-    fn abort_deadline_before(&self, known: Instant) -> impl Future<Output = Instant> + Send {
+    fn deadline_instant(deadline: &Self::Deadline) -> Option<Instant> {
+        Some(*deadline)
+    }
+
+    fn abort_deadline_changed(
+        &self,
+        known: &Self::Deadline,
+    ) -> impl Future<Output = Self::Deadline> + Send {
+        let known = *known;
         let mut state = self.0.subscribe();
         async move {
             let moved = state
@@ -223,12 +236,8 @@ async fn a_deadline_moved_into_the_past_never_closes_the_gate() {
 struct Settled;
 
 impl ManagedSettlement for Settled {
-    fn is_success(&self) -> bool {
-        true
-    }
-
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> ManagedDisposition {
+        ManagedDisposition::Clean
     }
 }
 

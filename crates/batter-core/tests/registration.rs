@@ -38,11 +38,8 @@ impl Drop for Dropped {
 
 struct NativeReport;
 impl ManagedSettlement for NativeReport {
-    fn is_success(&self) -> bool {
-        true
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+        batter_core::lifecycle::ManagedDisposition::Clean
     }
 }
 

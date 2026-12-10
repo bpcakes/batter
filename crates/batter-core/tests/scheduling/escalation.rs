@@ -201,7 +201,7 @@ pub async fn coordinator_failure(case: Case) {
     let error = observer.wait().await.unwrap_err();
     assert!(error.is_panic());
     let again = observer.wait().await.unwrap_err();
-    assert!(Arc::ptr_eq(&error, &again));
+    assert!(Arc::ptr_eq(error.as_arc(), again.as_arc()));
     case.event("coordinator-join-error-retained");
 }
 

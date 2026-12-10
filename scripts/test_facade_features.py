@@ -33,11 +33,17 @@ import json, os, pathlib, sys
 with pathlib.Path('environments.jsonl').open('a') as output:
     output.write(json.dumps([os.environ['SQLX_OFFLINE'], os.environ['DATABASE_URL']]) + '\\n')
 if sys.argv[1] == 'test':
-    print('test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
+    print('test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
     sys.exit(0)
 source = pathlib.Path('src/main.rs').read_text()
-if 'fn forge(' in source:
+if 'interruptions' in source:
+    print('error[E0451]: fields `report` and `interruptions` are private', file=sys.stderr)
+elif 'fn forge(' in source:
     print('error[E0451]: field `report` is private', file=sys.stderr)
+elif 'fn fabricate(' in source:
+    print('error[E0639]: cannot create non-exhaustive struct `ShutdownReport`', file=sys.stderr)
+elif 'fn classify_owned(' in source:
+    print('error[E0599]: no method named `into_outcome` found for struct `ShutdownReport`', file=sys.stderr)
 elif 'fn discard(' in source:
     print('unused_must_use: SharedShutdownReport', file=sys.stderr)
 else:
@@ -45,7 +51,7 @@ else:
 sys.exit(101)
 """
         root_lock = (facade.ROOT / "Cargo.lock").read_bytes()
-        for kind, count in (("feature", 1), ("checked-completion", 3)):
+        for kind, count in (("feature", 1), ("checked-completion", 7)):
             with self.subTest(kind=kind), \
                     tempfile.TemporaryDirectory(prefix="facade-negative-environment-") as directory, \
                     patch.dict(os.environ, inherited), \

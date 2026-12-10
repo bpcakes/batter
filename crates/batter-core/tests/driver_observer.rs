@@ -122,12 +122,12 @@ async fn coordinator_panic_is_retained_after_last_owner_drop_before_first_poll()
         .await
         .expect("the cloned observer must retain the coordinator failure")
         .unwrap_err();
-    assert!(Arc::ptr_eq(&error, &retained));
+    assert!(Arc::ptr_eq(error.as_arc(), retained.as_arc()));
     let ShutdownFailure::Coordinator(checked) = another_observer.wait_checked().await.unwrap_err()
     else {
         panic!("a coordinator failure cannot become successful evidence")
     };
-    assert!(Arc::ptr_eq(&error, &checked));
+    assert!(Arc::ptr_eq(error.as_arc(), checked.as_arc()));
 }
 
 #[test]

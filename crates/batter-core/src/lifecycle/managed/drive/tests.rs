@@ -51,11 +51,8 @@ async fn settlement_propagates_each_earlier_clock_even_during_a_stop_callback() 
 struct JoinedNative;
 
 impl crate::lifecycle::ManagedSettlement for JoinedNative {
-    fn is_success(&self) -> bool {
-        true
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> crate::lifecycle::ManagedDisposition {
+        crate::lifecycle::ManagedDisposition::Clean
     }
 }
 
@@ -228,4 +225,75 @@ fn successful_future_is_never_repolled_and_retains_destruction_failure() {
 #[test]
 fn panicked_future_is_never_repolled_and_retains_destruction_failure() {
     observed_future_is_retained_without_repolling(PollOutcome::Panic);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_unsettled_report_closes_admission_before_wrapper_collection() {
+    use crate::{
+        cleanup::CleanupBudget,
+        lifecycle::{
+            ManagedDisposition, ManagedSettlement, ProcessAdmissionError, Supervisor, TaskSet,
+            state::QueueState,
+        },
+    };
+    use std::sync::atomic::AtomicBool;
+    struct Unsettled;
+    impl ManagedSettlement for Unsettled {
+        fn disposition(&self) -> ManagedDisposition {
+            ManagedDisposition::Unsettled
+        }
+    }
+    let second = Duration::from_secs(1);
+    let cleanup = CleanupBudget::new(second, second, second).unwrap();
+    let budget = ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    let mut process = Supervisor::new(budget);
+    process
+        .register_managed(
+            "worker",
+            crate::operation::OperationOwner::new(second)
+                .unwrap()
+                .into_context(),
+            |_| {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                let mut stop = Some(stop);
+                Ok(ManagedComponent::new(
+                    async { Ok(()) },
+                    pending(),
+                    move |at| {
+                        if let Some(stop) = stop.take() {
+                            stop.send(()).unwrap();
+                        }
+                        at
+                    },
+                    async move {
+                        stopped.await.unwrap();
+                        Unsettled
+                    },
+                ))
+            },
+        )
+        .unwrap();
+    let (component, observer) = process.managed.pop().unwrap().prepare(budget);
+    let shared = &process.coordinator.shared;
+    shared.start_driver();
+    shared.mark_ready();
+    let mut tasks = TaskSet::default();
+    tasks.spawn_component(component);
+    shared.wait_ready().await.unwrap();
+    let active = AtomicBool::new(true);
+    assert!(
+        shared
+            .admission()
+            .check(Some(&active), QueueState::Open)
+            .is_ok()
+    );
+    shared.request();
+    assert!(observer.wait().await.finished);
+    assert!(!tasks.is_empty(), "wrapper join is still uncollected");
+    assert!(!shared.is_cancelled());
+    assert!(matches!(
+        shared.admission().check(Some(&active), QueueState::Open),
+        Err(ProcessAdmissionError::Closed)
+    ));
+    tasks.next_exit(&process.coordinator).await;
 }

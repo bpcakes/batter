@@ -2,7 +2,8 @@ use super::{capture::Capture, evidence::Output, launch, timing::WaitPolicy};
 use std::{
     io::{self, Write},
     os::unix::process::ExitStatusExt,
-    process::{Child, Command, ExitStatus},
+    process::{Child, ChildStdin, Command, ExitStatus},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -31,7 +32,11 @@ impl ChildRun {
     }
 
     pub fn run_with_policy(scenario: &str, policy: WaitPolicy) -> Self {
-        let mut child = FixtureChild::spawn(scenario).unwrap();
+        Self::run_test_case(launch::CHILD_FIXTURE, scenario, policy)
+    }
+
+    pub fn run_test_case(test: &str, scenario: &str, policy: WaitPolicy) -> Self {
+        let mut child = FixtureChild::spawn_with_args(scenario, &launch::child_args(test)).unwrap();
         let limit = child.resolve_deadline(policy);
         child.wait(limit).unwrap()
     }
@@ -73,18 +78,22 @@ fn killed_status(status: ExitStatus) -> bool {
 struct FixtureChild {
     child: Child,
     capture: Capture,
-    parent_pipe: Option<io::PipeWriter>,
+    parent_pipe: Option<ChildStdin>,
     started: Instant,
     scenario: String,
     kill_requested_at: Option<Duration>,
 }
 
 impl FixtureChild {
-    fn spawn(scenario: &str) -> io::Result<Self> {
-        let (input, parent_pipe) = io::pipe()?;
+    fn spawn_with_args(scenario: &str, args: &[&str]) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
-        command.args(launch::CHILD_ARGS).stdin(input);
-        let mut child = Self::spawn_command(scenario, command, Some(parent_pipe))?;
+        command.args(args);
+        Self::spawn_authorized(scenario, command)
+    }
+
+    fn spawn_authorized(scenario: &str, mut command: Command) -> io::Result<Self> {
+        command.stdin(std::process::Stdio::piped());
+        let mut child = Self::spawn_command(scenario, command)?;
         writeln!(
             child.parent_pipe.as_mut().unwrap(),
             "batter-fixture-v1 {} {scenario}",
@@ -93,11 +102,12 @@ impl FixtureChild {
         Ok(child)
     }
 
-    fn spawn_command(
-        scenario: &str,
-        mut command: Command,
-        parent_pipe: Option<io::PipeWriter>,
-    ) -> io::Result<Self> {
+    fn spawn_command(scenario: &str, mut command: Command) -> io::Result<Self> {
+        // On macOS, creating a pipe and setting close-on-exec are separate
+        // operations. A concurrent fixture spawn can inherit a writer and
+        // delay EOF until that sibling exits. Only serialize the launch.
+        static LAUNCH: Mutex<()> = Mutex::new(());
+        let launching = LAUNCH.lock().unwrap();
         let (reader, writer) = io::pipe()?;
         command
             .env("RUST_BACKTRACE", "0")
@@ -109,7 +119,9 @@ impl FixtureChild {
         // Command retains its pipe writers after spawn, including on errors.
         // Drop it before joining the capture thread, or EOF cannot arrive.
         drop(command);
-        let child = spawned?;
+        drop(launching);
+        let mut child = spawned?;
+        let parent_pipe = child.stdin.take();
         Ok(Self {
             child,
             capture,

@@ -133,6 +133,10 @@ impl RedactedDiagnostic for RuntimeError {
                 "runledger.runtime_missing_tokio_runtime",
                 "supervisor builder requires an active Tokio runtime",
             ),
+            Self::IncompatibleShutdownClocks => DiagnosticCause::new(
+                "runledger.runtime_incompatible_shutdown_clocks",
+                "enclosing and native supervisors require comparable shutdown clocks",
+            ),
             Self::ShutdownTimeoutTooLarge { .. } => DiagnosticCause::new(
                 "runledger.runtime_shutdown_timeout_too_large",
                 "jobs runtime shutdown timeout is too large to represent",
@@ -217,9 +221,17 @@ impl RedactedDiagnostic for RuntimeShutdownFailure {
                 "runledger.shutdown_callback_interrupted",
                 "jobs runtime callback was interrupted while stopping",
             ),
+            Self::EvictedStopInterruptions { .. } => DiagnosticCause::new(
+                "runledger.shutdown_evicted_stop_interruptions",
+                "jobs runtime history evicted stop-time callback interruptions",
+            ),
             Self::EarlierCallbackInterruptions { .. } => DiagnosticCause::new(
                 "runledger.shutdown_earlier_callback_interruptions",
                 "jobs runtime observed callback interruptions before stopping began",
+            ),
+            Self::UnsampledInterruptions { .. } => DiagnosticCause::new(
+                "runledger.shutdown_unsampled_interruptions",
+                "jobs runtime could not timestamp interruptions before the native stop request",
             ),
             Self::GracefulTimeout => DiagnosticCause::new(
                 "runledger.shutdown_graceful_timeout",

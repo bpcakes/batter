@@ -1,8 +1,10 @@
 use crate::{
     DiagnosticCause, RedactedDiagnostic,
     lifecycle::{
-        Fatal, ManagedFailure, ProcessAdmissionError, ProcessTaskError, SharedShutdownReport,
-        ShutdownCause, ShutdownFailure, ShutdownReport, SignalRegistrationError, TaskOutcome,
+        CoordinatorFailure, FailedShutdown, Fatal, ManagedDisposition, ManagedFailure,
+        ProcessAdmissionError, ProcessTaskError, ReportClassification, SharedShutdownReport,
+        ShutdownCause, ShutdownFailure, ShutdownOutcome, ShutdownReport, SignalRegistrationError,
+        TaskOutcome,
     },
 };
 use std::error::Error;
@@ -11,8 +13,26 @@ use super::coordinator_cause;
 
 impl RedactedDiagnostic for ShutdownReport {
     fn diagnostic_cause(&self) -> DiagnosticCause {
-        if self.is_success() {
-            return DiagnosticCause::new("shutdown.clean", "process shutdown completed cleanly");
+        match self.classification() {
+            ReportClassification::Clean => {
+                return DiagnosticCause::new(
+                    "shutdown.clean",
+                    "process shutdown completed cleanly",
+                );
+            }
+            ReportClassification::CleanedUpAfterEarlierInterruptions(_) => {
+                return DiagnosticCause::new(
+                    "shutdown.cleaned_up_after_earlier_interruptions",
+                    "process shutdown settled cleanly and ran cleanup after earlier callback interruptions",
+                );
+            }
+            ReportClassification::CleanupSkippedAfterEarlierInterruptions(_) => {
+                return DiagnosticCause::new(
+                    "shutdown.cleanup_skipped_after_earlier_interruptions",
+                    "process shutdown settled cleanly while skipping cleanup after earlier callback interruptions",
+                );
+            }
+            ReportClassification::Failed => {}
         }
         if self.cause == ShutdownCause::EmptySupervisor {
             return DiagnosticCause::new(
@@ -32,11 +52,12 @@ impl RedactedDiagnostic for ShutdownReport {
                 "managed component settlement remained pending at shutdown",
             );
         }
-        if self
-            .managed
-            .iter()
-            .any(|record| !record.outcome.is_success())
-        {
+        if self.managed.iter().any(|record| {
+            !record
+                .outcome
+                .clean_stop_disposition()
+                .is_some_and(ManagedDisposition::stopped_cooperatively)
+        }) {
             return DiagnosticCause::new(
                 "shutdown.managed_failed",
                 "managed component did not settle cleanly",
@@ -55,7 +76,19 @@ impl RedactedDiagnostic for ShutdownReport {
                 "supervised tasks required forced abort during shutdown",
             );
         }
-        self.cleanup.diagnostic_cause()
+        if !self.cleanup.is_success() {
+            return self.cleanup.diagnostic_cause();
+        }
+        if self.forced_cancellation {
+            return DiagnosticCause::new(
+                "shutdown.forced_cancellation",
+                "shutdown required forced cancellation",
+            );
+        }
+        DiagnosticCause::new(
+            "shutdown.managed_failed",
+            "managed component did not settle cleanly",
+        )
     }
 }
 
@@ -90,17 +123,44 @@ impl RedactedDiagnostic for SharedShutdownReport {
     }
 }
 
+impl RedactedDiagnostic for CoordinatorFailure {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        coordinator_cause(
+            self.join_error(),
+            "shutdown.coordinator_panicked",
+            "shutdown coordinator panicked",
+            "shutdown.coordinator_failed",
+            "shutdown coordinator terminated without a report",
+        )
+    }
+}
+
 impl RedactedDiagnostic for ShutdownFailure {
     fn diagnostic_cause(&self) -> DiagnosticCause {
         match self {
             Self::Report(report) => report.diagnostic_cause(),
-            Self::Coordinator(error) => coordinator_cause(
-                error,
-                "shutdown.coordinator_panicked",
-                "shutdown coordinator panicked",
-                "shutdown.coordinator_failed",
-                "shutdown coordinator terminated without a report",
-            ),
+            Self::Coordinator(error) => error.diagnostic_cause(),
+        }
+    }
+}
+
+impl RedactedDiagnostic for FailedShutdown {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        self.failure().diagnostic_cause()
+    }
+}
+
+impl RedactedDiagnostic for ShutdownOutcome {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        match self {
+            Self::Clean(success) => success.report().diagnostic_cause(),
+            Self::CleanedUpAfterEarlierInterruptions(settled) => {
+                settled.report().diagnostic_cause()
+            }
+            Self::CleanupSkippedAfterEarlierInterruptions(skipped) => {
+                skipped.report().diagnostic_cause()
+            }
+            Self::Failed(failed) => failed.diagnostic_cause(),
         }
     }
 }

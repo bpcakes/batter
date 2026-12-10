@@ -3,7 +3,7 @@ use crate::telemetry::metrics::vocabulary::ThreadState;
 use super::{AdmissionKind, End, vocabulary};
 use crate::telemetry::Outcome;
 use crate::{admission::AdmissionError, lifecycle::ShutdownCause, retry::RetryExecutionError};
-use tokio::time::Instant;
+use std::time::Duration;
 
 fn abandoned<T>() -> End<T> {
     if std::thread::panicking() {
@@ -131,7 +131,7 @@ impl AttemptTerminal {
 
 struct Shutdown {
     cause: Option<ShutdownCause>,
-    drain_started: Option<Instant>,
+    elapsed: Option<Duration>,
 }
 
 impl Series for Shutdown {
@@ -140,11 +140,10 @@ impl Series for Shutdown {
     }
 
     fn record(&mut self, label: &'static str, finished: BoundaryCompletion) {
-        let finished = finished == BoundaryCompletion::Finished;
-        let elapsed = self
-            .drain_started
-            .filter(|_| finished)
-            .map(|started| started.elapsed());
+        let elapsed = match finished {
+            BoundaryCompletion::Finished => self.elapsed,
+            BoundaryCompletion::Abandoned => None,
+        };
         super::shutdown(self.cause, label, elapsed);
     }
 }
@@ -155,7 +154,7 @@ impl ShutdownTerminal {
     pub(crate) fn new() -> Self {
         Self(Terminal::new(Shutdown {
             cause: None,
-            drain_started: None,
+            elapsed: None,
         }))
     }
 
@@ -166,10 +165,10 @@ impl ShutdownTerminal {
     pub(crate) fn finish(
         &mut self,
         report: &crate::lifecycle::ShutdownReport,
-        started: impl FnOnce() -> Instant,
+        duration: impl FnOnce() -> Option<Duration>,
     ) {
         let success = report.is_success();
-        self.0.series.drain_started = Some(started());
+        self.0.series.elapsed = duration();
         self.0
             .finish(vocabulary::shutdown_result(End::Finished(success)));
     }

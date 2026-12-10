@@ -207,7 +207,7 @@ mod tests {
         );
         assert_eq!(
             coverage(&ServiceOutcome::<std::io::Error>::Shutdown(Err(
-                ShutdownFailure::Coordinator(error)
+                ShutdownFailure::Coordinator(crate::lifecycle::CoordinatorFailure::for_test(error))
             ))),
             expected
         );

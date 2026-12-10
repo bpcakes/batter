@@ -60,5 +60,5 @@ pub use validation::{ConfigurationError, RegistrationError};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 #[cfg(test)]
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "../tests/support/dispatch.rs"]
 mod test_dispatch;

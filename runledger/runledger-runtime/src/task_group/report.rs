@@ -59,8 +59,7 @@ impl TaskGroup {
     ) -> RuntimeShutdownReport {
         self.begin_immediate_shutdown(shutdown, descendants);
         descendants.abort_all();
-        let (descendant_records, mut unjoined) = descendants.snapshot();
-        let (callback_failures, prior_callback_interruptions) = descendants.callback_snapshot();
+        let (descendant_records, mut unjoined) = descendants.settlement_snapshot();
         for task in self.tasks.drain(..) {
             let abort_requested = !task.handle.is_finished();
             if abort_requested {
@@ -83,7 +82,7 @@ impl TaskGroup {
                 abort_requested: entry.aborted,
             });
         }
-        RuntimeShutdownReport::new(
+        RuntimeShutdownReport::from_observations(
             shutdown.cause(),
             std::mem::take(&mut self.records),
             descendant_records,
@@ -94,8 +93,6 @@ impl TaskGroup {
                     .as_ref()
                     .and_then(ShutdownBudgetDecision::deadline_error),
             ),
-            callback_failures,
-            prior_callback_interruptions,
         )
     }
 
@@ -229,7 +226,7 @@ impl TaskGroup {
             }
         }
         let started = shutdown
-            .requested_at()
+            .allowance_started_at()
             .expect("a stop request sets the clock");
         let decision = self
             .shutdown_budget
@@ -267,8 +264,7 @@ impl TaskGroup {
         #[cfg(test)]
         before_final_harvest.await;
         collect_finished(&mut joined, pending, records, shutdown);
-        let (descendant_records, mut unjoined) = descendants.snapshot();
-        let (callback_failures, prior_callback_interruptions) = descendants.callback_snapshot();
+        let (descendant_records, mut unjoined) = descendants.settlement_snapshot();
         unjoined.extend(pending.iter().map(|(task, entry)| UnsettledRuntimeTask {
             task,
             id: entry.abort.id(),
@@ -279,7 +275,7 @@ impl TaskGroup {
         } else {
             RuntimeShutdownSettlement::after_graceful_timeout(unjoined)
         };
-        RuntimeShutdownReport::new(
+        RuntimeShutdownReport::from_observations(
             shutdown.cause(),
             records.clone(),
             descendant_records,
@@ -290,8 +286,6 @@ impl TaskGroup {
                     .as_ref()
                     .and_then(ShutdownBudgetDecision::deadline_error),
             ),
-            callback_failures,
-            prior_callback_interruptions,
         )
     }
 }

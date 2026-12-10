@@ -17,7 +17,7 @@ use batter_core::{
     command::{Command, CommandCause, CommandFailure},
     lifecycle::{
         ComponentExit, Fatal, ProcessAdmissionError, ProcessTaskError, ShutdownBudget,
-        ShutdownFailure, SignalRegistrationError, Supervisor,
+        ShutdownFailure, ShutdownOutcome, SignalRegistrationError, Supervisor,
     },
     operation::{Interruption, OperationError, OperationOwner, PhasedOperation, RootDeadline},
     periodic::{PeriodicFailure, PeriodicInitializationExpired},
@@ -386,4 +386,37 @@ async fn startup_shutdown_and_service_redact_secrets() {
         "startup.application_failed"
     );
     assert_redacted(start_err.diagnostic_cause());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_cancellation_with_failed_cleanup_reports_cleanup_diagnostic() {
+    let second = Duration::from_secs(1);
+    let cleanup = CleanupBudget::new(second, second, second).unwrap();
+    let budget = ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    let mut supervisor = Supervisor::new(budget);
+    supervisor
+        .register("slow.cooperative", |startup| async move {
+            let running = startup.acknowledge_started();
+            running.cancelled().await;
+            Ok(running.stopped())
+        })
+        .unwrap();
+    supervisor
+        .on_cleanup("postgres.pool", || async {
+            Err(io::Error::other(format!("pool close {SECRET}")).into())
+        })
+        .unwrap();
+
+    let running = supervisor.start();
+    running.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
+        panic!("expected Failed");
+    };
+    assert!(failed.report().unwrap().forced_cancellation);
+    assert_eq!(failed.diagnostic_cause().code, "cleanup.failed");
+    assert_eq!(
+        failed.report().unwrap().diagnostic_cause().code,
+        "cleanup.failed"
+    );
+    assert_redacted(failed.diagnostic_cause());
 }

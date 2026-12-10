@@ -1,0 +1,112 @@
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    time::Instant,
+};
+
+// Only Current proves a deadline is still in the future; LowerBound only shortens/expires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClockSample {
+    Current(Instant),
+    LowerBound(Instant),
+}
+
+impl ClockSample {
+    pub(super) const fn lower_bound(self) -> Instant {
+        match self {
+            Self::Current(at) | Self::LowerBound(at) => at,
+        }
+    }
+
+    pub(super) fn earliest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Current(a), Self::Current(b)) => Self::Current(a.min(b)),
+            (Self::LowerBound(a), Self::LowerBound(b)) => Self::LowerBound(a.min(b)),
+            (Self::LowerBound(bound), Self::Current(at))
+            | (Self::Current(at), Self::LowerBound(bound)) => {
+                if at < bound {
+                    Self::Current(at)
+                } else {
+                    Self::LowerBound(bound)
+                }
+            }
+        }
+    }
+
+    pub(super) fn before(self, deadline: Instant) -> bool {
+        matches!(self, Self::Current(at) if at < deadline)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum DriverClock {
+    System,
+    Adjustable { handle: Handle, captured: Instant },
+}
+
+impl DriverClock {
+    pub(crate) fn capture() -> Self {
+        match Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                Self::Adjustable {
+                    handle,
+                    captured: Instant::now(),
+                }
+            }
+            _ => Self::System,
+        }
+    }
+
+    pub(crate) fn shares_domain(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::System, Self::System) => true,
+            (Self::Adjustable { handle: a, .. }, Self::Adjustable { handle: b, .. }) => {
+                a.id() == b.id()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn sample(&self) -> ClockSample {
+        let Self::Adjustable { handle, captured } = self else {
+            return ClockSample::Current(std::time::Instant::now().into());
+        };
+        if Handle::try_current().is_ok_and(|caller| caller.id() == handle.id()) {
+            return ClockSample::Current(Instant::now());
+        }
+        // The foreign caller's Tokio TLS may already be borrowed or destroyed.
+        let runtime = handle.clone();
+        let sample = std::thread::Builder::new()
+            .spawn(move || {
+                let _entered = runtime.enter();
+                Instant::now()
+            })
+            .ok()
+            .and_then(|thread| thread.join().ok());
+        sample.map_or(ClockSample::LowerBound(*captured), ClockSample::Current)
+    }
+}
+
+pub(super) enum DriverState {
+    Unbound,
+    PrelaunchStop(DriverClock),
+    Owned(DriverClock),
+    Running(DriverClock),
+}
+
+impl DriverState {
+    pub(super) fn clock(&self) -> Option<&DriverClock> {
+        match self {
+            Self::Unbound => None,
+            Self::PrelaunchStop(timer) | Self::Owned(timer) | Self::Running(timer) => Some(timer),
+        }
+    }
+
+    pub(super) fn sample(&self) -> ClockSample {
+        self.clock()
+            .map_or_else(|| DriverClock::capture().sample(), DriverClock::sample)
+    }
+
+    pub(super) fn running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
+}

@@ -5,8 +5,7 @@
 //! business rejection remains a typed successful task value and cannot be
 //! propagated into a drain with `?`. No automatic restart is provided.
 
-use crate::lifecycle::state::PeriodicRole;
-use crate::lifecycle::state::Supervision;
+use crate::lifecycle::state::{PeriodicRole, Supervision};
 
 mod caller_owned;
 mod capability;
@@ -20,6 +19,7 @@ pub mod low_level {
 }
 mod driver;
 mod managed;
+mod outcome;
 mod process;
 mod report;
 mod state;
@@ -34,12 +34,12 @@ pub(crate) use capability::PeriodicAdmission;
 
 pub use caller_owned::UnapprovedDriver;
 pub use capability::{
-    ComponentExit, ComponentStartup, LifecycleStatus, OperationAdmission, Readiness,
+    AbortDeadline, ComponentExit, ComponentStartup, LifecycleStatus, OperationAdmission, Readiness,
     ReadinessApproval, RunningComponent, ShutdownHandle, ShutdownSignal,
 };
 pub use driver::{
-    DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
-    SupervisorObserver, UnapprovedSupervisor, check_shutdown,
+    CoordinatorFailure, DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure,
+    ShutdownSuccess, SupervisorObserver, UnapprovedSupervisor, check_shutdown,
 };
 pub use process::{
     Fatal, ProcessAdmissionError, ProcessCapacity, ProcessHandle, ProcessReceipt, ProcessScope,
@@ -47,9 +47,14 @@ pub use process::{
 };
 
 pub use managed::{
-    ManagedComponent, ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome,
-    ManagedRecord, ManagedSettlement, ManagedShutdownBudget, SettlementEvidence,
+    ManagedComponent, ManagedDisposition, ManagedFailure, ManagedInitialization, ManagedObserver,
+    ManagedOutcome, ManagedRecord, ManagedSettlement, ManagedShutdownBudget, SettlementEvidence,
 };
+pub use outcome::{
+    CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions, FailedShutdown,
+    ShutdownOutcome, classify_shutdown,
+};
+pub(crate) use report::ReportClassification;
 pub use report::ShutdownReport;
 pub(crate) use unix::install_reserved_signals;
 pub use unix::{InstalledSignals, SignalRegistrationError, install_signals, register_signals};
@@ -488,6 +493,10 @@ impl Supervisor {
     /// or unjoined direct task causes conservative skipping of resource finalizers
     /// (not false success).
     ///
+    /// Keep the first-poll Tokio runtime with time enabled driven through reap and
+    /// managed observation, then run cleanup in one time domain; [`Self::start`]
+    /// keeps the whole protocol on its launch runtime.
+    ///
     /// Construction takes ownership immediately, while factories and readiness
     /// remain inert until polling. Dropping even a never-polled driver signals
     /// drain and cancellation. Once polled, JoinSet also requests abortion, but
@@ -531,6 +540,8 @@ impl Supervisor {
     /// Drive the caller-owned shutdown protocol without approving application
     /// readiness.
     ///
+    /// As for [`Self::run_until`], keep the first-poll Tokio runtime with time enabled
+    /// alive and driven through reap and managed observation, then run cleanup in one time domain.
     /// This exceptional path keeps admission Starting while the returned
     /// [`UnapprovedDriver`] is polled. Prefer [`Self::run_until`] unless a separate
     /// policy stage deliberately withholds approval. The outer typestate remains
@@ -591,12 +602,8 @@ impl Supervisor {
         // work and cleanup are destroyed (and recorded) first.
         let mut terminal = crate::telemetry::record::ShutdownTerminal::new();
         let (report, coordinator) = self.drive(shutdown, &mut terminal).await;
-        terminal.finish(&report, || {
-            coordinator
-                .shared
-                .stop_started()
-                .expect("completed shutdown follows drain")
-        });
+        // Sample after Stopped and drive destruction; disabled metrics leave the closure unevaluated.
+        terminal.finish(&report, || coordinator.shared.shutdown_duration());
         report
     }
 
@@ -608,7 +615,7 @@ impl Supervisor {
     where
         F: Future<Output = ()>,
     {
-        let decided = self.start_driver();
+        let (decided, mut timer) = self.start_driver();
         let mut tasks = TaskSet::default();
         let mut managed = Vec::new();
         for registration in self.managed.drain(..) {
@@ -631,12 +638,21 @@ impl Supervisor {
         tracing::info!(target: "batter", "shutdown drain started");
         terminal.draining(cause);
         tasks
-            .drain_phase(&mut self.queued, &self.coordinator, drain, &managed)
+            .drain_phase(
+                &mut self.queued,
+                &self.coordinator,
+                timer.elapsed(&self.coordinator.shared, drain),
+                &managed,
+            )
             .await;
         let forced_cancellation = tasks.unfinished(&self.coordinator);
         self.coordinator.shared.force_cancel();
         tasks
-            .collect_until(&mut self.queued, &self.coordinator, cancel)
+            .collect_until(
+                &mut self.queued,
+                &self.coordinator,
+                timer.elapsed(&self.coordinator.shared, cancel),
+            )
             .await;
         if let Some(queued) = self.queued.take() {
             queued.drain_after_close(|task| tasks.spawn_process(task));
@@ -645,11 +661,15 @@ impl Supervisor {
         let abort_requested = tasks.abort_unfinished();
         if !tasks.is_empty() {
             tasks
-                .collect_until(&mut self.queued, &self.coordinator, reap)
+                .collect_until(
+                    &mut self.queued,
+                    &self.coordinator,
+                    timer.elapsed(&self.coordinator.shared, reap),
+                )
                 .await;
         }
         let summary = tasks.finish();
-        let managed_records = managed::freeze(managed, &self.coordinator, reap).await;
+        let managed_records = managed::freeze(managed, &self.coordinator, &mut timer, reap).await;
         let periodic = self
             .periodic
             .drain(..)
@@ -683,13 +703,13 @@ impl Supervisor {
         (report, self.coordinator)
     }
 
-    fn start_driver(&self) -> Option<ShutdownCause> {
+    fn start_driver(&self) -> (Option<ShutdownCause>, state::PhaseTimer) {
         let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
         if empty {
             self.coordinator.shared.request();
         }
-        self.coordinator.shared.start_driver();
-        empty.then_some(ShutdownCause::EmptySupervisor)
+        let timer = self.coordinator.shared.start_driver();
+        (empty.then_some(ShutdownCause::EmptySupervisor), timer)
     }
 
     async fn wait_for_shutdown<F>(

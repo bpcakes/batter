@@ -183,8 +183,8 @@ pub const TASK_EXITS: &str = "batter_task_exits_total";
 pub const CLEANUP_HOOKS: &str = "batter_cleanup_hooks_total";
 /// Supervisor drives, completed or abandoned.
 pub const SHUTDOWNS: &str = "batter_shutdowns_total";
-/// Time from the lifecycle stop instant to the final shutdown report in
-/// seconds; abandoned drivers have no report and record no sample.
+/// Time from final stop instant to shutdown report in seconds in the process
+/// clock domain; omitted for abandoned drivers or lower-bound endpoints.
 pub const SHUTDOWN_DURATION: &str = "batter_shutdown_duration_seconds";
 /// Names replaced by [`INVALID_NAME`] or [`OVERFLOW_NAME`].
 pub const LABELS_COALESCED: &str = "batter_metric_labels_coalesced_total";

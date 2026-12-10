@@ -1,4 +1,8 @@
-use std::{fmt, num::NonZeroUsize, sync::Arc};
+use std::{
+    fmt,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
 
 use tokio::task::JoinError;
 
@@ -51,14 +55,35 @@ pub enum RuntimeShutdownFailure {
         task: &'static str,
         source: Arc<JoinError>,
     },
+    /// A handler, observer or hook was interrupted while stopping, so
+    /// descendants it may have created cannot be accounted for.
     CallbackInterrupted {
         callback: &'static str,
     },
-    /// Callbacks were interrupted before stopping began. This count never
-    /// expires and permanently disqualifies cooperative cleanup.
+    /// The bounded history evicted evidence of at least this many stop-time
+    /// callback interruptions or best-effort descendant aborts. The report's
+    /// [history](crate::RuntimeShutdownReport::callback_history) retains the bounds.
+    ///
+    /// Migration: match `EvictedStopInterruptions` for the former
+    /// `CallbackInterrupted { callback: "truncated_stop_history" }` fallback.
+    EvictedStopInterruptions {
+        at_least: NonZeroU64,
+    },
+    /// Callbacks were interrupted before stopping began; denies cleanup on
+    /// [`crate::RuntimeShutdownReport::classify`] and permits it only via
+    /// [`crate::low_level::classify_assuming_owned_callbacks`].
     EarlierCallbackInterruptions {
         count: u64,
     },
+    /// Callback or best-effort abort interruptions preceded the native request,
+    /// but their clock samples failed. Cleanup cannot be authorized.
+    ///
+    /// Migration: exhaustive matches on `RuntimeShutdownFailure` must handle
+    /// `UnsampledInterruptions` for pre-request history without timestamps.
+    UnsampledInterruptions {
+        count: NonZeroU64,
+    },
+    /// Native work had not settled when the graceful allowance elapsed.
     GracefulTimeout,
     AbortTimeout {
         unjoined: NonZeroUsize,
@@ -97,9 +122,17 @@ impl fmt::Display for RuntimeShutdownFailure {
                 f,
                 "jobs runtime callback `{callback}` was interrupted while stopping"
             ),
+            Self::EvictedStopInterruptions { at_least } => write!(
+                f,
+                "jobs runtime history evicted at least {at_least} stop-time interruption(s)"
+            ),
             Self::EarlierCallbackInterruptions { count } => write!(
                 f,
                 "jobs runtime observed {count} callback interruption(s) before stopping began"
+            ),
+            Self::UnsampledInterruptions { count } => write!(
+                f,
+                "jobs runtime could not timestamp {count} interruption(s) before the native stop request"
             ),
             Self::GracefulTimeout => {
                 f.write_str("jobs runtime native work did not settle within the graceful allowance")
@@ -128,7 +161,9 @@ impl std::error::Error for RuntimeShutdownFailure {
             Self::SignalPanicked
             | Self::LoopExitedUnexpectedly { .. }
             | Self::CallbackInterrupted { .. }
+            | Self::EvictedStopInterruptions { .. }
             | Self::EarlierCallbackInterruptions { .. }
+            | Self::UnsampledInterruptions { .. }
             | Self::GracefulTimeout
             | Self::AbortTimeout { .. }
             | Self::UnrepresentableDeadline
@@ -167,8 +202,16 @@ impl fmt::Debug for RuntimeShutdownFailure {
                 .debug_struct("CallbackInterrupted")
                 .field("callback", callback)
                 .finish(),
+            Self::EvictedStopInterruptions { at_least } => f
+                .debug_struct("EvictedStopInterruptions")
+                .field("at_least", at_least)
+                .finish(),
             Self::EarlierCallbackInterruptions { count } => f
                 .debug_struct("EarlierCallbackInterruptions")
+                .field("count", count)
+                .finish(),
+            Self::UnsampledInterruptions { count } => f
+                .debug_struct("UnsampledInterruptions")
                 .field("count", count)
                 .finish(),
             Self::GracefulTimeout => f.write_str("GracefulTimeout"),

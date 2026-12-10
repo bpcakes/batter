@@ -32,7 +32,7 @@ mod disabled {
         retry::RetryExecutionError,
         telemetry::Outcome,
     };
-    use tokio::time::Instant;
+    use std::time::Duration;
 
     #[inline]
     pub(crate) fn cleanup(_: CleanupHook, _: usize) {}
@@ -100,7 +100,7 @@ mod disabled {
         pub(crate) fn finish(
             &mut self,
             _: &crate::lifecycle::ShutdownReport,
-            _: impl FnOnce() -> Instant,
+            _: impl FnOnce() -> Option<Duration>,
         ) {
         }
     }

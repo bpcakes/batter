@@ -9,12 +9,12 @@ use crate::catalog::JobCatalog;
 use crate::config::{IntentPromoterConfig, JobsConfig};
 use crate::observer::JobLifecycleObserver;
 use crate::registry::JobRegistry;
-use crate::shutdown::{ShutdownHandle, ShutdownSignal};
+use crate::shutdown::{CapturedClock, ShutdownHandle, ShutdownSignal};
 use crate::task_group::TaskGroup;
 
 #[path = "supervisor/preparation.rs"]
 mod preparation;
-pub use preparation::PreparedSupervisor;
+pub use preparation::{EnclosingSupervisorShutdown, PreparedSupervisor};
 
 mod driver;
 pub use driver::RuntimeShutdownDriver;
@@ -72,7 +72,7 @@ pub struct Supervisor {
 #[must_use]
 pub struct SupervisorBuilder<'a> {
     pool: &'a runledger_postgres::DbPool,
-    runtime: Handle,
+    clock: CapturedClock,
     registry_selection: Option<RegistrySelection>,
     config: JobsConfig,
     observers: Vec<Arc<dyn JobLifecycleObserver>>,
@@ -83,6 +83,17 @@ pub struct SupervisorBuilder<'a> {
     reaper_enabled: bool,
 }
 
+/// Cloneable handle for requesting supervisor shutdown from another task.
+///
+/// Migration: `SupervisorShutdown::request_shutdown_since` moved to
+/// [`crate::low_level::request_shutdown_since`]. Obtain its enclosing handle from
+/// [`PreparedSupervisor::start_with_enclosing_clock`].
+///
+/// ```compile_fail,E0599
+/// fn unvalidated_clock(handle: runledger_runtime::SupervisorShutdown, started: tokio::time::Instant) {
+///     handle.request_shutdown_since(started);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct SupervisorShutdown {
     handle: ShutdownHandle,
@@ -136,12 +147,12 @@ impl Supervisor {
         pool: &runledger_postgres::DbPool,
         config: JobsConfig,
     ) -> std::result::Result<SupervisorBuilder<'_>, RuntimeError> {
-        let runtime =
-            Handle::try_current().map_err(|source| RuntimeError::MissingTokioRuntime { source })?;
+        let clock = CapturedClock::current()
+            .map_err(|source| RuntimeError::MissingTokioRuntime { source })?;
 
         Ok(SupervisorBuilder {
             pool,
-            runtime,
+            clock,
             registry_selection: None,
             config,
             observers: Vec::new(),
@@ -479,7 +490,7 @@ impl<'a> SupervisorBuilder<'a> {
         };
         Ok(PreparedSupervisor {
             pool: self.pool.clone(),
-            runtime: self.runtime,
+            clock: self.clock,
             config: self.config,
             registry,
             observers: self.observers,
@@ -495,26 +506,6 @@ impl<'a> SupervisorBuilder<'a> {
 impl SupervisorShutdown {
     pub fn request_shutdown(&self) {
         self.handle.request();
-    }
-
-    /// Request shutdown using an enclosing owner's already-started stop clock.
-    /// Returns the earliest known native/enclosing timestamp so the enclosing
-    /// owner can tighten its own deadline after a previously recorded native stop.
-    /// The first native cause remains authoritative. Earlier enclosing timestamps
-    /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
-    /// repeated later requests cannot restart that allowance.
-    /// Future timestamps are clamped to the current time.
-    /// This lets an adapter include scheduling delay in one parent allowance.
-    ///
-    /// ```no_run
-    /// # async fn stop(handle: runledger_runtime::SupervisorShutdown) {
-    /// let started = tokio::time::Instant::now();
-    /// handle.request_shutdown_since(started);
-    /// handle.requested().await;
-    /// # }
-    /// ```
-    pub fn request_shutdown_since(&self, started: tokio::time::Instant) -> tokio::time::Instant {
-        self.handle.request_since(started)
     }
 
     /// Observe the first native stop request independently of full settlement.

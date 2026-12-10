@@ -84,8 +84,8 @@ impl Subscriber for SubscriberProbe {
     }
 }
 
-#[test]
-fn subscriber_callbacks_run_before_finite_admission_lock() {
+#[tokio::test]
+async fn subscriber_callbacks_run_before_finite_admission_lock() {
     for filtered in [false, true] {
         let second = Duration::from_secs(1);
         let budget = ShutdownBudget::new(

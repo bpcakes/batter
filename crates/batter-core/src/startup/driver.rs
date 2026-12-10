@@ -51,7 +51,7 @@ where
         cleanup,
         initialize,
     } = startup;
-    let handle = supervisor.handle();
+    let handle = supervisor.owned_shutdown_handle();
     start_driver(handle, async move {
         drive(
             supervisor,
@@ -126,7 +126,7 @@ where
         signals,
         initialize,
     } = startup;
-    let handle = supervisor.handle();
+    let handle = supervisor.owned_shutdown_handle();
     let (initialization, installed_signals) = match signals.into_selection() {
         Err(()) => (
             Initialization::Failed {

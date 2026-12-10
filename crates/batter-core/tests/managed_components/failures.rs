@@ -272,11 +272,8 @@ async fn report_classifier_panic_preserves_original_native_evidence_and_skips_cl
         detail: &'static str,
     }
     impl ManagedSettlement for Unclassifiable {
-        fn is_success(&self) -> bool {
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
             panic!("secret classifier panic")
-        }
-        fn allows_dependency_cleanup(&self) -> bool {
-            true
         }
     }
     let mut supervisor = supervisor();
@@ -322,5 +319,176 @@ async fn report_classifier_panic_preserves_original_native_evidence_and_skips_cl
         "native evidence"
     );
     assert!(!closed.load(Ordering::SeqCst));
+    assert!(!format!("{outcome:?}").contains("secret"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn custom_diagnostic_extraction_decouples_retained_view_and_catches_panic() {
+    struct DiagnosticView {
+        label: &'static str,
+    }
+    struct Carrier(DiagnosticView);
+    impl ManagedSettlement for Carrier {
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+            batter_core::lifecycle::ManagedDisposition::Clean
+        }
+
+        fn into_diagnostic(self) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+            std::sync::Arc::new(self.0)
+        }
+    }
+    struct PanickingDiagnostic;
+    impl ManagedSettlement for PanickingDiagnostic {
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+            batter_core::lifecycle::ManagedDisposition::Clean
+        }
+
+        fn into_diagnostic(self) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+            panic!("secret diagnostic extraction panic")
+        }
+    }
+
+    let mut supervisor_ok = supervisor();
+    let closed_ok = cleanup(&mut supervisor_ok, Arc::new(AtomicBool::new(true)));
+    let (stop_ok, stopping_ok) = oneshot::channel();
+    let mut stop_ok = Some(stop_ok);
+    supervisor_ok
+        .register_managed("decoupled", context(), |_| {
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |started| {
+                    if let Some(stop) = stop_ok.take() {
+                        let _ = stop.send(());
+                    }
+                    started
+                },
+                async move {
+                    stopping_ok.await.unwrap();
+                    Carrier(DiagnosticView { label: "worker" })
+                },
+            ))
+        })
+        .unwrap();
+    let running_ok = supervisor_ok.start();
+    running_ok.status().wait_ready().await.unwrap();
+    let report_ok = running_ok.shutdown().await.unwrap();
+    let evidence_ok = report_ok.managed[0].outcome.settlement.as_ref().unwrap();
+    assert_eq!(
+        evidence_ok.disposition(),
+        batter_core::lifecycle::ManagedDisposition::Clean
+    );
+    assert_eq!(
+        evidence_ok.downcast_ref::<DiagnosticView>().unwrap().label,
+        "worker"
+    );
+    assert!(evidence_ok.downcast_ref::<Carrier>().is_none());
+    assert!(closed_ok.load(Ordering::SeqCst));
+
+    let mut supervisor_panic = supervisor();
+    let closed_panic = cleanup(&mut supervisor_panic, Arc::new(AtomicBool::new(true)));
+    let (stop_panic, stopping_panic) = oneshot::channel();
+    let mut stop_panic = Some(stop_panic);
+    supervisor_panic
+        .register_managed("panicking", context(), |_| {
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |started| {
+                    if let Some(stop) = stop_panic.take() {
+                        let _ = stop.send(());
+                    }
+                    started
+                },
+                async move {
+                    stopping_panic.await.unwrap();
+                    PanickingDiagnostic
+                },
+            ))
+        })
+        .unwrap();
+    let running_panic = supervisor_panic.start();
+    running_panic.status().wait_ready().await.unwrap();
+    let report_panic = running_panic.shutdown().await.unwrap();
+    let outcome = &report_panic.managed[0].outcome;
+    let evidence = outcome.settlement.as_ref().unwrap();
+    assert!(evidence.downcast_ref::<()>().is_none());
+    assert!(evidence.downcast_ref::<PanickingDiagnostic>().is_none());
+    assert!(matches!(
+        &outcome.failures[..],
+        [ManagedFailure::Panicked(_)]
+    ));
+    assert_eq!(
+        evidence.disposition(),
+        batter_core::lifecycle::ManagedDisposition::Unsettled
+    );
+    assert!(!closed_panic.load(Ordering::SeqCst));
+    assert!(!format!("{outcome:?}").contains("secret"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn classification_and_diagnostic_panics_are_both_retained_in_call_order() {
+    struct PanicsTwice;
+    impl ManagedSettlement for PanicsTwice {
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+            panic!("secret classification panic")
+        }
+
+        fn into_diagnostic(self) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+            panic!("secret diagnostic panic")
+        }
+    }
+
+    let mut supervisor = supervisor();
+    let closed = cleanup(&mut supervisor, Arc::new(AtomicBool::new(true)));
+    let (stop, stopping) = oneshot::channel();
+    let mut stop = Some(stop);
+    supervisor
+        .register_managed("panics-twice", context(), |_| {
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |started| {
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
+                    started
+                },
+                async move {
+                    stopping.await.unwrap();
+                    PanicsTwice
+                },
+            ))
+        })
+        .unwrap();
+    let running = supervisor.start();
+    running.status().wait_ready().await.unwrap();
+    let report = running.shutdown().await.unwrap();
+    let outcome = &report.managed[0].outcome;
+    let messages: Vec<_> = outcome
+        .failures
+        .iter()
+        .map(|failure| {
+            let ManagedFailure::Panicked(payload) = failure else {
+                panic!("only the two hook panics are expected")
+            };
+            payload
+                .try_inspect(|value| value.downcast_ref::<&str>().copied())
+                .expect("payload inspection is uncontended")
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            Some("secret classification panic"),
+            Some("secret diagnostic panic")
+        ]
+    );
+    assert_eq!(
+        outcome.settlement.as_ref().unwrap().disposition(),
+        batter_core::lifecycle::ManagedDisposition::Unsettled
+    );
+    assert!(!closed.load(Ordering::SeqCst));
+    assert!(!report.is_success());
     assert!(!format!("{outcome:?}").contains("secret"));
 }

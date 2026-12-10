@@ -1,18 +1,16 @@
-use super::{ManagedRecord, ShutdownCause, TaskOutcome, TaskRecord};
-use crate::{cleanup::CleanupReport, periodic::PeriodicRecord};
+use super::{ManagedDisposition, ManagedRecord, ShutdownCause, TaskOutcome, TaskRecord};
+use crate::{
+    cleanup::{CleanupReport, SkipReason},
+    periodic::PeriodicRecord,
+};
+use std::num::NonZeroU64;
 
-/// Complete process report, including teardown failures and unreaped work.
-/// Awaiting a raw driver outcome does not by itself establish successful shutdown.
-/// Owned drivers expose checked completion for ordinary applications through
-/// [`super::RunningSupervisor::wait_checked`] and
-/// [`super::RunningSupervisor::shutdown_checked`]. Their raw report methods
-/// return a [`super::SharedShutdownReport`] on coordinator success; binding or
-/// explicitly dropping that raw report bypasses the `must_use` lint.
-/// Debug and Display are redacted: retained task and cleanup errors are reachable
-/// only through the public fields, never through formatting.
+/// Complete process shutdown report; Debug and Display redact task and cleanup errors.
+/// Prefer [`super::RunningSupervisor::wait_outcome`] / `wait_checked`; only a
+/// coordinator-published [`super::SharedShutdownReport`] can mint outcome witnesses.
 ///
-/// This struct gains fields as the foundation grows and is constructed only by
-/// the coordinator; match it with `..` rather than exhaustively.
+/// Migration: `#[non_exhaustive]`; match with `..` and drive a [`super::Supervisor`]
+/// instead of constructing a literal.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -21,6 +19,31 @@ use crate::{cleanup::CleanupReport, periodic::PeriodicRecord};
 ///     supervisor.run_until(async {}).await;
 /// }
 /// ```
+///
+/// ```compile_fail,E0639
+/// use batter_core::{cleanup::CleanupReport, lifecycle::{ShutdownCause, ShutdownReport}};
+/// fn forge(cleanup: CleanupReport) -> ShutdownReport {
+///     ShutdownReport {
+///         cause: ShutdownCause::Requested,
+///         tasks: Vec::new(),
+///         managed: Vec::new(),
+///         periodic: Vec::new(),
+///         completed_process_tasks: 0,
+///         forced_cancellation: false,
+///         abort_requested: Vec::new(),
+///         unjoined: Vec::new(),
+///         cleanup,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use batter_core::lifecycle::{ShutdownOutcome, ShutdownReport};
+/// fn witness_from_mutable(report: ShutdownReport) -> ShutdownOutcome {
+///     report.into_outcome()
+/// }
+/// ```
+#[non_exhaustive]
 #[must_use = "inspect the report for failures and incomplete cleanup"]
 pub struct ShutdownReport {
     /// Trigger selected by the coordinator; inspect task/cleanup outcomes for all failures.
@@ -47,22 +70,101 @@ pub struct ShutdownReport {
     pub cleanup: CleanupReport,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportClassification {
+    Clean,
+    CleanedUpAfterEarlierInterruptions(NonZeroU64),
+    CleanupSkippedAfterEarlierInterruptions(NonZeroU64),
+    Failed,
+}
+
+enum EarlierInterruptions {
+    None,
+    Permit(NonZeroU64),
+    Skip(NonZeroU64),
+}
+
+impl EarlierInterruptions {
+    fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::None, other) | (other, Self::None) => other,
+            (Self::Permit(a), Self::Permit(b)) => Self::Permit(a.saturating_add(b.get())),
+            (Self::Skip(a), Self::Permit(b) | Self::Skip(b)) | (Self::Permit(a), Self::Skip(b)) => {
+                Self::Skip(a.saturating_add(b.get()))
+            }
+        }
+    }
+}
+
 impl ShutdownReport {
     /// Success excludes early exits, returned errors, panics, aborts,
-    /// unobserved termination, and incomplete cleanup.
+    /// unobserved termination, earlier callback interruptions, and incomplete cleanup.
     pub fn is_success(&self) -> bool {
-        self.cause != ShutdownCause::EmptySupervisor
-            && self
-                .tasks
+        matches!(self.classification(), ReportClassification::Clean)
+    }
+
+    pub(crate) fn classification(&self) -> ReportClassification {
+        let Self {
+            cause,
+            tasks,
+            managed,
+            periodic: _,
+            completed_process_tasks: _,
+            forced_cancellation,
+            abort_requested,
+            unjoined,
+            cleanup,
+        } = self;
+        if *cause == ShutdownCause::EmptySupervisor
+            || !tasks
                 .iter()
                 .all(|task| task.outcome == TaskOutcome::Stopped)
-            && self.abort_requested.is_empty()
-            && self
-                .managed
-                .iter()
-                .all(|record| record.outcome.is_success())
-            && self.unjoined.is_empty()
-            && self.cleanup.is_success()
+            || !abort_requested.is_empty()
+            || !unjoined.is_empty()
+        {
+            return ReportClassification::Failed;
+        }
+        let mut earlier = EarlierInterruptions::None;
+        for record in managed {
+            let component = match record.outcome.clean_stop_disposition() {
+                Some(ManagedDisposition::Clean) => continue,
+                Some(ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
+                    count,
+                    ..
+                }) => EarlierInterruptions::Permit(count),
+                Some(ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+                    count, ..
+                }) => EarlierInterruptions::Skip(count),
+                Some(
+                    ManagedDisposition::FailedWithCleanupPermitted { .. }
+                    | ManagedDisposition::Unsettled,
+                )
+                | None => return ReportClassification::Failed,
+            };
+            earlier = earlier.merge(component);
+        }
+        match earlier {
+            EarlierInterruptions::None if cleanup.is_success() => ReportClassification::Clean,
+            EarlierInterruptions::None => ReportClassification::Failed,
+            _ if *cause != ShutdownCause::Requested || *forced_cancellation => {
+                ReportClassification::Failed
+            }
+            EarlierInterruptions::Permit(count) if cleanup.is_success() => {
+                ReportClassification::CleanedUpAfterEarlierInterruptions(count)
+            }
+            EarlierInterruptions::Skip(count)
+                if cleanup.records.is_empty()
+                    && cleanup
+                        .skipped
+                        .iter()
+                        .all(|hook| hook.reason == SkipReason::UnsafeTaskExit) =>
+            {
+                ReportClassification::CleanupSkippedAfterEarlierInterruptions(count)
+            }
+            EarlierInterruptions::Permit(_) | EarlierInterruptions::Skip(_) => {
+                ReportClassification::Failed
+            }
+        }
     }
 
     /// Only direct tasks. This does NOT prove detached descendants terminated.
