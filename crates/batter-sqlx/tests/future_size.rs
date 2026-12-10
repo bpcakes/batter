@@ -192,6 +192,12 @@ async fn atomic_runner_futures_keep_callback_state_behind_one_allocation() {
         }),
     );
     bounded(
+        "run_atomic_profiled_pool",
+        batter_sqlx::run_atomic_profiled_pool(database, async |scope| {
+            scope.fetch_one(query()).await
+        }),
+    );
+    bounded(
         "run_atomic_in",
         batter_sqlx::run_atomic_in(pool, context, "size.atomic", async |scope| {
             scope.fetch_one(query()).await
@@ -239,6 +245,12 @@ async fn policy_and_fail_fast_runner_futures_keep_one_allocation() {
         }),
     );
     bounded(
+        "run_atomic_profiled_pool_with",
+        batter_sqlx::run_atomic_profiled_pool_with(database, policy, async |mut scope| {
+            scope.fetch_one(query()).await
+        }),
+    );
+    bounded(
         "run_atomic_profiled_with_in",
         batter_sqlx::run_atomic_profiled_with_in(
             database,
@@ -269,6 +281,14 @@ async fn policy_and_fail_fast_runner_futures_keep_one_allocation() {
         batter_sqlx::run_atomic_profiled_fail_fast_with(
             pool,
             profile,
+            policy,
+            async |mut scope| scope.fetch_one(query()).await,
+        ),
+    );
+    bounded(
+        "run_atomic_profiled_pool_fail_fast_with",
+        batter_sqlx::run_atomic_profiled_pool_fail_fast_with(
+            database,
             policy,
             async |mut scope| scope.fetch_one(query()).await,
         ),

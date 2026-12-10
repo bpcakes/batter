@@ -73,7 +73,7 @@ impl<S: Subscriber> Layer<S> for RecordedQueries {
     }
 }
 
-async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+pub(super) async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
     let queries = RecordedQueries::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
     let future = tracing::dispatcher::with_default(&dispatch, || {
@@ -85,20 +85,20 @@ async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) 
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Expected {
-    total: usize,
-    resets: usize,
-    applies: usize,
-    revalidates: usize,
-    validations: usize,
-    releases: usize,
+pub(super) struct Expected {
+    pub(super) total: usize,
+    pub(super) resets: usize,
+    pub(super) applies: usize,
+    pub(super) revalidates: usize,
+    pub(super) validations: usize,
+    pub(super) releases: usize,
 }
 
 fn count_matching(queries: &[String], predicate: impl Fn(&str) -> bool) -> usize {
     queries.iter().filter(|sql| predicate(sql.as_str())).count()
 }
 
-fn assert_breakdown(label: &str, queries: &[String], expected: Expected) {
+pub(super) fn assert_breakdown(label: &str, queries: &[String], expected: Expected) {
     let actual = Expected {
         total: queries.len(),
         resets: count_matching(queries, |s| s == "ROLLBACK"),

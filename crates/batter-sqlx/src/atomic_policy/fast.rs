@@ -109,6 +109,25 @@ where
     .await
 }
 
+/// Fail-fast counterpart of [`super::run_atomic_profiled_pool_with`], using the
+/// pool's immutable profile without repeating its fresh-connection reset.
+pub async fn run_atomic_profiled_pool_fail_fast_with<T, P: PgFailurePolicy<T>>(
+    database: &PgProfiledPool,
+    policy: &P,
+    work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+) -> Result<T, P::Error>
+where
+    P::Error: From<PgScopeRolledBack>,
+{
+    Box::pin(run_profiled_pool(
+        database,
+        policy,
+        work,
+        RollbackSlot::default(),
+    ))
+    .await
+}
+
 pub(super) async fn run<T, P: PgFailurePolicy<T>>(
     pool: &PgPool,
     profile: Option<&PgSessionProfile>,

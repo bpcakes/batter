@@ -9,7 +9,10 @@ pub use context::{
     run_atomic_fail_fast_with_in, run_atomic_profiled_fail_fast_with_in,
     run_atomic_profiled_with_in, run_atomic_with_in,
 };
-pub use fast::{PgScopeRolledBack, run_atomic_fail_fast_with, run_atomic_profiled_fail_fast_with};
+pub use fast::{
+    PgScopeRolledBack, run_atomic_fail_fast_with, run_atomic_profiled_fail_fast_with,
+    run_atomic_profiled_pool_fail_fast_with,
+};
 use sqlx::PgPool;
 use std::marker::PhantomData;
 
@@ -140,6 +143,16 @@ pub async fn run_atomic_profiled_with<T, P: PgFailurePolicy<T>>(
     work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
 ) -> Result<T, P::Error> {
     Box::pin(with(pool, Some(profile), policy, work)).await
+}
+
+/// Policy-bound counterpart of [`crate::run_atomic_profiled_pool`], using the
+/// pool's immutable profile without repeating its fresh-connection reset.
+pub async fn run_atomic_profiled_pool_with<T, P: PgFailurePolicy<T>>(
+    database: &PgProfiledPool,
+    policy: &P,
+    work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+) -> Result<T, P::Error> {
+    Box::pin(with_profiled_pool(database, policy, work)).await
 }
 
 async fn with<T, P: PgFailurePolicy<T>>(

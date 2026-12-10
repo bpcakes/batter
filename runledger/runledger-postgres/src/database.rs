@@ -119,6 +119,10 @@ impl RunledgerDatabase {
         self.profile().schema()
     }
 
+    pub(crate) fn profiled(&self) -> &PgProfiledPool {
+        &self.database
+    }
+
     pub(crate) fn relation(&self, name: &str) -> String {
         format!(
             "\"{}\".\"{}\"",

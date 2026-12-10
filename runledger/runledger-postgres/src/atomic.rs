@@ -41,7 +41,7 @@ pub async fn run_atomic<T, E>(
     database: &RunledgerDatabase,
     work: impl AsyncFnOnce(PgIntentScope<'_>) -> Result<T, E>,
 ) -> Result<T, PgAtomicError<T, E>> {
-    batter_sqlx::run_atomic_profiled(database.pool(), database.profile(), async |inner| {
+    batter_sqlx::run_atomic_profiled_pool(database.profiled(), async |inner| {
         work(PgIntentScope { inner }).await
     })
     .await
