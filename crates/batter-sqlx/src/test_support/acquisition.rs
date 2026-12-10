@@ -4,16 +4,17 @@ use std::{
 };
 
 use batter_core::telemetry::with_current_dispatch;
-use postgres_test_harness::{DatabaseTemplate, Error};
+use postgres_test_harness::Error;
 use tokio::{sync::oneshot, task::JoinHandle};
 
+use super::template::TemplateRegistry;
 use super::{AcquisitionFailure, DatabaseFixture, FixtureError};
 
 pub(super) type Resources = Arc<Mutex<Registered>>;
 
 pub(super) struct Registered {
     pub fixtures: Vec<DatabaseFixture>,
-    pub templates: Vec<DatabaseTemplate>,
+    pub templates: TemplateRegistry,
     producers: Vec<Producer>,
 }
 
@@ -23,7 +24,7 @@ enum Producer {
 }
 
 impl Registered {
-    pub fn new(templates: Vec<DatabaseTemplate>) -> Resources {
+    pub fn new(templates: TemplateRegistry) -> Resources {
         Arc::new(Mutex::new(Self {
             fixtures: Vec::new(),
             templates,
@@ -100,7 +101,7 @@ mod tests {
 
     #[tokio::test]
     async fn handled_producer_error_still_prevents_a_successful_report() {
-        let resources = Registered::new(Vec::new());
+        let resources = Registered::new(TemplateRegistry::default());
         let result = produce::<(), _>(&resources, async {
             Err(Error::InvalidConfiguration {
                 reason: "controlled producer failure",
@@ -126,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn handled_configuration_refusal_prevents_a_successful_report() {
-        let resources = Registered::new(Vec::new());
+        let resources = Registered::new(TemplateRegistry::default());
         let error = super::super::plan::reject_ambient_hostaddr_with(
             super::super::plan::HostAddressEnv::Present,
         )
@@ -158,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn producer_panic_remains_joinable_after_delivery_stops() {
-        let resources = Registered::new(Vec::new());
+        let resources = Registered::new(TemplateRegistry::default());
         let result = produce::<(), _>(&resources, async {
             panic!("controlled native producer panic");
         })

@@ -32,6 +32,17 @@ returning `(Supervisor, EnclosingSupervisorShutdown)` plus new
 [lib.rs](crates/batter-runledger/src/lib.rs), and
 [failure.rs](runledger/runledger-runtime/src/settlement/report/failure.rs).
 
+**Added:** `batter_at_rest::Error`, every public `runlimit-core` error and
+`runledger_core::jobs::JobExecutionError` implement `batter::RedactedDiagnostic`.
+The facade exposes these error types under `batter::at_rest`,
+`batter::runlimit::native` and `batter::runledger::native::core`. See
+[ADR-016](docs/adr/016-batter-internal-packages.md).
+
+**Breaking:** The unreleased `batter::runledger::job_execution_diagnostic_cause`
+and the inherent `PhasedJobFailure<T, JobExecutionError>::diagnostic_cause` are
+removed. Call the `RedactedDiagnostic::diagnostic_cause` trait method instead,
+with `use batter::RedactedDiagnostic;` in scope.
+
 **Added:** `PreparedRequest::send_decided` (and `send_decided_in` behind
 feature `operation`, also via `batter::outbound_http`) runs an application
 decision inside the outbound exchange after connection setup and before

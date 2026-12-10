@@ -19,6 +19,9 @@ use sqlx::{
 };
 
 pub use crate::atomic::PgAtomicTransaction;
+/// Unstable macro support. Direct callers must verify the SQL, bind types, and result shape themselves.
+#[doc(hidden)]
+pub use crate::decision_read::macro_support as __decision_query;
 
 /// Connect a caller-owned profiled pool, probing configuration directly.
 /// Migration: `PgProfiledPool::connect` moved here. Prefer [`crate::pool_in`]

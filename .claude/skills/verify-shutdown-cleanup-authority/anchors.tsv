@@ -30,7 +30,7 @@ crates/batter-runledger/src/lib.rs	1	async move { stopping.requested().await },	
 crates/batter-runledger/src/lib.rs	1	move |started| runledger_runtime::low_level::request_shutdown_since(&stop, started),	DriveCallsNativeStop
 crates/batter-runledger/src/lib.rs	1	CallbackCleanupPolicy::Conservative => native.classify(),	NativeClassifies: policy
 runledger/runledger-runtime/src/shutdown.rs	1	state.interruption_time(|| self.clock.sample())	CallbackInterrupted: instant and phase sampled together under the request lock
-runledger/runledger-runtime/src/shutdown.rs	1	request.observed_at = observed.min();	DriveCallsNativeStop: acknowledge the earliest observed stop
+runledger/runledger-runtime/src/shutdown.rs	1	request.observed_at = request.observed_at.earliest(candidate.observed_at);	DriveCallsNativeStop: acknowledge the earliest observed stop or unsampled lower bound
 runledger/runledger-runtime/src/shutdown.rs	1	EnclosingClock::Since(current.min(parent_started))	DriveCallsNativeStop
 runledger/runledger-runtime/src/settlement.rs	2	shutdown.interruption_time()	CallbackInterrupted
 runledger/runledger-runtime/src/settlement/callbacks.rs	1	enclosing_stop_started.is_some_and(|stop| at >= stop)	Historical: promote timestamped interruptions at or after the enclosing clock

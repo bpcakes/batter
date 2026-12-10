@@ -7,10 +7,10 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
     DecodedRequeuedEventPayload, JobContinuationUpdate, JobReadScope, JobRequeueStatePolicy,
-    cancel_job, claim_jobs, compare_and_requeue_job, complete_job_continuation_with_outcome,
-    complete_job_success, enqueue_workflow_run, get_job_by_id, get_job_continuation_metrics,
-    get_job_continuation_metrics_with_scope, get_workflow_run_by_id, list_job_events,
-    list_workflow_steps,
+    WorkflowRunReadScope, cancel_job, claim_jobs, compare_and_requeue_job,
+    complete_job_continuation_with_outcome, complete_job_success, enqueue_workflow_run,
+    get_job_by_id, get_job_continuation_metrics, get_job_continuation_metrics_with_scope,
+    get_workflow_run_by_id_with_scope, list_job_events, list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorKind};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -833,7 +833,7 @@ async fn delayed_workflow_step_continuation_stays_active_and_unclaimable() {
             .is_empty()
     );
     assert_eq!(
-        get_workflow_run_by_id(&pool, None, run.id)
+        get_workflow_run_by_id_with_scope(&pool, WorkflowRunReadScope::Global, run.id)
             .await
             .expect("load active delayed workflow")
             .expect("workflow exists")
@@ -1109,7 +1109,7 @@ async fn continue_prerequisite_and_assert_dependent_blocked(
     assert_eq!(blocked_dependent.job_id, None);
     assert_eq!(blocked_dependent.dependency_count_pending, 1);
     assert_eq!(
-        get_workflow_run_by_id(pool, None, workflow_run_id)
+        get_workflow_run_by_id_with_scope(pool, WorkflowRunReadScope::Global, workflow_run_id)
             .await
             .expect("load active workflow")
             .expect("workflow exists")
@@ -1178,7 +1178,7 @@ async fn complete_prerequisite_and_assert_dependent_released_once(
     .await
     .expect("complete dependent");
     assert_eq!(
-        get_workflow_run_by_id(pool, None, workflow_run_id)
+        get_workflow_run_by_id_with_scope(pool, WorkflowRunReadScope::Global, workflow_run_id)
             .await
             .expect("load terminal workflow")
             .expect("workflow exists")

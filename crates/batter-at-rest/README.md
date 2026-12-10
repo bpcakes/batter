@@ -2,7 +2,7 @@
 
 `batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. It encrypts every payload with a random 32-byte data key, encrypts that data key under a purpose-derived master key, and authenticates an explicit application context. The same header-plus-body contract works for relational columns and object storage.
 
-The envelope side deliberately has one format and three operations: seal, open, and metadata-only rewrap. `MacKey` separately signs stable application identities with HMAC-SHA256; it does not define their message encoding or rotation policy. The crate has no SQL, object-store, configuration, async-runtime, network, serde, Batter-runtime, or application dependency.
+The envelope side deliberately has one format and three operations: seal, open, and metadata-only rewrap. `MacKey` separately signs stable application identities with HMAC-SHA256; it does not define their message encoding or rotation policy. The API is synchronous and has no SQL, object-store, configuration, network, serde, or application dependency. Its only Batter dependency is `batter-core`, for `RedactedDiagnostic` on `Error`; the crate is supported only as part of Batter.
 
 The fixed-byte encryption and MAC keys below are **demonstration-only**. Provision
 independent high-entropy keys using an operating-system cryptographic random
@@ -103,10 +103,6 @@ AAD and HKDF info buffers, the wrapper's key-ID copy and the owned outputs still
 allocate, so `seal`, `open` and rewrap are not allocation-free.
 
 The [version 1 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md) defines the normative bytes and limits.
-
-## Detached portability and packaging
-
-The crate can be copied or packaged independently. From the repository root, run `bash scripts/check-batter-at-rest-portability.sh` to test the detached source, packaged crate and external consumer.
 
 ## Security and lifecycle boundary
 

@@ -179,6 +179,12 @@ pub struct PgSessionProfile {
 #[derive(Debug)]
 pub struct PgProfileError(&'static str);
 
+impl PgProfileError {
+    pub(crate) fn message(&self) -> &'static str {
+        self.0
+    }
+}
+
 impl fmt::Display for PgProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)

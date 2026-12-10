@@ -134,6 +134,8 @@ pub struct FrameworkConstraintSpec {
 }
 
 impl FrameworkConstraintSpec {
+    /// Define a constraint classification for [`QueryError`].
+    /// `code` and `client_message` are emitted verbatim by [`batter_core::RedactedDiagnostic`]; pass only trusted static labels.
     #[must_use]
     pub const fn new(
         category: QueryErrorCategory,
@@ -217,6 +219,8 @@ impl QueryError {
         }
     }
 
+    /// Construct a custom classified [`QueryError`]; `internal_message` is never emitted by [`batter_core::RedactedDiagnostic`].
+    /// `code` and `client_message` are emitted verbatim; pass only trusted static labels.
     #[must_use]
     pub fn from_classified(
         category: QueryErrorCategory,

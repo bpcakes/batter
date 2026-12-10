@@ -54,6 +54,7 @@
 
 #![forbid(unsafe_code)]
 
+mod diagnostic;
 pub mod low_level;
 mod phased_handler;
 mod phases;

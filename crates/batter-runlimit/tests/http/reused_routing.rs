@@ -7,7 +7,7 @@ use axum::{
     http::{Extensions, HeaderValue, Uri},
     response::{IntoResponse, Response},
 };
-use batter_axum::InProcessRefusal;
+use batter_axum::{InProcessRefusal, RequestInterruptionResponder};
 use batter_runlimit::http::TestClient;
 
 const REFUSAL_BODY: &str =
@@ -383,6 +383,7 @@ async fn a_map_with_only_inherited_batter_records_is_refused_before_authenticati
     assert!(refused.extensions().get::<InProcessRefusal>().is_some());
 
     unmatched.remove::<OriginalUri>();
+    assert!(unmatched.remove::<RequestInterruptionResponder>().is_some());
     assert_no_routing_record(&unmatched).await;
     let before = fixture.counts();
     let capture = Capture::new("info");

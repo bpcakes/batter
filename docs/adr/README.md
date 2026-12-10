@@ -15,3 +15,4 @@
 - [013 · Managed database objects after migrations](013-managed-database-objects.md)
 - [014 · Reuse after two application consumers](014-reuse-after-two-consumers.md)
 - [015 · Outbound transport evidence](015-outbound-transport-evidence.md)
+- [016 · Workspace packages ship only as part of Batter](016-batter-internal-packages.md)

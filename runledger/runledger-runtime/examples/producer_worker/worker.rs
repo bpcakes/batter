@@ -1,15 +1,21 @@
 #[path = "../support/database.rs"]
 mod database;
+#[path = "../support/worker.rs"]
+mod worker;
 
 pub mod shared;
 
+use std::io::Write;
 use std::time::Duration;
 
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobType};
 use runledger_core::prelude::async_trait;
 use runledger_runtime::{
     RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCleanupPermit, RuntimeShutdownSignal,
-    Supervisor, catalog::JobCatalog, registry::JobHandler,
+    Supervisor,
+    catalog::JobCatalog,
+    config::{IntentPromoterConfig, JobsConfig},
+    registry::JobHandler,
 };
 use serde_json::Value;
 use shared::{GREETING_JOB, Greeting};
@@ -42,20 +48,29 @@ impl JobHandler for PrintGreeting {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let database = database::connect(&std::env::var("DATABASE_URL")?).await?;
+    let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
+    let config = JobsConfig::from_env()?;
+    let promoter = IntentPromoterConfig::from_env_with_jobs_config_defaults(&config)?;
+    let database_url = std::env::var("DATABASE_URL")?;
+
+    let database = database::connect(&database_url).await?;
     let pool = database.pool().clone();
     runledger_postgres::migrate_after_idempotency_cutover(&database).await?;
     let catalog = JobCatalog::new().handler(PrintGreeting);
     catalog.sync_definitions(&pool).await?;
-    println!("worker ready; producers can now enqueue greetings");
 
-    let supervisor = Supervisor::builder_from_env(&pool)?
+    let signal = RuntimeShutdownSignal::unix_termination()?;
+    let supervisor = Supervisor::builder(&pool, config)?
+        .with_intent_promoter_config(promoter)
         .with_catalog(&catalog)
         .build()?;
-    let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
-    let report = supervisor
-        .run_until_shutdown_report(RuntimeShutdownSignal::ctrl_c(), budget)
-        .await;
+    let report = worker::run(supervisor, signal, budget, || {
+        let _ = writeln!(
+            std::io::stdout(),
+            "worker ready; local runtime loops initialized"
+        );
+    })
+    .await;
     match report.classify() {
         RuntimeSettlement::Clean(clean) => {
             close_accounted_pool(clean.into_cleanup_permit(), &pool).await;

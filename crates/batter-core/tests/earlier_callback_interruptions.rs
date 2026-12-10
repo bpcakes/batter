@@ -7,7 +7,7 @@
 mod test_dispatch;
 
 use batter_core::{
-    BoxError,
+    BoxError, RedactedDiagnostic,
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
     lifecycle::{
         Fatal, ManagedComponent, ManagedDisposition, ManagedInitialization, ManagedSettlement,
@@ -179,9 +179,17 @@ async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_eve
         classify_shutdown(running.wait_report().await),
         ShutdownOutcome::from_checked(checked),
     ] {
+        assert_eq!(
+            outcome.diagnostic_cause().code,
+            "shutdown.cleanup_skipped_after_earlier_interruptions"
+        );
         let ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions(skipped) = outcome else {
             panic!("expected CleanupSkippedAfterEarlierInterruptions, got {outcome:?}");
         };
+        assert_eq!(
+            skipped.report().diagnostic_cause().code,
+            "shutdown.cleanup_skipped_after_earlier_interruptions"
+        );
         assert_eq!(skipped.count(), count);
         assert_eq!(skipped.report().cleanup.records.len(), 0);
         assert_eq!(skipped.report().cleanup.skipped.len(), 1);
@@ -335,6 +343,10 @@ async fn permitted_earlier_interruptions_run_lifo_cleanup_stop_support_early_and
         panic!("expected CleanedUpAfterEarlierInterruptions, got {completion:?}");
     };
     assert_eq!(cleaned.count(), count);
+    assert_eq!(
+        cleaned.report().diagnostic_cause().code,
+        "shutdown.cleaned_up_after_earlier_interruptions"
+    );
     assert!(!cleaned.report().is_success());
     assert!(!cleaned.report().forced_cancellation);
 }

@@ -54,6 +54,7 @@ pub use outcome::{
     CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions, FailedShutdown,
     ShutdownOutcome, classify_shutdown,
 };
+pub(crate) use report::ReportClassification;
 pub use report::ShutdownReport;
 pub(crate) use unix::install_reserved_signals;
 pub use unix::{InstalledSignals, SignalRegistrationError, install_signals, register_signals};

@@ -544,7 +544,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
+    use runledger_core::jobs::{JobStatus, JobType};
     use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
     use serde_json::json;
 
@@ -552,8 +552,9 @@ mod tests {
     use crate::jobs::transaction_isolation::ensure_read_committed_tx;
     use crate::jobs::{
         CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobDefinitionUpsert, JobEnqueue,
-        JobFailureUpdate, JobRequeueStatePolicy, JobScope, RequeueableJobStatus, claim_jobs,
-        complete_job_failure, enqueue_job, upsert_job_definition_tx,
+        JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobRequeueStatePolicy, JobScope,
+        RequeueableJobStatus, claim_jobs, complete_job_failure_with_outcome_for_lease, enqueue_job,
+        upsert_job_definition_tx,
     };
 
     #[tokio::test]
@@ -648,7 +649,12 @@ mod tests {
             .clone()
             .expect("claimed job should have a worker id");
 
-        let mut transition = Some((claim.id, claim.run_number, claim.attempt, worker_id));
+        let mut transition = Some(JobLeaseIdentity::new(
+            claim.id,
+            claim.run_number,
+            claim.attempt,
+            &worker_id,
+        ));
         let transition_pool = pool.clone();
         let mut recovery_tx = pool.begin().await.expect("begin recovery transaction");
         let outcome = {
@@ -674,19 +680,15 @@ mod tests {
                     let transition = transition.take();
                     let transition_pool = transition_pool.clone();
                     async move {
-                        if let Some((job_id, run_number, attempt, worker_id)) = transition {
-                            complete_job_failure(
+                        if let Some(identity) = transition {
+                            complete_job_failure_with_outcome_for_lease(
                                 &transition_pool,
-                                job_id,
-                                run_number,
-                                attempt,
-                                &worker_id,
-                                &JobFailureUpdate::new(
-                                    JobFailureKind::Terminal,
-                                    "job.test.snapshot_race",
-                                    "terminal transition between recovery reads",
-                                    None,
-                                ),
+                                identity,
+                                &JobFailureUpdate {
+                                    kind: JobFailureUpdateKind::Terminal,
+                                    code: "job.test.snapshot_race",
+                                    message: "terminal transition between recovery reads",
+                                },
                             )
                             .await?;
                         }

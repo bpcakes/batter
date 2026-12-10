@@ -15,6 +15,7 @@ const TEST_PG_IMAGE_ENV: &str = "RUNLEDGER_TEST_PG_IMAGE";
 const POSTGRES_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 const POSTGRES_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const POSTGRES_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const OWNED_POSTGRES_TMPFS_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 
 static SHARED_POSTGRES: tokio::sync::OnceCell<SharedPostgres> = tokio::sync::OnceCell::const_new();
 
@@ -115,7 +116,10 @@ async fn initialize_external_postgres(admin_url: String) -> SharedPostgres {
 async fn initialize_owned_postgres(image_ref: &str) -> SharedPostgres {
     let (repository, tag) = parse_image_ref(image_ref);
 
-    let image = PostgresImage::new(repository, tag);
+    let mut image = PostgresImage::new(repository, tag);
+    // Keep PostgreSQL's normal WAL/fsync settings while placing disposable
+    // per-process PGDATA (under /var/lib/postgresql on PostgreSQL 18) on tmpfs.
+    image.data_tmpfs_bytes = Some(OWNED_POSTGRES_TMPFS_BYTES);
     let container = start_postgres(image).await;
     let process_container = ProcessContainer::new(container).await;
 

@@ -29,7 +29,6 @@ pub async fn reap_expired_leases(
     limit: i64,
     default_retry_delay_ms: i32,
 ) -> Result<i64> {
-    validate_positive_retry_delay(default_retry_delay_ms)?;
     let result =
         reap_expired_leases_with_terminal_records(pool, limit, default_retry_delay_ms).await?;
     Ok(result.processed)

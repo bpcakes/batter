@@ -53,7 +53,7 @@ VARIABLES
   prior,         \* instants in the pre-stop rings (callbacks and best-effort aborts)
   stopFail,      \* CallbackHistory.during_stop is not empty
   nPc,           \* "running", "snapshot" (inventory and cutoff captured), "reported"
-  nDisp,         \* adapter NativeReport::disposition() of the finished report
+  nDisp,         \* adapter ClassifiedNativeReport::disposition() of the finished report
   nQuality,      \* how the native stop itself went: "clean", "joined_failure", "unsettled"
 
   \* core/managed/drive.rs drive(), per component
@@ -113,7 +113,7 @@ CleanManagedStop(unexpectedExit, disposition) ==
   (~unexpectedExit \/ Mutation = "unexpected_exit_as_success") /\ StoppedCooperatively(disposition)
 
 \* native/settlement/report.rs permits_cleanup_under and failure(), then
-\* adapter NativeReport::disposition.  "Permitted" and "Skipped" are the two
+\* adapter ClassifiedNativeReport::disposition.  "Permitted" and "Skipped" are the two
 \* ...AfterEarlierInterruptions variants; "FailedPermitted" is FailedWithCleanupPermitted.
 NativeDisposition(chosenPolicy, priorSet, stopTime, quality, cause) ==
   LET hasPrior == priorSet # {}

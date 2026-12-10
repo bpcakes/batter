@@ -1,21 +1,17 @@
 use super::{
     reused_routing::{Fixture, Label, assert_refusal, get_request, raw_params, reusing},
-    support::{SECOND, body_text, count, ready_handle, request_policy},
+    support::{body_text, count},
 };
 use axum::{
-    Extension, Router,
+    Router,
     body::Body,
     extract::{MatchedPath, NestedPath, OriginalUri, Request, rejection::RawPathParamsRejection},
-    http::{Extensions, Method, StatusCode, Version, request::Parts},
-    middleware::{from_fn, from_fn_with_state},
+    http::{Extensions, Method, StatusCode, Version},
+    middleware::from_fn,
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::any,
 };
-use batter_axum::{
-    CorrelationId, GuardedRouter, HttpBoundary, InProcessRefusal, ProbePath,
-    RequestInterruptionResponder, low_level,
-};
-use batter_core::{lifecycle::ShutdownHandle, operation::OperationContext};
+use batter_axum::{CorrelationId, InProcessRefusal, RequestInterruptionResponder, low_level};
 use std::{
     convert::Infallible,
     future::{Ready, ready},
@@ -44,6 +40,9 @@ async fn a_map_with_only_batter_records_is_refused() {
         .unwrap();
     let mut captured = fixture.captured(asterisk).await;
     assert!(captured.remove::<OriginalUri>().is_some());
+    // Remove admission's interruption responder too, so only private records
+    // remain to trigger the refusal.
+    assert!(captured.remove::<RequestInterruptionResponder>().is_some());
     assert_no_routing_record(&captured).await;
     assert!(captured.get::<CorrelationId>().is_some());
 
@@ -52,7 +51,7 @@ async fn a_map_with_only_batter_records_is_refused() {
 }
 
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Option<Extensions>>>);
+pub struct Recorder(Arc<Mutex<Option<Extensions>>>);
 
 impl Service<Request> for Recorder {
     type Response = Response;
@@ -69,7 +68,7 @@ impl Service<Request> for Recorder {
     }
 }
 
-async fn captured_behind<S>(wrap: impl FnOnce(Recorder) -> S) -> Extensions
+pub async fn captured_behind<S>(wrap: impl FnOnce(Recorder) -> S) -> Extensions
 where
     S: Service<Request, Response = Response, Error = Infallible>,
 {
@@ -93,6 +92,7 @@ async fn a_map_captured_behind_a_low_level_wrapper_is_refused() {
     assert!(captured[1].get::<CorrelationId>().is_some());
 
     for map in captured {
+        assert!(map.get::<RequestInterruptionResponder>().is_none());
         fixture.assert_refused(reusing("/view/9", map)).await;
     }
     assert_eq!(count(&fixture.views), 0);
@@ -114,7 +114,7 @@ async fn a_public_correlation_copied_by_type_is_replaced_not_refused() {
     assert_eq!(count(&fixture.views), 1);
 }
 
-fn rebuild(arrival: Request) -> Request {
+pub fn rebuild(arrival: Request) -> Request {
     let (parts, body) = arrival.into_parts();
     let mut request = Request::builder()
         .method(parts.method)
@@ -204,7 +204,7 @@ async fn a_live_request_forwarded_by_an_outer_router_is_refused_and_a_rebuilt_on
     }
 }
 
-async fn through<S>(wrapper: S, request: Request) -> Response
+pub async fn through<S>(wrapper: S, request: Request) -> Response
 where
     S: tower::Service<Request, Response = Response, Error = Infallible>,
 {
@@ -257,118 +257,4 @@ async fn a_live_request_forwarded_from_inside_a_low_level_wrapper_is_refused() {
     let served = through(observed, get_request("/view/9")).await;
     assert_eq!(served.status(), StatusCode::OK);
     assert_eq!(count(&fixture.views), 1);
-}
-
-async fn admitted_alone() -> Extensions {
-    let policy = request_policy(&ready_handle(), SECOND);
-    let captured = captured_behind(|service| {
-        from_fn_with_state(policy, low_level::request_admission).layer(service)
-    })
-    .await;
-    assert!(captured.get::<OperationContext>().unwrap().check().is_err());
-    assert!(captured.get::<RequestInterruptionResponder>().is_some());
-    captured
-}
-
-#[tokio::test]
-async fn a_map_captured_behind_request_admission_alone_carries_only_public_values() {
-    let fixture = Fixture::new().await;
-    let captured = admitted_alone().await;
-
-    let response = fixture.client.request(reusing("/context", captured)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.extensions().get::<InProcessRefusal>().is_none());
-    assert_eq!(body_text(response).await, "live");
-}
-
-fn inherited(parts: &Parts) -> Response {
-    let context = match parts.extensions.get::<OperationContext>() {
-        None => "none",
-        Some(context) if context.check().is_ok() => "live",
-        Some(_) => "cancelled",
-    };
-    let responder = parts
-        .extensions
-        .get::<RequestInterruptionResponder>()
-        .is_some();
-    format!("context={context} responder={responder}").into_response()
-}
-
-#[tokio::test]
-async fn an_inherited_public_context_reaches_code_outside_admission() {
-    let client = HttpBoundary::new(request_policy(&ready_handle(), SECOND))
-        .with_rendered_liveness(ProbePath::new("/live").unwrap(), inherited)
-        .unwrap()
-        .with_rendered_fallback(inherited)
-        .unwrap()
-        .assemble(GuardedRouter::new().route("/work", get(|| async { "ok" })))
-        .await
-        .unwrap()
-        .in_process();
-
-    for path in ["/live", "/missing"] {
-        let fresh = client.request(get_request(path)).await;
-        assert_eq!(
-            body_text(fresh).await,
-            "context=none responder=false",
-            "{path}"
-        );
-
-        let reused = client.request(reusing(path, admitted_alone().await)).await;
-        assert!(
-            reused.extensions().get::<InProcessRefusal>().is_none(),
-            "{path}"
-        );
-        assert_eq!(
-            body_text(reused).await,
-            "context=cancelled responder=true",
-            "{path}"
-        );
-    }
-
-    let composed = low_level::RouterClient::new(Router::new().route(
-        "/context",
-        get(
-            |Extension(context): Extension<OperationContext>| async move {
-                if context.check().is_ok() {
-                    "live"
-                } else {
-                    "cancelled"
-                }
-            },
-        ),
-    ));
-    let reused = composed
-        .request(reusing("/context", admitted_alone().await))
-        .await;
-    assert!(reused.extensions().get::<InProcessRefusal>().is_none());
-    assert_eq!(body_text(reused).await, "cancelled");
-
-    let forward = tower::service_fn(move |request: Request| {
-        let composed = composed.clone();
-        async move { Ok::<_, Infallible>(composed.request(request).await) }
-    });
-    let admitted = from_fn_with_state(
-        request_policy(&ready_handle(), SECOND),
-        low_level::request_admission,
-    )
-    .layer(forward);
-    let forwarded = through(admitted, get_request("/context")).await;
-    assert!(forwarded.extensions().get::<InProcessRefusal>().is_none());
-    assert_eq!(body_text(forwarded).await, "live");
-
-    let (starting, _approval) = ShutdownHandle::new_with_readiness_approval();
-    let policy =
-        request_policy(&starting, SECOND).with_failure_renderer(|_, parts| inherited(parts));
-    let refusing = HttpBoundary::new(policy)
-        .assemble(GuardedRouter::new().route("/work", get(|| async { "ok" })))
-        .await
-        .unwrap()
-        .in_process();
-    let fresh = refusing.request(get_request("/work")).await;
-    assert_eq!(body_text(fresh).await, "context=none responder=false");
-    let reused = refusing
-        .request(reusing("/work", admitted_alone().await))
-        .await;
-    assert_eq!(body_text(reused).await, "context=cancelled responder=true");
 }

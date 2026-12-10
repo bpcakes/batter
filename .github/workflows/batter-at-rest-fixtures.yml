@@ -1,0 +1,38 @@
+name: Batter at-rest format fixtures
+
+on:
+  pull_request:
+    paths:
+      - "crates/batter-at-rest/**"
+      - ".github/workflows/batter-at-rest-fixtures.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "crates/batter-at-rest/**"
+      - ".github/workflows/batter-at-rest-fixtures.yml"
+  merge_group:
+    types:
+      - checks_requested
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: batter-at-rest-fixtures-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  envelope-v1:
+    name: Independent envelope v1 generator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Compare the committed fixture with the Node.js generator
+        run: node crates/batter-at-rest/tests/fixtures/generate-envelope-v1.mjs --check

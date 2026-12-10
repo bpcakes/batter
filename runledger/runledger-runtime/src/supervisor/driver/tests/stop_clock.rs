@@ -22,7 +22,7 @@ fn disabled_enclosing_supervisor() -> (Supervisor, EnclosingSupervisorShutdown) 
 }
 
 #[tokio::test(start_paused = true)]
-async fn untimed_native_stop_acknowledges_the_first_known_stop() {
+async fn untimed_native_stop_acknowledges_conservative_lower_bound() {
     let (supervisor, enclosing) = disabled_enclosing_supervisor();
     let stop = &supervisor.shutdown;
     let captured = Instant::now();
@@ -37,11 +37,11 @@ async fn untimed_native_stop_acknowledges_the_first_known_stop() {
     assert_eq!(stop.requested_at(), None);
     assert_eq!(
         low_level::request_shutdown_since(&enclosing, forwarded),
-        forwarded
+        captured
     );
     assert_eq!(
         low_level::request_shutdown_since(&enclosing, Instant::now()),
-        forwarded
+        captured
     );
     assert_eq!(stop.enclosing_clock().started_at(), Some(forwarded));
     assert_eq!(stop.allowance_started_at(), Some(captured));

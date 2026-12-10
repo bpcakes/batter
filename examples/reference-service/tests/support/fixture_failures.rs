@@ -212,11 +212,24 @@ pub async fn close_order_and_resumable_wait() -> ProbeResult {
 pub async fn foreign_template_rejected() -> ProbeResult {
     let harness = super::harness().await?;
     let mut foreign = FixtureSuite::new(harness.clone());
-    let spec = batter::sqlx::test_support::template_spec(&[], "foreign-template-control-v1");
-    let template = foreign.template(spec, |_| async { Ok(()) }).await?;
+    let spec = || batter::sqlx::test_support::template_spec(&[], "foreign-template-control-v1");
+    let template = foreign.template(spec(), async |_| Ok(())).await?;
+    let child_spec =
+        batter::sqlx::test_support::template_spec(&[], "foreign-template-derive-control-v1");
     let report = FixtureSuite::new(harness)
         .start(move |scope| {
             Box::pin(async move {
+                let own = scope
+                    .template(spec(), |_| Box::pin(async { Ok(()) }))
+                    .await?;
+                assert_eq!(own.database_name(), template.database_name());
+                assert_eq!(own.fingerprint(), template.fingerprint());
+                assert!(matches!(
+                    scope
+                        .derive(&template, child_spec, |_| Box::pin(async { Ok(()) }))
+                        .await,
+                    Err(FixtureError::UnknownTemplate)
+                ));
                 let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
                 scope.from_template(&template, &plan).await?;
                 Ok::<_, FixtureError>(())

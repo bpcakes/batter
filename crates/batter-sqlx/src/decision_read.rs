@@ -1,15 +1,21 @@
 mod bind;
+mod checked;
 mod column;
 mod error;
+mod macros;
 mod phases;
 mod prepared;
 mod query;
 
 pub use bind::PgDecisionBind;
+#[doc(hidden)]
+pub use checked::macro_support;
+pub use checked::{PgCheckedExecute, PgCheckedScalar, PgDecisionExecute};
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
 pub use query::{
-    PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery, PgDecisionScalar,
+    PgDecisionBindable, PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery,
+    PgDecisionScalar, PgDecisionTryMap,
 };
 
 use crate::{PgLease, PgProfiledPool, SendFuture};
@@ -307,40 +313,14 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Execute an unmapped statement and return affected-row information after
-    /// `CommandComplete` and `ReadyForQuery`.
-    ///
-    /// A conditional write decided by its row count commits in its own implicit
-    /// transaction; after an interruption at [`PgDecisionStage::Statement`] it
-    /// may have committed. Queries carrying a row decoder (`scalar`, `column`,
-    /// `map`, `try_map`) are rejected at compile time instead of discarding
-    /// their decoder.
-    ///
-    /// Migration: For a final decision, replace `query.execute_on(connection)`,
-    /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.execute(query)` taking an unmapped [`PgDecisionQuery::new`].
-    ///
-    /// ```no_run
-    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
-    /// #     context: &batter_core::operation::OperationContext, id: i64)
-    /// # -> Result<bool, Box<dyn std::error::Error>> {
-    /// let decision = batter_sqlx::PgDecisionRead::within(
-    ///     database, context, std::time::Duration::from_millis(500), "request.claim",
-    /// )?;
-    /// let claimed = decision
-    ///     .execute(
-    ///         batter_sqlx::PgDecisionQuery::new(
-    ///             "UPDATE requests SET state = 'sending' WHERE id = $1 AND state = 'pending'",
-    ///         )
-    ///         .bind(id),
-    ///     )
-    ///     .await?
-    ///     .rows_affected()
-    ///     == 1;
-    /// # Ok(claimed) }
-    /// ```
-    pub async fn execute(self, query: PgDecisionQuery) -> Result<PgQueryResult, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide::<(), Execute>(self, query));
+    /// Returns the affected-row count for an unmapped or checked statement after `ReadyForQuery`.
+    /// A write interrupted at [`PgDecisionStage::Statement`] may have committed.
+    /// Migration: replace `execute_on` or `execute_with` with `decision.execute(query)`.
+    pub async fn execute<D: PgDecisionExecute>(
+        self,
+        query: PgDecisionQuery<D>,
+    ) -> Result<PgQueryResult, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<D, Execute>(self, query));
         read.await
     }
 }
@@ -356,7 +336,7 @@ async fn decide<D, M>(
     query: PgDecisionQuery<D>,
 ) -> Result<M::Output, PgDecisionError>
 where
-    D: PgDecisionDecode,
+    D: Send,
     M: Mode<D>,
 {
     let PgDecisionRead {

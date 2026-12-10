@@ -71,7 +71,7 @@ pub struct ShutdownReport {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReportClassification {
+pub(crate) enum ReportClassification {
     Clean,
     CleanedUpAfterEarlierInterruptions(NonZeroU64),
     CleanupSkippedAfterEarlierInterruptions(NonZeroU64),
@@ -103,7 +103,7 @@ impl ShutdownReport {
         matches!(self.classification(), ReportClassification::Clean)
     }
 
-    pub(super) fn classification(&self) -> ReportClassification {
+    pub(crate) fn classification(&self) -> ReportClassification {
         let Self {
             cause,
             tasks,

@@ -17,6 +17,7 @@ import tempfile
 
 from parallel_process import ProcessOutcome, render_outcomes, run_parallel
 from consumer_manifest import consumer_patches
+from decision_query_consumer import run_checked_decision_query_case
 from test_matrix import OUTBOUND_SHIPPED_EXAMPLE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -492,6 +493,10 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(PgLease) = sqlx_identity;",
             "const _: fn(batter::sqlx::PgAtomicScope) = |_: batter_sqlx::PgAtomicScope| {};",
             "const _: fn(batter::sqlx::PgDecisionQuery) = |_: batter_sqlx::PgDecisionQuery| {};",
+            "const _: fn(batter::sqlx::PgCheckedExecute) = |_: batter_sqlx::PgCheckedExecute| {};",
+            "const _: fn(batter::sqlx::PgCheckedScalar<i64>) = |_: batter_sqlx::PgCheckedScalar<i64>| {};",
+            "fn facade_to_direct_bindable<D: batter::sqlx::PgDecisionBindable>(q: batter_sqlx::PgDecisionQuery<D>) -> batter_sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
+            "fn direct_to_facade_bindable<D: batter_sqlx::PgDecisionBindable>(q: batter::sqlx::PgDecisionQuery<D>) -> batter::sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
             "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
             "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
         ]
@@ -1090,6 +1095,7 @@ def main() -> int:
         run_checked_completion_case(cargo, host, root_lock, known, parent, target)
         run_composed_handler_case(cargo, host, root_lock, known, parent, target)
         run_sqlx_serde_json_isolation_case(cargo, host, root_lock, known, parent, target)
+        run_checked_decision_query_case(sys.modules[__name__], cargo, host, root_lock, known, parent, target)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade feature checks")
     print("facade feature isolation, negative gating, and identity checks passed", flush=True)

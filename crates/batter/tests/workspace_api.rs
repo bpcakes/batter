@@ -23,14 +23,6 @@ const LEGACY: &[(&str, &[&str])] = &[
         &["WorkflowRunRecord", "WorkflowStepRecord"],
     ),
     (
-        "runledger/runledger-postgres/src/jobs/types/lifecycle.rs",
-        &["JobProgressUpdate"],
-    ),
-    (
-        "runledger/runledger-postgres/src/jobs/queue/lifecycle/progress.rs",
-        &["update_job_progress", "update_job_progress_for_lease"],
-    ),
-    (
         "runledger/runledger-postgres/src/migrations.rs",
         &["migrate", "ensure_schema_compatible"],
     ),

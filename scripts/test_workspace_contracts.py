@@ -22,7 +22,8 @@ class WorkspaceContractTests(unittest.TestCase):
         for name, dep in [
             ("batter-axum", dependency("batter", "build", True)),
             ("batter-core", dependency("runlimit-core", optional=True)),
-            ("batter-at-rest", dependency("batter-core")),
+            ("batter-at-rest", dependency("batter-sqlx")),
+            ("batter-at-rest", dependency("runlimit-core")),
             ("batter-test-support", dependency("batter-sqlx")),
             ("batter-outbound-http", dependency("batter-core")),
             ("runlimit-postgres", dependency("batter-sqlx")),
@@ -31,6 +32,8 @@ class WorkspaceContractTests(unittest.TestCase):
                 self.assertTrue(errors(name, dep))
         self.assertFalse(errors("batter-example-reference-service", dependency("batter")))
         self.assertFalse(errors("batter-outbound-http", dependency("batter-core", optional=True)))
+        self.assertFalse(errors("batter-at-rest", dependency("batter-core")))
+        self.assertFalse(errors("runlimit-core", dependency("batter-core")))
         self.assertFalse(errors("batter-core", dependency("batter-test-support", "dev")))
         self.assertTrue(errors("batter", version="1.2.2"))
 
