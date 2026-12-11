@@ -290,10 +290,12 @@ impl PostgresLimiter {
     ///
     /// # Errors
     ///
-    /// Pool-acquisition or operation timeout before commit is
-    /// [`CheckError::TimedOutBeforeCommit`]. Other database failures before
-    /// commit are [`CheckError::DefinitelyNotConsumed`]. Any commit error is
-    /// conservatively classified as [`CheckError::CommitOutcomeUnknown`].
+    /// Pool acquisition, a `57014` statement timeout, or the client operation
+    /// deadline before commit is [`CheckError::TimedOutBeforeCommit`]. A
+    /// pre-commit `55P03` lock timeout and other database failures before
+    /// commit are [`CheckError::DefinitelyNotConsumed`] with their native
+    /// cause. Any commit error is conservatively classified as
+    /// [`CheckError::CommitOutcomeUnknown`].
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {

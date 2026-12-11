@@ -2,6 +2,18 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Changed:** `runlimit_postgres` (also via `batter::runlimit::postgres`) now
+returns `CheckError::DefinitelyNotConsumed(sqlx::Error)` and
+`MaintenanceError::Database(sqlx::Error)` on pre-commit `PostgreSQL` `55P03`
+(`lock_not_available`) lock timeouts, keeping the native `sqlx::Error` and its
+SQLSTATE readable through `std::error::Error::source()` with
+`ConsumptionStatus::NotConsumed` and a reusable connection instead of
+`TimedOutBeforeCommit` (`batter-ws11`). Public types and signatures remain
+source-compatible, but code matching `TimedOutBeforeCommit` for lock waits
+behaves differently; `batter*` crates remain pre-release (`0.0.1`, unpublished),
+while published pre-1.0 `runlimit-postgres` (`0.4.0`) treats this runtime
+classification change as a minor bump (`0.5.0`) at its next release.
+
 **Added:** `batter_sqlx::run_atomic_profiled_pool`,
 `run_atomic_profiled_pool_with`, and `run_atomic_profiled_pool_fail_fast_with`
 (also via `batter::sqlx`) accept `&PgProfiledPool` directly without repeating
