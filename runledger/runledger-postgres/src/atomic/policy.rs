@@ -39,12 +39,9 @@ pub async fn run_atomic_with<T, P: PgFailurePolicy<T>>(
     policy: &P,
     work: impl AsyncFnOnce(PgPolicyIntentScope<'_, T, P>) -> Result<T, P::Error>,
 ) -> Result<T, P::Error> {
-    batter_sqlx::run_atomic_profiled_with(
-        database.pool(),
-        database.profile(),
-        policy,
-        async |inner| work(PgPolicyIntentScope { inner }).await,
-    )
+    batter_sqlx::run_atomic_profiled_pool_with(database.profiled(), policy, async |inner| {
+        work(PgPolicyIntentScope { inner }).await
+    })
     .await
 }
 
@@ -74,9 +71,8 @@ pub async fn run_atomic_fail_fast_with<T, P: PgFailurePolicy<T>>(
 where
     P::Error: From<PgScopeRolledBack>,
 {
-    batter_sqlx::run_atomic_profiled_fail_fast_with(
-        database.pool(),
-        database.profile(),
+    batter_sqlx::run_atomic_profiled_pool_fail_fast_with(
+        database.profiled(),
         policy,
         async |inner| work(PgPolicyIntentScope { inner }).await,
     )

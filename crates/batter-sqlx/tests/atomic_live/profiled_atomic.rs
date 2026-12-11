@@ -11,14 +11,14 @@ use batter_sqlx::{
 use sqlx::postgres::PgPoolOptions;
 use std::{
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tracing::{
     Event, Subscriber,
     field::{Field, Visit},
 };
-use tracing_subscriber::{Layer, layer::Context, prelude::*};
+use tracing_subscriber::{Layer, filter::LevelFilter, layer::Context, prelude::*};
 
 const VALIDATION_SQL: &str = include_str!("../../src/profile/validation.sql");
 const APPLY_SQL: &str = include_str!("../../src/profile/apply.sql");
@@ -73,7 +73,15 @@ impl<S: Subscriber> Layer<S> for RecordedQueries {
     }
 }
 
-async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+pub(super) async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+    // Keep the bootstrap maximum OFF until the real dispatch finishes rebuilding
+    // interest with two registrations. NoSubscriber has no max-level hint and
+    // would enable macros during the single-dispatch initialization window.
+    static SENTINEL: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SENTINEL.get_or_init(|| {
+        tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF))
+    });
+
     let queries = RecordedQueries::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
     let future = tracing::dispatcher::with_default(&dispatch, || {
@@ -85,20 +93,20 @@ async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) 
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Expected {
-    total: usize,
-    resets: usize,
-    applies: usize,
-    revalidates: usize,
-    validations: usize,
-    releases: usize,
+pub(super) struct Expected {
+    pub(super) total: usize,
+    pub(super) resets: usize,
+    pub(super) applies: usize,
+    pub(super) revalidates: usize,
+    pub(super) validations: usize,
+    pub(super) releases: usize,
 }
 
 fn count_matching(queries: &[String], predicate: impl Fn(&str) -> bool) -> usize {
     queries.iter().filter(|sql| predicate(sql.as_str())).count()
 }
 
-fn assert_breakdown(label: &str, queries: &[String], expected: Expected) {
+pub(super) fn assert_breakdown(label: &str, queries: &[String], expected: Expected) {
     let actual = Expected {
         total: queries.len(),
         resets: count_matching(queries, |s| s == "ROLLBACK"),

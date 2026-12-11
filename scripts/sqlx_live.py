@@ -63,6 +63,7 @@ TARGETS = {
         "atomic_scope_statement_counts_include_recovery_and_completion",
         "profiled_pool_atomic_trims_fresh_reset_and_commit_validation",
         "profiled_pool_atomic_keeps_continuity_retirement_and_fail_fast_rollback_check",
+        "profiled_pool_direct_runners_trim_fresh_reset_and_keep_guards",
         "profiled_scope_checks_external_schema_loss_before_work",
         "profiled_schema_lookup_remains_index_eligible",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",

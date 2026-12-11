@@ -2,6 +2,13 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Added:** `batter_sqlx::run_atomic_profiled_pool`,
+`run_atomic_profiled_pool_with`, and `run_atomic_profiled_pool_fail_fast_with`
+(also via `batter::sqlx`) accept `&PgProfiledPool` directly without repeating
+the pool's fresh-connection reset. `runledger_postgres::run_atomic`,
+`run_atomic_with`, and `run_atomic_fail_fast_with` now route through these
+runners.
+
 **Added:** `batter_at_rest::Error`, every public `runlimit-core` error and
 `runledger_core::jobs::JobExecutionError` implement `batter::RedactedDiagnostic`.
 The facade exposes these error types under `batter::at_rest`,
