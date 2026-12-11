@@ -5,11 +5,13 @@ use super::{
     support::{Result, bounded, combine},
 };
 use batter_sqlx::{
-    PgAtomicError, PgAtomicUncertainty, PgProfiledPool, PgScopeError, PgScopeFailure, PgScopeLoss,
-    PgSessionProfile, PgSessionTimeouts, PgTransactionError, run_atomic_profiled_pool,
-    run_atomic_profiled_pool_fail_fast_with, run_atomic_profiled_pool_with,
+    PgAtomicError, PgAtomicUncertainty, PgProfileError, PgProfiledPool, PgScopeError,
+    PgScopeFailure, PgScopeLoss, PgSessionProfile, PgSessionTimeouts, PgTransactionError,
+    run_atomic_profiled_pool, run_atomic_profiled_pool_fail_fast_with,
+    run_atomic_profiled_pool_with,
 };
 use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
 
 async fn check_fresh(database: &PgProfiledPool) -> Result {
     let (result, queries) = record_queries(run_atomic_profiled_pool(database, async |scope| {
@@ -204,13 +206,34 @@ async fn check_guards(
     let Failure::Completion(outcome) = error else {
         panic!("expected ScopeLost after schema loss during fail-fast rejection, got {error:?}");
     };
-    assert!(matches!(
-        *outcome,
-        PgAtomicUncertainty::ScopeLost {
-            result: Err(Failure::Scope(ref failure)),
-            cause: PgScopeLoss::Transaction(_),
-        } if matches!(**failure, PgScopeFailure::Recovery { application: Failure::Rejected(_), .. })
-    ));
+    let PgAtomicUncertainty::ScopeLost {
+        result: Err(Failure::Scope(failure)),
+        cause: PgScopeLoss::Transaction(cause),
+    } = *outcome
+    else {
+        panic!("expected ScopeLost with transaction loss, got {outcome:?}");
+    };
+    let PgScopeFailure::Recovery {
+        application: Failure::Rejected("external drift"),
+        recovery,
+    } = *failure
+    else {
+        panic!("expected recovery failure retaining external drift rejection, got {failure:?}");
+    };
+    assert!(Arc::ptr_eq(&cause, &recovery));
+    let PgTransactionError::Query(query_error) = cause.as_ref() else {
+        panic!("expected profile mismatch query error, got {cause:?}");
+    };
+    let sqlx::Error::Configuration(inner) = query_error.native() else {
+        panic!(
+            "expected configuration profile mismatch, got {:?}",
+            query_error.native()
+        );
+    };
+    assert!(
+        inner.downcast_ref::<PgProfileError>().is_some(),
+        "expected PgProfileError after schema loss, got {inner:?}"
+    );
     assert_eq!(database.pool().size(), 0);
     assert_eq!(database.pool().num_idle(), 0);
     Ok(())

@@ -11,14 +11,14 @@ use batter_sqlx::{
 use sqlx::postgres::PgPoolOptions;
 use std::{
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tracing::{
     Event, Subscriber,
     field::{Field, Visit},
 };
-use tracing_subscriber::{Layer, layer::Context, prelude::*};
+use tracing_subscriber::{Layer, filter::LevelFilter, layer::Context, prelude::*};
 
 const VALIDATION_SQL: &str = include_str!("../../src/profile/validation.sql");
 const APPLY_SQL: &str = include_str!("../../src/profile/apply.sql");
@@ -74,8 +74,16 @@ impl<S: Subscriber> Layer<S> for RecordedQueries {
 }
 
 pub(super) async fn record_queries<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+    // Keep the bootstrap maximum OFF until the real dispatch finishes rebuilding
+    // interest with two registrations. NoSubscriber has no max-level hint and
+    // would enable macros during the single-dispatch initialization window.
+    static SENTINEL: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SENTINEL.get_or_init(|| {
+        tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF))
+    });
+
     let queries = RecordedQueries::default();
-    let dispatch = super::test_dispatch::new(tracing_subscriber::registry().with(queries.clone()));
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
     let future = tracing::dispatcher::with_default(&dispatch, || {
         batter_core::telemetry::with_current_dispatch(future)
     });
