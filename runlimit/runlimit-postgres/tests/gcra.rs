@@ -26,6 +26,8 @@ use tokio::sync::Barrier;
 
 #[path = "gcra/clock.rs"]
 mod clock;
+#[path = "gcra/lock_timeout.rs"]
+mod lock_timeout;
 mod support;
 
 struct Database(IsolatedSchema);
@@ -637,7 +639,15 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
         .await
         .unwrap();
     let error = limiter.check(&check).await.unwrap_err();
-    assert!(matches!(error, CheckError::TimedOutBeforeCommit { .. }));
+    assert!(matches!(
+        &error,
+        CheckError::DefinitelyNotConsumed(cause)
+            if cause
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("55P03")
+    ));
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
     blocker.rollback().await.unwrap();
     assert_eq!(db.row_count().await, 0);

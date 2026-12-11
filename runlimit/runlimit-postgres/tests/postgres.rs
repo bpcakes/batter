@@ -2592,7 +2592,15 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
         .expect("bounded check")
         .expect("request task")
         .expect_err("row remains locked");
-    assert!(matches!(error, CheckError::TimedOutBeforeCommit { .. }));
+    assert!(matches!(
+        &error,
+        CheckError::DefinitelyNotConsumed(cause)
+            if cause
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("55P03")
+    ));
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
     tokio::time::timeout(Duration::from_millis(250), async {
         loop {
@@ -2656,7 +2664,15 @@ FOR UPDATE
         .check(&check)
         .await
         .expect_err("row lock must outlive the operation deadline");
-    assert!(matches!(error, CheckError::TimedOutBeforeCommit { .. }));
+    assert!(matches!(
+        &error,
+        CheckError::DefinitelyNotConsumed(cause)
+            if cause
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("55P03")
+    ));
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
 
     let probe: i32 = tokio::time::timeout(

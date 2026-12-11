@@ -22,11 +22,13 @@ pub const CAPACITY_SHARD_COUNT: usize = 256;
 /// the runtime configuration, including for replicas running older code.
 pub const HARD_MAX_ROWS_PER_SHARD: u32 = 65_536;
 
+// Keep `55P03` (`lock_not_available`) out of `TimedOutBeforeCommit` so its
+// native `sqlx::Error` stays inspectable via `source()`.
 pub(crate) fn is_server_timeout(error: &Error) -> bool {
     let sqlx::Error::Database(database_error) = error else {
         return false;
     };
-    matches!(database_error.code().as_deref(), Some("57014" | "55P03"))
+    matches!(database_error.code().as_deref(), Some("57014"))
 }
 
 // Both timeouts have a 1 ms floor because PostgreSQL treats 0 as disabled,
