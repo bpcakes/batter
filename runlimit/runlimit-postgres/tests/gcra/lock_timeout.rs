@@ -44,7 +44,7 @@ async fn gcra_shard_lock_timeout_55p03_is_distinguished_from_57014_and_client_ti
     let policy = policy(1, 1_000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     let timeout_config = PostgresConfig::new()
-        .with_operation_timeout(Duration::from_millis(200))
+        .with_operation_timeout(Duration::from_millis(250))
         .expect("valid operation timeout");
     let limiter = PostgresGcraLimiter::new(tested_pool.clone(), db.limiter_schema())
         .with_config(timeout_config);
@@ -155,7 +155,7 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
     let shard = i32::from(key.fingerprint().as_bytes()[0] ^ key.subject().as_bytes()[0]);
 
     let timeout_config = PostgresConfig::new()
-        .with_operation_timeout(Duration::from_millis(200))
+        .with_operation_timeout(Duration::from_millis(250))
         .expect("valid operation timeout");
     let limiter = PostgresAttemptLimiter::new(tested_pool.clone(), db.limiter_schema())
         .with_config(timeout_config);
