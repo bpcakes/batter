@@ -639,7 +639,7 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
         .await
         .unwrap();
     let error = limiter.check(&check).await.unwrap_err();
-    // lock_timeout fires only 26 ms before the client deadline, so either outcome can win under load.
+    // Server lock_timeout and the client deadline can still race under load on a tight budget.
     assert!(
         matches!(&error, CheckError::TimedOutBeforeCommit { .. })
             || matches!(

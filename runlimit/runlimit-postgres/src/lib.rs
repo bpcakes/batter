@@ -86,7 +86,7 @@
 //!
 //! ```text
 //! RUNLIMIT_POSTGRES_TEST_DATABASE_URL=postgresql:///runlimit_test \
-//! cargo test -p runlimit-postgres --test postgres -- --ignored
+//! cargo test -p runlimit-postgres --tests -- --ignored --test-threads=1
 //! ```
 
 use std::{fmt, future::Future, sync::Arc};
