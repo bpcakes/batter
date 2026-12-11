@@ -7,6 +7,8 @@
 )]
 #[path = "attempts/cleanup.rs"]
 mod cleanup;
+#[path = "attempts/lock_timeout.rs"]
+mod lock_timeout;
 mod support;
 
 use runlimit_core::{

@@ -9,6 +9,8 @@ const ADVISORY_LOCK_DOMAIN: &[u8] = b"runlimit/postgres-advisory-lock/v1\0";
 // Persistent cross-replica advisory-lock namespace; never change in place.
 pub(crate) const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 pub(crate) const SERVER_TIMEOUT_GRACE: Duration = Duration::from_millis(25);
+const MAX_SERVER_TIMEOUT_GRACE: Duration = Duration::from_millis(100);
+const MAX_LOCK_TIMEOUT_HEADROOM: Duration = Duration::from_millis(50);
 /// Number of stable capacity shards used by `PostgreSQL` storage.
 ///
 /// The shard derivation is a persistent cross-replica protocol and this value
@@ -22,24 +24,30 @@ pub const CAPACITY_SHARD_COUNT: usize = 256;
 /// the runtime configuration, including for replicas running older code.
 pub const HARD_MAX_ROWS_PER_SHARD: u32 = 65_536;
 
+// Keep `55P03` (`lock_not_available`) out of `TimedOutBeforeCommit` so its
+// native `sqlx::Error` stays inspectable via `source()`.
 pub(crate) fn is_server_timeout(error: &Error) -> bool {
     let sqlx::Error::Database(database_error) = error else {
         return false;
     };
-    matches!(database_error.code().as_deref(), Some("57014" | "55P03"))
+    matches!(database_error.code().as_deref(), Some("57014"))
 }
 
-// Both timeouts have a 1 ms floor because PostgreSQL treats 0 as disabled,
-// with lock_timeout 1 ms shorter than statement_timeout.
+// PostgreSQL treats 0 as disabled, so both keep a 1 ms floor; statement_timeout
+// leaves client-deadline grace and lock_timeout leaves pre-lock headroom below
+// statement_timeout so lock contention surfaces as 55P03 rather than 57014.
 pub(crate) fn remaining_server_timeout_settings(deadline: Instant) -> Option<(String, String)> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())?;
     let remaining_millis = remaining.as_millis();
-    let statement_millis = remaining_millis
-        .saturating_sub(SERVER_TIMEOUT_GRACE.as_millis())
-        .max(1);
-    let lock_millis = statement_millis.saturating_sub(1).max(1);
+    let statement_grace = (remaining_millis / 10).clamp(
+        SERVER_TIMEOUT_GRACE.as_millis(),
+        MAX_SERVER_TIMEOUT_GRACE.as_millis(),
+    );
+    let statement_millis = remaining_millis.saturating_sub(statement_grace).max(1);
+    let lock_headroom = (statement_millis / 10).clamp(1, MAX_LOCK_TIMEOUT_HEADROOM.as_millis());
+    let lock_millis = statement_millis.saturating_sub(lock_headroom).max(1);
     Some((format!("{statement_millis}ms"), format!("{lock_millis}ms")))
 }
 
@@ -133,8 +141,20 @@ mod tests {
             Some(("1ms".to_owned(), "1ms".to_owned()))
         );
         assert_eq!(
+            timeouts(Duration::from_millis(70)),
+            Some(("45ms".to_owned(), "41ms".to_owned()))
+        );
+        assert_eq!(
+            timeouts(Duration::from_millis(250)),
+            Some(("225ms".to_owned(), "203ms".to_owned()))
+        );
+        assert_eq!(
             timeouts(Duration::from_secs(1)),
-            Some(("975ms".to_owned(), "974ms".to_owned()))
+            Some(("900ms".to_owned(), "850ms".to_owned()))
+        );
+        assert_eq!(
+            timeouts(Duration::from_secs(3)),
+            Some(("2900ms".to_owned(), "2850ms".to_owned()))
         );
     }
 

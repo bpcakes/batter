@@ -42,6 +42,8 @@ const ADVISORY_LOCK_DOMAIN: &[u8] = b"runlimit/postgres-advisory-lock/v1\0";
 
 #[path = "postgres/cleanup_plan.rs"]
 mod cleanup_plan;
+#[path = "postgres/lock_timeout.rs"]
+mod lock_timeout;
 mod support;
 
 const PUBLISHED_CREATE_MIGRATION_SHA384: [u8; 48] = [
@@ -2592,7 +2594,20 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
         .expect("bounded check")
         .expect("request task")
         .expect_err("row remains locked");
-    assert!(matches!(error, CheckError::TimedOutBeforeCommit { .. }));
+    // Server lock_timeout and the client deadline can still race under load on a tight budget.
+    assert!(
+        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
+            || matches!(
+                &error,
+                CheckError::DefinitelyNotConsumed(cause)
+                    if cause
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .as_deref()
+                        == Some("55P03")
+            ),
+        "unexpected row lock timeout error: {error:?}"
+    );
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
     tokio::time::timeout(Duration::from_millis(250), async {
         loop {
@@ -2656,7 +2671,20 @@ FOR UPDATE
         .check(&check)
         .await
         .expect_err("row lock must outlive the operation deadline");
-    assert!(matches!(error, CheckError::TimedOutBeforeCommit { .. }));
+    // Server lock_timeout and the client deadline can still race under load on a tight budget.
+    assert!(
+        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
+            || matches!(
+                &error,
+                CheckError::DefinitelyNotConsumed(cause)
+                    if cause
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .as_deref()
+                        == Some("55P03")
+            ),
+        "unexpected row lock timeout error: {error:?}"
+    );
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
 
     let probe: i32 = tokio::time::timeout(
