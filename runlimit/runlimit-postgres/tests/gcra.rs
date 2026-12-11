@@ -639,7 +639,7 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
         .await
         .unwrap();
     let error = limiter.check(&check).await.unwrap_err();
-    // A loaded runner can hit the 70 ms client deadline before PostgreSQL replies with 55P03.
+    // lock_timeout fires only 26 ms before the client deadline, so either outcome can win under load.
     assert!(
         matches!(&error, CheckError::TimedOutBeforeCommit { .. })
             || matches!(

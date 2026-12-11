@@ -2592,7 +2592,7 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
         .expect("bounded check")
         .expect("request task")
         .expect_err("row remains locked");
-    // A loaded runner can hit the client deadline before PostgreSQL replies with 55P03.
+    // lock_timeout fires only 26 ms before the client deadline, so either outcome can win under load.
     assert!(
         matches!(&error, CheckError::TimedOutBeforeCommit { .. })
             || matches!(
@@ -2669,7 +2669,7 @@ FOR UPDATE
         .check(&check)
         .await
         .expect_err("row lock must outlive the operation deadline");
-    // A loaded runner can hit the 75 ms client deadline before PostgreSQL replies with 55P03.
+    // lock_timeout fires only 26 ms before the client deadline, so either outcome can win under load.
     assert!(
         matches!(&error, CheckError::TimedOutBeforeCommit { .. })
             || matches!(
