@@ -64,6 +64,23 @@ fn handler() -> Arc<dyn JobHandler> {
 }
 
 #[test]
+fn shared_spec_binding_reports_both_mismatched_job_types() {
+    let spec = JobSpec::new(JobType::new("delivery.cancel")).expect("valid spec");
+    let handler = Handler {
+        calls: Arc::default(),
+    }
+    .into_job_handler();
+    let error = JobCatalog::new()
+        .try_handler_for_spec(&spec, handler)
+        .expect_err("handler mismatch");
+    assert!(matches!(
+        error,
+        CatalogError::HandlerJobTypeMismatch { declared, handler }
+            if declared == "delivery.cancel" && handler == "delivery.send"
+    ));
+}
+
+#[test]
 fn complete_bindings_are_required_and_metadata_matches_producer() {
     let specs = JobSpecs::new([Delivery::spec()]).expect("specs");
     assert!(matches!(

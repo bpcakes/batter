@@ -6,36 +6,11 @@ mod inventory;
 #[path = "panic_hook_ownership/modules.rs"]
 mod modules;
 
-use std::collections::BTreeSet;
 use syn::{
     Attribute, ImplItem, Item, Meta, Token, TraitItem, Visibility,
     punctuated::Punctuated,
     visit::{self, Visit},
 };
-
-const LEGACY: &[(&str, &[&str])] = &[
-    (
-        "runledger/runledger-core/src/jobs/runtime_types.rs",
-        &["retry_after", "retry_at"],
-    ),
-    (
-        "runledger/runledger-postgres/src/jobs.rs",
-        &["WorkflowRunRecord", "WorkflowStepRecord"],
-    ),
-    (
-        "runledger/runledger-postgres/src/migrations.rs",
-        &["migrate", "ensure_schema_compatible"],
-    ),
-    (
-        "runledger/runledger-runtime/src/catalog/registration.rs",
-        &[
-            "job",
-            "try_job",
-            "job_with_definition_overrides",
-            "try_job_with_definition_overrides",
-        ],
-    ),
-];
 
 fn contains(meta: &Meta, name: &str) -> bool {
     if meta.path().is_ident(name) {
@@ -169,7 +144,6 @@ impl<'ast> Visit<'ast> for PublicAttributes {
 #[test]
 fn public_attributes_follow_the_workspace_contract() {
     let root = inventory::workspace_root();
-    let mut existing = BTreeSet::new();
     for dir in inventory::library_sources(&root) {
         let mut files = Vec::new();
         inventory::rust_sources(&dir, &mut files);
@@ -187,26 +161,13 @@ fn public_attributes_follow_the_workspace_contract() {
                     found.open_enums
                 );
             }
-            for name in found.deprecated {
-                assert!(
-                    existing.insert((relative.to_owned(), name.clone())),
-                    "{relative}: repeated deprecated declaration {name}"
-                );
-            }
+            assert!(
+                found.deprecated.is_empty(),
+                "{relative}: deprecated public declarations {:?}",
+                found.deprecated
+            );
         }
     }
-    let allowed = LEGACY
-        .iter()
-        .flat_map(|(path, names)| {
-            names
-                .iter()
-                .map(|name| (path.to_string(), name.to_string()))
-        })
-        .collect();
-    assert_eq!(
-        existing, allowed,
-        "new public deprecation or obsolete exemption"
-    );
 }
 
 #[test]
