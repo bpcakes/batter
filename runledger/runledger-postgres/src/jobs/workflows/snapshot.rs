@@ -20,7 +20,6 @@ struct CanonicalWorkflowRunEnqueueRequest<'a> {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct CanonicalAppendRequest {
-    #[serde(default)]
     pub(super) append_window_step_key: Option<String>,
     pub(super) steps: Vec<CanonicalWorkflowStep>,
 }
@@ -30,7 +29,6 @@ pub(super) struct CanonicalWorkflowStep {
     pub(super) step_key: String,
     pub(super) execution_kind: String,
     pub(super) job_type: Option<String>,
-    #[serde(default)]
     pub(super) organization_id: Option<Uuid>,
     pub(super) payload: JsonValue,
     pub(super) priority: Option<i32>,
@@ -40,7 +38,6 @@ pub(super) struct CanonicalWorkflowStep {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) allow_handler_continuation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
     pub(super) execution_resource_key: Option<String>,
     pub(super) dependencies: Vec<CanonicalWorkflowDependency>,
 }
@@ -51,16 +48,11 @@ pub(super) struct CanonicalWorkflowDependency {
     pub(super) release_mode: String,
 }
 
-pub(super) type StoredCanonicalWorkflowStep = CanonicalWorkflowStep;
-pub(super) type StoredCanonicalWorkflowDependency = CanonicalWorkflowDependency;
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryEnqueueSnapshot {
     pub(super) metadata: JsonValue,
-    #[serde(default)]
     pub(super) active_key: Option<String>,
-    #[serde(default)]
     pub(super) result_step_key: Option<String>,
     steps: Vec<RecoveryCanonicalWorkflowStep>,
 }
@@ -68,7 +60,7 @@ pub(super) struct RecoveryEnqueueSnapshot {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryAppendSnapshot {
-    #[serde(default, rename = "append_window_step_key")]
+    #[serde(rename = "append_window_step_key")]
     pub(super) _append_window_step_key: Option<String>,
     steps: Vec<RecoveryCanonicalWorkflowStep>,
 }
@@ -79,7 +71,6 @@ struct RecoveryCanonicalWorkflowStep {
     step_key: String,
     execution_kind: String,
     job_type: Option<String>,
-    #[serde(default)]
     organization_id: Option<Uuid>,
     payload: JsonValue,
     priority: Option<i32>,
@@ -88,7 +79,6 @@ struct RecoveryCanonicalWorkflowStep {
     stage: Option<String>,
     #[serde(default)]
     allow_handler_continuation: bool,
-    #[serde(default)]
     execution_resource_key: Option<String>,
     dependencies: Vec<RecoveryCanonicalWorkflowDependency>,
 }
@@ -544,12 +534,12 @@ mod tests {
             }
         });
         let enqueue_snapshot = json!({
-            "metadata": metadata.clone(),
+            "metadata": metadata,
             "steps": [{
                 "step_key": "child",
                 "execution_kind": "JOB",
                 "job_type": "jobs.test.child",
-                "payload": payload.clone(),
+                "payload": payload,
                 "priority": null,
                 "max_attempts": null,
                 "timeout_seconds": null,

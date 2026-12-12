@@ -5,7 +5,7 @@ use crate::jobs::row_decode::{
     parse_step_key_name, parse_workflow_run_status, parse_workflow_step_execution_kind,
     parse_workflow_step_status,
 };
-use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
+use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::jobs::transaction_settings::{cap_local_lock_timeout_tx, set_local_lock_timeout_tx};
 use crate::jobs::workflow_types::WorkflowRunDbRecord;
 use crate::{DbTx, Error, Result};
@@ -292,7 +292,7 @@ pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'t
     workflow_run_id: Uuid,
     organization_id: Option<Uuid>,
 ) -> Result<CancelWorkflowLockPhase<'tx, 'db>> {
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow cancel",
         "workflow.cancel_unsupported_isolation",

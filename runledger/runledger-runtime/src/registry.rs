@@ -28,9 +28,7 @@ impl JobRegistry {
     where
         H: JobHandler + 'static,
     {
-        let handler: Arc<dyn JobHandler> = Arc::new(handler);
-        let job_type = handler.job_type();
-        self.register_boxed_for_type(job_type, handler);
+        self.register_boxed(Arc::new(handler));
     }
 
     pub fn try_register<H>(&mut self, handler: H) -> Result<(), JobRegistryError>

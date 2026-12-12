@@ -23,7 +23,7 @@ use super::steps::{
     insert_workflow_step_dependencies_tx, insert_workflow_steps_tx,
 };
 use super::validation::workflow_dag_validation_error;
-use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
+use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::{DbPool, DbTx, Error, Result};
 
 #[doc(alias = "dag")]
@@ -121,7 +121,7 @@ async fn enqueue_workflow_run_classified_tx(
 ) -> Result<EnqueueActiveWorkflowOutcome> {
     validate_workflow_run_enqueue(payload).map_err(workflow_dag_validation_error)?;
     if payload.idempotency_key().is_some() || payload.active_key().is_some() {
-        let mut read_committed_tx = ensure_read_committed_tx(
+        let mut read_committed_tx = ensure_read_committed_executor(
             tx,
             "workflow coordinated enqueue",
             "workflow.enqueue_idempotency_unsupported_isolation",

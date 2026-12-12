@@ -8,7 +8,6 @@ license = "MIT"
 description = "Core contracts and types for the Runledger durable job and workflow system"
 readme = "../README.md"
 repository = "https://github.com/bpcakes/batter"
-homepage = "https://github.com/bpcakes/batter"
 documentation = "https://docs.rs/runledger-core"
 keywords = ["jobs", "workflows", "postgres", "queue"]
 categories = ["asynchronous", "database"]
