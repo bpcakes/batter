@@ -67,13 +67,9 @@ pub enum RunledgerOperation {
     /// Excludes every intent reader and
     /// `delete_promoted_job_enqueue_intents_before`.
     IntentSubmission,
-    /// The privileged read-only schema compatibility snapshot. This locks and
-    /// reads whole relations, so it is always a separate explicit selection.
-    ///
-    /// Covers `ensure_schema_compatible_after_idempotency_cutover`, which is
-    /// what `batter::runledger::verify_schema` calls. Excludes `migrate` and the
-    /// pre-cutover `ensure_schema_compatible`: applying migrations is an owner
-    /// operation, not a serving one.
+    /// Covers `ensure_schema_compatible_after_idempotency_cutover` for `batter::runledger::verify_schema`.
+    /// This read-only snapshot locks whole relations, so callers must select it explicitly.
+    /// Applying migrations remains an owner operation.
     SchemaSnapshot,
     /// Direct-job worker execution: claiming, release of an unstarted claim
     /// after failed `RUNNING` persistence, heartbeat, progress and checkpoint
