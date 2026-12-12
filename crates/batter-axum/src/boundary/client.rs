@@ -168,15 +168,9 @@ impl InProcessClient {
     /// serves the boundary outside protected registration, the supported
     /// serving path.
     ///
-    /// Every private request record that only this crate's layers write is
-    /// detected as well. This is the one list of them: the observation state,
-    /// the operational wrapper's marker, the admission record, the browser
-    /// credential record and the quota record. Their types cannot be named or
-    /// built outside this crate, so one is present only in a request that a
-    /// Batter layer already processed, or in a map copied from one, including
-    /// a map that no longer carries any routing record and a live request
-    /// that a service behind one of the `low_level` wrappers that write one
-    /// hands on whole. [`RouterClient::request`] names those wrappers;
+    /// Only Batter writes the private observation, wrapper, admission, group gate,
+    /// browser credential and quota records. The client rejects them in copied maps
+    /// without routing data and live requests from wrappers listed in [`RouterClient::request`].
     /// `request_admission` alone writes none.
     ///
     /// One public value is detected too: the

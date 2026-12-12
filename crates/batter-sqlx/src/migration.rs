@@ -1,3 +1,6 @@
+mod bounded;
+pub use bounded::{PgMigrationTimeoutError, PgMigrationTimeouts};
+
 use std::fmt;
 
 use sqlx::migrate::Migrator;
@@ -271,6 +274,22 @@ mod tests {
                 .await;
         assert!(is_non_transactional_failure(&error));
         assert_eq!(frames, 0);
+
+        let (error, frames) = run_against_peer(async |lease| {
+            let budget = Duration::from_secs(2);
+            let limits = PgMigrationTimeouts::new(budget, budget, budget).expect("valid limits");
+            lease
+                .migrate_until(&no_tx, limits, tokio::time::Instant::now() + budget)
+                .await
+                .expect_err("refuse no_tx before resetting the session")
+        })
+        .await;
+        assert!(matches!(
+            error,
+            crate::PgDeadlineError::Failed(crate::PgTransactionError::Query(ref cause))
+                if is_non_transactional_failure(cause)
+        ));
+        assert_eq!(frames, 0, "bounded migration must reject before any SQL");
 
         let (error, frames) = run_against_peer(async |lease| {
             lease

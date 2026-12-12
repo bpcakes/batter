@@ -53,6 +53,43 @@ pub enum PeriodicFailure<E> {
 /// ```
 pub type PeriodicRun<E> = Result<(), PeriodicFailure<E>>;
 
+/// Outcome of an admitted run under [`register_skippable_in`](super::register_skippable_in).
+///
+/// ```
+/// use batter_core::periodic::{PeriodicFailure, PeriodicOutcome};
+///
+/// fn run(gate_open: bool) -> Result<PeriodicOutcome, PeriodicFailure<std::io::Error>> {
+///     if !gate_open {
+///         return Ok(PeriodicOutcome::Skipped);
+///     }
+///     Ok(PeriodicOutcome::Ran)
+/// }
+/// assert_eq!(run(false).unwrap(), PeriodicOutcome::Skipped);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeriodicOutcome {
+    /// Completed the scheduled work. This counts toward first-success startup.
+    Ran,
+    /// Counts as an invocation without recording success or acknowledging startup.
+    Skipped,
+}
+
+pub(crate) trait PeriodicSuccess: Send + 'static {
+    fn outcome(self) -> PeriodicOutcome;
+}
+
+impl PeriodicSuccess for () {
+    fn outcome(self) -> PeriodicOutcome {
+        PeriodicOutcome::Ran
+    }
+}
+
+impl PeriodicSuccess for PeriodicOutcome {
+    fn outcome(self) -> PeriodicOutcome {
+        self
+    }
+}
+
 impl<E> PeriodicFailure<E> {
     /// Mark one run's failure as recoverable without relying on inference.
     ///

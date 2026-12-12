@@ -1,3 +1,6 @@
+mod bounded;
+mod commit;
+pub use commit::PgCommitError;
 mod error;
 pub(crate) mod fast;
 pub(crate) mod scope;

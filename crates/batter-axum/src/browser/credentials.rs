@@ -132,10 +132,9 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 /// }
 /// ```
 ///
-/// Copying a whole extension map from one request into another carries the
-/// group's record too, like every other value in the map. A handler can still
-/// parse the raw `Cookie` field itself, without the group's decision; that
-/// leaves the mutation check with the caller.
+/// Each group clears any copied credential record before applying its policy.
+/// Application layers that replace extensions after admission or read `Cookie`
+/// directly take responsibility for mutation checks.
 pub struct BrowserCredentials {
     cookies: Box<[HeaderValue]>,
 }

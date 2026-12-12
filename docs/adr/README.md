@@ -16,3 +16,4 @@
 - [014 · Reuse after two application consumers](014-reuse-after-two-consumers.md)
 - [015 · Outbound transport evidence](015-outbound-transport-evidence.md)
 - [016 · Workspace packages ship only as part of Batter](016-batter-internal-packages.md)
+- [017 · Typed flags and kill-switch control plane](017-typed-flags-control-plane.md)

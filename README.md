@@ -15,6 +15,8 @@ cargo doc --open -p batter --all-features --no-deps --locked
 
 The [examples](crates/batter/examples) include a finite command, a maintenance worker and an outbound HTTP exchange. The [reference service](examples/reference-service/README.md) composes HTTP, durable work and database transactions.
 
+The experimental [flags adapter](crates/batter-flags/README.md) supports startup settings and an audited PostgreSQL control plane. The [rollout example](crates/batter/examples/rollout.rs) demonstrates both modes.
+
 ## Development
 
 Run `bash scripts/verify.sh` for the workspace gate. [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [License](LICENSE)

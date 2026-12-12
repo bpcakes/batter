@@ -54,28 +54,19 @@ pub enum PeriodicCompletion {
     Fatal,
 }
 
-/// Bounded evidence about one periodic component's runs.
-///
-/// Counters saturate instead of wrapping, and saturation is reported rather
-/// than hidden. A recorded nonfatal outcome contributes to one of `succeeded`,
-/// `recoverable_failures`, `deadline_exceeded` or `stop_interrupted`; fatal run
-/// evidence is retained separately. Later success never erases earlier
-/// evidence. Only the library-owned sample count is bounded here: application
-/// error payload size and caller-retained clones remain the caller's own.
-///
-/// `invocations` counts admitted runs, including active work. Runs still active
-/// or lost before classification through panic, abort or an unjoined runner
-/// need not have a recorded outcome. In particular, a panicking destructor can
-/// prevent recording a deadline or stop interruption. `completion` records how
-/// the loop ended, not an exact accounting identity; saturation also prevents
-/// exact accounting.
+/// Each recorded nonfatal run counts toward one outcome, including skips.
+/// Active runs, panics, aborts and saturation can make totals differ from `invocations`.
+/// Success preserves failures. Sample counts are bounded. Callers control payload size.
 #[derive(Clone, Debug, Default)]
 #[must_use = "inspect the retained periodic evidence"]
 pub struct PeriodicSummary {
     /// Admitted runs, including the run that ended the loop.
     pub invocations: u64,
-    /// Runs that returned success.
+    /// Runs that returned success after doing their work.
     pub succeeded: u64,
+    /// Admitted runs that skipped work.
+    /// Migration: add `skipped` to `PeriodicSummary` literals and patterns, or use `..`.
+    pub skipped: u64,
     /// Runs that returned a recoverable application failure.
     pub recoverable_failures: u64,
     /// Runs whose own deadline expired before they returned.
@@ -94,17 +85,9 @@ pub struct PeriodicSummary {
     /// when it is `None`, [`Self::first_failure`] holds the newest retained
     /// cause, if any.
     pub last_failure: Option<PeriodicFailureSample>,
-    /// The concrete cause that ended the component, retained here independently
-    /// of the runner's own task result.
-    ///
-    /// A panicking capture destructor can discard the error the component
-    /// future was returning, leaving only the panic in the process report, so
-    /// this slot is written before the runner's application captures are
-    /// destroyed. It carries an escalated run's original error or the library's
-    /// own initialization-expiry error.
-    /// For initialization expiry, `invocation` counts admitted runs before the
-    /// expiry, including successful or recoverably failed runs; it is zero when
-    /// expiry precedes the first admission. It does not identify a failing run.
+    /// Fatal run or startup expiry error retained before a destructor panic can mask it.
+    /// On initialization expiry, `invocation` counts all prior admissions, including skips,
+    /// and is zero if no run started.
     pub terminal_failure: Option<PeriodicFailureSample>,
     /// Whether this component acknowledged its registered startup.
     pub acknowledged: bool,
@@ -266,6 +249,12 @@ impl History {
         let mut guard = self.lock();
         let state = &mut *guard;
         bump(&mut state.succeeded, &mut state.saturated);
+    }
+
+    pub(super) fn skipped(&self) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        bump(&mut state.skipped, &mut state.saturated);
     }
 
     pub(super) fn deadline_exceeded(&self) {

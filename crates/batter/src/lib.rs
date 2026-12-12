@@ -9,6 +9,8 @@
 //! `test-support`, or the narrower bridge features `runlimit-memory`, `runlimit-postgres`,
 //! `runlimit-axum`, `runlimit-native-http`, `runlimit-native-axum`,
 //! `runledger-test-support`, and `sqlx-test-support`.
+//! Enable `flags` for declared settings or choose `flags-postgres`, `flags-axum`,
+//! `flags-runledger` or `flags-test-support` for the corresponding integration.
 //!
 //! # Important limits
 //!
@@ -438,6 +440,14 @@ pub mod runledger {
 #[cfg(feature = "runlimit")]
 pub mod runlimit {
     pub use batter_runlimit::*;
+}
+
+/// Experimental typed flags and kill switches from [`batter_flags`]. Use `flags` for declared
+/// settings, `flags-postgres` for the control plane, `flags-axum` or `flags-runledger` for
+/// gates and `flags-test-support` for fixtures.
+#[cfg(feature = "flags")]
+pub mod flags {
+    pub use batter_flags::*;
 }
 
 /// Generic scripted outcomes and body/cleanup result combination for tests.

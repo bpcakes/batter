@@ -165,6 +165,26 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
         self.assertLessEqual({"gzip", "http2"}, set(next(iter(own.values()))))
 
 
+class CaseLabelTests(unittest.TestCase):
+    """Case directories stay one valid path component as the feature set grows."""
+
+    def test_every_selection_names_a_directory_within_name_max(self):
+        everything = tuple(sorted(facade.EXPECTED_FEATURES))
+        for selected in [*facade.feature_cases(), everything]:
+            label = facade.case_label(selected)
+            for prefix in ("consumer-", "identity-", "negative-"):
+                self.assertLessEqual(len((prefix + label).encode()), 255, selected)
+            self.assertNotIn("/", label)
+        # The all-features label is the one that outgrew the readable form.
+        self.assertGreater(len("-".join(everything)), facade.MAX_READABLE_LABEL)
+        self.assertNotEqual(facade.case_label(everything), facade.case_label(everything[:-1]))
+
+    def test_short_selections_keep_their_readable_label(self):
+        self.assertEqual(facade.case_label(()), "default")
+        self.assertEqual(facade.case_label(("axum", "sqlx")), "axum-sqlx")
+        self.assertEqual(facade.case_label(("runlimit-native-axum",)), "runlimit-native-axum")
+
+
 class SqlxOfflineTests(unittest.TestCase):
     @staticmethod
     def metadata(*dependencies, features=None):
@@ -325,9 +345,15 @@ class SqlxResolvedShapeTests(unittest.TestCase):
             return "\n".join(lines)
 
         facade.check_sqlx_consumer_tree(build_tree(), ("sqlx-test-support",))
-        facade.check_sqlx_consumer_tree(
-            build_tree(serde_f="alloc,default,raw_value,std"), ("axum", "sqlx"),
-        )
+        axum_tree = build_tree(serde_f="alloc,default,raw_value,std")
+        for bridge in ("axum", "flags-axum"):
+            selected = (bridge, "sqlx")
+            self.assertTrue(facade.is_sqlx_only_consumer(selected))
+            facade.check_sqlx_consumer_tree(axum_tree, selected)
+        with self.assertRaisesRegex(RuntimeError, "serde_json/raw_value"):
+            facade.check_sqlx_consumer_tree(axum_tree, ("flags", "sqlx"))
+        for bridge in ("flags-postgres", "flags-runledger"):
+            self.assertFalse(facade.is_sqlx_only_consumer((bridge, "sqlx")))
         for bad_tree, pattern in (
             (build_tree(extra="sqlx-macros v0.9.1|macros,postgres"), "compiled sqlx-macros"),
             (build_tree(sqlx_f="macros,postgres"), "forbidden sqlx features"),

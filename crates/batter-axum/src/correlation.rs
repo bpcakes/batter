@@ -52,6 +52,7 @@ macro_rules! private_records {
 private_records!(
     crate::quota_observation::QuotaObservation,
     ObservationState,
+    crate::boundary::gate::GateRecord,
     OperationalScope,
     crate::admitted::Admission,
     crate::browser::CredentialAccess,
@@ -246,6 +247,7 @@ pub fn render_infrastructure_failure(failure: HttpFailure, id: Option<&Correlati
         HttpFailure::DeadlineExceeded => "The operation exceeded its time budget",
         HttpFailure::Overloaded => "The service is at capacity",
         HttpFailure::Internal => "An internal error occurred",
+        HttpFailure::Disabled => "The service is temporarily disabled",
     };
     (
         failure.status(),
