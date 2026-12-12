@@ -6,6 +6,7 @@ use sqlx::error::ErrorKind;
 mod classify;
 mod commit;
 mod rollback;
+use classify::classify_constraint;
 pub use commit::CommitUnconfirmed;
 pub use rollback::RollbackFailure;
 
@@ -540,10 +541,6 @@ fn classify_database_error(
         }
         _ => QueryErrorSpec::internal(),
     }
-}
-
-fn classify_constraint(constraint: &str) -> Option<QueryErrorSpec> {
-    classify::classify_constraint(constraint)
 }
 
 #[must_use]

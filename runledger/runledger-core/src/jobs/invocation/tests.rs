@@ -148,7 +148,7 @@ fn late_observers_complete_immediately_and_late_hooks_run_on_the_caller() {
     let invocation = owner.invocation();
     drop(owner);
     let (count, waker) = counting_waker();
-    let mut late = invocation.clone().ended();
+    let mut late = invocation.ended();
     assert_eq!(poll(&mut late, &waker), Poll::Ready(()));
     assert_eq!(count.0.load(Ordering::SeqCst), 0);
     let ran = Arc::new(AtomicUsize::new(0));

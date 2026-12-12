@@ -133,7 +133,7 @@ async fn crashed_job_task_is_drained_and_restores_capacity() {
     assert_eq!(worker.available_capacity(), 0);
 
     for _ in 0..100 {
-        worker.drain_finished_tasks().await;
+        worker.drain_finished_tasks();
         if worker.join_set.is_empty() {
             break;
         }
@@ -157,7 +157,7 @@ async fn shutdown_drain_waits_for_join_set_tasks() {
     });
     started.notified().await;
 
-    let mut drain = tokio::spawn(worker.drain(RuntimeLoopExit::Shutdown));
+    let mut drain = tokio::spawn(worker.drain());
     assert!(
         timeout(Duration::from_millis(25), &mut drain)
             .await
@@ -222,10 +222,7 @@ async fn crashed_job_exit_at_capacity_stops_admission_through_supervised_failure
             ..
         }
     ));
-    assert!(matches!(
-        worker.iteration().await,
-        WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown)
-    ));
+    assert!(matches!(worker.iteration().await, WorkerLoopControl::Drain));
     assert!(worker.join_set.is_empty());
 }
 
@@ -247,10 +244,7 @@ async fn stop_request_wins_over_simultaneous_job_exit_at_capacity() {
         1,
         "drain, not the capacity wait, observes an exit that races a stop"
     );
-    assert_eq!(
-        worker.drain(RuntimeLoopExit::Shutdown).await,
-        RuntimeLoopExit::Shutdown
-    );
+    assert_eq!(worker.drain().await, RuntimeLoopExit::Shutdown);
 }
 
 #[tokio::test]

@@ -141,11 +141,6 @@ impl PreparedSupervisor {
         if reaper_enabled {
             let startup = Some(initialization.loop_token(REAPER_TASK));
             let owned_tasks = descendants.clone();
-            let pool = pool.clone();
-            let registry = registry.clone();
-            let config = config.clone();
-            let shutdown_rx = shutdown_rx.clone();
-            let observers = observers.clone();
             tasks.spawn_on(&runtime, REAPER_TASK, async move {
                 crate::reaper::run_reaper_loop_initialized(
                     pool,

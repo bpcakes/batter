@@ -31,8 +31,7 @@ use tokio::time::{Instant, sleep, timeout};
 use self::support::*;
 use super::completion::{completion_persist_error_diagnostic, compute_retry_delay_ms};
 use super::observers::{
-    JobObserverLogContext, JobRunningNotification, RunningObserverHandle, TerminalJobObserverEvent,
-    TerminalObserverTasks,
+    JobObserverLogContext, JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks,
 };
 use super::{
     process_claimed_job, process_claimed_job_with_observer, run_worker_loop,

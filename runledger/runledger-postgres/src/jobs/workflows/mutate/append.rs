@@ -10,7 +10,7 @@ use crate::jobs::row_decode::{
     parse_job_stage, parse_job_type_name, parse_workflow_step_execution_kind,
 };
 use crate::jobs::rows::WorkflowStepRow;
-use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
+use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::jobs::workflow_types::{
     AppendWorkflowStepsInput as AppendWorkflowStepsInputRecord,
     AppendWorkflowStepsOutcome as AppendOutcome, AppendWorkflowStepsResult as AppendResult,
@@ -79,7 +79,7 @@ pub async fn append_workflow_steps_tx(
     if input.mutation_key.trim().is_empty() {
         return Err(workflow_append_blank_mutation_key_error());
     }
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow append mutation",
         "workflow.append_unsupported_isolation",

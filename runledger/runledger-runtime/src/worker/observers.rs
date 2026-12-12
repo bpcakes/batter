@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::settlement::{SharedJoin, TaskSet};
+use crate::settlement::{SharedJoin, TaskRegistry, TaskSet};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Duration, timeout};
 use tracing::{Instrument, error, info, warn};
@@ -29,102 +29,10 @@ pub(super) enum TerminalObserverTasks {
     #[cfg(test)]
     Detached,
     Owned {
-        tasks: Arc<AsyncMutex<ObserverTaskSets>>,
-        registry: crate::settlement::TaskRegistry,
+        tasks: Arc<AsyncMutex<TaskSet<()>>>,
+        max_in_flight: usize,
+        registry: TaskRegistry,
     },
-}
-
-pub(super) struct ObserverTaskSets {
-    terminal: TaskSet<()>,
-    running: TaskSet<()>,
-    terminal_max_in_flight: usize,
-    running_max_in_flight: usize,
-}
-
-impl Default for ObserverTaskSets {
-    fn default() -> Self {
-        Self::new(WORKER_OBSERVER_TASK_MAX_CONCURRENCY)
-    }
-}
-
-impl ObserverTaskSets {
-    fn new(max_in_flight: usize) -> Self {
-        Self::new_with_limits(max_in_flight, max_in_flight)
-    }
-
-    fn new_with_limits(terminal_max_in_flight: usize, running_max_in_flight: usize) -> Self {
-        Self {
-            terminal: TaskSet::new(),
-            running: TaskSet::new(),
-            terminal_max_in_flight,
-            running_max_in_flight,
-        }
-    }
-
-    fn drain_finished(&mut self) {
-        drain_finished_terminal_observer_tasks(&mut self.terminal);
-        drain_finished_running_observer_tasks(&mut self.running);
-    }
-
-    fn in_flight_count(&self) -> usize {
-        self.terminal.len() + self.running.len()
-    }
-
-    fn try_admit(&mut self, kind: ObserverTaskKind, job: &JobObserverLogContext) -> bool {
-        self.drain_finished();
-
-        let current_count = self.in_flight_count_for(kind);
-        let max_in_flight = self.max_in_flight_for(kind);
-        if current_count < max_in_flight {
-            return true;
-        }
-
-        warn!(
-            observer_task_kind = kind.as_str(),
-            observer_task_cap = max_in_flight,
-            observer_task_current_count = current_count,
-            observer_task_total_count = self.in_flight_count(),
-            job_id = %job.job_id,
-            job_type = %job.job_type,
-            run_number = job.run_number,
-            attempt = job.attempt,
-            "worker observer task limit reached; dropping best-effort observer task"
-        );
-        false
-    }
-
-    fn in_flight_count_for(&self, kind: ObserverTaskKind) -> usize {
-        match kind {
-            ObserverTaskKind::Terminal => self.terminal.len(),
-            #[cfg(test)]
-            ObserverTaskKind::RunningDrain => self.running.len(),
-        }
-    }
-
-    fn max_in_flight_for(&self, kind: ObserverTaskKind) -> usize {
-        match kind {
-            ObserverTaskKind::Terminal => self.terminal_max_in_flight,
-            #[cfg(test)]
-            ObserverTaskKind::RunningDrain => self.running_max_in_flight,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ObserverTaskKind {
-    Terminal,
-    #[cfg(test)]
-    RunningDrain,
-}
-
-impl ObserverTaskKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Terminal => "terminal",
-            #[cfg(test)]
-            Self::RunningDrain => "running_drain",
-        }
-    }
 }
 
 impl TerminalObserverTasks {
@@ -133,33 +41,30 @@ impl TerminalObserverTasks {
         Self::Detached
     }
 
-    pub(super) fn with_registry(registry: crate::settlement::TaskRegistry) -> Self {
-        let sets = ObserverTaskSets {
-            terminal: TaskSet::with_registry(registry.clone(), "terminal_observer"),
-            running: TaskSet::with_registry(registry, "running_observer_drain"),
-            ..ObserverTaskSets::default()
-        };
-        Self::owned_with_task_sets(sets)
+    pub(super) fn with_registry(registry: TaskRegistry) -> Self {
+        Self::owned(registry, WORKER_OBSERVER_TASK_MAX_CONCURRENCY)
     }
 
-    pub(super) fn registry(&self) -> crate::settlement::TaskRegistry {
+    fn owned(registry: TaskRegistry, max_in_flight: usize) -> Self {
+        let tasks = TaskSet::with_registry(registry.clone(), "terminal_observer");
+        Self::Owned {
+            tasks: Arc::new(AsyncMutex::new(tasks)),
+            max_in_flight,
+            registry,
+        }
+    }
+
+    pub(super) fn registry(&self) -> TaskRegistry {
         match self {
             #[cfg(test)]
-            Self::Detached => crate::settlement::TaskRegistry::default(),
+            Self::Detached => TaskRegistry::default(),
             Self::Owned { registry, .. } => registry.clone(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn owned_with_max_concurrency(max_in_flight: usize) -> Self {
-        Self::owned_with_task_sets(ObserverTaskSets::new(max_in_flight))
-    }
-
-    fn owned_with_task_sets(task_sets: ObserverTaskSets) -> Self {
-        Self::Owned {
-            registry: task_sets.terminal.registry(),
-            tasks: Arc::new(AsyncMutex::new(task_sets)),
-        }
+        Self::owned(TaskRegistry::default(), max_in_flight)
     }
 
     #[cfg(test)]
@@ -185,38 +90,29 @@ impl TerminalObserverTasks {
                 drop(tokio::spawn(future()));
                 true
             }
-            Self::Owned { tasks, .. } => {
+            Self::Owned {
+                tasks,
+                max_in_flight,
+                ..
+            } => {
                 let mut tasks = tasks.lock().await;
-                if tasks.try_admit(ObserverTaskKind::Terminal, job) {
-                    let _ = tasks.terminal.spawn(future());
-                    true
-                } else {
-                    false
+                drain_finished_terminal_observer_tasks(&mut tasks);
+                if tasks.len() >= *max_in_flight {
+                    warn!(
+                        observer_task_kind = "terminal",
+                        observer_task_cap = *max_in_flight,
+                        observer_task_current_count = tasks.len(),
+                        observer_task_total_count = tasks.len(),
+                        job_id = %job.job_id,
+                        job_type = %job.job_type,
+                        run_number = job.run_number,
+                        attempt = job.attempt,
+                        "worker observer task limit reached; dropping best-effort observer task"
+                    );
+                    return false;
                 }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn spawn_running(
-        &self,
-        running_handle: RunningObserverHandle,
-        span: tracing::Span,
-    ) {
-        match self {
-            #[cfg(test)]
-            Self::Detached => {
-                drop(tokio::spawn(async move {
-                    running_handle.drain().instrument(span).await;
-                }));
-            }
-            Self::Owned { tasks, .. } => {
-                let mut tasks = tasks.lock().await;
-                if tasks.try_admit(ObserverTaskKind::RunningDrain, &running_handle.job) {
-                    let _ = tasks
-                        .running
-                        .spawn(async move { running_handle.drain().instrument(span).await });
-                }
+                let _ = tasks.spawn(future());
+                true
             }
         }
     }
@@ -226,7 +122,7 @@ impl TerminalObserverTasks {
             #[cfg(test)]
             Self::Detached => {}
             Self::Owned { tasks, .. } => {
-                tasks.lock().await.drain_finished();
+                drain_finished_terminal_observer_tasks(&mut *tasks.lock().await);
             }
         }
     }
@@ -235,7 +131,7 @@ impl TerminalObserverTasks {
     pub(super) async fn in_flight_count(&self) -> usize {
         match self {
             Self::Detached => 0,
-            Self::Owned { tasks, .. } => tasks.lock().await.in_flight_count(),
+            Self::Owned { tasks, .. } => tasks.lock().await.len(),
         }
     }
 
@@ -245,17 +141,8 @@ impl TerminalObserverTasks {
             Self::Detached => return,
             Self::Owned { tasks, .. } => tasks,
         };
-        let mut tasks = {
-            let mut guard = tasks.lock().await;
-            let replacement = ObserverTaskSets::new_with_limits(
-                guard.terminal_max_in_flight,
-                guard.running_max_in_flight,
-            );
-            std::mem::replace(&mut *guard, replacement)
-        };
-
-        drain_terminal_observers_for_shutdown(&mut tasks.terminal).await;
-        abort_running_observers_for_shutdown(&mut tasks.running).await;
+        let mut tasks = std::mem::replace(&mut *tasks.lock().await, TaskSet::new());
+        drain_terminal_observers_for_shutdown(&mut tasks).await;
     }
 }
 
@@ -269,19 +156,6 @@ fn drain_finished_terminal_observer_tasks(tasks: &mut TaskSet<()>) {
                 is_panic = error.is_panic(),
                 is_cancelled = error.is_cancelled(),
                 "terminal observer task crashed"
-            );
-        }
-    }
-}
-
-fn drain_finished_running_observer_tasks(tasks: &mut TaskSet<()>) {
-    while let Some(result) = tasks.try_join_next() {
-        if let Err(error) = result {
-            error!(
-                task_id = %error.id(),
-                is_panic = error.is_panic(),
-                is_cancelled = error.is_cancelled(),
-                "running observer drain task crashed"
             );
         }
     }
@@ -395,79 +269,6 @@ async fn drain_aborted_terminal_observer_tasks(tasks: &mut TaskSet<()>) -> usize
     cancelled_count
 }
 
-async fn abort_running_observers_for_shutdown(tasks: &mut TaskSet<()>) {
-    if tasks.is_empty() {
-        return;
-    }
-
-    log_running_observer_abort_start(tasks.len());
-    tasks.abort_all();
-    log_running_observer_abort_drain(
-        timeout(
-            TERMINAL_OBSERVER_ABORT_DRAIN_TIMEOUT,
-            drain_aborted_running_observer_tasks(tasks),
-        )
-        .await,
-        tasks.len(),
-    );
-}
-
-fn log_running_observer_abort_start(running_observer_tasks: usize) {
-    info!(
-        running_observer_tasks,
-        timeout_ms = TERMINAL_OBSERVER_ABORT_DRAIN_TIMEOUT.as_millis(),
-        "worker shutdown requested; aborting running observer tasks"
-    );
-}
-
-fn log_running_observer_abort_drain(
-    drain_result: Result<usize, tokio::time::error::Elapsed>,
-    remaining_running_observer_tasks: usize,
-) {
-    match drain_result {
-        Ok(cancelled_count) => log_running_observer_cancelled(cancelled_count),
-        Err(_) => log_running_observer_abort_timeout(remaining_running_observer_tasks),
-    }
-}
-
-fn log_running_observer_cancelled(cancelled_running_observer_tasks: usize) {
-    if cancelled_running_observer_tasks > 0 {
-        info!(
-            cancelled_running_observer_tasks,
-            "running observer tasks cancelled during worker shutdown"
-        );
-    }
-}
-
-fn log_running_observer_abort_timeout(remaining_running_observer_tasks: usize) {
-    warn!(
-        remaining_running_observer_tasks,
-        timeout_ms = TERMINAL_OBSERVER_ABORT_DRAIN_TIMEOUT.as_millis(),
-        "running observer abort drain timed out during worker shutdown; dropping unresolved tasks"
-    );
-}
-
-async fn drain_aborted_running_observer_tasks(tasks: &mut TaskSet<()>) -> usize {
-    let mut cancelled_count = 0;
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(()) => {}
-            Err(error) if error.is_cancelled() => {
-                cancelled_count += 1;
-            }
-            Err(error) => {
-                error!(
-                    task_id = %error.id(),
-                    is_panic = error.is_panic(),
-                    is_cancelled = error.is_cancelled(),
-                    "running observer drain task failed after worker shutdown abort"
-                );
-            }
-        }
-    }
-    cancelled_count
-}
-
 pub(super) enum TerminalJobObserverEvent {
     Continued(JobContinuedEvent),
     Succeeded(JobSucceededEvent),
@@ -529,13 +330,13 @@ pub(super) struct JobRunningNotification {
 impl JobRunningNotification {
     #[cfg(test)]
     pub(super) fn spawn(observers: JobLifecycleObservers, job: ObservedJob) -> Self {
-        Self::spawn_in(observers, job, &crate::settlement::TaskRegistry::default())
+        Self::spawn_in(observers, job, &TaskRegistry::default())
     }
 
     pub(super) fn spawn_in(
         observers: JobLifecycleObservers,
         job: ObservedJob,
-        registry: &crate::settlement::TaskRegistry,
+        registry: &TaskRegistry,
     ) -> Self {
         if observers.is_empty() {
             return Self { handle: None };
@@ -597,15 +398,15 @@ impl Drop for JobRunningNotification {
     }
 }
 
-pub(super) struct RunningObserverHandle {
+struct RunningObserverHandle {
     handle: Option<SharedJoin<()>>,
-    pub(super) job: JobObserverLogContext,
+    job: JobObserverLogContext,
 }
 
 impl RunningObserverHandle {
-    pub(super) fn new(handle: impl Into<SharedJoin<()>>, job: JobObserverLogContext) -> Self {
+    fn new(handle: SharedJoin<()>, job: JobObserverLogContext) -> Self {
         Self {
-            handle: Some(handle.into()),
+            handle: Some(handle),
             job,
         }
     }

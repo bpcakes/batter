@@ -16,7 +16,7 @@ use super::super::queue::events::{
 };
 use super::super::rows::JobQueueRow;
 use super::super::transaction_isolation::{
-    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
+    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_executor,
     finish_owned_transaction,
 };
 use super::super::types::{
@@ -444,7 +444,7 @@ pub async fn compare_and_requeue_job_tx(
     tx: &mut DbTx<'_>,
     request: CompareAndRequeueJob<'_>,
 ) -> Result<CompareAndRequeueJobOutcome> {
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "job compare-and-requeue",
         "job.compare_and_requeue_unsupported_isolation",
@@ -549,7 +549,7 @@ mod tests {
     use serde_json::json;
 
     use super::compare_and_requeue_job_read_committed_tx_inner;
-    use crate::jobs::transaction_isolation::ensure_read_committed_tx;
+    use crate::jobs::transaction_isolation::ensure_read_committed_executor;
     use crate::jobs::{
         CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobDefinitionUpsert, JobEnqueue,
         JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobRequeueStatePolicy, JobScope,
@@ -658,7 +658,7 @@ mod tests {
         let transition_pool = pool.clone();
         let mut recovery_tx = pool.begin().await.expect("begin recovery transaction");
         let outcome = {
-            let mut read_committed_tx = ensure_read_committed_tx(
+            let mut read_committed_tx = ensure_read_committed_executor(
                 &mut recovery_tx,
                 "compare-and-requeue snapshot race test",
                 "test.compare_and_requeue_unsupported_isolation",
