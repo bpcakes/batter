@@ -114,6 +114,23 @@ fn keeps_release_membership_and_nested_history() {
         "ambiguous request"
     );
     commit(root);
+    let clash = root.join("migrations/10_conflict.sql");
+    fs::write(&clash, "SELECT 1;").unwrap();
+    assert!(
+        !run(root, &["list"]).status.success(),
+        "collision with history"
+    );
+    let packed = checked(run(root, &["list", "--archived"]));
+    assert_eq!(
+        packed, "10_a.up.sql\n10_a.down.sql\n",
+        "allocator sees original names"
+    );
+    assert_eq!(
+        packed,
+        checked(run(root, &["list", "--archived", "--at", "HEAD"])),
+        "committed history"
+    );
+    fs::remove_file(clash).unwrap();
     let list = checked(run(root, &["list", "--at", "HEAD", "--json"]));
     let index: serde_json::Value = serde_json::from_str(&list).unwrap();
     assert_eq!(index["files"][0]["version"], 2, "sort by version");

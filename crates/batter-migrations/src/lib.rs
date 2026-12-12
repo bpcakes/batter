@@ -16,6 +16,7 @@ use std::path::Path;
 enum Layout {
     Plain,
     Adopted,
+    Archived,
 }
 
 /// Which half of a migration to inspect.
@@ -73,6 +74,11 @@ impl Catalog {
         Self::read(root.as_ref(), Layout::Adopted)
     }
 
+    /// Resolve only the archived files so a version allocator can diagnose conflicting loose names.
+    pub fn archived(root: impl AsRef<Path>) -> Result<Self> {
+        Self::read(root.as_ref(), Layout::Archived)
+    }
+
     /// Read a pre-adoption release. Refuses any inventory or history directory.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Plain)
@@ -84,7 +90,7 @@ impl Catalog {
             "expected a migration directory"
         );
         let mut catalog = Self::default();
-        let adopted = matches!(layout, Layout::Adopted);
+        let adopted = !matches!(layout, Layout::Plain);
         if adopted {
             catalog.inventory = Inventory::load(root)?;
             for pack in &catalog.inventory.packs {
@@ -93,24 +99,27 @@ impl Catalog {
                 }
             }
         }
-        for item in fs::read_dir(root)? {
-            let item = item?;
-            let name = item
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
-            if adopted && matches!(name.as_str(), "history" | "history.json") {
-                continue;
+        if !matches!(layout, Layout::Archived) {
+            for item in fs::read_dir(root)? {
+                let item = item?;
+                let name = item
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
+                if adopted && matches!(name.as_str(), "history" | "history.json") {
+                    continue;
+                }
+                ensure!(
+                    item.file_type()?.is_file(),
+                    "expected a regular file: {name}"
+                );
+                if name == ".gitkeep" || name.ends_with(".md") {
+                    continue;
+                }
+                let sql =
+                    fs::read_to_string(item.path()).with_context(|| format!("reading {name}"))?;
+                Self::insert(&mut catalog.files, name, sql, None)?;
             }
-            ensure!(
-                item.file_type()?.is_file(),
-                "expected a regular file: {name}"
-            );
-            if name == ".gitkeep" || name.ends_with(".md") {
-                continue;
-            }
-            let sql = fs::read_to_string(item.path()).with_context(|| format!("reading {name}"))?;
-            Self::insert(&mut catalog.files, name, sql, None)?;
         }
         for file in catalog
             .files

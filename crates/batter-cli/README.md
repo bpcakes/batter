@@ -15,7 +15,7 @@ batter migrations search --limit 20 -- 'signup_follow_up_opt_outs'
 batter migrations export target/complete-migrations
 ```
 
-`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
+`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. Version allocators can use `list --archived` to read just the packs even while loose versions collide. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
 
 ## Pack a release
 

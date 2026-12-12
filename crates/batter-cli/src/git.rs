@@ -68,6 +68,16 @@ pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<()> {
 }
 
 pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
+    snapshot(path, revision, |_| true)
+}
+
+pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
+    snapshot(path, revision, |name| {
+        name == "history.json" || name.starts_with("history/")
+    })
+}
+
+fn snapshot(path: &Path, revision: &str, include: impl Fn(&str) -> bool) -> Result<Catalog> {
     let directory = directory(path)?;
     let tree = format!("{}:./{directory}", commit(revision)?);
     let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
@@ -76,6 +86,9 @@ pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
     let mut paths = Vec::new();
     for line in listing.split_terminator('\0') {
         let (metadata, filename) = line.split_once('\t').context("invalid git tree")?;
+        if !include(filename) {
+            continue;
+        }
         let oid = metadata
             .strip_prefix("100644 blob ")
             .or_else(|| metadata.strip_prefix("100755 blob "))

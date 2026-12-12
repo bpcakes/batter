@@ -10,7 +10,8 @@ Keep new SQL reviewable and move released SQL into small, immutable archives. Ea
 
 ```rust
 fn main() {
-    batter_migrations::embed("../../migrations", "application")
+    let out = std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR");
+    batter_migrations::embed("../../migrations", "application", out)
         .expect("invalid application migrations");
 }
 ```

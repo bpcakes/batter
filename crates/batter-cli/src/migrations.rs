@@ -30,6 +30,8 @@ enum Action {
         #[arg(help = "Include SHA-384 checksums and pack membership in machine-readable output.")]
         #[arg(long)]
         json: bool,
+        #[arg(long, help = "Read only the packs, even if loose versions collide")]
+        archived: bool,
     },
     #[command(about = "Print one original SQL file verbatim. Defaults to forward.")]
     Show {
@@ -68,14 +70,17 @@ impl Arguments {
         if matches!(self.command, Action::Init) {
             return Catalog::init(&self.dir);
         }
-        let catalog = match self.at.as_deref() {
-            Some(revision) => git::catalog(&self.dir, revision)?,
-            None => Catalog::load(&self.dir)?,
+        let archived = matches!(self.command, Action::List { archived: true, .. });
+        let catalog = match (self.at.as_deref(), archived) {
+            (Some(revision), true) => git::archived(&self.dir, revision)?,
+            (Some(revision), false) => git::catalog(&self.dir, revision)?,
+            (None, true) => Catalog::archived(&self.dir)?,
+            (None, false) => Catalog::load(&self.dir)?,
         };
         let mut out = io::stdout().lock();
         match self.command {
             Action::Init => unreachable!(),
-            Action::List { json: true } => {
+            Action::List { json: true, .. } => {
                 let files: Vec<_> = catalog
                     .files()
                     .map(|file| {
@@ -91,7 +96,7 @@ impl Arguments {
                 )?;
                 writeln!(out)?;
             }
-            Action::List { json: false } => {
+            Action::List { json: false, .. } => {
                 for file in catalog.files() {
                     writeln!(out, "{}", file.name)?;
                 }
