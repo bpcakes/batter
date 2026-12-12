@@ -33,9 +33,13 @@ pub struct InvalidAdmissionLimit(usize);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BatchCheckError, PostgresGcraLimiter, schema::unit_test_schema};
+    use crate::{
+        BatchCheckError::{self, InvalidBatch},
+        PostgresConfig, PostgresGcraLimiter,
+        schema::unit_test_schema,
+    };
     use runlimit_core::{
-        BatchError, Check, ConsumptionStatus, GcraPolicy, PolicyId, ScopeId, SubjectKey,
+        BatchError, Check, ConsumptionStatus, GcraPolicy, PolicyId, QuotaMode, ScopeId, SubjectKey,
     };
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use std::time::Duration;
@@ -82,7 +86,22 @@ mod tests {
         assert_eq!(batch_error.consumption(), ConsumptionStatus::NotConsumed);
         assert!(matches!(
             limiter.check_all(&[]).await,
-            Err(BatchCheckError::InvalidBatch(BatchError::EmptyBatch))
+            Err(InvalidBatch(BatchError::EmptyBatch))
+        ));
+        assert!(matches!(
+            limiter.check_all(&[check, check]).await,
+            Err(InvalidBatch(BatchError::DuplicateKey { .. }))
+        ));
+        let oversized = [check; PostgresConfig::DEFAULT_MAX_BATCH_SIZE + 1];
+        assert!(matches!(
+            limiter.check_all(&oversized).await,
+            Err(InvalidBatch(BatchError::BatchTooLarge { .. }))
+        ));
+        let shadow = policy.clone().with_quota_mode(QuotaMode::Shadow);
+        let shadow_check = Check::new(SubjectKey::from_digest([2; 32]).bind(&shadow));
+        assert!(matches!(
+            limiter.check_all(&[check, shadow_check]).await,
+            Err(InvalidBatch(BatchError::MixedQuotaModes { .. }))
         ));
         assert!(matches!(
             uncapped.check(&check).await,

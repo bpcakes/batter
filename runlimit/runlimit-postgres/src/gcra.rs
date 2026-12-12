@@ -147,7 +147,9 @@ impl PostgresGcraLimiter {
     /// Checks and consumes one GCRA quota. Denials consume nothing.
     ///
     /// # Errors
-    /// Returns classified pre-commit or uncertain-commit failures.
+    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
     pub async fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -161,7 +163,9 @@ impl PostgresGcraLimiter {
     /// are rejected before acquiring a connection.
     ///
     /// # Errors
-    /// Returns structural batch failures or classified database failures.
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(
         &self,
         checks: &[Check<'_, GcraPolicy>],

@@ -51,6 +51,10 @@
 //!
 //! # Failure semantics
 //!
+//! After validation, a full [`PostgresAdmissionLimit`] returns [`CheckError::Overloaded`]
+//! before pool acquisition. It consumes no quota and creates no reservation.
+//! Batches wrap this error in [`BatchCheckError::Check`].
+//!
 //! Pre-commit database failures and pre-commit timeouts mean the transaction
 //! did not commit. A
 //! [`CheckError::CommitOutcomeUnknown`] or [`CheckError::CommitTimedOut`] error
@@ -329,9 +333,9 @@ impl PostgresLimiter {
     ///
     /// # Errors
     ///
-    /// Structural batch failures are [`BatchCheckError::InvalidBatch`] and
-    /// consume nothing. Database failures are [`BatchCheckError::Check`] with
-    /// the same classification as [`Self::check`].
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, BatchCheckError> {
         self.base
             .observed_batch(checks, || {

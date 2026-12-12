@@ -1,6 +1,6 @@
 use super::{database, policy, receipt};
 use runlimit_core::{
-    Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId, SubjectKey,
+    BatchDecisionView, Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId, SubjectKey,
     attempts::{AttemptCompletionResult, AttemptOutcome},
 };
 use runlimit_postgres::{
@@ -39,20 +39,16 @@ async fn pool_wait_holds_shared_admission_but_allows_completion_and_cleanup() {
         Duration::from_secs(60),
     )
     .unwrap();
-    let checks = [Check::new(SubjectKey::from_digest([1; 32]).bind(&quota))];
+    let checks = [1, 2].map(|id| Check::new(SubjectKey::from_digest([id; 32]).bind(&quota)));
     let clone = fixed.clone();
     let competing = clone.check_all(&checks);
     let held = pool.acquire().await.unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
     {
         let mut waiting = pin!(fixed.check(&checks[0]));
-        assert!(
-            waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
         assert!(matches!(
-            pin!(competing).poll(&mut Context::from_waker(Waker::noop())),
+            pin!(competing).poll(&mut cx),
             Poll::Ready(Err(BatchCheckError::Check(CheckError::Overloaded)))
         ));
         assert!(matches!(
@@ -68,8 +64,19 @@ async fn pool_wait_holds_shared_admission_but_allows_completion_and_cleanup() {
         ));
         assert_eq!(cleaner.cleanup_expired(1).await.unwrap(), 0);
     }
+    let mut batch = pin!(clone.check_all(&checks));
+    assert!(batch.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        pin!(fixed.check(&checks[0])).poll(&mut cx),
+        Poll::Ready(Err(CheckError::Overloaded))
+    ));
     drop(held);
-    assert!(clone.check(&checks[0]).await.unwrap().permits_request());
-    assert!(!fixed.check(&checks[0]).await.unwrap().permits_request());
+    assert!(matches!(
+        batch.await.unwrap().view(),
+        BatchDecisionView::Allowed { allowances } if allowances.len() == checks.len()
+    ));
+    for check in &checks {
+        assert!(!fixed.check(check).await.unwrap().permits_request());
+    }
     db.teardown().await;
 }

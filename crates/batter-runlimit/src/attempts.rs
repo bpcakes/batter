@@ -193,7 +193,8 @@ impl<E: Error + 'static> Error for AttemptWriteError<E> {
 pub enum AttemptError<T, R, V, E> {
     /// Native admission denied; neither application factory ran.
     Denied(AttemptDenial),
-    /// Native reservation could not be acknowledged; inspect its certainty.
+    /// Reservation failed. Inspect [`CheckError::consumption`] for commit certainty.
+    /// [`CheckError::Overloaded`] skips both callbacks without requesting a pool connection.
     Admission(CheckError),
     /// Credential verification failed operationally. The reservation remains
     /// active until native expiry, which conservatively counts abandonment.

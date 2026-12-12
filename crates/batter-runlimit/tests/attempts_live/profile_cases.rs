@@ -1,4 +1,71 @@
 use super::*;
+use runlimit_postgres::{CheckError, PostgresAdmissionLimit, PostgresConfig};
+use std::{
+    future::{Future, ready},
+    task::{Context, Waker},
+};
+
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn shared_limit_caps_reservations_but_leaves_verification_and_completion_free() {
+    let f = ProfileFixture::new().await;
+    let limit = PostgresAdmissionLimit::new(1).unwrap();
+    let runner = AttemptRunner::new(f.base.database.clone())
+        .unwrap()
+        .with_admission_limit(limit.clone())
+        .with_config(PostgresConfig::new());
+    let competitor = PostgresAttemptLimiter::new(
+        f.database.pool().clone(),
+        PostgresSchema::new(f.database.profile().schema()).unwrap(),
+    )
+    .with_admission_limit(limit);
+
+    // Hold the competitor's only connection so its first poll pins the permit across completion.
+    let held = f.database.pool().acquire().await.unwrap();
+    let mut waiting = Box::pin(competitor.admit(f.subject("waiting")));
+    let output = runner
+        .run(
+            &context(3000),
+            f.base.subject(),
+            |_| {
+                assert!(
+                    waiting
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                ready(Ok::<_, Infallible>(()))
+            },
+            async |_, ()| Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.completion().outcome(), AttemptOutcome::Success);
+
+    let calls = AtomicUsize::new(0);
+    let result = runner
+        .run(
+            &context(3000),
+            f.base.subject(),
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ready(Ok::<_, Infallible>(()))
+            },
+            async |_, ()| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(AttemptError::Admission(CheckError::Overloaded))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(waiting);
+    drop(held);
+    f.close().await;
+}
 
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]

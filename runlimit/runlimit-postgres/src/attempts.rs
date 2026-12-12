@@ -208,6 +208,7 @@ impl PostgresAttemptLimiter {
     /// the uncertain connection is retired and a later call can repeat cleanup.
     ///
     /// # Errors
+    /// [`CheckError::Overloaded`] occurs before pool acquisition and creates no reservation.
     /// [`CheckError`] distinguishes no committed effect from uncertain commit.
     /// Never automatically retry an uncertain admission.
     pub async fn admit(
