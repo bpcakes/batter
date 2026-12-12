@@ -4,6 +4,8 @@
 )]
 
 use std::{
+    borrow::Cow,
+    error::Error as StdError,
     process,
     str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
@@ -14,6 +16,7 @@ use runlimit_core::{RateLimitPolicy, SubjectKey};
 use runlimit_postgres::PostgresSchema;
 use sqlx::{
     AssertSqlSafe, PgPool,
+    error::DatabaseError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
@@ -156,4 +159,25 @@ pub fn key_in_capacity_shard<P: RateLimitPolicy>(
 
 pub fn capacity_shard_for<P: RateLimitPolicy>(policy: &P, subject: SubjectKey) -> i16 {
     i16::from(policy.fingerprint().as_bytes()[0] ^ subject.as_bytes()[0])
+}
+
+pub fn source_sqlstate(error: &(dyn StdError + 'static)) -> Option<String> {
+    let mut current = error.source();
+    while let Some(source) = current {
+        if let Some(sqlx_error) = source.downcast_ref::<sqlx::Error>() {
+            return sqlx_error
+                .as_database_error()
+                .and_then(DatabaseError::code)
+                .map(Cow::into_owned);
+        }
+        current = source.source();
+    }
+    None
+}
+
+pub async fn backend_pid(pool: &PgPool) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(pool)
+        .await
+        .expect("query backend pid")
 }

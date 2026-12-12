@@ -53,6 +53,15 @@ pub async fn run_atomic_profiled<T, E>(
     Box::pin(atomic(pool, Some(profile), work)).await
 }
 
+/// Execute against a [`crate::PgProfiledPool`] without repeating the pool's
+/// fresh-connection reset; session verification still runs before BEGIN.
+pub async fn run_atomic_profiled_pool<T, E>(
+    database: &crate::PgProfiledPool,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
+    Box::pin(atomic_profiled_pool(database, work)).await
+}
+
 pub(crate) async fn atomic<T, E>(
     pool: &PgPool,
     profile: Option<&crate::PgSessionProfile>,

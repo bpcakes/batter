@@ -5,6 +5,10 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 
 #[path = "atomic_runner/policy.rs"]
 mod policy;
+#[path = "atomic_runner/query_recorder.rs"]
+mod query_recorder;
+#[path = "atomic_runner/statement_budget.rs"]
+mod statement_budget;
 mod support;
 
 #[tokio::test]

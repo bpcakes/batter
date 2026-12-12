@@ -90,7 +90,7 @@
 //!
 //! ```text
 //! RUNLIMIT_POSTGRES_TEST_DATABASE_URL=postgresql:///runlimit_test \
-//! cargo test -p runlimit-postgres --test postgres -- --ignored
+//! cargo test -p runlimit-postgres --tests -- --ignored --test-threads=1
 //! ```
 
 use std::{fmt, future::Future, sync::Arc};
@@ -302,7 +302,11 @@ impl PostgresLimiter {
     ///
     /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
     /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
-    /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
+    /// Before commit, pool acquisition and operation deadlines or a `57014` statement
+    /// timeout yield [`CheckError::TimedOutBeforeCommit`]. A `55P03` lock timeout retains
+    /// its native cause in [`CheckError::DefinitelyNotConsumed`].
+    /// [`CheckError::CommitOutcomeUnknown`] and [`CheckError::CommitTimedOut`] mean
+    /// quota may have been consumed. See [`CheckError::consumption`].
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {

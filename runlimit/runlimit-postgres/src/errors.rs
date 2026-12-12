@@ -137,8 +137,9 @@ pub enum CheckError {
     #[error("PostgreSQL rate-limit commit outcome is unknown; quota may have been consumed")]
     CommitOutcomeUnknown(#[source] sqlx::Error),
 
-    /// The pool-acquisition budget or operation deadline elapsed before commit
-    /// started.
+    /// Pool acquisition, a `57014` statement timeout, or the client operation
+    /// deadline elapsed before commit started; pre-commit `55P03` lock
+    /// timeouts stay in [`Self::DefinitelyNotConsumed`] with their native cause.
     #[error("PostgreSQL rate-limit check timed out while {phase}; quota was not consumed")]
     TimedOutBeforeCommit {
         /// Database phase that exhausted the deadline.
@@ -225,8 +226,9 @@ pub enum MaintenanceError {
     /// removed.
     #[error("PostgreSQL expired-window cleanup failed before commit; no rows were removed")]
     Database(#[source] sqlx::Error),
-    /// The pool-acquisition budget or operation deadline elapsed before cleanup
-    /// commit started.
+    /// Pool acquisition, a `57014` statement timeout, or the client operation
+    /// deadline elapsed before cleanup commit started; pre-commit `55P03` lock
+    /// timeouts stay in [`Self::Database`] with their native cause.
     #[error("PostgreSQL expired-window cleanup timed out while {phase}; no rows were removed")]
     TimedOutBeforeCommit {
         /// Database phase that exhausted the deadline.

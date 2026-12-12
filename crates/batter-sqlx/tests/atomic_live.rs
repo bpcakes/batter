@@ -55,6 +55,8 @@ mod profiled_atomic_guards;
 mod profiled_pool;
 #[path = "atomic_live/profiled_pool_drift.rs"]
 mod profiled_pool_drift;
+#[path = "atomic_live/profiled_pool_runners.rs"]
+mod profiled_pool_runners;
 #[path = "atomic_live/query_helpers.rs"]
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
