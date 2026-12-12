@@ -11,6 +11,9 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[build-dependencies]
+batter-migrations.workspace = true
+
 [dependencies]
 batter = { workspace = true, features = ["sqlx"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros"] }

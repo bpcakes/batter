@@ -1,0 +1,36 @@
+# Batter migration catalogs
+
+Keep new SQL reviewable and move released SQL into small, immutable archives. Each build recreates the exact flat input to the application's own `sqlx::migrate!`. Existing databases keep their installation timestamps and checksums. The application still controls ledger names, dependency order, deployment and rollback. This crate has no runtime role in the service.
+
+## Adopt the reader first
+
+1. Add `batter-migrations` under `[build-dependencies]`, pinned to the same Batter revision as the [CLI](../batter-cli/README.md).
+2. Run `batter migrations init --dir migrations` once. Commit `migrations/history.json` even while its pack list is empty. A missing inventory fails the build.
+3. In `build.rs` call the build helper once per SQLx bundle. Paths are relative to the crate manifest. Give each bundle a distinct Rust-style name.
+
+```rust
+fn main() {
+    batter_migrations::embed("../../migrations", "application")
+        .expect("invalid application migrations");
+}
+```
+
+4. Keep the existing migrator and any application-specific configuration. Replace its macro expression with the generated expression.
+
+```rust
+pub static MIGRATOR: sqlx::migrate::Migrator =
+    include!(concat!(env!("OUT_DIR"), "/application.rs"));
+```
+
+5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` for file identities, or [export](../batter-cli/README.md) a temporary directory.
+6. Verify fresh, already-current and upgrade databases before packing anything. Check SQLx descriptions, transaction markers and all ledger rows, including installation timestamps on rerun. Compare schema definitions and any separate managed-object state.
+
+The [lifecycle example](../../examples/postgres-lifecycle) shows the reader-only state.
+
+## Bundle contract
+
+The root holds `history.json`, loose SQLx files and an optional `history/` directory. Regular Markdown files and `.gitkeep` are ignored. Migration filenames use a nonnegative decimal `i64` version, an underscore, an ASCII description made of letters, digits, dots, underscores or hyphens, and `.sql`. Reversible files end in `.up.sql` and `.down.sql`. A forward file may stand alone. A rollback must have its matching up file in the same source. Duplicate numeric versions in either direction, directories in place of files, links and invalid UTF-8 fail resolution.
+
+Inventory format 1 records the release commit, compressed SHA-256 and member count for each append-only pack. A pack is a sorted, canonical GNU tar of regular files with fixed headers, compressed with Zstandard. Both compressed and expanded sizes are limited to 64 MiB **per pack**. Choose smaller release steps when needed. Original paths and SQL bytes, including line endings, remain unchanged. The reader validates all members before writing any file and never extracts archive paths directly.
+
+The inventory detects an incomplete checkout. Run `batter migrations verify --base <parent>` in review to detect changes to the inventory and SQL together. Keep the existing append-only policy on ordinary SQL changes. A pack is a storage change only. It never authorizes removing a migration from a ledger or editing SQL that a shared database has applied.
