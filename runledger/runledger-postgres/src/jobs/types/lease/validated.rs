@@ -8,6 +8,13 @@ use chrono::{DateTime, Utc};
 /// whitespace-only owner and bypass the non-blank invariant documented on
 /// [`super::JobLeaseState::owner`].
 ///
+/// On upgrade, stop callers that write whitespace-only worker IDs and let
+/// older reapers drain their leases before enabling strict readers. Verify
+/// every leased row has a nonblank owner. The PostgreSQL rollout gate and
+/// expired-owner repair are exercised in `tests/job_lease_isolation.rs`.
+/// The repair relabels the matching queue row and unfinished attempt while
+/// preserving the expired lease deadline.
+///
 /// ```compile_fail,E0423
 /// use runledger_postgres::jobs::JobLeaseOwner;
 ///

@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use runledger_postgres::jobs::{
-    JobLeaseIdentity, ReapExpiredLeasesDetailedResult, claim_jobs, claim_prestart_jobs,
+    ClaimedJob, JobLeaseIdentity, ReapExpiredLeasesDetailedResult, claim_jobs, claim_prestart_jobs,
     heartbeat_job_for_lease, reap_expired_leases_with_diagnostics, release_unstarted_job_claim,
 };
 use runledger_postgres::{DbPool, JobLeaseDecodeError};
@@ -274,7 +274,7 @@ pub enum CallOutcome<T> {
 
 #[derive(Clone, Debug)]
 pub struct ClaimCall {
-    pub outcome: CallOutcome<Vec<runledger_postgres::jobs::JobQueueRecord>>,
+    pub outcome: CallOutcome<Vec<ClaimedJob>>,
     pub warnings: Vec<CapturedEvent>,
 }
 

@@ -11,6 +11,10 @@ mod lifecycle_timeouts;
 mod reaper;
 mod release;
 
+// SQLx encodes this as the last microsecond the lease decoder can represent.
+// A worker may act only while clock_timestamp() < expiry <= this bound.
+const MAX_LEASE_EXPIRY: chrono::DateTime<chrono::Utc> = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+
 pub use self::claim::{
     claim_jobs, claim_jobs_for_types, claim_prestart_jobs, claim_prestart_jobs_for_types,
 };
@@ -36,14 +40,11 @@ pub use self::intents::{
     reason = "deprecated stage-bearing progress wrappers remain re-exported for semver compatibility"
 )]
 pub use self::lifecycle::{
-    complete_job_continuation, complete_job_continuation_for_lease,
-    complete_job_continuation_with_outcome, complete_job_continuation_with_outcome_for_lease,
-    complete_job_failure, complete_job_failure_for_lease, complete_job_failure_with_outcome,
-    complete_job_failure_with_outcome_for_lease, complete_job_success,
-    complete_job_success_for_lease, complete_job_success_with_outcome,
-    complete_job_success_with_outcome_for_lease, heartbeat_job, heartbeat_job_for_lease,
-    mark_job_running, mark_job_running_for_lease, update_job_ordinary_progress,
-    update_job_ordinary_progress_for_lease, update_job_progress, update_job_progress_for_lease,
+    complete_job_continuation_for_lease, complete_job_continuation_with_outcome_for_lease,
+    complete_job_failure_for_lease, complete_job_failure_with_outcome_for_lease,
+    complete_job_success_for_lease, complete_job_success_with_outcome_for_lease,
+    heartbeat_job_for_lease, mark_job_running_for_lease, update_job_ordinary_progress_for_lease,
+    update_job_progress_for_lease,
 };
 pub use self::reaper::{
     reap_expired_leases, reap_expired_leases_with_diagnostics,
@@ -55,3 +56,15 @@ pub(crate) use self::enqueue::{
     enqueue_job_with_execution_resource_in_transaction, enqueue_job_with_outcome_in_transaction,
 };
 pub(crate) use self::intents::record_job_enqueue_intent_in_transaction;
+
+// These queue operations own their transaction. Drain deferred constraint
+// triggers after the last write so none can change the rows after readback.
+async fn finish_deferred_writes_tx(tx: &mut crate::DbTx<'_>) -> crate::Result<()> {
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            crate::Error::from_query_sqlx_with_context("finish deferred queue writes", error)
+        })?;
+    Ok(())
+}

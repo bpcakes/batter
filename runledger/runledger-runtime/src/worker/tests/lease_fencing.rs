@@ -14,16 +14,9 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
     )
     .await;
     expire_job_lease(&pool, heartbeat_job_id).await;
-    let heartbeat_error = heartbeat_job(
-        &pool,
-        heartbeat_claim.id,
-        heartbeat_claim.run_number,
-        heartbeat_claim.attempt(),
-        heartbeat_claim.owner().expect("claimed job has worker id"),
-        30,
-    )
-    .await
-    .expect_err("expired lease heartbeat should fail");
+    let heartbeat_error = heartbeat_job_for_lease(&pool, heartbeat_claim.identity(), 30)
+        .await
+        .expect_err("expired lease heartbeat should fail");
     assert_eq!(
         query_error_code(&heartbeat_error),
         Some("job.lease_owner_mismatch")
@@ -38,12 +31,9 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
     )
     .await;
     expire_job_lease(&pool, progress_job_id).await;
-    let progress_error = mark_job_running(
+    let progress_error = mark_job_running_for_lease(
         &pool,
-        progress_claim.id,
-        progress_claim.run_number,
-        progress_claim.attempt(),
-        progress_claim.owner().expect("claimed job has worker id"),
+        progress_claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -66,16 +56,9 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
     )
     .await;
     expire_job_lease(&pool, success_job_id).await;
-    let success_error = complete_job_success(
-        &pool,
-        success_claim.id,
-        success_claim.run_number,
-        success_claim.attempt(),
-        success_claim.owner().expect("claimed job has worker id"),
-        None,
-    )
-    .await
-    .expect_err("expired lease success completion should fail");
+    let success_error = complete_job_success_for_lease(&pool, success_claim.identity(), None)
+        .await
+        .expect_err("expired lease success completion should fail");
     assert_eq!(
         query_error_code(&success_error),
         Some("job.lease_owner_mismatch")
@@ -90,12 +73,9 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
     )
     .await;
     expire_job_lease(&pool, failure_job_id).await;
-    let failure_error = complete_job_failure(
+    let failure_error = complete_job_failure_for_lease(
         &pool,
-        failure_claim.id,
-        failure_claim.run_number,
-        failure_claim.attempt(),
-        failure_claim.owner().expect("claimed job has worker id"),
+        failure_claim.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "job.test.expired_failure",
@@ -139,54 +119,63 @@ async fn heartbeat_rejects_lease_that_expires_while_waiting_for_job_lock() {
         "worker-heartbeat-clock-expiry",
     )
     .await;
-    let worker_id = claim
-        .owner()
-        .map(str::to_owned)
-        .expect("claimed job has worker id");
 
-    sqlx::query(
-        "UPDATE job_queue
-         SET lease_expires_at = clock_timestamp() + interval '1 second'
-         WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("shorten lease before blocking heartbeat");
-
-    let mut lock_tx = pool.begin().await.expect("begin job lock transaction");
-    sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
-        .bind(job_id)
-        .execute(&mut *lock_tx)
-        .await
-        .expect("hold job row lock");
-
-    let heartbeat_pool = pool.clone();
-    let mut heartbeat_task = tokio::spawn(async move {
-        heartbeat_job(
-            &heartbeat_pool,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            &worker_id,
-            30,
+    // Keep every window shorter than the heartbeat's five-second lock timeout.
+    for lease_seconds in [1, 2, 3] {
+        let mut blocker = pool.begin().await.expect("begin job lock transaction");
+        sqlx::query(
+            "UPDATE job_queue SET lease_expires_at = clock_timestamp() + make_interval(secs => $2)
+             WHERE id = $1",
         )
+        .bind(job_id)
+        .bind(f64::from(lease_seconds))
+        .execute(&pool)
         .await
-    });
+        .expect("arm the lease");
+        sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+            .bind(job_id)
+            .execute(&mut *blocker)
+            .await
+            .expect("hold job row lock");
 
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
-    sleep(Duration::from_millis(1_200)).await;
-    lock_tx.rollback().await.expect("release job row lock");
+        let heartbeat = heartbeat_job_for_lease(&pool, claim.identity(), 30);
+        tokio::pin!(heartbeat);
+        tokio::select! {
+            result = &mut heartbeat => {
+                let error = result.expect_err("the blocker still holds the row");
+                assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+                let expired: bool = sqlx::query_scalar(
+                    "SELECT lease_expires_at <= clock_timestamp() FROM job_queue WHERE id = $1",
+                )
+                .bind(job_id)
+                .fetch_one(&mut *blocker)
+                .await
+                .expect("check early expiry");
+                assert!(expired && lease_seconds < 3, "heartbeat never reached the row lock");
+                blocker.rollback().await.expect("release blocker before retry");
+                continue;
+            }
+            () = wait_for_heartbeat_to_block_on_job_lock(&pool) => {}
+        }
 
-    let error = await_spawned_task(
-        &mut heartbeat_task,
-        Duration::from_secs(5),
-        "heartbeat should finish after row lock release",
-        "heartbeat task should not panic",
-    )
-    .await
-    .expect_err("heartbeat should reject lease expired during lock wait");
-    assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+        // Keep the original tuple locked across its deadline. Updating it to
+        // force expiry would allow PostgreSQL to re-evaluate the initial lookup.
+        sqlx::query(
+            "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp()))::float8)
+             FROM job_queue WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&mut *blocker)
+        .await
+        .expect("cross the lease deadline during the lock wait");
+        blocker.rollback().await.expect("release job row lock");
+        let error = timeout(Duration::from_secs(5), heartbeat)
+            .await
+            .expect("heartbeat should finish after lock release")
+            .expect_err("heartbeat should reject a lease expired during the lock wait");
+        assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+        break;
+    }
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -206,12 +195,9 @@ async fn successful_completion_persists_completion_update() {
 
     let checkpoint = json!({"cursor": "next"});
     let output = json!({"result_id": "result_123"});
-    complete_job_success(
+    complete_job_success_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed job has worker id"),
+        claim.identity(),
         Some(&JobCompletionUpdate {
             progress_done: Some(2),
             progress_total: Some(3),
@@ -239,7 +225,7 @@ async fn successful_completion_persists_completion_update() {
 #[tokio::test]
 async fn standalone_success_completion_allows_non_read_committed_session() {
     // The session-level isolation setting must apply to the same connection
-    // complete_job_success borrows from the pool.
+    // complete_job_success_for_lease borrows from the pool.
     let (pool, database) = setup_ephemeral_pool("jobs_worker_success_repeatable_read", 1).await;
     let job_type = JobType::new("jobs.test.success_repeatable_read");
     let (job_id, claim) = enqueue_and_claim_job(
@@ -250,24 +236,12 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
         "worker-standalone-repeatable-read",
     )
     .await;
-    let worker_id = claim
-        .owner()
-        .map(str::to_owned)
-        .expect("claimed job has worker id");
 
     sqlx::query("SET default_transaction_isolation = 'repeatable read'")
         .execute(&pool)
         .await
         .expect("set default isolation to repeatable read");
-    let result = complete_job_success(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        &worker_id,
-        None,
-    )
-    .await;
+    let result = complete_job_success_for_lease(&pool, claim.identity(), None).await;
     sqlx::query("SET default_transaction_isolation = 'read committed'")
         .execute(&pool)
         .await
@@ -469,13 +443,9 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
     )
     .await;
 
-    let worker_id = claimed_job.owner().expect("claimed job has worker id");
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        worker_id,
+        claimed_job.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),
@@ -558,13 +528,9 @@ async fn handler_validation_reports_the_continuation_path() {
         "worker-stale-partial-continuation-progress",
     )
     .await;
-    let worker_id = claimed_job.owner().expect("claimed job has worker id");
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        worker_id,
+        claimed_job.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),

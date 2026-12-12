@@ -4,16 +4,19 @@ use super::{
     JobLeaseState, JobStage, JobStatus, ReadBack, ReapReceipt, ReapedDisposition, Snapshot, Uuid,
 };
 use runledger_core::jobs::JobTypeName;
-use runledger_postgres::jobs::{JobAttemptNumber, JobLeaseOwner, JobQueueRecord};
+use runledger_postgres::jobs::{
+    ClaimedJob, JobAttemptNumber, JobLeaseOwner, JobQueueRecord, test_support::claimed_job,
+};
 
-pub(super) fn receipt(id: Uuid, attempt: i32) -> JobQueueRecord {
+pub(super) fn receipt(id: Uuid, attempt: i32, generation: i64) -> ClaimedJob {
     let heartbeat = "2026-01-01T00:00:01Z".parse().expect("fixture heartbeat");
-    JobQueueRecord {
+    let record = JobQueueRecord {
         id,
         run_number: 1,
         max_attempts: 3,
         stage: JobStage::Queued,
         lease: JobLeaseState::Leased {
+            reap_eligibility: runledger_postgres::jobs::ReapEligibility::OnExpiry,
             attempt: JobAttemptNumber::new(attempt).expect("positive fixture attempt"),
             owner: JobLeaseOwner::new(domain::CALLER).expect("fixture owner"),
             started_at: if attempt == 1 {
@@ -40,7 +43,8 @@ pub(super) fn receipt(id: Uuid, attempt: i32) -> JobQueueRecord {
         last_error_message: None,
         created_at: heartbeat,
         updated_at: heartbeat,
-    }
+    };
+    claimed_job(record, generation).expect("leased fixture")
 }
 
 pub(super) fn retry_scheduled(id: Uuid, owner: &str) -> ReapReceipt {
@@ -93,6 +97,7 @@ pub(super) fn snapshot(queue: serde_json::Value, events: &str, sampled_at: &str)
         queue,
         attempts: vec![],
         events: serde_json::from_str(events).expect("fixture events"),
+        deferral_statement_at: None,
         sampled_at: sampled_at.parse().expect("valid fixture timestamp"),
     }
 }
@@ -100,7 +105,7 @@ pub(super) fn snapshot(queue: serde_json::Value, events: &str, sampled_at: &str)
 /// Non-lease columns shared by the synthetic claim's before and after rows.
 pub(super) fn claim_queue(columns: serde_json::Value) -> serde_json::Value {
     let mut raw = serde_json::json!({
-        "job_type":seed::JOB_TYPE, "organization_id":null, "priority":0, "payload":{}, "timeout_seconds":60,
+        "reap_deferred_until":null, "job_type":seed::JOB_TYPE, "organization_id":null, "priority":0, "payload":{}, "timeout_seconds":60,
         "progress_done":null, "progress_total":null, "progress_pct":null,
         "idempotency_key":null, "status_reason":null, "last_error_code":null, "last_error_message":null,
         "created_at":"2026-01-01T00:00:01Z",

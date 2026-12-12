@@ -10,7 +10,7 @@ use crate::jobs::transaction_isolation::ensure_read_committed_tx;
 use crate::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobDefinitionUpsert, JobEnqueue,
     JobFailureUpdate, JobRequeueStatePolicy, JobScope, RequeueableJobStatus, claim_jobs,
-    complete_job_failure, enqueue_job, upsert_job_definition_tx,
+    complete_job_failure_for_lease, enqueue_job, upsert_job_definition_tx,
 };
 
 #[tokio::test]
@@ -99,12 +99,7 @@ async fn compare_and_requeue_retries_lock_when_later_snapshot_matches_expectatio
         .expect("claim job")
         .pop()
         .expect("one job should be claimed");
-    let worker_id = claim
-        .owner()
-        .expect("claimed job should have a worker id")
-        .to_owned();
-
-    let mut transition = Some((claim.id, claim.run_number, claim.attempt(), worker_id));
+    let mut transition = Some(claim.clone());
     let transition_pool = pool.clone();
     let mut recovery_tx = pool.begin().await.expect("begin recovery transaction");
     let outcome = {
@@ -131,13 +126,10 @@ async fn compare_and_requeue_retries_lock_when_later_snapshot_matches_expectatio
                 let transition = transition.take();
                 let transition_pool = transition_pool.clone();
                 async move {
-                    if let Some((job_id, run_number, attempt, worker_id)) = transition {
-                        complete_job_failure(
+                    if let Some(claim) = transition {
+                        complete_job_failure_for_lease(
                             &transition_pool,
-                            job_id,
-                            run_number,
-                            attempt,
-                            &worker_id,
+                            claim.identity(),
                             &JobFailureUpdate::new(
                                 JobFailureKind::Terminal,
                                 "job.test.snapshot_race",
@@ -197,12 +189,9 @@ async fn compare_and_requeue_returns_conflict_after_bounded_lock_classification_
         .expect("claim job")
         .pop()
         .expect("one job should be claimed");
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed job has owner"),
+        claim.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "job.test.retry_exhausted",

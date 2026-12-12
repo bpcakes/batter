@@ -6,10 +6,10 @@ use runledger_core::jobs::{
     JobDeadLetterReason, JobEventType, JobFailureKind, JobRetryTiming, JobStatus, JobType,
 };
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobFailureCompletionDisposition, JobFailureUpdate,
-    JobQueueRecord, claim_jobs, complete_job_failure, complete_job_failure_with_outcome,
-    enqueue_job, get_job_by_id, list_job_events, reap_expired_leases,
-    reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
+    ClaimedJob, JobDefinitionUpsert, JobEnqueue, JobFailureCompletionDisposition, JobFailureUpdate,
+    JobQueueRecord, claim_jobs, complete_job_failure_for_lease,
+    complete_job_failure_with_outcome_for_lease, enqueue_job, get_job_by_id, list_job_events,
+    reap_expired_leases, reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory, QueryErrorKind};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -219,7 +219,7 @@ fn assert_invalid_retry_timing_error(error: Error) {
     }
 }
 
-async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
+async fn claim_one_job(pool: &DbPool, worker_id: &str) -> ClaimedJob {
     claim_jobs(pool, worker_id, 30, 1)
         .await
         .expect("claim job")
@@ -278,12 +278,9 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
         (Some(JobRetryTiming::After(too_large_delay)), Some(1_000)),
     ] {
         assert_invalid_retry_timing_error(
-            complete_job_failure(
+            complete_job_failure_for_lease(
                 &pool,
-                job.id,
-                job.run_number,
-                job.attempt(),
-                &worker_id,
+                job.identity(),
                 &match retry_timing {
                     Some(retry_timing) => JobFailureUpdate::new(
                         JobFailureKind::Retryable,
@@ -316,12 +313,9 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
         .await;
     }
 
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "job.test.terminal_without_retry_delay",
@@ -385,12 +379,9 @@ async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() 
         let job = claim_one_job(&pool, &worker_id).await;
         assert_eq!(job.id, job_id);
 
-        let outcome = complete_job_failure_with_outcome(
+        let outcome = complete_job_failure_with_outcome_for_lease(
             &pool,
-            job.id,
-            job.run_number,
-            job.attempt(),
-            &worker_id,
+            job.identity(),
             &JobFailureUpdate::new(
                 kind,
                 failure_code,
@@ -453,14 +444,10 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "relative_retry_timing").await;
     let job = claim_one_job(&pool, "worker-relative-retry-timing").await;
-    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "job.test.relative_retry_timing",
@@ -545,14 +532,10 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "policy_only_retry_timing").await;
     let job = claim_one_job(&pool, "worker-policy-only-retry-timing").await;
-    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "job.test.policy_only_retry_timing",
@@ -623,7 +606,6 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-absolute-retry-timing").await;
-    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let database_now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await
@@ -633,12 +615,9 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
     let persisted_retry_at =
         database_now + chrono::Duration::days(30) + chrono::Duration::microseconds(1);
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "provider.rate_limited",
@@ -724,7 +703,6 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "past_absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-past-absolute-retry-timing").await;
-    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let requested_retry_at = Utc::now()
         .with_nanosecond(0)
         .expect("whole-second timestamp")
@@ -734,12 +712,9 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
         .await
         .expect("load database clock before completion");
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "provider.reset_already_passed",

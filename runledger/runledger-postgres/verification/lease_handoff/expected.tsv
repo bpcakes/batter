@@ -1,22 +1,31 @@
-# config	expected outcome at the sync commit (pass | violates:<Invariant>@<last step>#<states in the shortest counterexample>)
-# A current_* row that violates is a known finding; see the verify skill.
-current_fencing	violates:ExpiredWorkerFenced@FailureRetryStep#6
-current_reaper_progress	violates:EventualReap@ReaperPass#4
+# config	expected outcome (pass | violates:<Invariant>@<last step>#<states in the shortest counterexample>)
+# A current_* row that violates records a known finding.
+current_fencing	pass
+current_reaper_progress	pass
 current_reaper_progress_short_interval	pass
-current_reaper_progress_late_pass	violates:EventualReap@ReaperPass#5
-current_malformed_batch	violates:NoSilentSkip@ReaperPass#6
-current_mixed_retry	violates:NoSilentSkip@ReaperPass#6
-current_silent_skip	violates:NoSilentSkip@ReaperPass#5
+current_reaper_progress_late_pass	pass
+current_malformed_batch	pass
+current_mixed_retry	pass
+current_silent_skip	pass
+current_unreadable_expiry	pass
+mutant_unreadable_heartbeat	violates:ExpiredWorkerFenced@HeartbeatStep#5
+mutant_unreadable_expiry_filter	violates:NoSilentSkip@ReaperPass#7
 current_attempt_budget	violates:AttemptBudget@Claim#2
 current_silent_after_deferral	pass
-isolated_release	violates:ExpiredWorkerFenced@ReleaseUpdateStep#7
+current_release_expiry	pass
+mutant_release_lock_wait	violates:ExpiredWorkerFenced@ReleaseUpdateStep#8
+mutant_release_lookup_only	violates:ExpiredWorkerFenced@ReleaseUpdateStep#8
+isolated_release	violates:ExpiredWorkerFenced@ReleaseUpdateStep#8
 isolated_failure_settlement	violates:ExpiredWorkerFenced@FailureRetryStep#6
 isolated_failure_retry	violates:ExpiredWorkerFenced@FailureRetryStep#6
 isolated_failure_dead_letter	violates:ExpiredWorkerFenced@FailureDeadLetterStep#6
-isolated_reclaim_identity	violates:ExpiredWorkerFenced@HeartbeatStep#9
-isolated_worker_reclaim	violates:ExpiredWorkerFenced@HeartbeatStep#8
+current_reclaim_identity	pass
+mutant_reclaim_identity	violates:ExpiredWorkerFenced@HeartbeatStep#9
+current_worker_reclaim	pass
+mutant_worker_reclaim	violates:ExpiredWorkerFenced@HeartbeatStep#9
 proposed_worker_reclaim	pass
-isolated_repeat_running	violates:ExpiredWorkerFenced@RepeatRunningStep#11
+current_repeat_running	pass
+mutant_repeat_running	violates:ExpiredWorkerFenced@RepeatRunningStep#11
 mutant_r1_deferral	violates:ExpiredWorkerFenced@HeartbeatStep#8
 mutant_heartbeat_unfenced	violates:ExpiredWorkerFenced@HeartbeatStep#6
 mutant_retry_never_due	violates:NoSilentSkip@ReaperPass#22
@@ -28,5 +37,8 @@ proposed_fencing	pass
 proposed_reaper_progress	pass
 proposed_malformed_batch	pass
 proposed_silent_skip	pass
-proposed_mixed_retry	violates:NoSilentSkip@ReaperPass#6
+proposed_mixed_retry	pass
 proposed_attempt_budget	pass
+mutant_expiry_order	violates:EventualReap@ReaperPass#4
+mutant_retry_filter	violates:NoSilentSkip@ReaperPass#5
+mutant_infinite_retry_last	violates:NoSilentSkip@ReaperPass#6

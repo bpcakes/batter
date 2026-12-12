@@ -14,7 +14,7 @@ use batter_sqlx::verification::{
 use runledger_postgres::grants::{RunledgerGrantError, RunledgerOperation, grant_fragment};
 
 /// The exact migration bundle these requirements were reviewed against.
-const PINNED_BUNDLE: &str = "a4fc356878542c81b29151d3636a7d267141a0b2573c0204257f0813733aac6f";
+const PINNED_BUNDLE: &str = "f0602a6adf4aec95eb5f7f1bdfffea3c204442caa2c7185fe6e4d939cd4912a6";
 
 const EVERY_OPERATION: [(RunledgerOperation, &str); 7] = [
     (

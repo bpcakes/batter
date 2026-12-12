@@ -25,12 +25,9 @@ impl JobHandler for ProgressDuringHeartbeatHandler {
         context: JobContext,
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
-        update_job_ordinary_progress(
+        update_job_ordinary_progress_for_lease(
             &self.pool,
-            context.job_id,
-            context.run_number,
-            context.attempt,
-            &context.worker_id,
+            running_claim_identity(&self.pool, &context).await,
             &JobOrdinaryProgressUpdate {
                 progress_done: Some(1),
                 progress_total: Some(2),

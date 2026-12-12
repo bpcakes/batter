@@ -47,6 +47,23 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Enable `test-support` for this package's own tests, so plain `cargo test` in
+# the workspace cannot skip the targets below that require it. Normal builds do
+# not get the feature. Publishing drops a dev-dependency that has no version, so
+# the published package skips those targets instead of failing to compile them.
+runledger-postgres = { path = ".", features = ["test-support"] }
 static_assertions = "1.1.0"
 runledger-test-support = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time", "io-util", "net", "test-util"] }
+
+[[test]]
+name = "job_continuation"
+required-features = ["test-support"]
+
+[[test]]
+name = "job_lease_decode"
+required-features = ["test-support"]
+
+[[test]]
+name = "lease_row_shapes"
+required-features = ["test-support"]

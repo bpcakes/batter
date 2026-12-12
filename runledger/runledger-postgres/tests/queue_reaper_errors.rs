@@ -5,10 +5,11 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
-    ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job, enqueue_workflow_run, get_job_by_id,
-    heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
-    reap_expired_leases_with_diagnostics, update_job_ordinary_progress, upsert_job_definition_tx,
+    ClaimedJob, JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord,
+    JobRunningUpdate, ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job,
+    enqueue_workflow_run, get_job_by_id, heartbeat_job_for_lease, list_job_events,
+    list_workflow_steps, mark_job_running_for_lease, reap_expired_leases_with_diagnostics,
+    update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
@@ -96,7 +97,7 @@ async fn enqueue_healthy_job(pool: &DbPool) -> Uuid {
     .expect("enqueue healthy job")
 }
 
-async fn claim_one(pool: &DbPool, worker_id: &str, job_type: JobType<'static>) -> JobQueueRecord {
+async fn claim_one(pool: &DbPool, worker_id: &str, job_type: JobType<'static>) -> ClaimedJob {
     claim_jobs_for_types(pool, worker_id, 30, 1, &[job_type])
         .await
         .expect("claim job")
@@ -256,7 +257,8 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         .await
         .expect("set short reaper lock timeout");
 
-    let result = reap_expired_leases_with_diagnostics(&reaper_pool, 2, 60_000)
+    const RETRY_MS: i32 = 50;
+    let result = reap_expired_leases_with_diagnostics(&reaper_pool, 2, RETRY_MS)
         .await
         .expect("reap expired leases");
 
@@ -294,26 +296,28 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         deferred_job.lease_expiry().expect("deferred lease") < Utc::now(),
         "deferring a failed row must keep its expired lease fenced instead of restoring worker authority"
     );
-    let deferred_reaper_retry_in_future: bool =
-        sqlx::query_scalar("SELECT next_run_at > now() FROM job_queue WHERE id = $1")
-            .bind(failed_job_id)
-            .fetch_one(&pool)
-            .await
-            .expect("load deferred reaper retry timestamp");
-    assert!(
-        deferred_reaper_retry_in_future,
-        "failed row should be deferred via next_run_at out of the immediate reaper window"
-    );
-    let heartbeat_err = runledger_postgres::jobs::heartbeat_job(
-        &pool,
-        failed_job_id,
-        failed_claim.run_number,
-        failed_claim.attempt(),
-        failed_claim.owner().expect("deferred lease owner"),
-        30,
+    // The trigger records transaction start in updated_at. The advisory lock
+    // consumed at least 100 ms before the reaper could grant the retry interval.
+    // Compare persisted times so a slow reader cannot miss a short deadline.
+    let delay_after_wait: bool = sqlx::query_scalar(
+        "SELECT reap_deferred_until BETWEEN
+             updated_at + interval '100 milliseconds' + $2 * interval '1 millisecond'
+             AND clock_timestamp() + $2 * interval '1 millisecond'
+         FROM job_queue WHERE id = $1",
     )
+    .bind(failed_job_id)
+    .bind(f64::from(RETRY_MS))
+    .fetch_one(&pool)
     .await
-    .expect_err("deferred expired worker must stay fenced");
+    .expect("read stored retry interval");
+    assert!(
+        delay_after_wait,
+        "lock preparation consumed the reaper retry delay"
+    );
+    let heartbeat_err =
+        runledger_postgres::jobs::heartbeat_job_for_lease(&pool, failed_claim.identity(), 30)
+            .await
+            .expect_err("deferred expired worker must stay fenced");
     let runledger_postgres::Error::QueryError(query_err) = heartbeat_err else {
         panic!("expected query error for fenced worker heartbeat, got {heartbeat_err:?}");
     };
@@ -367,16 +371,12 @@ async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
         JobType::new(DIRECT_RUNNING_JOB_TYPE),
     )
     .await;
-    let worker_id = claim.owner().expect("claimed job should have worker id");
 
     sleep(Duration::from_millis(5)).await;
     let checkpoint = json!({ "cursor": 900 });
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -571,14 +571,10 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE),
     )
     .await;
-    let worker_id = claim.owner().expect("claimed job should have worker id");
 
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -588,24 +584,14 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
     .await
     .expect("persist running stage");
     clear_execution_started_marker(&pool, &claim).await;
-    heartbeat_job(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
-        30,
-    )
-    .await
-    .expect("heartbeat running job");
+    heartbeat_job_for_lease(&pool, claim.identity(), 30)
+        .await
+        .expect("heartbeat running job");
 
     sleep(Duration::from_millis(5)).await;
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(1),
             progress_total: Some(10),
@@ -650,5 +636,125 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         Some(&json!(false))
     );
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn a_late_limit_one_pass_reaps_healthy_work_before_retrying_a_malformed_row() {
+    use runledger_postgres::{JobLeaseDecodeError, JobLeaseTimestampField};
+
+    let (pool, database) = setup_ephemeral_pool("reaper_due_order", 3).await;
+    let kind = JobType::new(HEALTHY_JOB_TYPE);
+    register_job_definition(&pool, kind, 3).await;
+    let malformed = enqueue_healthy_job(&pool).await;
+    claim_one(&pool, "older", kind).await;
+    let healthy = enqueue_healthy_job(&pool).await;
+    claim_one(&pool, "younger", kind).await;
+    expire_leases(&pool, malformed, healthy).await;
+    sqlx::query("UPDATE job_queue SET next_run_at = 'infinity' WHERE id = $1")
+        .bind(malformed)
+        .execute(&pool)
+        .await
+        .expect("seed unreadable schedule");
+    let report = reap_expired_leases_with_diagnostics(&pool, 1, 1)
+        .await
+        .expect("first pass");
+    let [error] = report.deferred_row_errors.as_slice() else {
+        panic!("expected one deferral")
+    };
+    assert_eq!(error.job_id, malformed);
+    assert_eq!(
+        error.lease_decode_error,
+        Some(JobLeaseDecodeError::TimestampOutOfRange {
+            field: JobLeaseTimestampField::NextRunAt
+        })
+    );
+    sqlx::query(
+        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM reap_deferred_until - clock_timestamp()))::float8)
+         FROM job_queue WHERE id = $1",
+    )
+    .bind(malformed)
+    .execute(&pool)
+    .await
+    .expect("wait until retry is eligible again");
+    let second = reap_expired_leases_with_diagnostics(&pool, 1, 1)
+        .await
+        .expect("late pass");
+    assert_eq!(second.deferred_row_error_count, 0);
+    assert_eq!(second.summary.processed, 1);
+    assert_eq!(load_job(&pool, healthy).await.status(), JobStatus::Pending);
+    let retry = reap_expired_leases_with_diagnostics(&pool, 1, 1)
+        .await
+        .expect("retry malformed row");
+    assert_eq!(retry.deferred_row_errors[0].job_id, malformed);
+    assert_eq!(
+        retry.deferred_row_errors[0].lease_decode_error,
+        error.lease_decode_error
+    );
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn only_a_leased_job_can_hold_a_finite_deferral_until_its_status_changes() {
+    use runledger_postgres::jobs::{JobLeaseState, ReapEligibility};
+
+    let (pool, database) = setup_ephemeral_pool("reaper_deferral_state", 2).await;
+    let kind = JobType::new(HEALTHY_JOB_TYPE);
+    register_job_definition(&pool, kind, 3).await;
+    let id = enqueue_healthy_job(&pool).await;
+    let defer = |value: &'static str| {
+        sqlx::query(
+            "UPDATE job_queue SET reap_deferred_until = $2::text::timestamptz WHERE id = $1",
+        )
+        .bind(id)
+        .bind(value)
+        .execute(&pool)
+    };
+    let constraint = |error: sqlx::Error| {
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("chk_job_queue_reap_deferral")
+        );
+    };
+    constraint(defer("2030-01-01 UTC").await.expect_err("pending deferral"));
+    claim_one(&pool, "worker", kind).await;
+    for value in [
+        "infinity",
+        "-infinity",
+        "262143-01-01 UTC",
+        "270000-01-01 UTC",
+    ] {
+        constraint(defer(value).await.expect_err("unrepresentable deadline"));
+    }
+    defer("2030-01-01 UTC").await.expect("store lease deadline");
+    sqlx::query("UPDATE job_queue SET status = status WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("same status");
+    assert!(matches!(
+        load_job(&pool, id).await.lease,
+        JobLeaseState::Leased {
+            reap_eligibility: ReapEligibility::DeferredUntil(_),
+            ..
+        }
+    ));
+    // A writer using only pre-upgrade columns can retire the lease.
+    sqlx::query(
+        "UPDATE job_queue SET status = 'PENDING', worker_id = NULL,
+                 lease_expires_at = NULL, last_heartbeat_at = NULL WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("retire the old lease");
+    let reclaimed = claim_one(&pool, "worker", kind).await;
+    assert!(matches!(
+        reclaimed.lease,
+        JobLeaseState::Leased {
+            reap_eligibility: ReapEligibility::OnExpiry,
+            ..
+        }
+    ));
     teardown_ephemeral_pool(pool, database).await;
 }

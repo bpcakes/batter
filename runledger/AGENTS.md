@@ -24,6 +24,8 @@ restricted to `crates.io`).
   verifies this, along with the four compiled snippets in `README.md`). See
   [IMPORT.md](IMPORT.md) for provenance.
 
+For changes to lease handoff, follow the [model and PostgreSQL verification skill](../.claude/skills/verify-runledger-lease-handoff/SKILL.md).
+
 ## Commands
 
 Run from the workspace root:

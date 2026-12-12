@@ -61,6 +61,9 @@ impl EntryPoint {
     }
 }
 
+/// Seeded `job_queue.claim_generation`.
+const SEEDED_GENERATION: i64 = 7;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttemptRowSpec {
     pub class: AttemptRowClass,
@@ -71,6 +74,8 @@ pub struct AttemptRowSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RowSpec {
     pub run_number: i32,
+    /// Nonzero, so "rises by exactly one on a claim" is a real check.
+    pub claim_generation: i64,
     pub status: StatusClass,
     pub attempt: i32,
     pub max_attempts: i32,
@@ -101,6 +106,7 @@ impl RowSpec {
 const fn leased_base(attempt_row: AttemptRowClass, lease_expires_at: TimestampClass) -> RowSpec {
     RowSpec {
         run_number: 1,
+        claim_generation: SEEDED_GENERATION,
         status: StatusClass::Leased,
         attempt: 1,
         max_attempts: MAX_ATTEMPTS,
@@ -119,11 +125,20 @@ const fn leased_base(attempt_row: AttemptRowClass, lease_expires_at: TimestampCl
     }
 }
 
+/// The fresh companion's generation is distinct from the probe's claim history.
+pub const fn companion_spec(entry: EntryPoint) -> RowSpec {
+    RowSpec {
+        claim_generation: 0,
+        ..base_spec(entry)
+    }
+}
+
 /// The valid row each entry point is designed to act on.
 pub const fn base_spec(entry: EntryPoint) -> RowSpec {
     match entry {
         EntryPoint::Claim(..) => RowSpec {
             run_number: 1,
+            claim_generation: SEEDED_GENERATION,
             status: StatusClass::Pending,
             attempt: 0,
             max_attempts: MAX_ATTEMPTS,
@@ -184,6 +199,7 @@ pub enum Factor {
     Timestamp(TimestampField, TimestampClass),
     WorkerId(OwnerClass),
     AttemptRow(AttemptRowClass),
+    ExpiredRelease(AttemptRowClass, LegacyEventClass),
     /// Claim-only extra: a `job_attempts` row already keyed on the attempt the
     /// claim would create.
     NextAttemptRow(AttemptRowClass),
@@ -198,6 +214,8 @@ pub enum Factor {
     LaterRunMalformedClaim,
     PreviousRunCaller,
     PreviousAttemptCaller,
+    /// The same job, run, attempt and owner, from the claim before this one.
+    PreviousClaimCaller,
     Stage(StageClass),
 }
 
@@ -208,6 +226,7 @@ impl Factor {
             Self::Status(status) => spec.status = status,
             Self::LaterRun | Self::PreviousRunCaller => spec.run_number = 2,
             Self::PreviousAttemptCaller => spec.attempt = 2,
+            Self::PreviousClaimCaller => spec.claim_generation = SEEDED_GENERATION + 1,
             Self::LaterRunExhausted => {
                 spec.run_number = 2;
                 spec.attempt = spec.max_attempts;
@@ -248,6 +267,11 @@ impl Factor {
             }
             Self::Timestamp(field, value) => spec = spec.with_timestamp(field, value),
             Self::WorkerId(owner) => spec.worker_id = owner,
+            Self::ExpiredRelease(class, event) => {
+                spec.lease_expires_at = TimestampClass::Past;
+                spec.attempt_row.class = class;
+                spec.legacy_event = event;
+            }
             Self::AttemptRow(class) => {
                 spec.attempt_row = AttemptRowSpec {
                     class,
@@ -329,6 +353,7 @@ impl Factor {
             Self::ZeroAttemptWithoutAttemptRow => "attempt+attempt_row (pair)".to_owned(),
             Self::Timestamp(field, _) => field.column().to_owned(),
             Self::WorkerId(_) => "worker_id".to_owned(),
+            Self::ExpiredRelease(_, _) => "expired release with malformed attempt".to_owned(),
             Self::AttemptRow(_) => "job_attempts(current)".to_owned(),
             Self::NextAttemptRow(_) => "job_attempts(attempt+1) (extra)".to_owned(),
             Self::LegacyRunningEvent(_) => "legacy STAGE_CHANGED(running)".to_owned(),
@@ -352,7 +377,7 @@ impl Factor {
             Self::LaterRunMissingAttempt => "run_number+attempt_row (pair)".to_owned(),
             Self::LaterRun => "run_number".to_owned(),
             Self::LaterRunMalformedClaim => "run_number+worker_id (pair)".to_owned(),
-            Self::PreviousRunCaller | Self::PreviousAttemptCaller => {
+            Self::PreviousRunCaller | Self::PreviousAttemptCaller | Self::PreviousClaimCaller => {
                 "presented lease identity".to_owned()
             }
             Self::LaterPrestartRelease => "attempt+origin (pair)".to_owned(),
@@ -369,6 +394,7 @@ impl Factor {
             Self::Timestamp(_, value) => value.label().to_owned(),
             Self::WorkerId(owner) => owner.label().to_owned(),
             Self::AttemptRow(class) | Self::NextAttemptRow(class) => class.label().to_owned(),
+            Self::ExpiredRelease(class, event) => format!("{class:?}, {event:?}"),
             Self::LegacyRunningEvent(event) => event.label().to_owned(),
             Self::LaterRunExhausted => "2, max".to_owned(),
             Self::CanceledWithQuiescence => "retained quiescence deadline".to_owned(),
@@ -377,6 +403,7 @@ impl Factor {
             Self::LaterRunMalformedClaim => "2, unexpected owner".to_owned(),
             Self::PreviousRunCaller => "prior run, same attempt and owner".to_owned(),
             Self::PreviousAttemptCaller => "prior attempt, same run and owner".to_owned(),
+            Self::PreviousClaimCaller => "prior claim, same run, attempt and owner".to_owned(),
             Self::LaterPrestartRelease => "2, WORKER_PRESTART unstarted".to_owned(),
             Self::RunningStart(_, time) => time.sql().to_owned(),
             Self::Stage(stage) => stage.sql().to_owned(),
@@ -447,8 +474,25 @@ pub fn factors_for(entry: EntryPoint) -> Vec<Factor> {
     if matches!(entry, EntryPoint::Reaper(_)) {
         factors.extend([Factor::LaterPrestartRelease, Factor::LaterRunExhausted]);
     }
+    if entry == EntryPoint::ReleaseUnstarted {
+        factors.extend([
+            Factor::ExpiredRelease(AttemptRowClass::Absent, LegacyEventClass::Absent),
+            Factor::ExpiredRelease(
+                AttemptRowClass::PrestartUnstarted,
+                LegacyEventClass::Present(StartTime::Past),
+            ),
+            Factor::ExpiredRelease(
+                AttemptRowClass::PrestartStarted(StartTime::BeyondChrono),
+                LegacyEventClass::Absent,
+            ),
+        ]);
+    }
     if matches!(entry, EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat) {
-        factors.extend([Factor::PreviousRunCaller, Factor::PreviousAttemptCaller]);
+        factors.extend([
+            Factor::PreviousRunCaller,
+            Factor::PreviousAttemptCaller,
+            Factor::PreviousClaimCaller,
+        ]);
     }
     factors.extend(StageClass::ALL.into_iter().map(Factor::Stage));
     factors
@@ -467,7 +511,7 @@ pub enum Ineligibility {
     OwnerMismatch,
     PriorIdentity,
     StartedOrDirectAttempt,
-    LeaseExpired,
+    NoLiveExpiry,
     AttemptAboveBudget,
 }
 
@@ -506,16 +550,9 @@ pub const fn row_scope(entry: EntryPoint, spec: &RowSpec) -> RowScope {
             RowScope::NotEligible(Ineligibility::OwnerMismatch)
         }
         (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, StatusClass::Leased)
-            if matches!(
-                spec.lease_expires_at,
-                TimestampClass::Past
-                    | TimestampClass::Renewed
-                    | TimestampClass::AfterRenewal
-                    | TimestampClass::NegativeInfinity
-                    | TimestampClass::Null
-            ) =>
+            if !matches!(spec.lease_expires_at, TimestampClass::Future) =>
         {
-            RowScope::NotEligible(Ineligibility::LeaseExpired)
+            RowScope::NotEligible(Ineligibility::NoLiveExpiry)
         }
         (EntryPoint::Heartbeat, StatusClass::Leased) if spec.attempt > spec.max_attempts => {
             RowScope::NotEligible(Ineligibility::AttemptAboveBudget)

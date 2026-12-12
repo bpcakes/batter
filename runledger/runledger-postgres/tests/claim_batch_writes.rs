@@ -3,7 +3,7 @@ use runledger_core::jobs::{
     WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobQueueRecord, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
+    ClaimedJob, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
     claim_prestart_jobs_for_types, enqueue_workflow_run,
 };
 use runledger_postgres::{DbPool, Error};
@@ -83,7 +83,7 @@ async fn assert_statement_count(pool: &DbPool, expected: i64) {
     );
 }
 
-async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
+async fn assert_audit(pool: &DbPool, jobs: &[ClaimedJob], origin: &str) {
     for job in jobs {
         assert_eq!(job.status(), JobStatus::Leased);
         assert_eq!(job.owner(), Some(WORKER));
@@ -125,7 +125,7 @@ async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
     }
 }
 
-async fn claim_variant(pool: &DbPool, prestart: bool, filtered: bool) -> Vec<JobQueueRecord> {
+async fn claim_variant(pool: &DbPool, prestart: bool, filtered: bool) -> Vec<ClaimedJob> {
     let types = [JobType::new(JOB_TYPE)];
     match (prestart, filtered) {
         (false, false) => claim_jobs(pool, WORKER, 30, 16).await,
@@ -297,5 +297,131 @@ async fn every_batch_write_failure_rolls_back_leases_resources_workflows_and_aud
             .len(),
         16
     );
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn suppressed_claim_writes_roll_back_the_entire_selected_batch() {
+    let (pool, database) = setup_ephemeral_pool("claim_batch_suppressed", 1).await;
+    seed_batch(&pool).await;
+    let first: sqlx::types::Uuid = sqlx::query_scalar(
+        "UPDATE job_queue SET priority = 101 WHERE execution_resource_key = 'step-0' RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("give a resource-backed workflow step the first slot");
+    let before = durable_snapshot(&pool).await;
+    sqlx::query("CREATE FUNCTION suppress_claim_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+        .execute(&pool)
+        .await
+        .expect("create a trigger function that silently skips one row");
+    for (table, action, id_column) in [
+        ("job_queue", "UPDATE OF status", "id"),
+        ("workflow_steps", "UPDATE OF status", "job_id"),
+        ("job_attempts", "INSERT", "job_id"),
+        ("job_events", "INSERT", "job_id"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER suppress_claim_row BEFORE {action} ON {table}
+             FOR EACH ROW WHEN (NEW.{id_column} = '{first}'::uuid)
+             EXECUTE FUNCTION suppress_claim_row()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("suppress this job's claim write");
+        for limit in [1, 16] {
+            let result = claim_prestart_jobs(&pool, WORKER, 30, limit).await;
+            assert_eq!(
+                durable_snapshot(&pool).await,
+                before,
+                "{table}, limit {limit}"
+            );
+            let Err(Error::QueryError(error)) = result else {
+                panic!("expected an incomplete claim batch error for {table}, limit {limit}");
+            };
+            assert_eq!(error.code(), "job.claim_batch_mismatch");
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER suppress_claim_row ON {table}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("restore ordinary claim writes");
+    }
+    let jobs = claim_prestart_jobs(&pool, WORKER, 30, 16)
+        .await
+        .expect("claim the batch after repair");
+    assert_eq!(jobs.len(), 16);
+    assert!(jobs.iter().any(|job| job.id == first));
+    assert_audit(&pool, &jobs, "WORKER_PRESTART").await;
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn claim_checks_the_requested_identity_and_audit_after_triggers() {
+    let (pool, database) = setup_ephemeral_pool("claim_batch_rewrites", 1).await;
+    seed_batch(&pool).await;
+    let before = durable_snapshot(&pool).await;
+    for (trigger, table, body, code) in [
+        (
+            "TRIGGER rewrite_claim BEFORE UPDATE OF status ON job_queue",
+            "job_queue",
+            "IF NEW.execution_resource_key IS NULL THEN NEW.worker_id := 'other-worker'; END IF; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "TRIGGER rewrite_claim AFTER UPDATE OF status ON job_queue",
+            "job_queue",
+            "UPDATE job_queue SET claim_generation = OLD.claim_generation WHERE id = NEW.id; RETURN NULL",
+            "job.claim_generation_not_advanced",
+        ),
+        (
+            "TRIGGER rewrite_claim BEFORE INSERT ON job_attempts",
+            "job_attempts",
+            "NEW.attempt := NEW.attempt + 1; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "TRIGGER rewrite_claim BEFORE INSERT ON job_events",
+            "job_events",
+            "SELECT id, run_number, attempt INTO NEW.job_id, NEW.run_number, NEW.attempt
+          FROM job_queue WHERE status = 'LEASED' ORDER BY id LIMIT 1; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "CONSTRAINT TRIGGER rewrite_claim AFTER INSERT ON job_events DEFERRABLE INITIALLY DEFERRED",
+            "job_events",
+            "UPDATE job_queue SET worker_id = 'other-worker' WHERE id = NEW.job_id
+          AND execution_resource_key IS NULL; RETURN NULL",
+            "job.claim_batch_mismatch",
+        ),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION rewrite_claim() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN {body}; END $$;
+             CREATE {trigger}
+             FOR EACH ROW EXECUTE FUNCTION rewrite_claim()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install claim rewrite");
+        let failure = claim_prestart_jobs(&pool, WORKER, 30, 16).await;
+        assert!(
+            matches!(failure, Err(Error::QueryError(ref e)) if e.code() == code),
+            "{trigger}: {failure:?}"
+        );
+        assert_eq!(durable_snapshot(&pool).await, before, "{trigger}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER rewrite_claim ON {table}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("remove claim rewrite");
+    }
+    let jobs = claim_prestart_jobs(&pool, WORKER, 30, 16)
+        .await
+        .expect("claim after repair");
+    assert_eq!(jobs.len(), 16);
+    assert_audit(&pool, &jobs, "WORKER_PRESTART").await;
     teardown_ephemeral_pool(pool, database).await;
 }

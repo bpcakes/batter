@@ -78,6 +78,33 @@ pub(super) async fn reap_rows(
             }
         }
     }
+    // All row statements and their AFTER triggers have finished. Check even
+    // promises beyond the diagnostic sample limit while we still hold the locks.
+    if !outcome.promised_retries.is_empty() {
+        super::super::finish_deferred_writes_tx(tx).await?;
+        let retries = &outcome.promised_retries;
+        let ids: Vec<_> = retries.iter().map(|(row, _)| row.job_id).collect();
+        let runs: Vec<_> = retries.iter().map(|(row, _)| row.run_number).collect();
+        let attempts: Vec<_> = retries.iter().map(|(row, _)| row.attempt).collect();
+        let deadlines: Vec<_> = retries.iter().map(|(_, deadline)| *deadline).collect();
+        let missing = sqlx::query_scalar!(
+            "SELECT p.id AS \"id!\" FROM unnest($1::uuid[], $2::int[], $3::int[], $4::timestamptz[])
+                 AS p(id, run_number, attempt, deadline)
+             WHERE NOT EXISTS (SELECT FROM job_queue j WHERE j.id = p.id AND j.status = 'LEASED'
+                 AND j.run_number = p.run_number AND j.attempt = p.attempt
+                 AND j.reap_deferred_until = p.deadline)
+             LIMIT 1",
+            &ids, &runs, &attempts, &deadlines,
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| {
+            Error::from_query_sqlx_with_context("verify reaper retry deadlines", error)
+        })?;
+        if let Some(id) = missing {
+            return Err(super::deferral_not_persisted(id));
+        }
+    }
     Ok(outcome)
 }
 

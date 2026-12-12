@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE job_queue\n         SET reap_deferred_until = retry.deadline\n         FROM (VALUES (statement_timestamp() + ($3::bigint * interval '1 millisecond'))) AS retry(deadline)\n         WHERE id = $1\n           AND run_number = $2\n           AND status = 'LEASED'\n         RETURNING retry.deadline AS \"deadline!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deadline!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8192e23ff7144fb2d5c420ed7600d74132ae3691efc68e1856f7ddcf2793415e"
+}

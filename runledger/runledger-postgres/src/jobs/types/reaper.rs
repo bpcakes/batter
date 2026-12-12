@@ -125,7 +125,9 @@ pub struct ReapExpiredLeasesDetailedResult {
     pub deferred_row_errors: Vec<ReapExpiredLeaseDeferredError>,
     /// Quiesced reusable workflow claims removed in the bounded cleanup pass.
     pub workflow_active_claims_released: u64,
-    /// Stale execution-resource claims removed in the bounded cleanup pass.
+    /// Execution-resource claims removed after cancellation quiescence or expiry
+    /// without a matching leased owner. A deferred owner's reservation stays in
+    /// place and leaves the cleanup slots available to other resources.
     pub execution_resource_claims_released: u64,
     pub cleanup_errors: Vec<ReapExpiredLeaseCleanupError>,
 }

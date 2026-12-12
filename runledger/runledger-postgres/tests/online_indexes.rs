@@ -79,12 +79,16 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
     assert!(report.built().is_empty());
     assert_eq!(
         report.deferred(),
-        &DECLARED_INDEXES[..2],
-        "the adoptable pair waits for the earlier pending migration"
+        [
+            DECLARED_INDEXES[0],
+            DECLARED_INDEXES[1],
+            DECLARED_INDEXES[5]
+        ],
+        "the adoptable indexes waits for the earlier pending migration"
     );
     assert_eq!(
         report.external_build_blocks(),
-        &DECLARED_INDEXES[2..],
+        &DECLARED_INDEXES[2..5],
         "indexes on an existing table still block under external tooling"
     );
     database.pool().close().await;
@@ -96,10 +100,10 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
         .expect("preparation before the cutover migration");
     assert_eq!(report.built(), &DECLARED_INDEXES[..2]);
     assert!(report.already_valid().is_empty());
-    assert!(report.deferred().is_empty());
+    assert_eq!(report.deferred(), &DECLARED_INDEXES[5..]);
     assert_eq!(
         report.external_build_blocks(),
-        &DECLARED_INDEXES[2..],
+        &DECLARED_INDEXES[2..5],
         "indexes without IF NOT EXISTS stay blocking under external tooling"
     );
     let report = prepare_online_indexes_for_external_migrator(&database)

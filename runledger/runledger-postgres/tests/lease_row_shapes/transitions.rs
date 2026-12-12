@@ -5,13 +5,13 @@ use chrono::TimeDelta;
 use runledger_core::jobs::JobStatus;
 
 use super::artifacts::{self, Audit};
-use super::cells::{ClaimEntry, EntryPoint, RowScope, RowSpec, row_scope};
+use super::cells::{ClaimEntry, EntryPoint, RowScope, row_scope};
 use super::domain::{AttemptRowClass, CALLER};
 use super::invoke::{
     CallOutcome, CapturedEvent, ClaimCall, ClaimRejection, DeferralCause, RELEASE_RETRY_DELAY_MS,
     ReapReceipt, ReapedDisposition,
 };
-use super::observe::{ReadBack, RowDelta, persisted_deadline};
+use super::observe::{Deadline, ReadBack, RowDelta, persisted_deadline};
 use super::oracle::{Clause, Evidence, OddReport, PassClause};
 use super::queue_write::QueueWrite;
 use super::seed::CellRows;
@@ -52,7 +52,7 @@ pub fn claim_matches_return(evidence: &Evidence<'_>, calls: &[ClaimCall]) -> boo
             evidence,
             TimeDelta::seconds(i64::from(super::invoke::CLAIM_LEASE_SECONDS)),
         )
-        && evidence.after.matches_record(receipt)
+        && evidence.after.matches_claim(receipt)
         && receipt.status() == JobStatus::Leased
         && receipt.run_number == evidence.spec.run_number
         && receipt.owner() == Some(CALLER)
@@ -152,14 +152,17 @@ pub fn reaper(
             if !evidence.delta.only_deferral_columns() && *evidence.delta != RowDelta::Unchanged {
                 return Err(Clause::ForbiddenDeferralWrite);
             }
-            if retry_deadline(evidence, delay_ms).is_none() {
+            if persisted_deadline(
+                evidence.before,
+                evidence.after,
+                Deadline::ReaperDeferral,
+                TimeDelta::milliseconds(i64::from(delay_ms)),
+            )
+            .is_none()
+            {
                 return Err(Clause::InvalidDeferralDeadline);
             }
-            let deferred = RowSpec {
-                next_run_at: super::domain::TimestampClass::Future,
-                ..*evidence.spec
-            };
-            if !deferred.expects_read(evidence.post) {
+            if !evidence.spec.expects_read(evidence.post) {
                 return Err(Clause::WrongSeedRead);
             }
             Ok(PassClause::ReportedDeferral)
@@ -179,8 +182,7 @@ fn retry_deadline(evidence: &Evidence<'_>, delay_ms: i32) -> Option<chrono::Date
     persisted_deadline(
         evidence.before,
         evidence.after,
-        "updated_at",
-        "next_run_at",
+        Deadline::FromTransaction("next_run_at"),
         TimeDelta::milliseconds(i64::from(delay_ms)),
     )
 }

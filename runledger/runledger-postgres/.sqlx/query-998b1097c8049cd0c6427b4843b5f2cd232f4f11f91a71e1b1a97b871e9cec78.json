@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id AS \"id!\" FROM unnest($1::uuid[], $2::int[], $3::int[], $4::timestamptz[])\n                 AS p(id, run_number, attempt, deadline)\n             WHERE NOT EXISTS (SELECT FROM job_queue j WHERE j.id = p.id AND j.status = 'LEASED'\n                 AND j.run_number = p.run_number AND j.attempt = p.attempt\n                 AND j.reap_deferred_until = p.deadline)\n             LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int4Array",
+        "Int4Array",
+        "TimestamptzArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "998b1097c8049cd0c6427b4843b5f2cd232f4f11f91a71e1b1a97b871e9cec78"
+}

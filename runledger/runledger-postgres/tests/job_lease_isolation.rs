@@ -42,7 +42,7 @@ const WHITESPACE_OWNER_ROLLOUT_GATE_SQL: &str = "SELECT COUNT(*)
 const WHITESPACE_OWNER_REMEDIATION_SQL: &str = "WITH repaired AS (
         UPDATE job_queue
         SET worker_id = 'legacy-blank-owner-remediation',
-            next_run_at = LEAST(next_run_at, now()),
+            reap_deferred_until = NULL,
             updated_at = now()
         WHERE status = 'LEASED'
           AND lease_expires_at IS NOT NULL
@@ -169,7 +169,7 @@ async fn enqueue_with_priority(
     }
 }
 
-async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
+async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::ClaimedJob {
     claim_jobs(pool, worker_id, 30, 1)
         .await
         .expect("claim job")
@@ -177,22 +177,16 @@ async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::
         .expect("expected one claimed job")
 }
 
-async fn assert_deferred_row_stays_fenced(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-) {
-    let (status, lease_expired, next_run_future): (String, bool, bool) = sqlx::query_as(
+async fn assert_deferred_row_stays_fenced(pool: &DbPool, identity: JobLeaseIdentity<'_>) {
+    let (status, lease_expired, reaper_retry_future): (String, bool, bool) = sqlx::query_as(
         "SELECT
             status::text,
             lease_expires_at < now(),
-            next_run_at > now()
+            reap_deferred_until > now()
          FROM job_queue
          WHERE id = $1",
     )
-    .bind(job_id)
+    .bind(identity.job_id())
     .fetch_one(pool)
     .await
     .expect("load deferred fencing columns");
@@ -202,11 +196,10 @@ async fn assert_deferred_row_stays_fenced(
         "deferring a malformed row must keep lease_expires_at expired"
     );
     assert!(
-        next_run_future,
-        "deferring a malformed row must postpone only next_run_at"
+        reaper_retry_future,
+        "deferring a malformed row must postpone only reap_deferred_until"
     );
 
-    let identity = JobLeaseIdentity::new(job_id, run_number, attempt, worker_id);
     assert_lease_owner_mismatch(
         heartbeat_job_for_lease(pool, identity, 30)
             .await
@@ -281,7 +274,7 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
             run_update(&pool, "DELETE FROM job_attempts WHERE job_id = $1", id).await;
         }
         run_update(&pool, sql, id).await;
-        malformed.push((id, claim.run_number, claim.attempt(), label, expected));
+        malformed.push((claim, expected));
     }
 
     let healthy_id = enqueue_with_priority(&pool, 50, None, &payload).await;
@@ -304,15 +297,15 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
     assert_eq!(result.execution_resource_claims_released, 1);
     assert_eq!(result.deferred_row_error_count, malformed.len());
 
-    for (id, run_number, attempt, owner, expected) in &malformed {
+    for (claim, expected) in &malformed {
         let entry = result
             .deferred_row_errors
             .iter()
-            .find(|err| err.job_id == *id)
+            .find(|err| err.job_id == claim.id)
             .expect("deferred error entry for malformed row");
         assert_eq!(entry.lease_decode_error, Some(*expected));
         assert!(!entry.error_message.contains(SECRET_MARKER));
-        assert_deferred_row_stays_fenced(&pool, *id, *run_number, *attempt, owner).await;
+        assert_deferred_row_stays_fenced(&pool, claim.identity()).await;
     }
 
     let immediate_follow_up = reap_expired_leases_with_diagnostics(&pool, 10, 60_000)
@@ -321,6 +314,144 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
     assert_eq!(immediate_follow_up.summary.processed, 0);
     assert_eq!(immediate_follow_up.deferred_row_error_count, 0);
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn reaper_only_reports_the_retry_deadline_that_was_persisted() {
+    let (pool, database) = setup_ephemeral_pool("reap_deferral_write", 3).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let payload = json!({});
+    let malformed = enqueue_with_priority(&pool, 100, None, &payload).await;
+    let healthy = enqueue_with_priority(&pool, 100, None, &payload).await;
+    assert_eq!(
+        claim_jobs(&pool, "owner", 60, 2)
+            .await
+            .expect("claim both jobs")
+            .len(),
+        2
+    );
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = NULL WHERE id = $1",
+        malformed,
+    )
+    .await;
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+        healthy,
+    )
+    .await;
+
+    for (trigger, timing, deferrability, body) in [
+        ("TRIGGER", "BEFORE", "", "RETURN NULL"),
+        (
+            "TRIGGER",
+            "BEFORE",
+            "",
+            "NEW.reap_deferred_until := statement_timestamp(); RETURN NEW",
+        ),
+        (
+            "TRIGGER",
+            "AFTER",
+            "",
+            "UPDATE job_queue SET reap_deferred_until = NULL WHERE id = NEW.id; RETURN NULL",
+        ),
+        (
+            "CONSTRAINT TRIGGER",
+            "AFTER",
+            "DEFERRABLE INITIALLY DEFERRED",
+            "UPDATE job_queue SET reap_deferred_until = NULL WHERE id = NEW.id; RETURN NULL",
+        ),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION disrupt_retry() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN {body}; END $$;
+             CREATE {trigger} disrupt_retry {timing} UPDATE OF reap_deferred_until ON job_queue {deferrability}
+             FOR EACH ROW WHEN (NEW.reap_deferred_until IS NOT NULL) EXECUTE FUNCTION disrupt_retry()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("inject a failed retry write");
+        let failure = reap_expired_leases_with_diagnostics(&pool, 1, 60_000).await;
+        assert!(
+            matches!(failure, Err(Error::QueryError(ref e)) if e.code() == "reaper.deferral_not_persisted"),
+            "{failure:?}"
+        );
+        let deadline: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT reap_deferred_until FROM job_queue WHERE id = $1")
+                .bind(malformed)
+                .fetch_one(&pool)
+                .await
+                .expect("check rolled-back deadline");
+        assert!(deadline.is_none());
+        sqlx::query("DROP TRIGGER disrupt_retry ON job_queue")
+            .execute(&pool)
+            .await
+            .expect("restore retry write");
+    }
+    let report = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("defer malformed job");
+    assert_eq!(report.deferred_row_errors[0].job_id, malformed);
+    let next = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("reap next due job");
+    assert_eq!(next.reaped_leases[0].job_id, healthy);
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn deferred_resource_owner_leaves_cleanup_capacity_for_quiesced_jobs() {
+    let (pool, database) = setup_ephemeral_pool("postgres_deferred_resource_cleanup", 4).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let payload = json!({});
+    let deferred = enqueue_with_priority(&pool, 100, Some("deferred"), &payload).await;
+    let owner = claim_one(&pool, "resource-owner").await;
+    assert_eq!(owner.id, deferred);
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = now() - interval '1 day',
+                              last_heartbeat_at = NULL WHERE id = $1",
+        deferred,
+    )
+    .await;
+
+    let canceled = enqueue_with_priority(&pool, 100, Some("quiesced"), &payload).await;
+    assert_eq!(claim_one(&pool, "canceling-owner").await.id, canceled);
+    cancel_job(&pool, None, canceled, Some("cancel before expiry"))
+        .await
+        .expect("cancel resource job");
+    run_update(
+        &pool,
+        "UPDATE job_execution_resource_claims SET release_after = now() - interval '1 second'
+         WHERE job_id = $1 AND release_after IS NOT NULL",
+        canceled,
+    )
+    .await;
+
+    enqueue_with_priority(&pool, 200, Some("deferred"), &payload).await;
+    let successor = enqueue_with_priority(&pool, 100, Some("quiesced"), &payload).await;
+    let pass = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("reap with one slot");
+    assert!(pass.cleanup_errors.is_empty());
+    assert_eq!(pass.deferred_row_errors.len(), 1);
+    assert_eq!(pass.deferred_row_errors[0].job_id, deferred);
+    assert_eq!(
+        pass.deferred_row_errors[0].lease_decode_error,
+        Some(JobLeaseDecodeError::LeasedMissingHeartbeat)
+    );
+    assert_eq!(pass.execution_resource_claims_released, 1);
+    assert_deferred_row_stays_fenced(&pool, owner.identity()).await;
+    assert_eq!(claim_one(&pool, "new-owner").await.id, successor);
+    assert!(
+        claim_jobs(&pool, "another-owner", 30, 1)
+            .await
+            .expect("poll for deferred resource")
+            .is_empty()
+    );
     teardown_ephemeral_pool(pool, database).await;
 }
 
@@ -452,19 +583,9 @@ async fn release_unstarted_job_claim_rejects_prestart_legacy_running_event_and_m
     .await
     .expect("insert legacy running event");
 
-    let err = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "worker-prestart-release",
-        ),
-        "SHUTDOWN",
-        0,
-    )
-    .await
-    .expect_err("matching owner must not release a prestart attempt with legacy running event");
+    let err = release_unstarted_job_claim(&pool, claim.identity(), "SHUTDOWN", 0)
+        .await
+        .expect_err("matching owner must not release a prestart attempt with legacy running event");
     assert_lease_decode_error(err, JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent);
 
     let after = get_job_by_id(&pool, None, claim.id)
@@ -502,19 +623,9 @@ async fn release_unstarted_job_claim_rejects_prestart_legacy_running_event_and_m
     )
     .await;
 
-    let err = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            missing_claim.id,
-            missing_claim.run_number,
-            missing_claim.attempt(),
-            "worker-prestart-missing",
-        ),
-        "SHUTDOWN",
-        0,
-    )
-    .await
-    .expect_err("matching owner must reject missing attempt row");
+    let err = release_unstarted_job_claim(&pool, missing_claim.identity(), "SHUTDOWN", 0)
+        .await
+        .expect_err("matching owner must reject missing attempt row");
     assert_lease_decode_error(err, JobLeaseDecodeError::MissingAttemptRow);
 
     teardown_ephemeral_pool(pool, database).await;

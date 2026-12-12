@@ -2861,6 +2861,7 @@ dependencies = [
  "chrono",
  "cron",
  "runledger-core",
+ "runledger-postgres",
  "runledger-test-support",
  "serde",
  "serde_json",

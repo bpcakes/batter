@@ -6,8 +6,8 @@
 use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    CanceledJobLease, JobAttemptNumber, JobDefinitionUpsert, JobEnqueue, JobLeaseOwner,
-    JobLeaseState, JobQueueRecord, claim_jobs, enqueue_job, upsert_job_definition_tx,
+    CanceledJobLease, ClaimedJob, JobAttemptNumber, JobDefinitionUpsert, JobEnqueue, JobLeaseOwner,
+    JobLeaseState, claim_jobs, enqueue_job, upsert_job_definition_tx,
 };
 use serde_json::Value;
 use sqlx::types::Uuid;
@@ -94,7 +94,17 @@ pub async fn enqueue_test_job(
     .expect("enqueue test job")
 }
 
-pub async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
+/// Reads the generation that no library API exposes, for tests that build an
+/// identity with one deliberately wrong field.
+pub async fn claim_generation(pool: &DbPool, job_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT claim_generation FROM job_queue WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .expect("read claim generation")
+}
+
+pub async fn claim_one_job(pool: &DbPool, worker_id: &str) -> ClaimedJob {
     claim_jobs(pool, worker_id, 30, 1)
         .await
         .expect("claim job")
@@ -111,6 +121,7 @@ pub fn test_lease_for_status(status: JobStatus) -> JobLeaseState {
             prior_attempt: None,
         },
         JobStatus::Leased => JobLeaseState::Leased {
+            reap_eligibility: runledger_postgres::jobs::ReapEligibility::OnExpiry,
             owner: JobLeaseOwner::new("worker-test").expect("non-blank owner"),
             expiry: now,
             heartbeat: now,

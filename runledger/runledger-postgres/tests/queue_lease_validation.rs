@@ -4,7 +4,7 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     JobQueueRecord, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
-    claim_prestart_jobs_for_types, enqueue_workflow_run, get_job_by_id, heartbeat_job,
+    claim_prestart_jobs_for_types, enqueue_workflow_run, get_job_by_id, heartbeat_job_for_lease,
     list_job_events, list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
@@ -408,16 +408,9 @@ async fn heartbeat_rejects_non_positive_lease_duration_without_mutating_lease() 
 
     for lease_duration_seconds in [0, -1] {
         assert_invalid_lease_duration_error(
-            heartbeat_job(
-                &pool,
-                job.id,
-                job.run_number,
-                job.attempt(),
-                &worker_id,
-                lease_duration_seconds,
-            )
-            .await
-            .expect_err("non-positive heartbeat lease duration should be rejected"),
+            heartbeat_job_for_lease(&pool, job.identity(), lease_duration_seconds)
+                .await
+                .expect_err("non-positive heartbeat lease duration should be rejected"),
         );
         assert_job_unchanged(&pool, job_id, &before).await;
         assert_event_types(

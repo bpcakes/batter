@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_attempts (\n            job_id,\n            run_number,\n            attempt,\n            worker_id,\n            leased_at,\n            started_at,\n            claim_origin,\n            execution_started_persisted_at\n         )\n         SELECT id, run_number, attempt, $2, now(), now(), $3, NULL\n         FROM job_queue\n         WHERE id = ANY($1::uuid[])\n         RETURNING job_id, run_number, attempt",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "job_attempts",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_number",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_attempts",
+            "name": "run_number"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_attempts",
+            "name": "attempt"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3af0abf2e727161f6b911b7ccb95b88fd322fd00b64cd96f1a99d7503deafab6"
+}

@@ -5,6 +5,7 @@ use crate::{DbTx, Error, Result};
 
 use super::super::super::errors::{lease_owner_mismatch_error, validate_completion_progress};
 use super::super::super::types::JobLeaseIdentity;
+use super::super::MAX_LEASE_EXPIRY;
 pub(super) use super::super::lifecycle_timeouts::{
     cap_bounded_job_lifecycle_timeouts_tx,
     cap_job_row_lock_timeout_tx as cap_completion_job_row_lock_timeout_tx,
@@ -73,14 +74,17 @@ pub(super) async fn lock_live_job_lease_with_current_timeouts_tx(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $5
            AND status = 'LEASED'
-           AND lease_expires_at IS NOT NULL
            AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $6
          FOR UPDATE"#,
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
+        identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .fetch_optional(&mut **tx)
     .await
@@ -113,9 +117,9 @@ pub(super) async fn finish_successful_attempt_tx(
          WHERE job_id = $1
            AND run_number = $2
            AND attempt = $3",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
     )
     .execute(&mut **tx)
     .await

@@ -45,6 +45,9 @@ pub async fn reap_expired_leases_with_terminal_records(
     Ok(result.summary)
 }
 
+/// Reaps due leases and reports row failures whose retry deadlines committed.
+/// If the database skips or changes a required retry deadline, the batch rolls
+/// back and returns `reaper.deferral_not_persisted`.
 pub async fn reap_expired_leases_with_diagnostics(
     pool: &DbPool,
     limit: i64,
@@ -68,14 +71,20 @@ async fn reap_expired_lease_batch(
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
 
+    // Keep this due-time expression aligned with idx_job_queue_reap_due.
+    // 262143 starts the first year above chrono's UTC range. An unreadable
+    // expiry is due for diagnosis immediately or at its reported retry, while
+    // a decodable future expiry still protects the live worker.
     let rows = sqlx::query!(
         "SELECT
             jq.id,
             jq.run_number,
             jq.status::text AS \"status!\",
             jq.attempt,
+            jq.claim_generation,
             jq.max_attempts,
             jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
+            jq.reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             jq.started_at AS \"started_at: RawPgTimestamp\",
@@ -104,11 +113,12 @@ async fn reap_expired_lease_batch(
            ON ja.job_id = jq.id
           AND ja.run_number = jq.run_number
           AND ja.attempt = jq.attempt
-         WHERE jq.status = 'LEASED'
-           AND jq.lease_expires_at IS NOT NULL
-           AND jq.lease_expires_at < now()
-           AND jq.next_run_at <= now()
-         ORDER BY jq.lease_expires_at ASC
+         CROSS JOIN LATERAL (VALUES (GREATEST(
+        CASE WHEN jq.lease_expires_at < (make_date(262143, 1, 1)::timestamp AT TIME ZONE 'UTC')
+             THEN jq.lease_expires_at END,
+        jq.reap_deferred_until, '-infinity'::timestamptz))) AS reaper(due_at)
+         WHERE jq.status = 'LEASED' AND reaper.due_at <= now()
+         ORDER BY reaper.due_at, jq.id
          FOR UPDATE OF jq SKIP LOCKED
          LIMIT $1",
         limit,
@@ -130,6 +140,7 @@ async fn reap_expired_lease_batch(
                     status: db_row.status,
                     attempt: db_row.attempt,
                     next_run_at: db_row.next_run_at,
+                    reap_deferred_until: db_row.reap_deferred_until,
                     lease_expires_at: db_row.lease_expires_at,
                     last_heartbeat_at: db_row.last_heartbeat_at,
                     worker_id: db_row.worker_id,
@@ -149,6 +160,7 @@ async fn reap_expired_lease_batch(
                     job_id: db_row.id,
                     run_number: db_row.run_number,
                     attempt: lease.attempt.get(),
+                    claim_generation: db_row.claim_generation,
                     max_attempts: db_row.max_attempts,
                     job_type: parse_job_type_name(db_row.job_type)?,
                     organization_id: db_row.organization_id,
@@ -226,29 +238,37 @@ async fn defer_failed_row(
     outcome: &mut ReapExpiredLeaseBatchOutcome,
     error: &Error,
 ) -> Result<()> {
-    log_sanitized_deferred_row_error(identity, error);
-    // Defer the reaper's own retry schedule on `next_run_at` without touching
-    // `lease_expires_at`. Extending `lease_expires_at` would restore the
-    // expired worker's write authority on live-lease checks (heartbeat,
-    // progress, completion) and extend any execution resource claim. Keeping
-    // `lease_expires_at` unchanged preserves fencing while preventing malformed
-    // or lock-contended rows from starving healthy leases or cleanup.
-    sqlx::query!(
+    log_sanitized_row_error(identity, error);
+    // Each deferral statement starts after lock preparation or row rollback.
+    // Grant the retry interval from that point, preserving worker expiry and
+    // the job schedule. The queue trigger owns updated_at (transaction time).
+    let deadline = sqlx::query_scalar!(
         "UPDATE job_queue
-         SET next_run_at = now() + ($3::bigint * interval '1 millisecond'),
-             updated_at = now()
+         SET reap_deferred_until = retry.deadline
+         FROM (VALUES (statement_timestamp() + ($3::bigint * interval '1 millisecond'))) AS retry(deadline)
          WHERE id = $1
            AND run_number = $2
-           AND status = 'LEASED'",
+           AND status = 'LEASED'
+         RETURNING retry.deadline AS \"deadline!\"",
         identity.job_id,
         identity.run_number,
         i64::from(default_retry_delay_ms),
     )
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap defer failed row", error))?;
-    outcome.record_deferred_row_error(identity, error);
+    let deadline = deadline.ok_or_else(|| deferral_not_persisted(identity.job_id))?;
+    outcome.record_deferred_row_error(identity, deadline, error);
     Ok(())
+}
+
+fn deferral_not_persisted(job_id: Uuid) -> Error {
+    Error::QueryError(crate::QueryError::from_classified(
+        crate::QueryErrorCategory::Internal,
+        "reaper.deferral_not_persisted",
+        "The database did not persist the reaper retry deadline.",
+        format!("reap defer failed row: job_id={job_id}"),
+    ))
 }
 
 async fn cleanup_reaped_lease_coordination(
@@ -293,7 +313,7 @@ async fn cleanup_expired_execution_resource_claims(pool: &DbPool, limit: i64) ->
 struct ReapExpiredLeaseBatchOutcome {
     processed: i64,
     reaped_leases: Vec<ReapedLeaseRecord>,
-    deferred_row_error_count: usize,
+    promised_retries: Vec<(ReapRowIdentity, DateTime<Utc>)>,
     deferred_row_errors: Vec<ReapExpiredLeaseDeferredError>,
 }
 
@@ -308,8 +328,13 @@ impl ReapExpiredLeaseBatchOutcome {
             .push(reaped_lease_record(row, disposition));
     }
 
-    fn record_deferred_row_error(&mut self, identity: ReapRowIdentity, error: &Error) {
-        self.deferred_row_error_count += 1;
+    fn record_deferred_row_error(
+        &mut self,
+        identity: ReapRowIdentity,
+        deadline: DateTime<Utc>,
+        error: &Error,
+    ) {
+        self.promised_retries.push((identity, deadline));
 
         if self.deferred_row_errors.len() >= MAX_DEFERRED_ROW_ERRORS {
             return;
@@ -335,7 +360,7 @@ impl ReapExpiredLeaseBatchOutcome {
         let Self {
             processed,
             reaped_leases,
-            deferred_row_error_count,
+            promised_retries,
             deferred_row_errors,
         } = self;
         let ReapExpiredLeaseCleanupOutcome {
@@ -350,7 +375,7 @@ impl ReapExpiredLeaseBatchOutcome {
                 terminal_dead_lettered: terminal_dead_lettered_from(&reaped_leases),
             },
             reaped_leases,
-            deferred_row_error_count,
+            deferred_row_error_count: promised_retries.len(),
             deferred_row_errors,
             workflow_active_claims_released,
             execution_resource_claims_released,
@@ -420,6 +445,7 @@ struct ReapExpiredLeaseRow {
     job_id: Uuid,
     run_number: i32,
     attempt: i32,
+    claim_generation: i64,
     max_attempts: i32,
     job_type: runledger_core::jobs::JobTypeName,
     organization_id: Option<Uuid>,
@@ -536,15 +562,15 @@ fn failure_transition_for(row: &ReapExpiredLeaseRow) -> ExpiredLeaseTransition<'
     )
 }
 
-fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
+fn log_sanitized_row_error(identity: ReapRowIdentity, error: &Error) {
     match error {
-        Error::RollbackFailure(_) => log_sanitized_deferred_row_non_query_error(
+        Error::RollbackFailure(_) => log_sanitized_row_non_query_error(
             identity,
             "RollbackFailure",
             "db.rollback_failed",
             "reaper row operation and rollback both failed",
         ),
-        Error::CommitUnconfirmed(_) => log_sanitized_deferred_row_non_query_error(
+        Error::CommitUnconfirmed(_) => log_sanitized_row_non_query_error(
             identity,
             "CommitUnconfirmed",
             crate::CommitUnconfirmed::CODE,
@@ -560,22 +586,22 @@ fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
                 error_sqlstate = diagnostics.sqlstate().unwrap_or(""),
                 error_constraint = diagnostics.constraint().unwrap_or(""),
                 lease_decode_error = ?query_error.lease_decode_error(),
-                "reaper deferred expired leased job after row-level query error"
+                "reaper could not process expired leased job due to row-level query error"
             );
         }
-        Error::ConfigError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::ConfigError(_) => log_sanitized_row_non_query_error(
             identity,
             "ConfigError",
             "reaper.config_error",
             "reaper row processing failed with a configuration error",
         ),
-        Error::ConnectionError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::ConnectionError(_) => log_sanitized_row_non_query_error(
             identity,
             "ConnectionError",
             "db.connection_failed",
             "reaper row processing failed with a database connection error",
         ),
-        Error::MigrationError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::MigrationError(_) => log_sanitized_row_non_query_error(
             identity,
             "MigrationError",
             "db.migration_failed",
@@ -584,7 +610,7 @@ fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
     }
 }
 
-fn log_sanitized_deferred_row_non_query_error(
+fn log_sanitized_row_non_query_error(
     identity: ReapRowIdentity,
     variant: &'static str,
     error_code: &'static str,
@@ -598,7 +624,7 @@ fn log_sanitized_deferred_row_non_query_error(
         error_sqlstate = "",
         error_variant = variant,
         error_message = message,
-        "reaper deferred expired leased job after row-level non-query error"
+        "reaper could not process expired leased job due to row-level non-query error"
     );
 }
 
@@ -664,6 +690,7 @@ async fn reap_expired_lease_row_tx(
                     run_number: row.run_number,
                     attempt: row.attempt,
                     worker_id: row.lease_owner.as_str(),
+                    claim_generation: row.claim_generation,
                 },
                 "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
                 0,

@@ -95,19 +95,20 @@ pub enum RunledgerOperation {
     /// mixed-workload support.
     ///
     /// Covers `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs`,
-    /// `claim_prestart_jobs_for_types`, `mark_job_running`,
-    /// `release_unstarted_job_claim`, `heartbeat_job`,
-    /// `update_job_ordinary_progress`, `complete_job_success`,
-    /// `complete_job_failure`, `complete_job_continuation` and
-    /// `reap_expired_leases_with_diagnostics`, each with the `_for_lease` and
-    /// `_with_outcome` forms the native worker calls.
+    /// `claim_prestart_jobs_for_types`, `mark_job_running_for_lease`,
+    /// `release_unstarted_job_claim`, `heartbeat_job_for_lease`,
+    /// `update_job_ordinary_progress_for_lease`,
+    /// `complete_job_success_for_lease`, `complete_job_failure_for_lease`,
+    /// `complete_job_continuation_for_lease` and
+    /// `reap_expired_leases_with_diagnostics`, with the
+    /// `_with_outcome_for_lease` form of each completion.
     ///
     /// Excludes every enqueue entrypoint. This group holds no `INSERT` on
     /// `job_queue` at all, so it cannot submit work: the promoted enqueue
     /// belongs to [`Self::IntentPromotion`] and the materialized scheduled job
     /// to [`Self::ScheduledDispatch`]. Also excludes
     /// `reap_expired_leases_with_terminal_records` and the deprecated
-    /// stage-bearing `update_job_progress`, neither of which this version's
+    /// stage-bearing `update_job_progress_for_lease`, neither of which this version's
     /// requirements were derived from.
     DirectJobExecution,
     /// Durable intent promotion, including its enqueue of the promoted job.

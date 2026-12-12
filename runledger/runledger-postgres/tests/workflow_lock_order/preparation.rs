@@ -33,13 +33,13 @@ async fn pair(pool: &DbPool, kind: JobType<'static>, max_attempts: i32) -> (Uuid
     (run.id, ids)
 }
 
-async fn expire(pool: &DbPool, ids: &[Uuid]) {
+async fn make_leases_due_in_order(pool: &DbPool, ids: &[Uuid]) {
     for (index, id) in ids.iter().enumerate() {
         sqlx::query(
             "UPDATE job_queue
              SET lease_expires_at = now() - ($2::bigint * interval '1 second'),
-                 next_run_at = now() - interval '1 second'
-             WHERE id = $1",
+                 reap_deferred_until = NULL
+             WHERE id = $1 AND status = 'LEASED'",
         )
         .bind(id)
         .bind(100 - index as i64)
@@ -83,7 +83,7 @@ async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
             .len(),
         5
     );
-    expire(
+    make_leases_due_in_order(
         &pool,
         &[
             busy_jobs[0],
@@ -113,7 +113,7 @@ async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
     }
     let untouched: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM job_queue WHERE id = ANY($1) AND status = 'LEASED'
-           AND attempt = 1 AND lease_expires_at < now() AND next_run_at > now()",
+           AND attempt = 1 AND lease_expires_at < now() AND reap_deferred_until > now()",
     )
     .bind(&busy_jobs[..])
     .fetch_one(&pool)
@@ -128,7 +128,7 @@ async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
     .await
     .expect("no partial events");
     assert_eq!(failed_events, 0);
-    expire(&pool, &busy_jobs).await;
+    make_leases_due_in_order(&pool, &busy_jobs).await;
     assert_eq!(
         reap_expired_leases_with_diagnostics(&pool, 5, 60_000)
             .await
@@ -149,7 +149,7 @@ async fn first_row_rollback_keeps_the_prepared_run_lock_for_later_rows() {
     claim_jobs_for_types(&pool, "rollback-worker", 30, 2, &[kind])
         .await
         .expect("claim");
-    expire(&pool, &[first, second]).await;
+    make_leases_due_in_order(&pool, &[first, second]).await;
     const GATE: i64 = 991_382;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION test_reaper_poison() RETURNS trigger LANGUAGE plpgsql AS $body$
@@ -230,7 +230,7 @@ async fn competing_reapers_prepare_runs_independently_of_expiry_order() {
     claim_jobs_for_types(&pool, "two-run-worker", 30, 4, &[kind])
         .await
         .expect("claim");
-    expire(&pool, &[aj[0], bj[0], bj[1], aj[1]]).await;
+    make_leases_due_in_order(&pool, &[aj[0], bj[0], bj[1], aj[1]]).await;
     let mut gate = pool.begin().await.expect("gate");
     let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *gate)
@@ -285,7 +285,7 @@ async fn competing_reapers_prepare_runs_independently_of_expiry_order() {
             assert_eq!(error.sqlstate.as_deref(), Some("55P03"));
         }
     }
-    expire(&pool, &[aj[0], aj[1], bj[0], bj[1]]).await;
+    make_leases_due_in_order(&pool, &[aj[0], aj[1], bj[0], bj[1]]).await;
     let final_pass = reap_expired_leases_with_diagnostics(&pool, 4, 60_000)
         .await
         .expect("finish");
@@ -307,7 +307,7 @@ async fn direct_only_reaping_needs_no_workflow_run_grants() {
     claim_jobs_for_types(&pool, "restricted-worker", 30, 1, &[kind])
         .await
         .expect("claim");
-    expire(&pool, &[job]).await;
+    make_leases_due_in_order(&pool, &[job]).await;
     let role_name = format!("reaper_{}", Uuid::new_v4().simple());
     let role = Identifier::new(&role_name).expect("role");
     let policy = FragmentObjectPolicy::new(Identifier::new("public").expect("schema"));

@@ -142,7 +142,7 @@ async fn lock_job_payload_uuid_array_field_update_candidate_tx(
              status::text AS status,
              attempt,
              next_run_at,
-             lease_expires_at,
+             reap_deferred_until, lease_expires_at,
              last_heartbeat_at,
              worker_id,
              started_at,

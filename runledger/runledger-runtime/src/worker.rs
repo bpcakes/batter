@@ -14,10 +14,7 @@ mod execution_services;
 mod invocation;
 mod observers;
 
-use self::execution::{
-    ClaimedJobExecution, is_lease_owner_mismatch_error,
-    is_unstarted_claim_release_not_applicable_error,
-};
+use self::execution::{ClaimedJobExecution, is_unstarted_claim_release_refusal};
 use self::observers::TerminalObserverTasks;
 use crate::RuntimeLoopExit;
 use crate::WorkerError;
@@ -28,6 +25,12 @@ use crate::shutdown;
 
 const STOPPED_BEFORE_START_REASON: &str = "WORKER_STOPPED_BEFORE_START";
 
+/// Runs the worker until shutdown.
+///
+/// Migration: log matchers for a refused prestart release should match
+/// `Unstarted claim release did not apply.` after a running-progress failure
+/// or a stop that overtakes the claim. The warning identifies the job and
+/// attempt. An expired prestart claim may still need the reaper.
 pub async fn run_worker_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,
@@ -205,7 +208,7 @@ impl WorkerLoop {
         WorkerLoopControl::Continue
     }
 
-    async fn claim(&self, claim_limit: usize) -> Vec<jobs::JobQueueRecord> {
+    async fn claim(&self, claim_limit: usize) -> Vec<jobs::ClaimedJob> {
         match jobs::claim_prestart_jobs_for_types(
             &self.pool,
             &self.config.worker_id,
@@ -228,20 +231,13 @@ impl WorkerLoop {
     }
 
     // Each release restores the attempt, deletes the unstarted attempt row and
-    // frees any execution-resource claim. A failed release leaves the lease to
-    // reaper recovery, as for any other unreleased claim.
-    async fn release_claims_overtaken_by_stop(&self, claimed: Vec<jobs::JobQueueRecord>) {
+    // frees any execution-resource claim. Count only acknowledged releases.
+    async fn release_claims_overtaken_by_stop(&self, claimed: Vec<jobs::ClaimedJob>) {
         let mut released = 0_usize;
         for job in &claimed {
-            let identity = jobs::JobLeaseIdentity::new(
-                job.id,
-                job.run_number,
-                job.attempt(),
-                &self.config.worker_id,
-            );
             match jobs::release_unstarted_job_claim(
                 &self.pool,
-                identity,
+                job.identity(),
                 STOPPED_BEFORE_START_REASON,
                 0,
             )
@@ -263,7 +259,7 @@ impl WorkerLoop {
             .saturating_sub(self.join_set.len())
     }
 
-    fn spawn_claimed_jobs(&mut self, claimed: Vec<jobs::JobQueueRecord>) {
+    fn spawn_claimed_jobs(&mut self, claimed: Vec<jobs::ClaimedJob>) {
         debug_assert!(claimed.len() <= self.available_capacity());
         for job in claimed {
             let pool_clone = self.pool.clone();
@@ -338,7 +334,7 @@ fn log_overtaken_claim_release_failure(
     job: &jobs::JobQueueRecord,
     source: runledger_postgres::Error,
 ) {
-    let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
+    let no_longer_applies = is_unstarted_claim_release_refusal(&source);
     let error = WorkerError::ReleaseUnstartedClaim {
         job_id: job.id,
         attempt: job.attempt(),
@@ -349,7 +345,7 @@ fn log_overtaken_claim_release_failure(
             %error,
             job_id = %job.id,
             attempt = job.attempt(),
-            "stop request overtook a claim; the claimed attempt no longer holds its lease, so unstarted release does not apply"
+            "A stop request overtook the claim. Unstarted claim release did not apply."
         );
         return;
     }
@@ -359,12 +355,6 @@ fn log_overtaken_claim_release_failure(
         attempt = job.attempt(),
         "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
     );
-}
-
-// A miss means the attempt was recovered, reassigned or settled before the
-// release ran, so this worker holds no claim for the reaper to recover.
-fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
-    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
 fn log_worker_shutdown_drain() {
@@ -407,7 +397,7 @@ fn log_finished_job_task_result(result: Result<(), std::sync::Arc<tokio::task::J
 async fn process_claimed_job(
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
-    job: jobs::JobQueueRecord,
+    job: jobs::ClaimedJob,
     lease_ttl_seconds: i32,
 ) {
     process_claimed_job_with_observer(
@@ -424,7 +414,7 @@ async fn process_claimed_job(
 async fn process_claimed_job_with_observer(
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
-    job: jobs::JobQueueRecord,
+    job: jobs::ClaimedJob,
     lease_ttl_seconds: i32,
     observers: JobLifecycleObservers,
 ) {
@@ -442,22 +432,21 @@ async fn process_claimed_job_with_observer(
 async fn process_claimed_job_with_terminal_observers(
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
-    job: jobs::JobQueueRecord,
+    job: jobs::ClaimedJob,
     lease_ttl_seconds: i32,
     observers: JobLifecycleObservers,
     terminal_observer_tasks: TerminalObserverTasks,
 ) {
-    let Some(execution) = ClaimedJobExecution::new(
+    ClaimedJobExecution::new(
         pool,
         registry,
         job,
         lease_ttl_seconds,
         observers,
         terminal_observer_tasks,
-    ) else {
-        return;
-    };
-    execution.execute().await;
+    )
+    .execute()
+    .await;
 }
 
 #[cfg(test)]

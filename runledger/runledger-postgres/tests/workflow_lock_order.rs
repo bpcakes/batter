@@ -12,10 +12,10 @@ use runledger_core::jobs::{
     WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobDefinitionUpsert,
-    JobQueueRecord, WorkflowRunReadScope, claim_jobs_for_types, complete_external_workflow_step,
-    complete_job_success, enqueue_workflow_run, get_workflow_run_by_id_with_scope,
-    list_workflow_steps, upsert_job_definition_tx,
+    ClaimedJob, CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome,
+    JobDefinitionUpsert, WorkflowRunReadScope, claim_jobs_for_types,
+    complete_external_workflow_step, complete_job_success_for_lease, enqueue_workflow_run,
+    get_workflow_run_by_id_with_scope, list_workflow_steps, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -80,23 +80,12 @@ async fn wait_for_lock_waiters(pool: &DbPool, expected: i64, waiting_for: &str) 
     }
 }
 
-fn spawn_job_success(pool: &DbPool, job: JobQueueRecord) -> JoinHandle<Result<(), Error>> {
+fn spawn_job_success(pool: &DbPool, job: ClaimedJob) -> JoinHandle<Result<(), Error>> {
     let pool = pool.clone();
     tokio::spawn(async move {
-        let worker_id = job
-            .owner()
-            .map(str::to_owned)
-            .expect("claimed job has a worker id");
-        complete_job_success(
-            &pool,
-            job.id,
-            job.run_number,
-            job.attempt(),
-            &worker_id,
-            None,
-        )
-        .await
-        .map(|_| ())
+        complete_job_success_for_lease(&pool, job.identity(), None)
+            .await
+            .map(|_| ())
     })
 }
 

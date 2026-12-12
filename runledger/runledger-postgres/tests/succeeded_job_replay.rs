@@ -6,8 +6,9 @@ use runledger_postgres::jobs::{
     CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome, DecodedJobEventPayload,
     JobCompletionUpdate, JobEnqueue, JobEnqueueDisposition, JobPayloadUuidArrayFieldUpdate,
     JobScope, claim_jobs, compare_and_replay_succeeded_job, compare_and_replay_succeeded_job_tx,
-    complete_job_success, enqueue_job, enqueue_job_with_execution_resource, enqueue_workflow_run,
-    get_job_by_id, list_job_events, list_workflow_steps, update_job_payload_uuid_array_field,
+    complete_job_success_for_lease, enqueue_job, enqueue_job_with_execution_resource,
+    enqueue_workflow_run, get_job_by_id, list_job_events, list_workflow_steps,
+    update_job_payload_uuid_array_field,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -54,12 +55,9 @@ async fn complete_source_with_result(
 ) {
     let claim = claim_one_job(pool, "worker-successful-replay-source").await;
     assert_eq!(claim.id, source_job_id);
-    complete_job_success(
+    complete_job_success_for_lease(
         pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claim has worker id"),
+        claim.identity(),
         Some(&JobCompletionUpdate {
             progress_done: Some(8),
             progress_total: Some(8),
@@ -410,16 +408,9 @@ async fn successful_replay_preserves_the_source_execution_resource() {
             .is_empty()
     );
 
-    complete_job_success(
-        &pool,
-        owner.id,
-        owner.run_number,
-        owner.attempt(),
-        owner.owner().expect("owner worker id"),
-        None,
-    )
-    .await
-    .expect("complete current resource owner");
+    complete_job_success_for_lease(&pool, owner.identity(), None)
+        .await
+        .expect("complete current resource owner");
     let claimed_replay = claim_one_job(&pool, "worker-resource-replay").await;
     assert_eq!(claimed_replay.id, replay.job_id);
 
@@ -459,16 +450,9 @@ async fn replay_retention_preserves_idempotency_until_the_source_is_deleted() {
 
     let replay_claim = claim_one_job(&pool, "worker-successful-replay-retention").await;
     assert_eq!(replay_claim.id, first_replay.job_id);
-    complete_job_success(
-        &pool,
-        replay_claim.id,
-        replay_claim.run_number,
-        replay_claim.attempt(),
-        replay_claim.owner().expect("replay claim has worker id"),
-        None,
-    )
-    .await
-    .expect("complete replay before retention");
+    complete_job_success_for_lease(&pool, replay_claim.identity(), None)
+        .await
+        .expect("complete replay before retention");
 
     let delete_error = sqlx::query("DELETE FROM job_queue WHERE id = $1")
         .bind(first_replay.job_id)
@@ -845,16 +829,9 @@ async fn workflow_managed_success_cannot_be_replayed_as_a_direct_job() {
         .expect("workflow job was released");
     let claim = claim_one_job(&pool, "worker-workflow-successful-replay").await;
     assert_eq!(claim.id, source_job_id);
-    complete_job_success(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claim has worker id"),
-        None,
-    )
-    .await
-    .expect("complete workflow step");
+    complete_job_success_for_lease(&pool, claim.identity(), None)
+        .await
+        .expect("complete workflow step");
 
     let error = compare_and_replay_succeeded_job(
         &pool,

@@ -56,6 +56,7 @@ fn leased_job() -> runledger_postgres::jobs::JobQueueRecord {
         max_attempts: 3,
         timeout_seconds: 30,
         lease: runledger_postgres::jobs::JobLeaseState::Leased {
+            reap_eligibility: runledger_postgres::jobs::ReapEligibility::OnExpiry,
             owner: runledger_postgres::jobs::JobLeaseOwner::new("worker-redaction")
                 .expect("non-blank owner"),
             expiry: now,

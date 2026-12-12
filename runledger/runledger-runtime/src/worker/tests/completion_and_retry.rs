@@ -482,13 +482,9 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
         "worker-observer-success-progress",
     )
     .await;
-    let worker_id = claimed_job.owner().expect("claimed job has worker id");
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        worker_id,
+        claimed_job.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),
@@ -830,7 +826,7 @@ async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit()
 async fn process_claimed_job_observer_reports_dead_letter_failure_from_completion_outcome() {
     let (pool, database) =
         setup_ephemeral_pool("jobs_worker_observer_dead_letter_failure", 8).await;
-    let (job_id, mut claimed_job) = enqueue_and_claim_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
         JobType::new("jobs.test.observer.dead_letter_failure"),
         1,
@@ -838,7 +834,7 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
         "worker-observer-dead-letter-failure",
     )
     .await;
-    claimed_job.max_attempts = 99;
+    let claimed_job = edit_claimed_job(claimed_job, |job| job.max_attempts = 99);
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
