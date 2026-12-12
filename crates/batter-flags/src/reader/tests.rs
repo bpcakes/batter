@@ -1,5 +1,3 @@
-//! What no public surface can reach: publication, age, writer loss and
-//! concurrent capture.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -55,8 +53,6 @@ fn base() -> (Base, Fixture) {
     )
 }
 
-/// What a snapshot at `version` says: the flag is on for even versions and the
-/// switch is engaged for odd ones, so a view's content names its version.
 fn content(version: u64) -> (Toggle, SwitchState) {
     if version.is_multiple_of(2) {
         (Toggle::On, SwitchState::Released)
@@ -88,8 +84,6 @@ fn before_a_publication_the_view_is_not_loaded_and_ages_from_registration() {
     assert_eq!(fresh.freshness(), Freshness::Fresh);
     let stale = reader.capture_at(registered + MAX_AGE + Duration::from_nanos(1));
     assert_eq!(stale.freshness(), Freshness::Stale);
-    // A process that has waited longer than the maximum age applies each
-    // switch's stale rule, publication or not.
     assert_eq!(fresh.switch(&f.stale_halt).value(), SwitchState::Released);
     assert_eq!(stale.switch(&f.stale_halt).value(), SwitchState::Engaged);
 }
@@ -132,8 +126,6 @@ fn a_published_record_is_judged_by_the_evidence_it_carries() {
     let late = reader.capture_at(confirmed_at + MAX_AGE + Duration::from_nanos(1));
     assert_eq!(late.freshness(), Freshness::Stale);
 
-    // A later read that confirms the same snapshot renews its age and leaves
-    // what is served untouched.
     let reconfirmed_at = confirmed_at + Duration::from_secs(90);
     assert_eq!(
         writer.read_at(candidate(&scope, &f, 6), reconfirmed_at),
@@ -159,8 +151,6 @@ fn a_restored_file_is_served_as_a_persisted_file() {
     assert_eq!(view.switch(&f.halt).value(), SwitchState::Engaged);
 }
 
-/// A reader whose publisher was restored from a file at `version` with the
-/// switch engaged, as registration restores one.
 fn restored(base: Base, fixture: &Fixture, version: u64, registered: Instant) -> (Writer, Reader) {
     let at = Version::new(version);
     let (publisher, restored) = Publisher::restore(
@@ -193,8 +183,6 @@ async fn capture_follows_the_runtimes_clock() {
 
 #[test]
 fn a_foreign_snapshot_makes_a_loud_view_not_a_silent_default() {
-    // By construction a reader only holds snapshots of its own base. If it
-    // ever held another's, every decision would report an error.
     let (base, f) = base();
     let (other, other_fixture) = self::base();
     let scope = other.validation_scope();
@@ -209,16 +197,12 @@ fn a_foreign_snapshot_makes_a_loud_view_not_a_silent_default() {
     );
 }
 
-/// Every view a concurrent capture returns is one publication whole: the
-/// version it reports, the content it serves and the freshness of the
-/// evidence that came with that snapshot all belong together.
 #[test]
 fn under_a_concurrent_writer_every_view_matches_its_own_publication() {
     const VERSIONS: u64 = 400;
     const READERS: usize = 4;
-    // Version `v` is confirmed at `origin + v` seconds and views are judged at
-    // `origin + 250`, so it is fresh exactly when `250 - v <= 100`, and every
-    // later version is confirmed in the future, which is fresh too.
+    // Confirming version v at tick v makes freshness independently checkable against the
+    // captured version.
     let judged = Duration::from_secs(250);
     let fresh_from = 150;
 

@@ -1,7 +1,3 @@
-//! Replaying a stored pin against the running declaration: the checks
-//! `SnapshotView::resolve_pinned` runs, in their fixed order, before an
-//! incompatibility becomes a refusal.
-
 use super::{Control, Loaded, Mode, SnapshotView};
 use crate::{
     check::{HandleRefusal, Reach},
@@ -10,7 +6,6 @@ use crate::{
     value::FlagValue,
 };
 
-/// What replaying a pin found, before an incompatibility becomes a refusal.
 pub(super) enum Replay<T> {
     Rejected(PinRejection),
     Overridden {
@@ -64,13 +59,12 @@ impl SnapshotView {
         if matches!(body.origin, PinOrigin::Test { .. }) && !is_test_view {
             return Replay::Rejected(PinRejection::TestProvenance);
         }
-        // The process that took the pin may have run in the flag's class, and
-        // this one outside it evaluates the flag at its code default only.
+        // A pin may cross environment classes. Outside the permitted class only the code
+        // default can replay.
         if self.base.outside_class[handle.index()] && entry.default_variant != Some(declared) {
             return Replay::Rejected(PinRejection::OutsideClass);
         }
-        // The process that took the pin may have had settings this one lacks:
-        // a row selecting the variant would be held here, so the pin is too.
+        // The writer’s settings do not establish that the replaying process has them.
         if self.base.settings_absent[handle.index()].contains(&declared) {
             return Replay::Rejected(PinRejection::RequiresSettingsAbsent);
         }

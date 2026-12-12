@@ -1,6 +1,4 @@
-//! Event levels: ordinary evaluations are DEBUG, a gate is DEBUG released and
-//! INFO engaged, and only an error evaluation is ever WARN, once per handle and
-//! cause.
+//! Tracing levels for flag evaluations and switch gates.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -25,8 +23,6 @@ use tracing::Level;
 use tracing_subscriber::filter::LevelFilter;
 use world::{base, world};
 
-/// Ordinary evaluations are DEBUG; a gate is DEBUG released and INFO engaged;
-/// nothing but an error evaluation is ever WARN.
 #[test]
 fn levels_follow_the_surface_and_only_an_error_is_warn() {
     let capture = Capture::new();
@@ -63,7 +59,6 @@ fn levels_follow_the_surface_and_only_an_error_is_warn() {
     );
     capture.clear();
 
-    // A pin, a replay and an override are ordinary evaluations.
     let pin = engaged.pin(&h.fast_path).unwrap();
     assert_eq!(level_of(&capture), Level::DEBUG);
     capture.clear();
@@ -74,7 +69,6 @@ fn levels_follow_the_surface_and_only_an_error_is_warn() {
     assert_eq!(overridden.reason(), Reason::Disabled);
     assert_eq!(level_of(&capture), Level::DEBUG);
 
-    // Across every view and handle, a non-error evaluation is never WARN.
     capture.clear();
     for (_, view) in &views {
         let _ = view.evaluate(&h.fast_path);
@@ -110,29 +104,24 @@ fn an_error_is_warn_the_first_time_per_handle_and_cause_then_debug_and_always_co
         levels
     };
 
-    // The same handle and cause: WARN, then DEBUG from then on.
     for _ in 0..3 {
         view.evaluate(&other.fast_path);
     }
     assert_eq!(levels(&capture), [Level::WARN, Level::DEBUG, Level::DEBUG]);
     assert_eq!(base.error_count(ErrorCause::ForeignCatalog), 3);
 
-    // Another handle with the same cause is its own first occurrence...
     view.evaluate(&other.checkout_style);
     assert_eq!(levels(&capture), [Level::WARN]);
-    // ...and so is the same handle with another cause.
     view.evaluate(&h.worker_mode);
     view.evaluate(&h.worker_mode);
     assert_eq!(levels(&capture), [Level::WARN, Level::DEBUG]);
     assert_eq!(base.error_count(ErrorCause::NotOwned), 2);
 
-    // The gate surface follows the same rule: a switch handle meets a cause once.
     let _ = gate_switch(&view, &h.export_halt);
     let _ = gate_switch(&view, &h.export_halt);
     assert_eq!(levels(&capture), [Level::WARN, Level::DEBUG]);
     assert_eq!(base.error_count(ErrorCause::NotOwned), 4);
 
-    // The tally is the base's: another process starts over.
     let (catalog, again) = world();
     let second = self::base(catalog, &again.serving, &[]);
     let second_view = capture.within(|| second.declared_view());
@@ -170,7 +159,6 @@ fn at_info_a_released_gate_adds_no_event_and_an_engaged_one_adds_one() {
     let event = only(&capture);
     assert_eq!(event.level, Level::INFO);
     assert_eq!(event.field("feature_flag.result.variant"), Some("engaged"));
-    // An ordinary evaluation adds nothing at INFO, engaged or not.
     capture.clear();
     engaged.evaluate(&h.fast_path);
     engaged.switch(&h.checkout_halt);

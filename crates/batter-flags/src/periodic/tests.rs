@@ -1,4 +1,3 @@
-//! Paused-clock contracts through the actual supervisor and crate reader.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -71,7 +70,7 @@ async fn both_unpublished_policies_and_tripped_runs_skip_without_calling_the_fac
                 policy(),
                 &f.halt,
                 move |_, view| {
-                    // Count the synchronous factory, not merely polling its future.
+                    // A skipped run must never call the factory, even for an unpolled future.
                     counted.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(view.switch(&halt).value(), SwitchState::Released);
                     ready(success())
@@ -86,7 +85,6 @@ async fn both_unpublished_policies_and_tripped_runs_skip_without_calling_the_fac
         sleep(Duration::from_millis(2500)).await;
         assert_eq!(reader.skipped(), 3);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        // A skip is core's own evidence, not a success.
         assert_eq!(reader.snapshot().succeeded, 0);
         assert_eq!(reader.snapshot().skipped, 3);
         assert_eq!(running.status().readiness(), Readiness::Ready);
@@ -110,7 +108,6 @@ async fn both_unpublished_policies_and_tripped_runs_skip_without_calling_the_fac
     }
 }
 
-/// Work reports its own view both before and after it waits.
 enum Observation {
     Started { source: Source, value: Toggle },
     Finished(SnapshotView),
@@ -167,7 +164,6 @@ async fn a_publication_during_work_reaches_only_the_next_run_and_never_interrupt
     };
     assert_eq!(finished.source(), first);
     assert_eq!(finished.evaluate(&f.flag).value(), Toggle::Off);
-    // No manual capture: the next scheduled factory receives the new view.
     let Observation::Started {
         source: second,
         value,
@@ -182,8 +178,6 @@ async fn a_publication_during_work_reaches_only_the_next_run_and_never_interrupt
     assert_eq!(value, Toggle::On);
 
     f.publish(3, SwitchState::Engaged, Toggle::Off);
-    // Keep work active across its next tick: a trip neither interrupts it nor
-    // permits an overlapping invocation.
     sleep(SECOND * 11).await;
     assert_eq!(reader.snapshot().invocations, 2);
     assert_eq!(reader.skipped(), 0);
@@ -220,8 +214,6 @@ async fn foreign_and_unowned_switches_are_refused_before_native_registration() {
         ),
     ] {
         for name in ["", "storage.pruning"] {
-            // Invalid name would fail core registration first if validation
-            // were ordered incorrectly; a valid name must remain reusable.
             let error = f
                 .flags
                 .gate_periodic_in(
@@ -303,8 +295,6 @@ struct Failed(u8);
 async fn recoverable_and_fatal_errors_keep_native_history_across_skips() {
     let mut f = Fixture::new(PrePublication::Unready);
     let mut supervisor = supervisor();
-    // This is the work protocol, not boolean/Option combinations: one
-    // recoverable attempt, then a fatal attempt on the next admitted run.
     enum Attempt {
         Recover,
         Fail,
@@ -375,7 +365,6 @@ async fn recoverable_and_fatal_errors_keep_native_history_across_skips() {
     assert_eq!(reader.skipped(), 2);
 }
 
-/// Records that the active work future was actually destroyed.
 struct Destroyed(Arc<AtomicUsize>);
 impl Drop for Destroyed {
     fn drop(&mut self) {

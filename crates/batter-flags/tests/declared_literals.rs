@@ -1,4 +1,4 @@
-//! Strict literals, absence and unknown names: R-01, R-02 and R-03.
+//! Literal validation, missing settings and unknown names.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -16,7 +16,6 @@ use batter_flags::{
 };
 use world::{As, Checkout, resolve_as, resolve_serving, source_over, today, world};
 
-/// What a rejected value reports: the flag, the setting and the problem.
 fn invalid(error: &DeclaredError) -> (&str, &str, ValueProblem) {
     match error {
         DeclaredError::InvalidValue {
@@ -177,7 +176,6 @@ fn a_kill_switch_with_no_setting_serves_its_safe_state() {
     let (resolved, h) = resolve_as(As::WorkerHosted, &[]).unwrap();
     let flags = resolved.into_flags();
     let view = low_level::capture_now(&flags);
-    // Released where the safe state is released, engaged where it is engaged.
     assert_eq!(view.switch(&h.checkout_halt).value(), SwitchState::Released);
     assert_eq!(view.switch(&h.export_halt).value(), SwitchState::Engaged);
     assert_eq!(view.switch(&h.export_halt).layer(), &Layer::Base);
@@ -197,7 +195,6 @@ fn a_non_unicode_value_fails_and_retains_its_cause_for_explicit_inspection() {
     let (key, name, problem) = invalid(&error);
     assert_eq!((key, name), ("fast_path", "FLAG_FAST_PATH"));
     assert_eq!(problem, ValueProblem::NotUnicode);
-    // Formatting never shows the bytes; the retained cause is explicit access.
     for formatted in [
         format!("{error}"),
         format!("{error:?}"),
@@ -234,7 +231,6 @@ fn a_mistyped_name_under_the_prefix_never_resolves_silently() {
 
 #[test]
 fn names_outside_the_prefix_are_not_this_catalogs() {
-    // Another namespace: not rejected, not read.
     let (resolved, _) = resolve_serving(&[
         ("PATH", "/usr/bin"),
         ("HOME", "/home/someone"),
@@ -244,7 +240,6 @@ fn names_outside_the_prefix_are_not_this_catalogs() {
     ])
     .unwrap();
     let report = resolved.report();
-    // Only the flag the world's sources always carry came from a setting.
     assert!(
         report
             .entries()
@@ -256,13 +251,11 @@ fn names_outside_the_prefix_are_not_this_catalogs() {
 
 #[test]
 fn the_specific_diagnostic_comes_before_the_catch_all() {
-    // A declared value that is wrong, and a typo: the declared one is reported.
     let error = resolve_serving(&[("FLAG_FAST_PATH", "1"), ("FLAG_TYPO", "on")]).unwrap_err();
     assert!(
         matches!(error, DeclaredError::InvalidValue { .. }),
         "{error}"
     );
-    // A retired name and a typo: the retired one, with its note.
     let error = resolve_serving(&[("FLAG_OLD_CHECKOUT", "on"), ("FLAG_TYPO", "on")]).unwrap_err();
     assert!(matches!(error, DeclaredError::Retired { .. }), "{error}");
 }
@@ -271,7 +264,6 @@ fn the_specific_diagnostic_comes_before_the_catch_all() {
 fn the_first_declared_failure_in_key_order_is_the_one_reported() {
     let error =
         resolve_serving(&[("FLAG_FAST_PATH", "1"), ("FLAG_CHECKOUT_STYLE", "wrong")]).unwrap_err();
-    // `checkout_style` sorts before `fast_path`.
     assert_eq!(invalid(&error).0, "checkout_style");
 }
 

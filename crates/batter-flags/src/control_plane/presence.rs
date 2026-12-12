@@ -1,7 +1,3 @@
-//! Process presence: the heartbeat, the prune and the stop marker that
-//! registration adds, so the fleet view and the archive gate see this
-//! process.
-
 use std::{sync::Arc, time::Duration};
 
 use batter_core::{
@@ -28,14 +24,9 @@ use super::{
     timing::{MARGIN, work_deadline},
 };
 
-/// The shortest heartbeat interval.
 const SHORTEST_INTERVAL: Duration = Duration::from_secs(5);
-/// The longest heartbeat interval.
 const LONGEST_INTERVAL: Duration = Duration::from_secs(300);
-/// The longest a stopped or silent row is kept, which bounds how long only
-/// silent rows can block a write.
 const LONGEST_RETENTION: Duration = Duration::from_secs(86_400);
-/// How many rows one prune deletes from each table.
 const PRUNE_ROWS: u16 = 1_000;
 
 /// An application name on a process row: 1 to 96 ASCII letters, digits, `.`,
@@ -138,14 +129,11 @@ pub enum PresenceError {
     Retention,
 }
 
-/// The presence capability, shared by the heartbeat and the stop marker.
-/// Stopping consumes it, so no heartbeat follows the stop.
 enum Slot {
     Active(Box<ProcessPresence>),
     Stopped,
 }
 
-/// Presence, validated and ready to register.
 pub(crate) struct Prepared {
     store: ServingStore,
     slot: Arc<Mutex<Slot>>,
@@ -156,23 +144,16 @@ pub(crate) struct Prepared {
     stop_budget: Duration,
 }
 
-/// The stop marker is installed; this borrow pins all component registration
-/// to the same owner. Only this state can register heartbeat work.
 pub(crate) struct Reserved<'a> {
     prepared: Prepared,
     target: Registration<'a>,
 }
 
 impl<'a> Reserved<'a> {
-    /// A fresh reborrow of the reserved owner. It is a value, not a reference
-    /// to the stored owner, so no caller can replace the owner the stop
-    /// marker was reserved on.
     pub(crate) fn registration(&mut self) -> Registration<'_> {
         self.target.registration()
     }
 
-    /// Registers `flags.presence` and `flags.presence_prune`, and returns
-    /// their readers.
     pub(crate) fn register(
         self,
         shared: Arc<Shared>,
@@ -186,8 +167,6 @@ impl<'a> Reserved<'a> {
             prune,
             ..
         } = self.prepared;
-        // A heartbeat that does not reach the store is a skip, never a
-        // success: core counts it in `skipped`.
         let presence =
             register_skippable_in(&mut target, super::PRESENCE, heartbeat, move |context| {
                 let slot = slot.clone();
@@ -215,7 +194,6 @@ impl<'a> Reserved<'a> {
                             .await
                             .map(|()| PeriodicOutcome::Ran)
                             .map_err(|error| PeriodicFailure::recoverable(PresenceFailure(error))),
-                        // The stop marker has recorded the stop.
                         Slot::Stopped => Ok(PeriodicOutcome::Skipped),
                     }
                 }
@@ -235,7 +213,6 @@ impl<'a> Reserved<'a> {
     }
 }
 
-/// Validates presence for the process whose declared base is `base`.
 pub(crate) fn prepare(
     store: &ServingStore,
     presence: Presence,
@@ -281,9 +258,6 @@ impl Prepared {
         self.process
     }
 
-    /// Reserves the stop marker. It runs before the application's pool
-    /// closes, because the pool was registered first and cleanup runs in
-    /// reverse.
     pub(crate) fn reserve_stop<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,
@@ -311,8 +285,6 @@ async fn stop(slot: &Mutex<Slot>, budget: Duration) -> Result<(), BoxError> {
     match presence.stop(Instant::now() + budget - MARGIN).await {
         Ok(_) => Ok(()),
         Err(StopFailure::NotRecorded { error, presence }) => {
-            // The process is ending either way; its row goes Silent at its
-            // expiry and prune removes it after its retention.
             *slot = Slot::Active(presence);
             Err(Box::new(PresenceFailure(error)))
         }
@@ -320,8 +292,6 @@ async fn stop(slot: &Mutex<Slot>, budget: Duration) -> Result<(), BoxError> {
     }
 }
 
-/// What this heartbeat reports, all from one published record: what it
-/// stands on and the keys it holds.
 fn report(shared: &Shared) -> (HeartbeatSnapshot, KeySample) {
     let (record, publication) = shared.heartbeat_record();
     let snapshot = match &*record {
@@ -349,7 +319,6 @@ fn report(shared: &Shared) -> (HeartbeatSnapshot, KeySample) {
     (snapshot, held)
 }
 
-/// The kill switches this process's settings hold engaged.
 fn floor_engaged(base: &Base) -> Vec<FlagKey> {
     base.resolved()
         .filter(|resolution| {
@@ -366,7 +335,6 @@ fn whole_seconds(duration: Duration) -> Duration {
     Duration::from_secs(seconds)
 }
 
-/// A presence or prune run that failed; never fatal.
 #[derive(Debug, thiserror::Error)]
 #[error("flags presence failed")]
 struct PresenceFailure(#[source] StoreError);

@@ -1,4 +1,3 @@
-//! Whole extension maps from a gated browser group are refused; public extensions copied by type are rejudged.
 use crate::capture::Capture;
 use axum::{
     Extension,
@@ -68,7 +67,6 @@ fn copied_extensions_are_rejudged_by_the_destination_group() {
         let source_id = response.headers()["x-request-id"].clone();
         let inherited = response.extensions_mut().remove::<Extensions>().unwrap();
 
-        // Cover default and named groups, absent policy and policy replacement.
         for named in [false, true] {
             for gated in [false, true] {
                 let policy = if gated {
@@ -90,8 +88,6 @@ fn copied_extensions_are_rejudged_by_the_destination_group() {
                     HttpBoundary::new(policy).assemble(routes).await.unwrap()
                 }.in_process();
                 for path in ["/view", "/cookies", "/metadata"] {
-                    // Whole-map reuse is refused at entry, even with OriginalUri removed,
-                    // because private gate, credential and observation records remain.
                     let mut stripped = inherited.clone();
                     stripped.remove::<OriginalUri>();
                     for map in [inherited.clone(), stripped] {
@@ -104,7 +100,6 @@ fn copied_extensions_are_rejudged_by_the_destination_group() {
                         assert!(!refused.headers().contains_key("x-request-id"));
                     }
 
-                    // Public extensions copied by type are accepted and rejudged by the destination group.
                     let mut request = Request::builder().method("POST").uri(path)
                         .header("cookie", "session=opaque").body(Body::empty()).unwrap();
                     if let Some(value) = inherited.get::<u64>() {

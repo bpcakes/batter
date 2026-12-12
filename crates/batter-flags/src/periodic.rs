@@ -1,11 +1,5 @@
-//! Kill-switch gates for registered periodic components.
-//!
-//! [`Flags::gate_periodic_in`] captures one view per scheduled run and admits
-//! application work only on an open gate. Before the first publication and
-//! while tripped, the run returns core's `PeriodicOutcome::Skipped` without
-//! invoking the work factory. Core owns the serial schedule, run budgets,
-//! failure retention, shutdown and the skip count, kept apart from successes.
-//! A switch change reaches the next run; it does not cancel an admitted run.
+//! Switch-gated periodic work. Awaiting publication and tripped switches count as skips. Each
+//! admitted run keeps its original view through later switch changes.
 
 use std::{
     future::Future,
@@ -30,11 +24,8 @@ use batter_flags_core::{
 
 use crate::{Flags, flags::gate::SwitchGate};
 
-/// Validated timing for gated maintenance: immediate startup, stop at drain.
-///
-/// Startup acknowledges only that the loop initialized. A skipped run must
-/// never stand in for successful application initialization, so first-success
-/// startup is not an option:
+/// Gated maintenance starts immediately and stops at drain. Startup acknowledges loop
+/// initialization only. Work required during settlement must run outside the gate.
 ///
 /// ```compile_fail,E0061
 /// use batter_core::periodic::PeriodicStartup;
@@ -43,11 +34,6 @@ use crate::{Flags, flags::gate::SwitchGate};
 /// let second = Duration::from_secs(1);
 /// GatedPeriodicPolicy::new(second, second, PeriodicStartup::after_first_success(second).unwrap());
 /// ```
-///
-/// Support work required for native settlement must register ungated through
-/// [`register_periodic_in`](batter_core::periodic::register_periodic_in). A
-/// tripped switch must not withhold that work
-/// during drain, so support-through-drain is also excluded:
 ///
 /// ```compile_fail,E0061
 /// use batter_core::periodic::PeriodicShutdown;
@@ -62,10 +48,8 @@ pub struct GatedPeriodicPolicy {
 }
 
 impl GatedPeriodicPolicy {
-    /// Validate positive, representable timing using core's periodic limits.
-    ///
-    /// Runs never overlap; a run budget longer than the interval is valid.
-    /// The first run is immediate and missed ticks are skipped.
+    /// Validates timing for serial runs. The first run starts immediately and missed ticks are
+    /// skipped. The budget may exceed the interval.
     ///
     /// ```
     /// use batter_flags::periodic::GatedPeriodicPolicy;
@@ -96,11 +80,8 @@ impl GatedPeriodicPolicy {
     }
 }
 
-/// Why gated maintenance could not be registered.
-///
-/// Switch identity and ownership are checked before core registration, so a
-/// refusal reserves no component name and invokes no application factory.
-/// See [`Flags::gate_periodic_in`] for a complete registration example.
+/// Switch identity and ownership are checked before core registration. A gate refusal reserves
+/// no component name and invokes no application factory.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum GateRegistrationError {
@@ -121,11 +102,8 @@ pub enum GateRegistrationError {
     Registration(#[from] RegistrationError),
 }
 
-/// Read-only evidence for one gated component; owns no work or stop authority.
-///
-/// Cloning or dropping a reader does not affect execution. Skips are core's
-/// own evidence, counted under the same lock as every other run and kept in
-/// the completion report, so a skip is never counted as a success.
+/// Observes run outcomes without controlling the component. Skips are reported separately from
+/// successful work in the completion report.
 #[derive(Clone, Debug)]
 pub struct GatedPeriodicReader {
     periodic: PeriodicReader,
@@ -151,23 +129,13 @@ impl GatedPeriodicReader {
 }
 
 impl Flags {
-    /// Register gated maintenance with one library-captured view per run.
-    ///
-    /// Only an open gate invokes `work`, with the same frozen view used to
-    /// admit it. Awaiting publication and tripped readings both skip, even
-    /// when pre-publication reads otherwise serve defaults. Core counts skips
-    /// in `PeriodicSummary::skipped` and the completion report, never as
-    /// successes, so `succeeded` counts only runs whose work succeeded.
-    /// A later switch change does not interrupt an active run. Core destroys
-    /// that future on its deadline or drain, with no remote rollback claim.
-    /// Ordinary errors remain recoverable; [`PeriodicFailure::Fatal`] drains.
-    /// Registration, rejection and an unpolled driver do no application work.
+    /// Invokes `work` only with the frozen view that opened the gate. Missing publication and
+    /// tripped switches skip the run, even under a defaults policy. A fatal failure drains the
+    /// process.
     ///
     /// # Errors
-    ///
-    /// [`GateRegistrationError::ForeignHandle`] and
-    /// [`GateRegistrationError::NotOwned`] precede core registration. Core's
-    /// own refusals are retained in [`GateRegistrationError::Registration`].
+    /// Rejects foreign or unowned switches before registration. Retains core registration
+    /// failures.
     ///
     /// ```
     /// use batter_core::{
@@ -200,8 +168,6 @@ impl Flags {
     /// assert_eq!(reader.skipped(), summary.skipped);
     /// # Ok(()) }
     /// ```
-    ///
-    /// A native policy cannot bypass the gated policy's restrictions:
     ///
     /// ```compile_fail,E0308
     /// use batter_core::{lifecycle::Supervisor, periodic::{PeriodicPolicy, PeriodicFailure}};
@@ -249,9 +215,8 @@ impl Flags {
 }
 
 pin_project_lite::pin_project! {
-    /// Own the admitted future even after it returns Ready. Core retains its
-    /// outcome before destroying this wrapper; awaiting the future by value
-    /// here would let a destructor panic erase that result before retention.
+    // Keep the completed future alive until core retains its result. A panic in its destructor
+    // could otherwise erase the result.
     #[project = InvocationProjection]
     enum Invocation<F> {
         Skipped,

@@ -1,5 +1,3 @@
-//! What a resolution records for the control plane, which no public accessor
-//! shows: the enabling variants whose required settings this process lacked.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -13,9 +11,6 @@ use super::resolve;
 
 mod pins;
 
-/// Resolves a catalog whose `new_checkout` needs a payment URL when it is on,
-/// from `pairs`, and returns the keys a control-plane row selecting `on` would
-/// be held for.
 fn held_for_on(pairs: &[(&str, &str)]) -> Vec<(String, HoldCause)> {
     let (mut builder, serving, hosted) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -78,9 +73,6 @@ fn present_settings_leave_the_variant_servable() {
     assert!(held_for_on(&[("PAYMENT_API_URL", "https://payments.example")]).is_empty());
 }
 
-/// A root that narrows its settings to its own schema first drops the flag
-/// names; resolving from that source used to serve every flag's default
-/// silently. It is refused, in any layer of an overlay.
 #[test]
 fn a_narrowed_source_is_refused_instead_of_read_as_defaults() {
     let capture = || {

@@ -1,4 +1,3 @@
-//! Fixtures shared by the batter-flags-core integration tests.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 
 use batter_flags_core::{
@@ -6,7 +5,6 @@ use batter_flags_core::{
     ProcessKind, ReleaseDeclaration, ReleaseFlag, SafeState, SettingsPrefix, StaleRule, Toggle,
 };
 
-/// A two-variant application enum.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Checkout {
     Classic,
@@ -32,7 +30,6 @@ impl FlagValue for Checkout {
     }
 }
 
-/// [`Checkout`] with one more variant, as a later build would declare it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CheckoutWide {
     Classic,
@@ -69,14 +66,10 @@ pub fn expiry() -> Expiry {
     Expiry::on(date(2027, 3, 31))
 }
 
-/// A builder under `FLAG_` whose first process kind and environment class
-/// are `kind` and `class`.
 pub fn builder(kind: &str, class: &str) -> (CatalogBuilder, ProcessKind, EnvironmentClass) {
     CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), kind, class).unwrap()
 }
 
-/// A builder with the process kinds `serving` and `worker` and the
-/// environment classes `development` and `hosted`.
 pub fn vocabulary_builder() -> CatalogBuilder {
     let (mut builder, _, _) = builder("serving", "development");
     builder.process_kind("worker").unwrap();
@@ -84,10 +77,8 @@ pub fn vocabulary_builder() -> CatalogBuilder {
     builder
 }
 
-/// The one change the parametrized reference catalog applies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
-    /// The reference itself.
     None,
     Prefix(&'static str),
     ExtraKind,
@@ -100,26 +91,15 @@ pub enum Change {
     WithoutRequiresSettings,
     DebugPanelEverywhere,
     DebugPanelRolling,
-    /// Drops the `checkout_style` invariant and keeps the default.
     WithoutInvariant,
-    /// Drops the `checkout_style` invariant and makes `express` the default.
     ExpressDefaultWithoutInvariant,
     ExportHaltAbsenceDefault,
     ExportHaltSafeState(SafeState),
     ExportHaltStaleRule(StaleRule),
     MigrationNote(&'static str),
-    /// The same catalog declared in another order.
     ReversedOrder,
 }
 
-/// The reference catalog the golden vectors pin, with `change` applied.
-///
-/// It declares every field a declaration can carry: two kill switches (one
-/// restricted, required, coordinated and engaging when stale), a governed and
-/// pinned release toggle with required settings, an enum mode flag with a
-/// `requires` invariant, a development-only mode toggle with a `conflicts`
-/// invariant, a release toggle with a `both_or_none` invariant and a retired
-/// name.
 pub fn reference(change: Change) -> Catalog {
     let prefix = match change {
         Change::Prefix(prefix) => prefix,
@@ -127,7 +107,6 @@ pub fn reference(change: Change) -> Catalog {
     };
     let prefix = SettingsPrefix::new(prefix).unwrap();
     let reversed = change == Change::ReversedOrder;
-    // The reversed catalog declares its vocabulary in the other order too.
     let (first_kind, first_class) = if reversed {
         ("worker", "hosted")
     } else {
@@ -220,8 +199,6 @@ fn export_halt(builder: &mut CatalogBuilder, worker: &ProcessKind, change: Chang
     export_halt.declare().unwrap();
 }
 
-/// Applies what every variant of the reference `new_checkout` shares, whichever
-/// ownership state its declaration is in.
 fn finish_new_checkout<O>(
     mut flag: ReleaseDeclaration<'_, Toggle, O>,
     checkout_halt: &KillSwitch,

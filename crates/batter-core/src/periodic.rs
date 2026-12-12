@@ -150,14 +150,9 @@ where
         .register_periodic(Registration::new(name, policy, work))
 }
 
-/// Register a serial periodic component whose runs may decline their work.
-///
-/// The same protected execution path as [`register_periodic_in`], except that
-/// each run's success is a [`PeriodicOutcome`]. A run that returns
-/// `Ok(PeriodicOutcome::Skipped)`, such as one a tripped gate keeps out, is
-/// admitted and counted in [`PeriodicSummary::invocations`] and
-/// [`PeriodicSummary::skipped`], is not a success, and never acknowledges
-/// startup. Skips are part of the completion report's periodic records.
+/// Registers serial work that can return [`PeriodicOutcome::Skipped`]. Skips count toward
+/// [`PeriodicSummary::invocations`] and [`PeriodicSummary::skipped`] without counting as
+/// successes or acknowledging startup.
 ///
 /// ```
 /// use batter_core::{

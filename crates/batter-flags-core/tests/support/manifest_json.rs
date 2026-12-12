@@ -1,13 +1,10 @@
-//! The reference manifest as JSON, and helpers for decoding a tampered copy.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 
 use batter_flags_core::Manifest;
 use serde_json::Value;
 
-/// The canonical bytes of the reference manifest, reviewed by hand.
 pub const REFERENCE_MANIFEST: &str = include_str!("reference_manifest.json");
 
-/// A change to the reference manifest that one decode check must refuse.
 pub type Tamper = fn(&mut Value);
 
 pub fn reference_value() -> Value {
@@ -27,8 +24,6 @@ pub fn flag_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
         .unwrap()
 }
 
-/// Decodes the reference manifest after each tamper and requires the refusal
-/// message that names the broken rule.
 pub fn assert_refused(cases: &[(&str, Tamper)]) {
     for (expected, tamper) in cases {
         let mut value = reference_value();

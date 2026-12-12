@@ -1,4 +1,3 @@
-//! A disposable database seeded through real heartbeats, and the binary.
 #![allow(
     dead_code,
     reason = "shared by the live test targets; each uses part of it"
@@ -24,7 +23,6 @@ use serde_json::Value;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::time::Instant;
 
-/// One run of the binary.
 #[derive(Debug)]
 pub struct Run {
     pub code: i32,
@@ -143,7 +141,6 @@ fn process(
                     .declare()
                     .unwrap();
             }
-            // `ledger_v2` on requires `ledger_audit` on.
             "ledger" => {
                 let v2 = catalog
                     .mode_flag("ledger_v2", Toggle::Off)
@@ -188,9 +185,6 @@ fn report(floor: &[&str]) -> PresenceReport {
 }
 
 impl Database {
-    /// Migrated, with three processes of one build (two Live, one Stopped),
-    /// one Live process's settings floor engaging `halt`, and an orphaned
-    /// catalog declaring `orphan_path`.
     pub async fn seeded() -> Self {
         let admin = std::env::var("BATTER_FLAGS_POSTGRES_TEST_DATABASE_URL")
             .expect("explicit disposable PostgreSQL 18 URL required");
@@ -237,8 +231,6 @@ impl Database {
             .execute(&pool)
             .await
             .unwrap();
-        // The leased URL as given, credentials and escaping included, with
-        // only its transport parameter set for the loopback server.
         let base = lease.database_url().split('?').next().unwrap();
         let url = format!("{base}?sslmode=disable");
         Self {
@@ -250,7 +242,6 @@ impl Database {
         }
     }
 
-    /// The URL with `password` in place of any it had.
     pub fn url_with_password(&self, password: &str) -> String {
         let (scheme, rest) = self.url.split_once("://").unwrap();
         let (userinfo, host) = rest.split_once('@').unwrap();
@@ -315,7 +306,6 @@ impl Database {
         self.wait_for("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND datname = current_database())").await;
     }
 
-    /// A test-only deferred trigger that holds every COMMIT that audits.
     pub async fn slow_commit(&self, seconds: u32) {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION flags.slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NULL; END $$; \
@@ -326,7 +316,6 @@ impl Database {
         .unwrap();
     }
 
-    /// A test-only deferred trigger that rejects every COMMIT that audits.
     pub async fn failing_commit(&self) {
         sqlx::raw_sql("CREATE FUNCTION flags.refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$; \
              CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON flags.flag_audit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION flags.refuse_commit();")
@@ -335,8 +324,6 @@ impl Database {
             .unwrap();
     }
 
-    /// A test-only deferred trigger that ends the writing session while its
-    /// COMMIT runs, so the command never learns the outcome.
     pub async fn lost_commit(&self) {
         sqlx::raw_sql("CREATE FUNCTION flags.lose_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER lose_commit AFTER INSERT ON flags.flag_audit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION flags.lose_commit();")
@@ -345,8 +332,6 @@ impl Database {
             .unwrap();
     }
 
-    /// Writes `count` audited changes to `key` through the store, alternating
-    /// `on` and `off` so that every write changes the state.
     pub async fn audited_writes(&self, key: &str, count: usize) {
         let second = Duration::from_secs(1);
         let store = PooledStore::new(
@@ -372,7 +357,6 @@ impl Database {
         }
     }
 
-    /// Adds a Live process of `build` declaring `keys`.
     pub async fn live(&self, keys: &[&str], build: &str) {
         let second = Duration::from_secs(1);
         let store = PooledStore::new(
@@ -383,7 +367,6 @@ impl Database {
         live.heartbeat(&report(&[]), deadline()).await.unwrap();
     }
 
-    /// Adds a Silent process of `build` declaring `fast_path`.
     pub async fn silent(&self, build: &str) {
         let second = Duration::from_secs(1);
         let store = PooledStore::new(

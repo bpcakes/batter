@@ -1,4 +1,3 @@
-//! Failure contracts through the actual native invocation drive.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use super::*;
@@ -254,7 +253,6 @@ async fn missing_publication_continues_a_direct_job_whatever_its_tripped_policy(
         };
         assert!((Duration::from_secs(60)..=Duration::from_secs(75)).contains(&delay));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        // A workflow step cannot continue, so it spends an attempt instead.
         for step in [
             StepWhenTripped::Drop,
             StepWhenTripped::DeferAttempt(recheck()),
@@ -272,7 +270,6 @@ async fn missing_publication_continues_a_direct_job_whatever_its_tripped_policy(
             assert_retry(invoke(&handler).await.unwrap_err(), Duration::from_secs(60));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        // An ungated handler remains callable before publication.
         invoke(&flags.flagged(Probe(calls.clone()), recheck()))
             .await
             .unwrap();
@@ -378,8 +375,6 @@ async fn typed_decode_is_after_gate_and_dead_letter_receives_raw_payload() {
     assert_eq!(handler.job_type(), JobType::new("test.typed"));
 }
 fn context() -> JobContext {
-    // The native context's identity is read from a JSON literal, avoiding a
-    // separate UUID dependency solely for worker-free fixtures.
     serde_json::from_value(serde_json::json!({"job_id":"00000000-0000-0000-0000-000000000123", "run_number":1,"attempt":1,"worker_id":"test","organization_id":null,"checkpoint":null})).unwrap()
 }
 

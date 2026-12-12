@@ -1,11 +1,4 @@
-//! Nothing a setting holds is ever shown: every error and report formats
-//! without it, and resolution reads the source it is given, never the process
-//! environment.
-//!
-//! R-01 (a failure names the flag, never the value), R-11 (the report is
-//! redacted) and, for `resolve` only, R-13. That library code never reads the
-//! process environment is a property of every crate's source, which a later
-//! task enforces; it remains unverified here.
+//! Redaction of setting values in errors and startup reports.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -26,10 +19,8 @@ use batter_flags::{
 };
 use world::{As, resolve_as, resolve_serving, source_over, today, world};
 
-/// A value no declared name contains and no message may.
 const MARKER: &str = "s3cr3t-marker-4821";
 
-/// Every way the library formats a value.
 fn formats(value: &(impl std::fmt::Display + std::fmt::Debug)) -> [String; 3] {
     [
         format!("{value}"),
@@ -47,9 +38,7 @@ fn assert_marker_free(label: &str, value: &(impl std::fmt::Display + std::fmt::D
 #[test]
 fn every_failure_formats_without_the_value_that_caused_it() {
     let marked = format!("{MARKER}-value");
-    // One failing resolution per variant that a setting's value can reach.
     let cases: Vec<(&str, Result<_, DeclaredError>)> = vec![
-        // The value is in a declared setting.
         (
             "invalid toggle",
             resolve_serving(&[("FLAG_FAST_PATH", &marked)]),
@@ -62,7 +51,6 @@ fn every_failure_formats_without_the_value_that_caused_it() {
             "invalid switch",
             resolve_serving(&[("FLAG_CHECKOUT_HALT", &marked)]),
         ),
-        // The value is where it may not be.
         (
             "not owned",
             resolve_serving(&[("FLAG_WORKER_MODE", &marked)]),
@@ -71,7 +59,6 @@ fn every_failure_formats_without_the_value_that_caused_it() {
             "outside class",
             resolve_serving(&[("FLAG_DEBUG_PANEL", &marked)]),
         ),
-        // The value is in a retired or unknown setting, or a name carries it.
         (
             "retired",
             resolve_serving(&[("FLAG_OLD_CHECKOUT", &marked)]),
@@ -85,7 +72,6 @@ fn every_failure_formats_without_the_value_that_caused_it() {
             "unknown name",
             resolve_serving(&[(&format!("FLAG_{MARKER}"), "on")]),
         ),
-        // The value is in a required setting that is present while another is not.
         (
             "required settings",
             resolve_serving(&[("FLAG_NEW_CHECKOUT", "on"), ("PAYMENT_API_URL", &marked)]),
@@ -103,7 +89,6 @@ fn every_failure_formats_without_the_value_that_caused_it() {
         let error = result.as_ref().unwrap_err();
         assert_marker_free(label, error);
         if let Some(cause) = error.source() {
-            // Only a non-Unicode value retains a cause, covered below.
             panic!("{label}: unexpected retained cause {cause}");
         }
     }
@@ -175,7 +160,6 @@ fn a_resolved_catalog_and_its_report_never_show_what_the_source_held() {
     assert_marker_free("view", &DebugOnly(&live));
 }
 
-/// A value that is only `Debug`, shown the same way for all three formats.
 struct DebugOnly<'a, T>(&'a T);
 
 impl<T: std::fmt::Debug> std::fmt::Debug for DebugOnly<'_, T> {
@@ -190,20 +174,15 @@ impl<T: std::fmt::Debug> std::fmt::Display for DebugOnly<'_, T> {
     }
 }
 
-// R-13 for `resolve` alone: the process environment is not a source.
-
 const CHILD: &str = "BATTER_FLAGS_REDACTION_CHILD";
 
-/// The child half: it runs in a process whose environment was cleared and then
-/// given only a decoy flag setting, and reports what resolution did.
 #[test]
 fn child_resolves_from_its_source_only() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
-    // The decoy is a real flag setting in the process environment. The
-    // injected source is empty, so a resolver that read the environment would
-    // resolve the flag to `on`.
+    // The decoy makes an accidental process-environment read observable even with an empty
+    // injected source.
     assert_eq!(std::env::var("FLAG_FAST_PATH").as_deref(), Ok("on"));
     let (resolved, _h) = resolve_serving(&[]).unwrap();
     let report = resolved.report();
@@ -213,7 +192,6 @@ fn child_resolves_from_its_source_only() {
         .find(|entry| entry.key().as_str() == "fast_path")
         .unwrap();
     println!("child: fast_path={}", fast_path);
-    // And a failure under the cleared environment formats without the value.
     let error = resolve_serving(&[("FLAG_FAST_PATH", MARKER)]).unwrap_err();
     println!("child: error={error}");
     println!("child: debug={error:?}");
@@ -255,7 +233,6 @@ fn resolution_ignores_the_process_environment() {
 
 #[test]
 fn two_resolutions_of_one_source_agree() {
-    // Determinism the child test relies on.
     let first = resolve_as(As::WorkerHosted, &[("FLAG_FAST_PATH", "on")])
         .unwrap()
         .0;

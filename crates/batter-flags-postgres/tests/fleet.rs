@@ -1,5 +1,4 @@
-//! PostgreSQL 18 fleet contracts: which process states each write rule and
-//! the rollout answer count, over rows written by real heartbeats.
+//! Fleet state and write eligibility on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -61,8 +60,6 @@ async fn only_a_live_control_plane_report_above_the_head_moves_the_next_version(
     beat(&mut base, SnapshotReport::NotLoaded).await;
     until_silent().await;
 
-    // A persisted file, the declared base, a Silent and a Stopped process
-    // above the head never move the next version.
     let written = f
         .store
         .write(set("fast_path", "on", None), deadline())
@@ -91,7 +88,6 @@ async fn only_a_live_control_plane_report_above_the_head_moves_the_next_version(
         ),
         "a Live process above the head moves the next version above itself"
     );
-    // At or below the head, the same Live process moves nothing.
     beat(&mut live, SnapshotReport::ControlPlane(Version::new(51))).await;
     assert!(matches!(
         f.store.write(set("fast_path", "on", None), deadline()).await.unwrap(),
@@ -100,9 +96,6 @@ async fn only_a_live_control_plane_report_above_the_head_moves_the_next_version(
     f.close().await;
 }
 
-/// A report is the serving role's own claim: at or beyond the jump window
-/// above the head it neither refuses a write nor moves its number, and just
-/// inside the window it moves the write to the window's edge.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_report_at_or_beyond_the_jump_window_never_moves_or_refuses_a_write() {
@@ -118,22 +111,18 @@ async fn a_report_at_or_beyond_the_jump_window_never_moves_or_refuses_a_write() 
         WriteOutcome::Written { write_id, .. } => write_id.version().get(),
         other => panic!("{other:?}"),
     };
-    // The largest storable version: no write is refused and none jumps.
     beat(
         &mut wild,
         SnapshotReport::ControlPlane(Version::new(i64::MAX as u64)),
     )
     .await;
     assert_eq!(written("on").await, 1);
-    // Exactly the window above the head is still outside it.
     beat(
         &mut wild,
         SnapshotReport::ControlPlane(Version::new(1 + WINDOW)),
     )
     .await;
     assert_eq!(written("off").await, 2);
-    // One inside the window: the write lands at the window's edge, which is
-    // the widest step the counter guard accepts.
     beat(
         &mut wild,
         SnapshotReport::ControlPlane(Version::new(2 + WINDOW - 1)),
@@ -141,7 +130,6 @@ async fn a_report_at_or_beyond_the_jump_window_never_moves_or_refuses_a_write() 
     .await;
     assert_eq!(written("on").await, 2 + WINDOW);
     assert_eq!(f.head().await, (2 + WINDOW) as i64);
-    // A wild report never hides a genuine one inside the window.
     let mut genuine = process(&f.store, Build::Base, "genuine", 60, 600);
     beat(
         &mut wild,
@@ -185,8 +173,6 @@ async fn decoding_and_the_archive_gate_count_live_and_silent_declarers_only() {
         ),
         "{written:?}"
     );
-    // A declaration of another kind cannot decode the row: here the build's
-    // catalog entry says mode where the stored row says release.
     sqlx::query("UPDATE flags.flag_catalog_entries SET kind = 'mode' WHERE key = 'fast_path'")
         .execute(&f.pool)
         .await
@@ -221,8 +207,6 @@ async fn decoding_and_the_archive_gate_count_live_and_silent_declarers_only() {
         [("live", Presence::Live), ("silent", Presence::Silent)]
     );
 
-    // Once only Stopped rows declare it, the key is archived, and the write
-    // that only Stopped and Silent rows declared is no longer Live-declared.
     live.stop(deadline()).await.unwrap();
     silent.stop(deadline()).await.unwrap();
     assert!(matches!(
@@ -242,7 +226,6 @@ async fn decoding_and_the_archive_gate_count_live_and_silent_declarers_only() {
             .unwrap(),
         WriteOutcome::WrittenUndeclared { .. }
     ));
-    // A catalog that no process row references declares the key as orphaned.
     sqlx::query("DELETE FROM flags.flag_processes")
         .execute(&f.pool)
         .await
@@ -303,7 +286,6 @@ async fn a_rollout_counts_only_live_control_plane_publications() {
         beat(process, SnapshotReport::NotLoaded).await;
     }
     stopped.stop(deadline()).await.unwrap();
-    // Five writes give the store a head every report below stays within.
     let mut publications = Vec::new();
     let mut writes = Vec::new();
     for variant in ["on", "off", "on", "off", "on"] {
@@ -375,10 +357,6 @@ async fn a_rollout_counts_only_live_control_plane_publications() {
     f.close().await;
 }
 
-/// A process reporting a version above the head applied a store this one is
-/// not, such as the store before a restore: a report beyond the jump window
-/// moves no write, the process refuses the write as a regression, and the
-/// rollout lists it as behind instead of counting it as reached.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_report_above_the_head_never_counts_as_reached() {
@@ -414,8 +392,7 @@ async fn a_report_above_the_head_never_counts_as_reached() {
             behind: vec![wild.process()]
         }
     );
-    // Another store's first write reused this version. A heartbeat can arrive
-    // even before a refresh has had the opportunity to refuse digest drift.
+    // A restored store can reuse a version before the next refresh detects digest drift.
     let previous = Fixture::migrated().await;
     let written = previous
         .store
@@ -459,9 +436,6 @@ async fn a_report_above_the_head_never_counts_as_reached() {
     f.close().await;
 }
 
-/// A key with no row takes its shape from a running declarer, not from the
-/// most recently referenced catalog: after a rollback that catalog can be a
-/// stopped build's, and its shape would be refused by the running one.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_new_row_takes_the_running_declarers_shape_over_a_stopped_builds() {
@@ -471,8 +445,6 @@ async fn a_new_row_takes_the_running_declarers_shape_over_a_stopped_builds() {
     beat(&mut running, SnapshotReport::NotLoaded).await;
     beat(&mut rolled_back, SnapshotReport::NotLoaded).await;
     rolled_back.stop(deadline()).await.unwrap();
-    // The stopped build declared `fast_path` as a mode enum, and its catalog
-    // is the most recently referenced one.
     for statement in [
         "UPDATE flags.flag_catalog_entries SET kind = 'mode', value_type = 'enum' \
          WHERE key = 'fast_path' AND manifest_digest = \

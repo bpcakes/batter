@@ -1,9 +1,3 @@
-//! The last-good file: the control plane's last publication, kept on disk so
-//! a restart during an outage serves it instead of the bare declared base.
-//!
-//! The file is a cache. Deleting it is always safe; a missing, damaged or
-//! foreign file publishes nothing and never fails startup.
-
 pub(crate) mod format;
 mod path;
 mod persist;
@@ -102,11 +96,8 @@ pub enum PersistFailure {
     TooLarge,
 }
 
-/// What a registered loader's last-good persistence is doing now.
-///
-/// Read under the persister's one lock, so it is the persister's own state,
-/// not a remembered failure: a failure is reported only while the publication
-/// it failed to write is still waiting.
+/// Persistence state captured under one lock. A failure remains visible only while its
+/// publication is still waiting for a write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LastGoodStatus {
     /// No snapshot directory was configured.
@@ -160,8 +151,6 @@ pub enum StartupFile {
     Unusable(FileProblem),
 }
 
-/// The scope label a file is written for: the settings prefix and the
-/// process kind. A file with another label is foreign.
 pub(crate) fn scope_label(base: &Base) -> String {
     format!(
         "{}:{}",
@@ -170,18 +159,11 @@ pub(crate) fn scope_label(base: &Base) -> String {
     )
 }
 
-/// What the file found at startup holds, for core's publisher to restore.
 pub(crate) struct FileRead {
     pub(crate) version: Version,
     pub(crate) rows: Vec<CandidateRow>,
 }
 
-/// Decodes the file found at startup and checks it was written for `base`'s
-/// scope and repeats no key; core's publisher validates the rows it restores.
-///
-/// Uniqueness is checked over every decoded entry, absent ones included,
-/// before absent entries are dropped, so an absent entry and a valued one for
-/// the same key refuse the file rather than publish the valued one.
 pub(crate) fn read_file(base: &Base, bytes: &[u8]) -> Result<FileRead, FileProblem> {
     let file = format::decode(bytes)?;
     if file.scope != scope_label(base) {
@@ -197,7 +179,6 @@ pub(crate) fn read_file(base: &Base, bytes: &[u8]) -> Result<FileRead, FileProbl
             row,
         }));
     }
-    // An entry written without a value is absent: the declared base serves.
     let rows = file.entries.iter().filter_map(|entry| match &entry.value {
         EntryValue::Absent => None,
         EntryValue::State(state) => Some(
@@ -217,12 +198,6 @@ pub(crate) fn read_file(base: &Base, bytes: &[u8]) -> Result<FileRead, FileProbl
     })
 }
 
-/// What to write for a control-plane publication: the rows it was read
-/// from, for every key this process declares and owns, under the
-/// declaration's own tags. A held entry is written with a value only when it
-/// carries an engaged switch from an earlier control-plane publication, as
-/// that state; any other held entry is written without one, so the next load
-/// serves the switch's safe state or the base for it.
 pub(crate) fn file_of(
     base: &Base,
     snapshot: &Snapshot,
@@ -238,9 +213,8 @@ pub(crate) fn file_of(
         .held(batter_flags_core::Freshness::Fresh)
         .map(|(key, _)| key.as_str())
         .collect();
-    // Only an engagement is carried into the file: a held switch that carries
-    // a release is written without a value, so a restart serves its safe
-    // state rather than a release the current row no longer supports.
+    // Carry engaged switches only. Replaying a held release after restart could defeat a
+    // switch’s safe state.
     let carried: HashMap<_, _> = snapshot
         .carried()
         .filter(|carried| {
@@ -290,12 +264,9 @@ pub(crate) fn file_of(
     })
 }
 
-/// Whether a process publishes and persists a last-good file.
 #[derive(Clone, Debug)]
 pub(crate) enum LastGood {
-    /// No file: a restart during an outage serves the declared base.
     Off,
-    /// The opened directory.
     File(Arc<SnapshotDirectory>),
 }
 

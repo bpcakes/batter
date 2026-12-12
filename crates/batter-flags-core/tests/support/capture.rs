@@ -1,4 +1,3 @@
-//! Structured capture of tracing events under an isolated dispatcher.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 
 use std::{
@@ -17,17 +16,13 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-/// One captured event: what a subscriber is told about it.
 #[derive(Clone, Debug)]
 pub struct Event {
     pub level: Level,
     pub target: String,
     pub name: String,
-    /// Every recorded field as text.
     pub fields: BTreeMap<String, String>,
-    /// The metadata's declared field names, recorded or not.
     pub declared: Vec<String>,
-    /// The name of the span the event was emitted in, if any.
     pub parent: Option<String>,
 }
 
@@ -36,7 +31,6 @@ impl Event {
         self.fields.get(name).map(String::as_str)
     }
 
-    /// Everything the event says, as one string, for absence checks.
     pub fn everything(&self) -> String {
         format!("{self:?}")
     }
@@ -80,7 +74,6 @@ where
     }
 }
 
-/// An isolated dispatcher recording the events at or above a level.
 pub struct Capture {
     dispatch: tracing::Dispatch,
     events: Arc<Mutex<Vec<Event>>>,
@@ -100,7 +93,6 @@ impl Capture {
         }
     }
 
-    /// Runs `body` with this dispatcher current.
     pub fn within<R>(&self, body: impl FnOnce() -> R) -> R {
         tracing::dispatcher::with_default(&self.dispatch, body)
     }

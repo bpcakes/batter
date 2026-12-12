@@ -1,11 +1,3 @@
-//! The three declaration builders: release flags, mode flags and kill switches.
-//!
-//! Ownership is the one choice whose valid values depend on another: only a
-//! declaration restricted to some kinds can name kinds that may resolve its
-//! pins. Each declaration therefore carries its ownership as a type, [`Everyone`]
-//! until `owned_only_by` restricts it to [`Restricted`], so the combinations
-//! that make no sense are not methods and do not compile.
-
 use std::{fmt, marker::PhantomData};
 
 mod policy;
@@ -24,34 +16,24 @@ use crate::{
     vocabulary::ProcessKind,
 };
 
-/// A declaration every process kind owns, which is every declaration until
-/// `owned_only_by` restricts it.
-///
-/// It only names a state and has no values.
+/// Initial declaration state in which every process kind owns the flag.
 pub enum Everyone {}
 
-/// A declaration restricted to some process kinds by `owned_only_by`.
-///
-/// Only a restricted release or mode flag can name kinds that may resolve its
-/// pins without owning it, so `pinned_by` exists only here.
+/// Ownership restricted by `owned_only_by`. Only restricted release and mode flags can grant
+/// pin replay to non-owners through `pinned_by`.
 pub enum Restricted {}
 
-/// The setters every declaration kind has.
 macro_rules! common_setters {
     () => {
-        /// Makes an absent setting a startup failure where a value may be
-        /// presented: in an owning kind and, for an `only_in` flag, inside its
-        /// class. Without it an absent setting resolves to the code default, or
-        /// a switch's safe state. Calling it again changes nothing.
+        /// Requires a setting at startup for owning processes within the permitted environment
+        /// class. Otherwise an absent setting uses the code default or switch safe state.
         pub fn required(mut self) -> Self {
             self.draft.require_absence();
             self
         }
 
-        /// Marks the declaration as one whose processes must change together,
-        /// which deployment tooling reads; without it processes change one at
-        /// a time. See [`FlipDiscipline::Coordinated`](crate::FlipDiscipline::Coordinated).
-        /// Calling it again changes nothing.
+        /// Marks this declaration as requiring a coordinated change across processes.
+        /// Deployment tooling must coordinate the change.
         pub fn coordinated(mut self) -> Self {
             self.draft.coordinate();
             self
@@ -59,16 +41,11 @@ macro_rules! common_setters {
     };
 }
 
-/// The setters release and mode flags share.
 macro_rules! flag_setters {
     () => {
-        /// Names the settings an enabling `variant` needs, outside the flag
-        /// prefix.
-        ///
-        /// Declared mode checks only that each is present and non-empty when
-        /// the flag resolves to `variant`; values are never retained or
-        /// reported. The code default cannot require settings, and each
-        /// variant takes one call with a non-empty, duplicate-free list.
+        /// Requires nonempty settings outside the flag prefix when declared mode selects
+        /// `variant`. Supply a nonempty list of distinct names once per nondefault variant.
+        /// Values are discarded.
         pub fn requires_settings(mut self, variant: T, names: &[&'static str]) -> Self {
             if is_aliased(variant) {
                 self.draft.fail(|key| BuildError::AliasedValue {
@@ -109,10 +86,8 @@ fn checked_draft<'b, T: FlagValue>(
     draft
 }
 
-/// A release flag being declared; [`declare`](Self::declare) mints its handle.
-///
-/// Started by [`CatalogBuilder::release_flag`] with a code default and a
-/// mandatory [`Expiry`]. A release flag without an expiry does not compile:
+/// A temporary flag with a code default and mandatory [`Expiry`]. All process kinds own it
+/// until [`owned_only_by`](Self::owned_only_by) restricts it.
 ///
 /// ```compile_fail,E0061
 /// # use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
@@ -120,9 +95,6 @@ fn checked_draft<'b, T: FlagValue>(
 /// #     CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
 /// let _flag = builder.release_flag("new_checkout", Toggle::Off).declare();
 /// ```
-///
-/// Every kind owns it until [`owned_only_by`](Self::owned_only_by) restricts
-/// it.
 #[must_use = "a declaration takes effect only when `declare` is called"]
 pub struct ReleaseDeclaration<'b, T: FlagValue, O = Everyone, E = Unassigned, G = Unassigned> {
     draft: Draft<'b>,
@@ -189,13 +161,10 @@ impl<T: FlagValue, O, E, G> ReleaseDeclaration<'_, T, O, E, G> {
     common_setters!();
     flag_setters!();
 
-    /// Validates the declaration and mints its handle.
+    /// Validates the release flag and returns its handle.
     ///
     /// # Errors
-    ///
-    /// The first [`BuildError`] the declaration met, or one against the
-    /// catalog so far: a duplicate key, a retired setting name, or a
-    /// governing switch an owning or `pinned_by` kind does not own.
+    /// Returns the first declaration error, duplicate key or retired setting name.
     pub fn declare(self) -> Result<ReleaseFlag<T>, BuildError> {
         let shape = self.shape(Kind::Release, Some(self.expiry));
         let default = self.default;
@@ -205,10 +174,8 @@ impl<T: FlagValue, O, E, G> ReleaseDeclaration<'_, T, O, E, G> {
     }
 }
 
-/// A mode flag being declared; [`declare`](Self::declare) mints its handle.
-///
-/// Started by [`CatalogBuilder::mode_flag`] with a code default. A mode flag
-/// is permanent: it has no expiry and no governing switch.
+/// A permanent mode flag with a code default, no expiry and no governing switch. All process
+/// kinds own it until [`owned_only_by`](Self::owned_only_by) restricts it.
 ///
 /// ```
 /// use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
@@ -228,7 +195,6 @@ impl<T: FlagValue, O, E, G> ReleaseDeclaration<'_, T, O, E, G> {
 ///     .only_in(&development)
 ///     .declare()?;
 ///
-/// // Relationships need both handles, so the catalog states them.
 /// builder.both_or_none(&ledger_audit, &ledger_v2)?;
 /// builder.requires(&debug_panel, Toggle::On, &ledger_audit, Toggle::On)?;
 /// builder.conflicts(&debug_panel, Toggle::On, &ledger_v2, Toggle::Off)?;
@@ -237,8 +203,6 @@ impl<T: FlagValue, O, E, G> ReleaseDeclaration<'_, T, O, E, G> {
 /// # Ok(())
 /// # }
 /// ```
-///
-/// A mode flag has no governing switch:
 ///
 /// ```compile_fail,E0599
 /// # use batter_flags_core::{CatalogBuilder, SafeState, SettingsPrefix, StaleRule, Toggle};
@@ -250,9 +214,6 @@ impl<T: FlagValue, O, E, G> ReleaseDeclaration<'_, T, O, E, G> {
 ///     .unwrap();
 /// let _mode = builder.mode_flag("strict_mode", Toggle::Off).governed_by(&halt);
 /// ```
-///
-/// Every kind owns it until [`owned_only_by`](Self::owned_only_by) restricts
-/// it.
 #[must_use = "a declaration takes effect only when `declare` is called"]
 pub struct ModeDeclaration<'b, T: FlagValue, O = Everyone, E = Unassigned> {
     draft: Draft<'b>,
@@ -271,13 +232,8 @@ impl<'b, T: FlagValue> ModeDeclaration<'b, T> {
 }
 
 impl<'b, T: FlagValue, E> ModeDeclaration<'b, T, Everyone, E> {
-    /// Restricts ownership to `kind`, which starts the list of owners; without
-    /// this every process kind owns the declaration.
-    ///
-    /// Ownership governs where a value may be presented, which control-plane
-    /// entries apply and where the declaration is read live. The kind must
-    /// belong to this catalog. The list always has an owner, because this is
-    /// how it starts, and this is offered once:
+    /// Restricts live evaluation and settings to owners, starting with this catalog’s `kind`.
+    /// Use [`and_owned_by`](ModeDeclaration::and_owned_by) to add owners.
     ///
     /// ```compile_fail,E0599
     /// # use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
@@ -289,8 +245,6 @@ impl<'b, T: FlagValue, E> ModeDeclaration<'b, T, Everyone, E> {
     ///     .owned_only_by(&serving)
     ///     .owned_only_by(&worker);
     /// ```
-    ///
-    /// [`and_owned_by`](ModeDeclaration::and_owned_by) adds an owner afterwards.
     pub fn owned_only_by(mut self, kind: &ProcessKind) -> ModeDeclaration<'b, T, Restricted, E> {
         self.draft.owned_only_by(kind);
         ModeDeclaration {
@@ -308,16 +262,9 @@ impl<T: FlagValue, E> ModeDeclaration<'_, T, Restricted, E> {
         self
     }
 
-    /// Adds a kind that may resolve this flag's pins without owning it. It
-    /// never evaluates the flag live, and its settings for the flag are refused
-    /// like any non-owner's. Adding a kind already listed changes nothing.
-    ///
-    /// A kind cannot both own the flag and be listed here: the build refuses it,
-    /// because an owner already resolves pins and the list would not say which
-    /// was meant.
-    ///
-    /// This exists only once ownership is restricted, because a flag every kind
-    /// owns has no kind left to list:
+    /// Allows a non-owner to resolve pins after ownership is restricted. This grants no live
+    /// evaluation or setting access. The catalog rejects a kind listed as both owner and pin
+    /// reader.
     ///
     /// ```compile_fail,E0599
     /// # use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
@@ -337,12 +284,10 @@ impl<T: FlagValue, O, E> ModeDeclaration<'_, T, O, E> {
     common_setters!();
     flag_setters!();
 
-    /// Validates the declaration and mints its handle.
+    /// Validates the mode flag and returns its handle.
     ///
     /// # Errors
-    ///
-    /// The first [`BuildError`] the declaration met, or one against the
-    /// catalog so far: a duplicate key or a retired setting name.
+    /// Returns the first declaration error, duplicate key or retired setting name.
     pub fn declare(self) -> Result<ModeFlag<T>, BuildError> {
         let shape = self.shape(Kind::Mode, None);
         let default = self.default;
@@ -352,11 +297,8 @@ impl<T: FlagValue, O, E> ModeDeclaration<'_, T, O, E> {
     }
 }
 
-/// A kill switch being declared; [`declare`](Self::declare) mints its handle.
-///
-/// Started by [`CatalogBuilder::kill_switch`] with its [`SafeState`] and
-/// [`StaleRule`]. A kill switch is permanent and never per-subject: it has no
-/// percentage, no subject targeting, no pins and no environment restriction.
+/// A permanent switch with a [`SafeState`] and [`StaleRule`]. All process kinds own it unless
+/// restricted. Switches cannot be pinned or targeted by subject or environment.
 ///
 /// ```compile_fail,E0599
 /// # use batter_flags_core::{CatalogBuilder, SafeState, SettingsPrefix, StaleRule};
@@ -390,8 +332,6 @@ impl<T: FlagValue, O, E> ModeDeclaration<'_, T, O, E> {
 ///     .only_in(&development)
 ///     .declare();
 /// ```
-///
-/// Every kind owns it until [`owned_only_by`](Self::owned_only_by) restricts it.
 #[must_use = "a declaration takes effect only when `declare` is called"]
 pub struct SwitchDeclaration<'b, O = Everyone> {
     draft: Draft<'b>,
@@ -439,12 +379,10 @@ impl SwitchDeclaration<'_, Restricted> {
 impl<O> SwitchDeclaration<'_, O> {
     common_setters!();
 
-    /// Validates the declaration and mints its handle.
+    /// Validates the switch and returns its handle.
     ///
     /// # Errors
-    ///
-    /// The first [`BuildError`] the declaration met, or one against the
-    /// catalog so far: a duplicate key or a retired setting name.
+    /// Returns the first declaration error, duplicate key or retired setting name.
     pub fn declare(self) -> Result<KillSwitch, BuildError> {
         let shape = Shape {
             kind: Kind::Switch,

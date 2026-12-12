@@ -1,5 +1,4 @@
-//! The stored form of a pin: spellings, decoding that never fails on what a
-//! newer edge wrote, and the replay arms that need a stored envelope.
+//! Stored pin encoding and decoding.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "serde")]
@@ -79,7 +78,6 @@ fn every_origin_class_is_stored_in_its_own_spelling_and_round_trips() {
         assert_eq!(serde_json::to_string(&origin).unwrap(), text);
         let pin = decode(envelope(serde_json::from_str(&text).unwrap()));
         assert_eq!(pin.origin(), Some(origin), "{text}");
-        // And the whole envelope, byte for byte.
         let stored = serde_json::to_string(&pin).unwrap();
         assert_eq!(
             stored,
@@ -277,7 +275,6 @@ fn a_stored_pin_is_checked_against_the_running_declaration_in_order() {
     let replay = |pin: &Pinned<Checkout>| view.resolve_pinned(&h.checkout_style, pin);
     let arm = Some;
 
-    // Each field alone.
     assert_eq!(
         replay(&with("fast_path", "mode", "enum", "express")).rejection(),
         arm(PinRejection::KeyMismatch)
@@ -294,7 +291,6 @@ fn a_stored_pin_is_checked_against_the_running_declaration_in_order() {
         replay(&with("checkout_style", "mode", "enum", "turbo")).rejection(),
         arm(PinRejection::UnknownVariant)
     );
-    // The first wrong field is the one reported.
     assert_eq!(
         replay(&with("other", "release", "toggle", "turbo")).rejection(),
         arm(PinRejection::KeyMismatch)
@@ -324,8 +320,6 @@ fn the_handle_is_checked_before_a_stored_pin_is_read() {
             .rejection(),
         Some(PinRejection::ForeignHandle)
     );
-    // `worker_mode` belongs to `worker` alone, so a serving process never reads
-    // the pin.
     assert_eq!(
         view.resolve_pinned(&h.worker_mode, &decode_toggle(json!({"v": 2})))
             .rejection(),

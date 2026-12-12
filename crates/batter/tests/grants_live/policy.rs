@@ -54,7 +54,6 @@ impl<'a> Composition<'a> {
         self
     }
 
-    /// The flags operations, in their fixed `flags` schema.
     pub(crate) const fn with_flags(mut self, operations: &'a [FlagsOperation]) -> Self {
         self.flags = Some(operations);
         self

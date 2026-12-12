@@ -1,5 +1,3 @@
-//! Views of what a publisher serves.
-
 use super::{Published, Record};
 use crate::{
     decision::{Freshness, PrePublication},
@@ -8,13 +6,11 @@ use crate::{
 };
 
 impl crate::base::Base {
-    /// A view of a published record, with the source its snapshot was read from
-    /// and the freshness `recent` finds in that record's own age origin.
+    /// Builds a view from the record’s source. `recent` evaluates freshness against that
+    /// record’s age origin.
     ///
     /// # Errors
-    ///
-    /// [`ViewError::ForeignSnapshot`] when the record's snapshot was validated
-    /// for another base.
+    /// Returns [`ViewError::ForeignSnapshot`] for another base’s record.
     pub fn published_view<C: Clone>(
         &self,
         published: &Published<C>,
@@ -27,14 +23,11 @@ impl crate::base::Base {
         }
     }
 
-    /// A view of whatever `record` serves: before the first publication, a
-    /// not-loaded view under `pre_publication`, aged from registration; after
-    /// it, the [published view](Self::published_view).
+    /// Before publication, uses `pre_publication` and ages the view from registration.
+    /// Afterwards, delegates to [`published_view`](Self::published_view).
     ///
     /// # Errors
-    ///
-    /// [`ViewError::ForeignSnapshot`] when the record's snapshot was validated
-    /// for another base.
+    /// Returns [`ViewError::ForeignSnapshot`] for another base’s record.
     pub fn record_view<C: Clone>(
         &self,
         record: &Record<C>,

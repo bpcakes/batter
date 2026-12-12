@@ -57,19 +57,14 @@ impl StoreTiming {
             .map(|d| Duration::from_millis(d.min(remaining).as_millis().max(1) as u64)))
     }
 }
-/// Protected pool-backed flags store. Every method owns acquisition, transaction
-/// completion and disposition; no connection or incomplete transaction escapes.
-/// Atomic/read-only transactions and migrations retire even after success;
-/// migration session timeout settings never return to the pool.
+/// Pool-backed store that owns acquisition, transaction completion and connection disposal.
+/// Atomic operations, snapshots and migrations retire their sessions even on success.
 #[derive(Clone)]
 pub struct PooledStore {
     pub(crate) pool: PgPool,
     pub(crate) timing: StoreTiming,
     #[cfg(test)]
     pub(crate) pause: Option<std::sync::Arc<super::tests::Pause>>,
-    /// Test builds only: the recovery check reads as a standby, because no
-    /// suite runs a replica and a read snapshot pins `search_path`, so no
-    /// session can stand in for one.
     #[cfg(test)]
     pub(crate) standby: bool,
 }
@@ -97,9 +92,6 @@ impl PooledStore {
         }
     }
 
-    /// Refuses a standby with `ErrorClass::Standby`: the first read `load`,
-    /// `preflight` and every operator read make in their snapshot, before any
-    /// schema or row.
     pub(crate) async fn refuse_standby(
         &self,
         sql: &mut batter_sqlx::PgReadOnlySql<'_>,

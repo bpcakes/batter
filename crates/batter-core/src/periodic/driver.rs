@@ -135,9 +135,8 @@ where
             Due::Expired => break Ending::InitializationExpired,
             Due::Stopped => break Ending::Stopped,
             Due::Rejected => {
-                // A rejection can precede observable drain when another
-                // component fails. Wait for the applicable stopping boundary
-                // rather than reporting an unexpected successful exit.
+                // Admission can close before drain is observable. A successful early exit would
+                // itself trigger shutdown.
                 if initializing {
                     admission.draining().await;
                     break Ending::Abandoned;

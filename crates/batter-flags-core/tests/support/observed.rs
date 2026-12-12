@@ -1,5 +1,3 @@
-//! What the event tests observe: the events a capture recorded, and a view of
-//! every kind over one base.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 
 use batter_flags_core::{
@@ -29,8 +27,6 @@ pub fn only(capture: &Capture) -> Event {
     events.remove(0)
 }
 
-/// `feature_flag.version` as the plan spells it: the source's version or
-/// revision, a pin's being its origin's.
 pub fn version_text(source: Source) -> String {
     let origin = |origin: PinOrigin| match origin {
         PinOrigin::Declared { revision } | PinOrigin::NotLoaded { revision } => revision.to_hex(),
@@ -47,8 +43,6 @@ pub fn version_text(source: Source) -> String {
     }
 }
 
-/// A base of the serving kind and every kind of view over it, captured under
-/// `capture`.
 pub fn views(capture: &Capture) -> (Handles, Base, Vec<(&'static str, SnapshotView)>) {
     let (catalog, h) = world();
     let base = base(catalog, &h.serving, &[Literal::Flag("new_checkout", "on")]);

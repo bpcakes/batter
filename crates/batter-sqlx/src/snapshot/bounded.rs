@@ -4,11 +4,9 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 impl PgReadOnlySnapshot {
-    /// Inspect under one absolute deadline, retaining an observed inspection
-    /// error if rollback cannot acknowledge in time. The complete acquisition,
-    /// setup, inspection and cleanup share the budget; every path retires.
-    /// No successful read escapes before rollback acknowledgment. Dropping the
-    /// outer future loses its result and does not confirm remote termination.
+    /// One deadline covers acquisition through rollback. Success requires rollback
+    /// acknowledgement. Timeouts preserve observed inspection errors. Every path retires the
+    /// owner, but dropping the future cannot confirm server termination.
     ///
     /// ```no_run
     /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {

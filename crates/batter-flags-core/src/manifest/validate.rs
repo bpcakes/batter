@@ -1,5 +1,3 @@
-//! Decoding a manifest: normalization, structure, references and digests.
-
 use std::{collections::BTreeSet, fmt};
 
 use serde::Deserialize;
@@ -139,7 +137,6 @@ fn check_retired(manifest: &Manifest) -> Result<(), Invalid> {
     Ok(())
 }
 
-/// A retired name may be neither a declared setting name nor a required setting.
 fn check_retired_unused(manifest: &Manifest) -> Result<(), Invalid> {
     for entry in &manifest.flags {
         let required = entry.requires_settings.iter().flat_map(|r| &r.settings);
@@ -258,7 +255,6 @@ fn check_flag(manifest: &Manifest, entry: &ManifestEntry) -> Result<(), Invalid>
     Ok(())
 }
 
-/// Every kind that owns or pins the flag must own its governing switch.
 fn check_governing(entry: &ManifestEntry, switch: &ManifestEntry) -> Result<(), Invalid> {
     let key = &entry.key;
     let ManifestOwners::Only(switch_owners) = &switch.owners else {

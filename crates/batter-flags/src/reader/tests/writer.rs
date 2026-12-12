@@ -1,5 +1,3 @@
-//! The writer owns the publication protocol: what it refuses, what it records
-//! and where it counts age from.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -8,8 +6,6 @@ use batter_flags_core::{
     low_level::{Candidate, CandidateRow, Disposition, Refusal, SnapshotRejection},
 };
 
-/// A read judged when its deadline has already passed publishes nothing and
-/// records nothing.
 #[test]
 fn a_read_judged_past_its_deadline_changes_nothing() {
     let (base, f) = base();
@@ -51,8 +47,6 @@ fn a_regressing_read_is_refused_and_renews_nothing() {
     let (mut writer, reader) = Reader::live(base, PrePublication::Unready, MAX_AGE, registered);
     writer.read_at(candidate(&scope, &f, 8), registered);
 
-    // A lower version cannot replace what is served, whoever reads it and
-    // however it is presented: there is no way to publish it any other way.
     let refused = writer.read_at(
         candidate(&scope, &f, 4),
         registered + Duration::from_secs(60),
@@ -84,7 +78,6 @@ fn a_regressing_read_is_refused_and_renews_nothing() {
     );
 }
 
-/// A read at version 9 that repeats one key: structurally corrupt.
 fn duplicated(scope: &ValidationScope, f: &Fixture) -> Candidate {
     let at = Version::new(9);
     Candidate::new(scope, at)
@@ -92,7 +85,6 @@ fn duplicated(scope: &ValidationScope, f: &Fixture) -> Candidate {
         .row(CandidateRow::flag(&f.flag, Toggle::On, at))
 }
 
-/// The refusal a disposition carries.
 fn refused_cause(disposition: Disposition) -> Refusal {
     match disposition {
         Disposition::Refused(refusal) => refusal,
@@ -108,7 +100,6 @@ fn the_same_version_with_other_content_is_drift_and_confirms_nothing() {
     let (mut writer, reader) = Reader::live(base, PrePublication::Unready, MAX_AGE, registered);
     writer.read_at(candidate(&scope, &f, 7), registered);
 
-    // Version 7 again, read with a row the first read did not have.
     let at = Version::new(7);
     let drifted = Candidate::new(&scope, at).row(CandidateRow::flag(&f.flag, Toggle::On, at));
     let disposition = writer.read_at(drifted, registered + Duration::from_secs(60));
@@ -116,7 +107,6 @@ fn the_same_version_with_other_content_is_drift_and_confirms_nothing() {
         disposition,
         Disposition::Refused(Refusal::DigestDrift { version: at })
     );
-    // The snapshot served is the first read, and its age was not renewed.
     let view = reader.capture_at(registered + MAX_AGE + Duration::from_secs(1));
     assert_eq!(view.freshness(), Freshness::Stale);
     assert_eq!(view.evaluate(&f.flag).value(), Toggle::Off);
@@ -128,8 +118,6 @@ fn a_restored_file_ages_from_registration() {
     let registered = Instant::now();
     let (_writer, reader) = restored(base, &f, 3, registered);
 
-    // A file carries no clock, so it cannot make the process look fresher
-    // than the time since it registered.
     assert_eq!(
         reader.capture_at(registered + MAX_AGE).freshness(),
         Freshness::Fresh
@@ -138,8 +126,6 @@ fn a_restored_file_ages_from_registration() {
     assert_eq!(late.freshness(), Freshness::Stale);
 }
 
-/// A file is only ever restored. Offered as a read, even before anything is
-/// published, it is refused, so it can never be stamped with a read time.
 #[test]
 fn a_file_offered_as_a_read_is_refused() {
     let (base, f) = base();
@@ -169,8 +155,6 @@ fn the_first_control_plane_read_applies_even_below_the_files_version() {
     let registered = Instant::now();
     let (mut writer, reader) = restored(base, &f, 100, registered);
 
-    // A file's version says nothing about the control plane's, and the
-    // control-plane read ages from its own instant, not from registration.
     let read_at = registered + Duration::from_secs(80);
     assert_eq!(
         writer.read_at(candidate(&scope, &f, 5), read_at),
@@ -194,7 +178,6 @@ fn a_file_after_a_publication_is_refused() {
     let (mut writer, reader) = Reader::live(base, PrePublication::Unready, MAX_AGE, registered);
     writer.read_at(candidate(&scope, &f, 5), registered);
 
-    // The file is read once, first. A later one cannot replace or renew.
     let at = Version::new(9);
     let file = Candidate::from_last_good_file(&scope, at).row(CandidateRow::switch(
         &f.halt,
@@ -222,7 +205,6 @@ fn a_structurally_corrupt_read_is_recorded_without_touching_what_is_served() {
     let registered = Instant::now();
     let (mut writer, reader) = Reader::live(base, PrePublication::Unready, MAX_AGE, registered);
 
-    // Before the first publication the record carries the refusal too.
     let disposition = writer.read_at(duplicated(&scope, &f), registered);
     assert_eq!(
         disposition,
@@ -242,7 +224,6 @@ fn a_structurally_corrupt_read_is_recorded_without_touching_what_is_served() {
         Source::NotLoaded { .. }
     ));
 
-    // After it, the record carries the refusal and serves what it served.
     writer.read_at(candidate(&scope, &f, 5), registered);
     writer.read_at(duplicated(&scope, &f), registered);
     assert_eq!(
@@ -258,7 +239,6 @@ fn a_structurally_corrupt_read_is_recorded_without_touching_what_is_served() {
             freshness: Freshness::Fresh
         }
     );
-    // A read that confirms what is served clears it.
     assert_eq!(
         writer.read_at(
             candidate(&scope, &f, 5),

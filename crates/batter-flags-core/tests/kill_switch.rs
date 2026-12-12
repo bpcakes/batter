@@ -1,6 +1,4 @@
-//! The kill-switch function, every cell: mode × floor × freshness × stale rule
-//! × entry state × safe state, against an oracle written from the precedence
-//! rule (floor, stale rule, served state) and not from the implementation.
+//! Switch decisions across modes, floors, freshness and stale policies.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,7 +16,6 @@ use batter_flags_core::{
 };
 use world::{Literal, base, snapshot, switch_row, undecodable_row, version};
 
-/// One switch per (safe state, stale rule) pair.
 struct Declared {
     name: &'static str,
     safe: SafeState,
@@ -48,7 +45,6 @@ const DECLARED: [Declared; 4] = [
     },
 ];
 
-/// A catalog of the four switches, which every process kind owns.
 fn switches() -> (Catalog, ProcessKind, Vec<KillSwitch>) {
     let (mut builder, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -64,7 +60,6 @@ fn switches() -> (Catalog, ProcessKind, Vec<KillSwitch>) {
     (builder.build(), serving, handles)
 }
 
-/// What the process's settings supplied for every switch.
 #[derive(Clone, Copy, Debug)]
 enum Floor {
     Absent,
@@ -88,14 +83,11 @@ impl Floor {
     }
 }
 
-/// The state of every switch's entry in the snapshot a view serves.
 #[derive(Clone, Copy, Debug)]
 enum Row {
     Absent,
     Published(SwitchState),
-    /// Held after a published state, for this many reads running.
     HeldAfter(SwitchState, u64),
-    /// Held with nothing last published.
     HeldFresh,
 }
 
@@ -110,8 +102,6 @@ const ROWS: [Row; 8] = [
     Row::HeldFresh,
 ];
 
-/// The version a published state was served at; the row itself was last
-/// written at 5, so a layer reporting 5 would be reporting the wrong thing.
 const PUBLISHED_AT: u64 = 10;
 const WRITTEN_AT: u64 = 5;
 
@@ -121,7 +111,6 @@ fn held_rows(at: u64) -> impl Iterator<Item = batter_flags_core::low_level::Cand
         .map(move |switch| undecodable_row(switch.name, "switch", "switch", at))
 }
 
-/// The snapshot a row case is, read from `provenance`.
 fn snapshot_for(
     base: &Base,
     handles: &[KillSwitch],
@@ -161,8 +150,6 @@ fn snapshot_for(
 
 type Want = (SwitchState, Layer, Reason, Option<ErrorCause>);
 
-/// The precedence rule: floor, then the stale rule, then the served state.
-/// How a loaded view came by its snapshot.
 #[derive(Clone, Copy, Debug)]
 enum Loaded {
     ControlPlane,
@@ -250,8 +237,6 @@ fn check(view: &SnapshotView, handle: &KillSwitch, want: &Want, label: &str) {
     );
 }
 
-/// What a gate does with each cell: nothing published is waiting, unless the
-/// settings floor tripped it; otherwise the switch's state decides.
 fn expected_reading(source: Source, want: &Want) -> &'static str {
     let (state, layer, ..) = want;
     if matches!(source, Source::NotLoaded { .. }) && *layer != Layer::Floor {
@@ -275,7 +260,6 @@ const FRESHNESS: [Freshness; 2] = [Freshness::Fresh, Freshness::Stale];
 const POLICIES: [PrePublication; 2] = [PrePublication::ServeDefaults, PrePublication::Unready];
 const SOURCES: [Loaded; 3] = [Loaded::ControlPlane, Loaded::PersistedFile, Loaded::Test];
 
-/// Declared mode: the settings literal, else the safe state.
 fn declared_cells(base: &Base, floor: Floor, handles: &[KillSwitch]) -> usize {
     let view = base.declared_view();
     for (switch, handle) in DECLARED.iter().zip(handles) {
@@ -285,7 +269,6 @@ fn declared_cells(base: &Base, floor: Floor, handles: &[KillSwitch]) -> usize {
     DECLARED.len()
 }
 
-/// Before the first publication, under each load policy and freshness.
 fn not_loaded_cells(base: &Base, floor: Floor, handles: &[KillSwitch]) -> usize {
     let mut cells = 0;
     for freshness in FRESHNESS {
@@ -309,7 +292,6 @@ fn not_loaded_cells(base: &Base, floor: Floor, handles: &[KillSwitch]) -> usize 
     cells
 }
 
-/// Over one snapshot, under each source and freshness.
 fn loaded_cells(
     base: &Base,
     floor: Floor,
@@ -357,8 +339,6 @@ fn every_cell_of_the_kill_switch_function() {
     assert_eq!(cells, 12 + 48 + 576);
 }
 
-/// A published `released` releases a `SafeState::Engaged` switch; nothing
-/// releases a floor; staleness is not sticky once a read confirms the snapshot.
 #[test]
 fn rows_release_a_safe_state_but_never_a_floor_and_staleness_is_not_sticky() {
     let (catalog, serving, handles) = switches();
@@ -394,8 +374,6 @@ fn rows_release_a_safe_state_but_never_a_floor_and_staleness_is_not_sticky() {
     );
 }
 
-/// Holding keeps the state last served, whichever state it was, and a later
-/// published row replaces what was carried.
 #[test]
 fn holding_keeps_the_last_state_and_a_later_row_replaces_it() {
     let (catalog, serving, handles) = switches();
@@ -423,7 +401,6 @@ fn holding_keeps_the_last_state_and_a_later_row_replaces_it() {
     assert_eq!(decision.value(), SwitchState::Engaged);
     assert_eq!(decision.layer(), &Layer::Held { since: version(10) });
 
-    // A published row replaces what was carried, and a later hold carries that.
     let released = Arc::new(
         Snapshot::validate(
             Candidate::new(&scope, version(12))
@@ -453,7 +430,6 @@ fn holding_keeps_the_last_state_and_a_later_row_replaces_it() {
         "the hold keeps `released` even though the safe state is engaged"
     );
 
-    // A candidate that does not carry forgets: the safe state serves.
     let forgotten = snapshot(
         &base,
         14,

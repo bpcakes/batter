@@ -1,6 +1,3 @@
-//! The flags control plane's operations under their selected grants: a
-//! serving login and an operator login, each exactly within its policy.
-
 use std::time::Duration;
 
 use super::policy::{Composition, PublicPolicy};
@@ -23,8 +20,6 @@ use tokio::time::Instant;
 const SERVING: &[FlagsOperation] = FlagsRole::ServingProcess.operations();
 const OPERATOR: &[FlagsOperation] = FlagsRole::OperatorCli.operations();
 const WRITER: &[FlagsOperation] = &[FlagsOperation::AuditedWrite];
-/// Each operator read alone, so a read that needs another operation's
-/// privilege fails here rather than passing under the operator's union.
 const READS: [(&str, FlagsOperation); 3] = [
     ("flags_catalog_read", FlagsOperation::CatalogRead),
     ("flags_history_read", FlagsOperation::HistoryRead),
@@ -64,7 +59,6 @@ fn presence(store: &PooledStore) -> Result<ProcessPresence> {
     Ok(ProcessPresence::new(store, labels, &base, cadence))
 }
 
-/// Names a failed store step by its class and SQLSTATE, never its message.
 fn step<T>(
     name: &str,
     outcome: std::result::Result<T, batter::flags::postgres::StoreError>,
@@ -90,8 +84,7 @@ fn change() -> Result<Change> {
 #[ignore = "requires a dedicated disposable PostgreSQL 18 cluster through BATTER_SQLX_ADMIN_URL"]
 async fn flags_serving_and_operator_logins_run_their_operations_and_nothing_more() -> Result {
     Fixture::run(async |fixture| {
-        // The flags schema has a fixed name, so the case runs in a database
-        // of its own, dropped whatever the case's outcome.
+        // Each case needs its own database because the flags schema has a fixed name.
         let database = format!("{}_flags", fixture.names.owner);
         exec(
             &mut fixture.admin,
@@ -109,12 +102,10 @@ async fn flags_serving_and_operator_logins_run_their_operations_and_nothing_more
     .await
 }
 
-/// The logins of a case, in its own database.
 struct Logins {
     admin: sqlx::PgConnection,
     serving: PgPool,
     operator: PgPool,
-    /// The audited write alone, without the operator's catalog reads.
     writer: PgPool,
 }
 
@@ -126,7 +117,6 @@ async fn in_database(fixture: &mut Fixture, database: &str) -> Result {
     read_alone(fixture, &mut logins.admin, database).await?;
     deny(&logins).await?;
     prune_needs_its_lock_columns(fixture, &mut logins.admin, database).await?;
-    // The serving login still loads: a failed prune never touches reads.
     step(
         "load after revoke",
         PooledStore::new(logins.serving.clone(), timing()?)
@@ -136,7 +126,6 @@ async fn in_database(fixture: &mut Fixture, database: &str) -> Result {
     Ok(())
 }
 
-/// Migrates as the owner, then creates both logins exactly within policy.
 async fn provision(fixture: &mut Fixture, database: &str) -> Result<Logins> {
     let owner = fixture.names.owner.clone();
     let mut admin = fixture.admin_on(database).await?;
@@ -145,8 +134,7 @@ async fn provision(fixture: &mut Fixture, database: &str) -> Result<Logins> {
         format!("CREATE SCHEMA flags AUTHORIZATION {}", quote(&owner)),
     )
     .await?;
-    // The migration's `CREATE SCHEMA IF NOT EXISTS` needs CREATE on the
-    // database, which the owner holds only while it migrates.
+    // CREATE SCHEMA IF NOT EXISTS still requires database CREATE on a rerun.
     exec(
         &mut admin,
         format!(
@@ -203,8 +191,6 @@ async fn provision(fixture: &mut Fixture, database: &str) -> Result<Logins> {
     })
 }
 
-/// The serving selection loads, heartbeats and prunes; the process it
-/// registers keeps the key declared.
 async fn serve(pool: &PgPool) -> Result<ProcessPresence> {
     let store = PooledStore::new(pool.clone(), timing()?);
     step("serving load", store.load(deadline()).await)?;
@@ -226,9 +212,6 @@ async fn serve(pool: &PgPool) -> Result<ProcessPresence> {
     Ok(process)
 }
 
-/// The audited write alone judges a flag write against the running
-/// declarer's catalog: the coordinated-flip refusal reads its flip
-/// discipline, and the invariant judgement its manifest and the stored rows.
 async fn judge(writer: &PgPool) -> Result {
     let store = PooledStore::new(writer.clone(), timing()?);
     let strict = async |name: &str| {
@@ -262,9 +245,6 @@ async fn judge(writer: &PgPool) -> Result {
     Ok(())
 }
 
-/// The operator selection runs every operation the command issues: a first
-/// write, a change, a refused and a successful archive and a restore, each
-/// reaching its insert or update, and every read.
 async fn operate(logins: &Logins, process: ProcessPresence) -> Result {
     let store = PooledStore::new(logins.operator.clone(), timing()?);
     step("preflight", store.preflight(deadline()).await)?;
@@ -291,7 +271,6 @@ async fn operate(logins: &Logins, process: ProcessPresence) -> Result {
         matches!(refused, WriteOutcome::Refused(_)),
         "a declared key is not archived"
     )?;
-    // The declaring process records its stop, as a deploy would stop it.
     process
         .stop(deadline())
         .await
@@ -342,8 +321,6 @@ async fn operate(logins: &Logins, process: ProcessPresence) -> Result {
     Ok(())
 }
 
-/// A login granted exactly one read operation runs that operation's reads,
-/// each of which first checks the installed schema revision in its snapshot.
 async fn read_alone(
     fixture: &mut Fixture,
     admin: &mut sqlx::PgConnection,
@@ -395,8 +372,6 @@ async fn read_alone(
     Ok(())
 }
 
-/// Neither login writes the audit or the counter outside the guarded path,
-/// and neither owns anything it could disable or replace.
 async fn deny(logins: &Logins) -> Result {
     for pool in [&logins.serving, &logins.operator] {
         require_denied(pool, "INSERT INTO flags.flag_audit(version, flag_name, operation, actor, reason, guard, after_state, recorded_at) VALUES (99, 'halt', 'set', 'a', 'b', 'unconditional', '{}', now())").await?;
@@ -414,9 +389,7 @@ async fn deny(logins: &Logins) -> Result {
     .await
 }
 
-/// A prune login without one of its lock columns fails for want of
-/// privilege. (The serving login's heartbeat columns would still authorize
-/// the lock, so the dependency shows only on its own.)
+// The serving role’s heartbeat privileges would mask the missing locking grant.
 async fn prune_needs_its_lock_columns(
     fixture: &mut Fixture,
     admin: &mut sqlx::PgConnection,

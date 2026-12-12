@@ -1,7 +1,3 @@
-//! Invariants under the loader: a base an engaged governor would break is
-//! refused at registration, and a hold only a stale view makes is counted
-//! while the view is stale.
-
 use batter_core::settings::SettingsSource;
 use batter_flags_core::{
     CatalogBuilder, CivilDate, Expiry, KillSwitch, ModeFlag, ReleaseFlag, SafeState,
@@ -13,8 +9,6 @@ use super::super::{LoadCause, LoadPolicy, RegisterError, source::fake::Script};
 use super::support::*;
 use crate::{declared, low_level::capture_now};
 
-/// `dependent` on requires `governed` on, which `halt`, engaged when stale,
-/// governs; resolved with `settings`.
 fn governed(
     settings: &[(&str, &str)],
 ) -> (
@@ -78,7 +72,6 @@ async fn a_base_an_engaged_governor_would_break_is_refused_at_registration() {
             if flag.as_str() == "dependent" && other.as_str() == "governed"),
         "{error:?}"
     );
-    // Nothing was registered, so the same supervisor takes a valid base.
     let (resolved, ..) = governed(&[]);
     register(
         &mut supervisor,
@@ -115,8 +108,6 @@ async fn a_hold_only_a_stale_view_makes_is_counted_while_stale() {
     assert_eq!(flags.held(), 0);
     assert_eq!(capture_now(&flags).evaluate(&dependent).value(), Toggle::On);
 
-    // An outage ages the view: the stale rule engages `halt`, so `governed`
-    // serves its default and `dependent` is held, and counted, meanwhile.
     fake.set(failing(LoadCause::Unavailable));
     sleep(MAXIMUM_AGE + POLL).await;
     assert!(is_stale(flags.status()), "{:?}", flags.status());

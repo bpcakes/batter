@@ -90,14 +90,9 @@ impl<'a> Registration<'a> {
         self.supervisor.reserve_cleanup(name)
     }
 
-    /// Refuses, before anything is registered, every component name in
-    /// `components` and finalizer name in `cleanups` that is invalid, already
-    /// registered or reserved, or listed twice.
-    ///
-    /// A helper that registers several components and finalizers checks them
-    /// all first, while it holds this exclusive authority, so its registration
-    /// either installs every piece or, refused here, none: nothing else can
-    /// register between the check and the registrations.
+    /// Checks component and finalizer names before installing a group. Rejects invalid,
+    /// reserved, registered or duplicate names. The exclusive registration borrow prevents
+    /// intervening registrations.
     ///
     /// ```
     /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}, registration::RegistrationTarget, RegistrationError};

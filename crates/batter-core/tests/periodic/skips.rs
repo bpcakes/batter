@@ -1,5 +1,3 @@
-//! Runs that decline their work: counted as skips, never as successes.
-
 use super::support::*;
 use batter_core::{
     lifecycle::Readiness,
@@ -15,8 +13,6 @@ use std::{
 };
 use tokio::time::sleep;
 
-/// A skip does no work, so it cannot stand in for the first success that
-/// first-success startup waits for: readiness comes only with a run that ran.
 #[tokio::test(start_paused = true)]
 async fn a_skip_never_acknowledges_first_success_startup() {
     let mut supervisor = supervisor();
@@ -27,7 +23,6 @@ async fn a_skip_never_acknowledges_first_success_startup() {
         "storage.gated",
         first_success(SECOND, SECOND, SECOND * 10, PeriodicShutdown::StopAtDrain),
         move |_| {
-            // Three skips, then work.
             let attempt = counted.fetch_add(1, Ordering::SeqCst);
             async move {
                 Ok::<_, PeriodicFailure<Infallible>>(if attempt < 3 {

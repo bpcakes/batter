@@ -1,5 +1,3 @@
-//! Prune: deleting process rows past their own retention, then catalogs that
-//! nothing references any more.
 use crate::{ServingStore, StoreError, ValidationError};
 use tokio::time::Instant;
 
@@ -28,12 +26,8 @@ pub struct Pruned {
 }
 
 impl ServingStore {
-    /// Deletes up to `limit` expired process rows and then up to `limit`
-    /// unreferenced catalogs, in one transaction. Every statement skips the
-    /// rows another transaction holds, so a prune never waits on a heartbeat
-    /// and a heartbeat that holds its catalog keeps it. A row is due only
-    /// when its `expires_at` is older than the server clock minus the row's
-    /// own `retention_seconds`; a pruner applies no retention of its own.
+    /// Deletes up to `limit` due process rows, then up to `limit` unreferenced catalogs in one
+    /// transaction. Skips locked rows and honors each row’s retention period after expiry.
     pub async fn prune(&self, limit: PruneLimit, deadline: Instant) -> Result<Pruned, StoreError> {
         self.atomically(deadline, async |sql| {
             let processes = sqlx::query("DELETE FROM flags.flag_processes WHERE process_id IN (SELECT process_id FROM flags.flag_processes WHERE expires_at < clock_timestamp() - retention_seconds * interval '1 second' ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)")

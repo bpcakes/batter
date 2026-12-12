@@ -1,17 +1,3 @@
-//! What the catalogs of running declarers make of a write: which flags the
-//! processes would newly hold for unmet cross-flag invariants, and which
-//! engaged kill switches override the written flag. Judged in the write's
-//! own transaction, after the counter lock, against the stored rows.
-//!
-//! The judgement replays the one a process makes,
-//! [`Manifest::invariant_holds`], for every process kind of every catalog a
-//! Live or Silent process declares the key in, once over the stored rows and
-//! once with the write applied. What it cannot see is disclosed: a process's
-//! settings (its declared base, its settings floor and which required
-//! settings it has), and staleness, which a stale rule turns into an engaged
-//! switch. Each process judges again when it loads and holds what is unmet
-//! there; this judgement is the advance notice, not the enforcement.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use batter_flags_core::{
@@ -69,25 +55,14 @@ pub struct Deferral {
     /// Catalogs of Live or Silent declarers nothing of which was judged, by
     /// cause; `None` when every such catalog was judged.
     pub unjudged: Option<UnjudgedCatalogs>,
-    /// Whether a retained catalog declares the written key's flips
-    /// coordinated. A policy that accepts it, as [`PooledStore::write`],
-    /// `archive` and `restore` do, writes the flip anyway, and processes apply
-    /// it poll by poll, not together.
-    ///
-    /// [`PooledStore::write`]: crate::PooledStore::write
+    /// Whether a retained catalog requires coordination. A write that accepts this flip reaches
+    /// processes poll by poll, even for a coordinated key.
     pub flip: crate::Coordination,
 }
 
-/// Catalogs of running declarers whose invariants a write could not judge,
-/// counted by cause. At least one count is non-zero: the store builds one
-/// only when a catalog went unjudged.
-///
-/// The causes need different remedies. An undecodable manifest is a newer
-/// build's, which a newer writer reads. Too many held governors means a
-/// decoded catalog has more than four governing kill switches whose stored
-/// rows its processes hold, too many combinations to enumerate; no writer
-/// upgrade changes that, only writes of those switches that the catalog's
-/// build can read.
+/// Counts running catalogs the writer could not evaluate. A newer writer may decode a newer
+/// manifest. More than four held governors require compatible switch writes to reduce the
+/// combinations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnjudgedCatalogs {
     undecodable: usize,
@@ -119,23 +94,14 @@ impl UnjudgedCatalogs {
     }
 }
 
-/// The state a write leaves its key in, as judged.
 #[derive(Clone, Copy)]
 pub(crate) enum Written<'a> {
-    /// A release or mode flag at this variant.
     Flag(&'a str),
-    /// A kill switch in this state.
     Switch(SwitchState),
 }
 
-/// The most governing switches with rows readers hold that one catalog's
-/// judgement enumerates; a catalog with more counts as unjudged.
 const MAX_HELD_GOVERNORS: usize = 4;
 
-/// Judges `written`, the state a write leaves `key` in, against
-/// `manifests`: the catalogs of Live and Silent processes that declare `key`,
-/// read in the same statement as the declarations and declarers the write
-/// judges ([`crate::declared`]).
 pub(crate) async fn judge(
     sql: &mut PgScopedSql<'_>,
     key: &FlagKey,
@@ -160,9 +126,8 @@ pub(crate) async fn judge(
         .collect();
     let rows = Rows(stored(sql, names.into_iter().collect()).await?);
     for manifest in &manifests {
-        // A governing switch whose row readers hold serves whatever state each
-        // reader last published, independently of every other, so each
-        // combination is judged.
+        // Each process can retain a different last state for each held governor. Check every
+        // possible combination.
         let held: BTreeSet<&FlagKey> = manifest
             .flags()
             .iter()
@@ -196,9 +161,6 @@ pub(crate) async fn judge(
     Ok(deferral)
 }
 
-/// Adds to `deferral` what one catalog's processes would make of the write,
-/// with the held governing switches in `engaged` taken to serve engaged and
-/// every other held one released.
 fn judge_catalog(
     manifest: &Manifest,
     rows: &Rows,
@@ -216,8 +178,6 @@ fn judge_catalog(
             .map(|hold| hold.held)
             .collect();
         let after = Judged::new(manifest, rows, Some((key, written)), engaged);
-        // Every fixed standing here is a code default, so nothing is left
-        // unresolved.
         for hold in manifest
             .invariant_holds(kind, |entry| after.standing(entry))
             .holds
@@ -236,7 +196,6 @@ fn judge_catalog(
     }
 }
 
-/// The stored, unarchived rows of the judged keys, by name.
 struct Rows(BTreeMap<String, StoredValue>);
 
 struct StoredValue {
@@ -246,9 +205,6 @@ struct StoredValue {
 }
 
 impl Rows {
-    /// The row of `entry`'s key, decoded as a reader decodes it: its kind
-    /// and value type the declaration's, state encoding 1 exactly, and a
-    /// variant the declaration declares or a switch state.
     fn read(&self, entry: &ManifestEntry) -> Read<'_> {
         let Some(row) = self.0.get(entry.key().as_str()) else {
             return Read::Absent;
@@ -280,25 +236,17 @@ impl Rows {
     }
 }
 
-/// What a reader makes of one stored row.
 enum Read<'a> {
-    /// No unarchived row.
     Absent,
-    /// A row a reader holds: another kind or type, another encoding, or an
-    /// undeclared variant.
     Undecodable,
     Flag(&'a str),
     Switch(SwitchState),
 }
 
-/// The stored rows of one catalog, with a proposed write applied or not.
 struct Judged<'a> {
     manifest: &'a Manifest,
     rows: &'a Rows,
     written: Option<(&'a FlagKey, Written<'a>)>,
-    /// The governing switches whose rows readers hold that are taken to
-    /// serve engaged: a reader keeps whichever state it last published,
-    /// which only it knows.
     held_engaged: &'a BTreeSet<&'a FlagKey>,
 }
 
@@ -317,8 +265,6 @@ impl<'a> Judged<'a> {
         }
     }
 
-    /// What `entry` serves before invariants, and whether a row or the
-    /// write supplied it. `None` for a kill switch.
     fn judged(&self, entry: &'a ManifestEntry) -> Option<(FlagStanding<'a>, Basis)> {
         let default = entry.default_variant()?;
         if let Some(switch) = entry.governed_by()
@@ -353,8 +299,6 @@ impl<'a> Judged<'a> {
         self.judged(entry).map(|(standing, _)| standing)
     }
 
-    /// Whether the kill switch `key` is engaged: by the write, by its stored
-    /// row, else by its safe state.
     fn engaged(&self, key: &FlagKey) -> bool {
         if let Some((written, Written::Switch(state))) = self.written
             && written == key
@@ -418,7 +362,6 @@ async fn stored(
     Ok(stored)
 }
 
-/// The state a mutation leaves a key in, as judged; `None` for an archive.
 pub(crate) fn written(state: &serde_json::Value) -> Option<Written<'_>> {
     if let Some(variant) = state.get("variant").and_then(serde_json::Value::as_str) {
         return Some(Written::Flag(variant));

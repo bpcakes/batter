@@ -1,4 +1,4 @@
-//! Native completion evidence, wire acknowledgement loss, and bounded disposition.
+//! Wire acknowledgement loss and bounded connection cleanup.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -106,7 +106,6 @@ fn sqlstate(mut error: &(dyn Error + 'static)) -> Option<String> {
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn an_error_response_at_commit_is_a_known_failure_and_retires() {
     let f = Fixture::migrated().await;
-    // A deferred trigger makes PostgreSQL answer COMMIT with an ErrorResponse.
     sqlx::raw_sql("CREATE FUNCTION flags.simulate_commit_refusal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE='54000', MESSAGE='private failure marker'; END $$; CREATE CONSTRAINT TRIGGER simulate_refusal AFTER UPDATE ON flags.flag_control DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION flags.simulate_commit_refusal();").execute(&f.pool).await.unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(1)
@@ -164,7 +163,6 @@ async fn deadline_during_commit_is_uncertain_and_retires() {
     pool.close().await;
     f.close().await;
 }
-// A commit fault or the transaction milestone at which the proxy must signal.
 enum WireGate {
     DropCommitAck,
     AwaitRelease(ValidationResponse),
@@ -208,7 +206,6 @@ async fn withholding_proxy(
                     WireGate::AwaitRow(response)
                 }
                 (WireGate::AwaitRow(response), b'D', _) => {
-                    // Park the test's write before returning the validation row.
                     response.row.send(()).unwrap();
                     WireGate::ForwardValidation(response.forwarded)
                 }

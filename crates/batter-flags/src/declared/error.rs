@@ -1,12 +1,8 @@
-//! Why declared-mode resolution failed.
-
 use std::{env::VarError, fmt};
 
 use batter_flags_core::{FlagKey, InvariantRule, SettingName, low_level::BaseError};
 
-/// What is wrong with a setting's value.
-///
-/// Never the value itself.
+/// Reason a setting was rejected, without its value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ValueProblem {
@@ -28,19 +24,9 @@ pub enum ValueProblem {
     NotASwitchState,
 }
 
-/// Why [`resolve`](super::resolve) refused a catalog and its settings.
-///
-/// Every message names declared things only: flag keys, setting names, the
-/// process kind and environment class, the prefix and a retired name's
-/// migration note. None carries a setting's value, and neither `{}` nor
-/// `{:?}` can show one. The one retained value is the cause of a non-Unicode
-/// setting, reachable only through [`source`](std::error::Error::source), which
-/// is explicit access to the original `VarError`, as for the settings errors
-/// of `batter-core`; a reporter that prints the error chain prints it.
-///
-/// Resolution reports the first failure it meets, in a fixed order: the kind
-/// and class, every declared setting in key order, retired names, unknown names
-/// under the prefix, required settings, then invariants.
+/// First resolution failure. Formatting omits settings values. Explicitly following
+/// [`source`](std::error::Error::source) for a non-Unicode setting can expose its original
+/// `VarError` and value.
 ///
 /// ```
 /// use batter_flags::{core::{CatalogBuilder, CivilDate, Expiry, SettingsPrefix, Toggle}, declared};
@@ -52,7 +38,6 @@ pub enum ValueProblem {
 /// catalog.release_flag("new_checkout", Toggle::Off, expiry).declare()?;
 /// let catalog = catalog.build();
 ///
-/// // A mistyped name under the prefix never resolves silently to a default.
 /// let source = SettingsSource::from_pairs([("FLAG_NEW_CHECKOT".into(), "on".into())])?;
 /// let today = CivilDate::new(2026, 11, 5)?;
 /// let error = declared::resolve(catalog, &source, serving, hosted, today).unwrap_err();
@@ -66,10 +51,8 @@ pub enum ValueProblem {
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum DeclaredError {
-    /// The source was narrowed by `select_dedicated` or `select_environment`,
-    /// in any layer, so names the catalog reads may have been dropped and
-    /// would read as absent. Resolve from the root's capture, before it
-    /// narrows its own settings.
+    /// A selection in any source layer may have dropped flag settings. Resolve from the root’s
+    /// complete capture before narrowing application settings.
     #[error("the flags settings source was narrowed; resolve from the unnarrowed capture")]
     NarrowedSource,
     /// The process kind was declared by another catalog.
@@ -158,10 +141,8 @@ pub enum DeclaredError {
         /// The names of the settings that are absent or empty, in name order.
         names: Vec<SettingName>,
     },
-    /// Two flags this process kind owns resolved to variants that break a
-    /// declared invariant.
-    ///
-    /// The fields are the invariant as declared, not the values that broke it.
+    /// Two owned flags broke a declared invariant. Fields describe the rule and omit the
+    /// offending settings.
     #[error("{}", invariant_text(*.rule, .flag, .variant, .other, .other_variant))]
     Invariant {
         /// The relation.

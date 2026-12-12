@@ -1,10 +1,3 @@
-//! The process-kind and environment-class vocabularies an application declares.
-//!
-//! Values are minted only by [`CatalogBuilder`](crate::CatalogBuilder) and carry
-//! their catalog's process-local identity, so an undeclared kind or class has
-//! no representation and a value from another catalog is recognised wherever
-//! it is presented.
-
 use std::{
     fmt,
     num::NonZeroU64,
@@ -14,14 +7,12 @@ use std::{
     },
 };
 
-/// The process-local identity of one built catalog.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CatalogId(NonZeroU64);
 
 static NEXT_CATALOG: AtomicU64 = AtomicU64::new(1);
 
 impl CatalogId {
-    /// Mints an identity no other catalog in this process has.
     pub(crate) fn mint() -> Self {
         let raw = NEXT_CATALOG.fetch_add(1, Ordering::Relaxed);
         // The counter starts at one and a process cannot build 2^64 catalogs.
@@ -32,12 +23,7 @@ impl CatalogId {
 macro_rules! vocabulary_type {
     ($name:ident, $what:literal, $description:literal) => {
         #[doc = $description]
-        ///
-        /// Minted only by the catalog builder, with a validated unique name of
-        /// the form `[a-z][a-z0-9_]{0,63}`, and carrying the catalog it belongs
-        /// to. Two values are equal when they are the same declaration of the
-        /// same catalog. There is no public constructor, so a value that no
-        /// catalog declared cannot be written:
+        /// Only the catalog builder issues these handles. Equality includes catalog identity.
         ///
         /// ```compile_fail,E0599
         #[doc = concat!("let kind = batter_flags_core::", stringify!($name), "::new(\"serving\");")]

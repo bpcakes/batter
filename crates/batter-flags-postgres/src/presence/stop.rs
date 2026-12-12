@@ -1,4 +1,3 @@
-//! Recording a process stop: the transition that consumes a presence.
 use super::ProcessPresence;
 use crate::{ErrorClass, StoreError};
 use tokio::time::Instant;
@@ -14,10 +13,8 @@ pub enum StopFailure {
         /// The unchanged capability.
         presence: Box<ProcessPresence>,
     },
-    /// COMMIT may have taken effect. The presence is not handed back: the row
-    /// may already be stopped, and a later heartbeat could recreate it after
-    /// prune. Until prune removes it, the row reads Live until its expiry and
-    /// Silent after, as an unstopped process would.
+    /// The stop may have committed. Consuming the presence prevents a heartbeat from recreating
+    /// a pruned row. An unstopped row expires normally.
     Unknown {
         /// What made the outcome unknown.
         error: StoreError,
@@ -56,23 +53,16 @@ pub enum StopOutcome {
 }
 
 impl ProcessPresence {
-    /// Records, in the store that issued this presence, that the process
-    /// stopped, consuming the presence. Its expiry is left as it was, so a
-    /// stopped row is pruned on the same schedule as a silent one. The row is
-    /// locked and read in the statement that marks it, so the outcome
-    /// describes the row it changed. A heartbeat of this process that is
-    /// still committing, such as one whose future timed out or was dropped
-    /// after sending COMMIT, settles first: its row is then stopped, not left
-    /// Live behind a [`StopOutcome::NotRegistered`].
+    /// Consumes the presence and marks the row stopped without changing expiry. Waits for any
+    /// outstanding heartbeat commit before deciding whether the row exists.
     pub async fn stop(self, deadline: Instant) -> Result<StopOutcome, StopFailure> {
         let presence = self;
         let process = presence.process.as_uuid();
         let store = presence.store.clone();
         let marked = store
             .atomically(deadline, async |sql| {
-                // A heartbeat whose COMMIT was in flight when its future ended
-                // holds this lock until it settles; the read below then sees
-                // its row, so the stop never reports an absence it raced.
+                // A dropped heartbeat may still be committing. Its transaction releases this
+                // lock before the next statement takes the snapshot that must see its row.
                 super::identity_lock(sql, presence.process).await?;
                 let stopped: Option<bool> = sqlx::query_scalar("WITH target AS (SELECT process_id, stopped_at IS NOT NULL AS stopped FROM flags.flag_processes WHERE process_id = $1 FOR UPDATE), \
                     marked AS (UPDATE flags.flag_processes p SET stopped_at = clock_timestamp() FROM target WHERE p.process_id = target.process_id AND NOT target.stopped RETURNING p.process_id) \

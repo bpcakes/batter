@@ -1,5 +1,3 @@
-//! A catalog with every declaration shape declared mode checks, and helpers
-//! that resolve it from injected settings.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 
@@ -12,7 +10,6 @@ use batter_flags::{
     declared::{self, DeclaredError, Resolved},
 };
 
-/// A two-variant application enum.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Checkout {
     Classic,
@@ -38,24 +35,6 @@ impl FlagValue for Checkout {
     }
 }
 
-/// The handles of [`world`].
-///
-/// | declaration | shape |
-/// | --- | --- |
-/// | `checkout_halt` | kill switch, every kind, safe state released |
-/// | `export_halt` | kill switch, `worker` only, safe state engaged, engages when stale |
-/// | `new_checkout` | release toggle owned by `serving`, `pinned_by` `worker`, `on` needs `PAYMENT_API_URL` |
-/// | `fast_path` | release toggle, every kind |
-/// | `checkout_style` | mode flag over [`Checkout`], every kind |
-/// | `region_lock` | mode toggle, every kind, setting required |
-/// | `debug_panel` | mode toggle, every kind, only in `development` |
-/// | `worker_mode` | mode toggle owned by `worker` alone |
-/// | `ledger_v2`, `ledger_audit` | mode toggles: v2 `on` requires audit `on` |
-/// | `legacy_export`, `bulk_export` | mode toggles that conflict while both `on` |
-/// | `sync_in`, `sync_out` | mode toggles that are both `on` or neither |
-/// | `worker_sync` | mode toggle owned by `worker`; `ledger_v2` `on` requires it `on` |
-/// | `worker_region` | mode toggle owned by `worker`, setting required there |
-/// | `dev_tools` | mode toggle only in `development`, setting required there |
 #[derive(Debug)]
 pub struct Handles {
     pub serving: ProcessKind,
@@ -74,18 +53,14 @@ pub struct Handles {
     pub dev_tools: ModeFlag<Toggle>,
 }
 
-/// The expiry of every release flag of [`world`].
 pub fn expiry() -> Expiry {
     Expiry::on(CivilDate::new(2027, 3, 31).unwrap())
 }
 
-/// The date the tests resolve on, before every expiry.
 pub fn today() -> CivilDate {
     CivilDate::new(2026, 11, 5).unwrap()
 }
 
-/// The flags that exist to be related, the relationships between them and the
-/// retired names: nothing the tests read through a handle.
 fn declare_relationships(builder: &mut CatalogBuilder, worker: &ProcessKind) {
     let ledger_v2 = builder
         .mode_flag("ledger_v2", Toggle::Off)
@@ -131,7 +106,6 @@ fn declare_relationships(builder: &mut CatalogBuilder, worker: &ProcessKind) {
         .unwrap();
 }
 
-/// Builds the catalog and its handles.
 pub fn world() -> (Catalog, Handles) {
     let (mut builder, serving, development) = CatalogBuilder::new(
         SettingsPrefix::new("FLAG_").unwrap(),
@@ -222,7 +196,6 @@ pub fn world() -> (Catalog, Handles) {
     (catalog, handles)
 }
 
-/// Which process a resolution is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum As {
     ServingHosted,
@@ -230,8 +203,6 @@ pub enum As {
     WorkerHosted,
 }
 
-/// The settings a resolution of [`world`] as `process` needs: every required
-/// flag where a value may be presented.
 pub fn required(process: As) -> Vec<(&'static str, &'static str)> {
     let mut required = vec![("FLAG_REGION_LOCK", "off")];
     if process == As::WorkerHosted {
@@ -243,7 +214,6 @@ pub fn required(process: As) -> Vec<(&'static str, &'static str)> {
     required
 }
 
-/// An injected source of `pairs` on top of `base`, later pairs winning.
 pub fn source_over(base: &[(&str, &str)], pairs: &[(&str, &str)]) -> SettingsSource {
     let mut merged: Vec<(&str, &str)> = base.to_vec();
     for (name, value) in pairs {
@@ -258,8 +228,6 @@ pub fn source_over(base: &[(&str, &str)], pairs: &[(&str, &str)]) -> SettingsSou
     .unwrap()
 }
 
-/// Resolves a fresh [`world`] as `process` from `pairs` on top of what
-/// `process` requires, and returns the handles of the catalog it resolved.
 pub fn resolve_as(
     process: As,
     pairs: &[(&str, &str)],
@@ -274,17 +242,14 @@ pub fn resolve_as(
     declared::resolve(catalog, &source, kind, class, today()).map(|resolved| (resolved, h))
 }
 
-/// Resolves a fresh [`world`] as `serving` in `hosted` from `pairs`.
 pub fn resolve_serving(pairs: &[(&str, &str)]) -> Result<(Resolved, Handles), DeclaredError> {
     resolve_as(As::ServingHosted, pairs)
 }
 
-/// Resolves a fresh [`world`] as `worker` in `hosted` from `pairs`.
 pub fn resolve_worker(pairs: &[(&str, &str)]) -> Result<(Resolved, Handles), DeclaredError> {
     resolve_as(As::WorkerHosted, pairs)
 }
 
-/// Resolves a fresh [`world`] as `serving` in `development` from `pairs`.
 pub fn resolve_development(pairs: &[(&str, &str)]) -> Result<(Resolved, Handles), DeclaredError> {
     resolve_as(As::ServingDevelopment, pairs)
 }

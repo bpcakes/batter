@@ -1,9 +1,4 @@
-//! Encoding 1 of a row's state, against the shared vectors in
-//! `support/state_encoding_1.json`.
-//!
-//! The writer and the persisted-file entries of the later packages reuse that
-//! file, so it describes what a writer emits and what a reader observes, never
-//! this crate's internals.
+//! State encoding v1 against the shared test vectors.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "serde")]

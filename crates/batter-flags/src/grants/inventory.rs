@@ -1,7 +1,3 @@
-//! The operation-to-object inventory for this source version, read off the
-//! `batter-flags-postgres` statements. Columns are sorted so a review diff
-//! stays readable.
-
 use batter_sqlx::verification::ObjectPrivilege;
 
 /// One group of flags statements a login may be granted.
@@ -53,7 +49,6 @@ pub(super) const fn requirements(operation: FlagsOperation) -> &'static [Require
     }
 }
 
-/// The immutable event identity used by snapshots, CAS, listings and rollout.
 const AUDIT_EVENT: Requirement = Requirement {
     relation: AUDIT,
     relation_privileges: &[],
@@ -172,8 +167,8 @@ const PRESENCE: &[Requirement] = &[
     },
 ];
 
-// Each locking read needs UPDATE on one column of its table; entries go by
-// `ON DELETE CASCADE`, which runs as the table owner.
+// Locking reads require UPDATE on one column per table. Cascades delete entries as the table
+// owner.
 const PRESENCE_PRUNE: &[Requirement] = &[
     Requirement {
         relation: PROCESSES,
@@ -227,8 +222,6 @@ const AUDITED_WRITE: &[Requirement] = &[
         ],
         update: &["archived_version", "state", "updated_version"],
     },
-    // The flip discipline judges a coordinated flip; the manifest carries the
-    // invariants and governing switches a write is judged against.
     Requirement {
         relation: ENTRIES,
         relation_privileges: &[],
@@ -269,8 +262,6 @@ const AUDITED_WRITE: &[Requirement] = &[
     },
 ];
 
-/// The guard every operator read runs first, in its own snapshot: the
-/// installed schema revision (`PooledStore::preflight` and each read).
 const READ_GUARD: Requirement = Requirement {
     relation: CONTROL,
     relation_privileges: &[],
@@ -303,8 +294,6 @@ const CATALOG_READ: &[Requirement] = &[
         insert: &[],
         update: &[],
     },
-    // Whether any process row still references a declaring catalog: the
-    // listing's `referenced` column.
     Requirement {
         relation: PROCESSES,
         relation_privileges: &[],

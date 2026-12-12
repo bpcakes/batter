@@ -1,6 +1,4 @@
-//! The registered control plane against a disposable PostgreSQL 18 database:
-//! the heartbeat row it writes, the snapshot it loads and the stop marker that
-//! runs before the pool closes.
+//! Control-plane registration and heartbeats on PostgreSQL 18.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -49,7 +47,6 @@ async fn a_registered_process_heartbeats_loads_and_records_its_stop_before_the_p
     let serving = format!("flags_serving_{suffix}");
     let timing = StoreTiming::new(SECOND, SECOND, SECOND, SECOND).unwrap();
 
-    // A finite migration step, as a root runs it before serving.
     let migrator = PgPoolOptions::new()
         .connect(lease.database_url())
         .await
@@ -91,7 +88,6 @@ async fn a_registered_process_heartbeats_loads_and_records_its_stop_before_the_p
     .unwrap();
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
-    // Give the first load and heartbeat a moment to commit.
     for _ in 0..50 {
         if flags.status().satisfies(Gate::Fresh) && flags.presence().succeeded > 0 {
             break;
@@ -230,11 +226,8 @@ fn supervisor() -> Supervisor {
     )
 }
 
-/// What the registered process's heartbeat row says once it reports the
-/// publication.
 async fn assert_heartbeat_row(migrator: &sqlx::PgPool, process: uuid::Uuid) {
-    // The first heartbeat runs beside the first load and may report the
-    // declared base; the next one reports the publication.
+    // The first heartbeat can race the first load and still report the declared base.
     for _ in 0..80 {
         let source: Option<String> = sqlx::query_scalar(
             "SELECT snapshot_source FROM flags.flag_processes WHERE process_id = $1",
@@ -258,7 +251,6 @@ async fn assert_heartbeat_row(migrator: &sqlx::PgPool, process: uuid::Uuid) {
     assert_eq!(row.get::<String, _>("build"), "1.0.0+live");
     assert_eq!(row.get::<String, _>("snapshot_source"), "control_plane");
     assert_eq!(row.get::<Option<i64>, _>("snapshot_version"), Some(0));
-    // Twice the interval plus the heartbeat budget: 1 s + 7 x 1 s + 1 s.
     assert_eq!(row.get::<i32, _>("liveness_seconds"), 19);
     assert_eq!(row.get::<i32, _>("retention_seconds"), 60);
     assert_eq!(row.get::<Vec<String>, _>("floor_engaged_keys"), ["halt"]);

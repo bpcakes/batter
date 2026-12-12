@@ -1,4 +1,3 @@
-//! Paused-time contracts of the control-plane loader over a scripted store.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -23,7 +22,6 @@ use support::*;
 
 #[tokio::test]
 async fn registration_refuses_timing_that_cannot_stay_fresh_or_fit_a_retry() {
-    // A 4 s refresh budget needs a maximum age of at least 5 s + 4 s.
     let short = crate::control_plane::RefreshTiming::new(POLL, Duration::from_secs(8)).unwrap();
     let mut supervisor = supervisor();
     let (input, _) = resolved(&[]);
@@ -38,7 +36,6 @@ async fn registration_refuses_timing_that_cannot_stay_fresh_or_fit_a_retry() {
         matches!(error, RegisterError::MaximumAgeTooShort { minimum } if minimum == Duration::from_secs(9))
     );
 
-    // With a budget below the poll, the allowance must fit one poll and one run.
     let (input, _) = resolved(&[]);
     let error = register(
         &mut supervisor,
@@ -51,7 +48,6 @@ async fn registration_refuses_timing_that_cannot_stay_fresh_or_fit_a_retry() {
         matches!(error, RegisterError::AllowanceTooShort { minimum } if minimum == Duration::from_secs(9))
     );
 
-    // With a budget at or above the poll, it must fit one poll and two runs.
     let long_poll =
         crate::control_plane::RefreshTiming::new(Duration::from_secs(3), Duration::from_secs(60))
             .unwrap();
@@ -67,7 +63,6 @@ async fn registration_refuses_timing_that_cannot_stay_fresh_or_fit_a_retry() {
         matches!(error, RegisterError::AllowanceTooShort { minimum } if minimum == Duration::from_secs(11))
     );
 
-    // Nothing was registered by any refused call, so a valid one succeeds.
     let (input, _) = resolved(&[]);
     register(
         &mut supervisor,
@@ -158,7 +153,6 @@ async fn start_on_defaults_acknowledges_after_a_failed_or_hung_first_attempt() {
         let started = tokio::time::Instant::now();
         let running = supervisor.start();
         running.status().wait_ready().await.unwrap();
-        // The allowance is the 4 s run budget plus a second.
         assert!(started.elapsed() <= Duration::from_secs(5));
         assert!(fake.reads() >= 1);
         assert!(matches!(flags.status().served, Served::DeclaredBase { .. }));
@@ -317,9 +311,6 @@ async fn ending_the_loader_reports_loader_stopped() {
     );
 }
 
-/// A taken name is refused before anything is registered, so a root that
-/// ignores the error cannot start a partial loader: every name is still free
-/// afterwards but the one the application took.
 #[tokio::test]
 async fn a_taken_name_refuses_registration_before_anything_is_installed() {
     use batter_core::{

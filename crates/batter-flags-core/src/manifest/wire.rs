@@ -1,10 +1,3 @@
-//! The decoded form of manifest records, private to manifest decoding.
-//!
-//! The public records only serialize. Decoding fills these mirrors, which
-//! have the same fields and JSON shape, and converts them into public records
-//! that [`validate`](super::validate) then checks against the whole manifest,
-//! so no public record is ever built from unvalidated input.
-
 use serde::Deserialize;
 
 use super::{

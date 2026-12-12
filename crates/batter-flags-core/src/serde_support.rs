@@ -1,8 +1,3 @@
-//! Serialization of the validated name types as their text.
-//!
-//! Each deserializes through its validating constructor, so a decoded value
-//! satisfies the same grammar as a constructed one.
-
 use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};

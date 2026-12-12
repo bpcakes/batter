@@ -1,6 +1,4 @@
-//! The types a gate closure or a registered component holds are shareable:
-//! the protected surfaces build `Fn() -> _ + Send + Sync + 'static` closures
-//! over `Flags`, and a root hands errors across tasks.
+//! Thread-safety bounds for gate closures and registered components.
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 use batter_flags::{

@@ -10,15 +10,9 @@ impl fmt::Display for ValidationError {
     }
 }
 impl Error for ValidationError {}
-/// A store failure. For every operation but
-/// [`PooledStore::migrate`](crate::PooledStore::migrate), every class but
-/// [`ErrorClass::CommitUnknown`] is certain: a failure before COMMIT, or a
-/// database rejection of COMMIT, so nothing was written. `CommitUnknown` may
-/// have committed. A `migrate` refusal (`UnsupportedServer`, `SearchPath`)
-/// or a failure of its probe migrated nothing; a failure while migrating, of
-/// any class, can follow committed migrations, since SQLx commits each
-/// migration on its own. All retained
-/// causes are available through `source()`; formatting is redacted.
+/// Redacted store failure with causes available via `source()`. Only
+/// [`ErrorClass::CommitUnknown`] can follow a committed ordinary write. Migration failures of
+/// any class may follow individually committed migrations.
 pub struct StoreError(pub(crate) ErrorKind);
 /// Stable failure category, without database messages or request contents.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -40,26 +34,16 @@ pub enum ErrorClass {
     /// The caller interrupted an audited mutation before COMMIT was sent; it
     /// was rolled back and nothing was written.
     Interrupted,
-    /// An unaudited operation (heartbeat, stop or prune) may have committed:
-    /// its submitted COMMIT failed
-    /// without a database rejection or ran out of time. The next heartbeat
-    /// restates presence, and a prune that did commit deleted only rows that
-    /// were already due; an unknown stop is its own case,
-    /// [`StopFailure::Unknown`](crate::StopFailure::Unknown). Audited writes
-    /// never use this class: theirs is `WriteOutcome::Uncertain`.
+    /// A heartbeat, stop or prune may have committed without acknowledgement. The next
+    /// heartbeat restates presence. An uncertain stop consumes the presence.
     CommitUnknown,
-    /// [`PooledStore::migrate`](crate::PooledStore::migrate) refused because
-    /// the store's own session resolves unqualified names into the `flags`
-    /// schema: its `search_path` names `flags`, or `"$user"` for a role named
-    /// `flags`. A host migrator on that login would put its tables and ledger
-    /// rows into `flags`. The check runs before anything is migrated, the
-    /// first migration included, so nothing was applied; migrate again after
-    /// fixing the role name or `search_path`.
+    /// The pool’s default search path resolves into `flags`, which could place the host ledger
+    /// there. [`PooledStore::migrate`](crate::PooledStore::migrate) refused before applying
+    /// migrations.
     SearchPath,
 }
 pub(crate) enum ErrorKind {
     Class(ErrorClass),
-    /// The installed revision, 0 when no flags migration has run.
     SchemaBehind(i32),
     Sql(SqlxFailure),
     Transaction(PgTransactionError),
@@ -75,9 +59,8 @@ impl StoreError {
             ErrorKind::Class(c) => *c,
             ErrorKind::SchemaBehind(_) => ErrorClass::SchemaRevision,
             ErrorKind::Unconfirmed(_) => ErrorClass::CommitUnknown,
-            // An interrupted mutation whose recovery or rollback also failed
-            // still wrote nothing: the transaction never reached COMMIT and
-            // its connection is retired.
+            // Both interruption paths retire the connection before COMMIT, even if recovery or
+            // rollback fails.
             ErrorKind::Scope(failure)
                 if matches!(
                     failure.as_ref(),
@@ -87,9 +70,6 @@ impl StoreError {
             {
                 ErrorClass::Interrupted
             }
-            // An interrupted mutation whose rollback also failed still wrote
-            // nothing: the transaction never reached COMMIT and its
-            // connection is retired.
             ErrorKind::Other(other)
                 if other
                     .downcast_ref::<crate::RollbackFailure>()
@@ -102,11 +82,8 @@ impl StoreError {
             _ => ErrorClass::Database,
         }
     }
-    /// For [`ErrorClass::SchemaRevision`] from a load, the installed schema
-    /// revision: 0 when no flags migration has run.
-    ///
-    /// The observation survives a failed cleanup: a load that found the
-    /// schema behind and then could not roll back still reports it.
+    /// Installed revision observed by a load that found an outdated schema, even if cleanup
+    /// failed. Zero means no flags migration has run.
     pub fn installed_schema_revision(&self) -> Option<i32> {
         match &self.0 {
             ErrorKind::SchemaBehind(found) => Some(*found),
@@ -188,8 +165,6 @@ pub(crate) fn check_server(version: i32) -> Result<(), StoreError> {
         Ok(())
     }
 }
-/// A missing flags table or schema reads as schema revision 0, the same for
-/// every read and write; any other error is kept as it is.
 pub(crate) fn missing_schema(error: sqlx::Error) -> StoreError {
     match error.as_database_error().and_then(|e| e.code()) {
         Some(code) if code == "42P01" || code == "3F000" => StoreError::schema_behind(0),

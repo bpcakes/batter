@@ -1,4 +1,4 @@
-//! PostgreSQL 18 writes contracts.
+//! Audited writes on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -48,8 +48,6 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
         ("orphan_flag", "orphan", UndeclaredBasis::Orphaned),
     ] {
         f.seed(name, "mode", "toggle", presence).await;
-        // The seeded declaration lists `express`, but no toggle takes it,
-        // and no Live declarer is needed to say so.
         assert!(matches!(
             f.store
                 .write(
@@ -88,8 +86,6 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
             .unwrap(),
         WriteOutcome::Refused(Refusal::WrongKind { .. })
     ));
-    // A toggle takes only on or off, even where a Live declaration lists
-    // more; an enumeration's own vocabulary is judged by the fleet below.
     assert!(matches!(
         f.store
             .write(set("live_flag", "other", None), deadline())
@@ -230,8 +226,6 @@ async fn refusal_order_future_encoding_restrictions_and_fleet_regression() {
     .execute(&f.pool)
     .await
     .unwrap();
-    // A process serving a file accepts any control-plane version, so it
-    // moves no number.
     let after_file = f
         .store
         .write(set("normal", "off", None), deadline())
@@ -365,7 +359,6 @@ async fn absent_row_cas_and_lower_encoding_declarers_are_refused_without_consumi
             .unwrap(),
         WriteOutcome::WrittenUndeclared { .. }
     ));
-    // Stopped rows cannot block archive. A restarted live declarer changes restore classification.
     assert!(matches!(
         f.store
             .archive(Archive::new(key("older_silent"), change(None)), deadline())
@@ -402,7 +395,6 @@ async fn restore_retains_archived_value_until_incompatible_declarers_stop() {
             f.store.archive(Archive::new(key("archived_flag"), change(Some(f.revision("archived_flag").await))), deadline()).await.unwrap(),
             WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version().get() == 2
         ));
-        // A new build declares a narrower catalog after the old build stops.
         let build = match presence {
             Presence::Live => "live",
             Presence::Silent => "silent",
@@ -438,7 +430,6 @@ async fn restore_retains_archived_value_until_incompatible_declarers_stop() {
                 .len(),
             before.len()
         );
-        // The same incompatible catalog cannot block once its process stops.
         sqlx::query("UPDATE flags.flag_processes SET stopped_at=clock_timestamp() WHERE build=$1")
             .bind(build)
             .execute(&f.pool)

@@ -1,4 +1,3 @@
-//! Validated retry timing and gate policies.
 use std::time::Duration;
 
 use runledger_core::jobs::JobContext;
@@ -35,8 +34,8 @@ impl Recheck {
     }
 
     pub(super) fn delay(self, context: &JobContext) -> Duration {
-        // Fixed FNV-1a over every identity byte: no process-random hash seed and
-        // no dependence on run/attempt, so retries of one job retain its spread.
+        // Hash only the job identity with fixed FNV-1a so retries keep their spread across
+        // attempts and processes.
         let hash = context
             .job_id
             .as_bytes()
@@ -73,11 +72,8 @@ pub enum StepWhenTripped {
     Drop,
 }
 
-/// Explicit policies for an operator trip and for missing initial publication.
-///
-/// Both fields are required. Missing publication rechecks after `awaiting`
-/// whatever `when_tripped` says: a direct job continues without spending an
-/// attempt, and a workflow step, which cannot continue, spends one.
+/// Before publication, recheck after `awaiting` regardless of `when_tripped`. Direct jobs
+/// continue without spending an attempt. Workflow steps spend an attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GatePolicy<P> {
     /// What an actual trip does.

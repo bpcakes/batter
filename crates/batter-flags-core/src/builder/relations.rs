@@ -1,11 +1,3 @@
-//! Relationships between two declared flags.
-//!
-//! A relationship names both flags by handle, so it can be stated only once
-//! both are declared. It therefore belongs to the catalog and not to either
-//! declaration: a declaration is consumed by `declare`, and two declarations
-//! cannot be held at once because each borrows the builder. Stating it here
-//! also makes a reciprocal pair expressible whichever flag was declared first.
-
 use super::CatalogBuilder;
 use crate::{
     declaration::{Invariant, InvariantRule},
@@ -14,12 +6,9 @@ use crate::{
     value::{FlagValue, Toggle, is_aliased},
 };
 
-/// One side of a relationship: a declared flag at one of its variants.
 struct Side<'a> {
     handle: &'a Handle,
     variant: &'static str,
-    /// Whether the typed value names a variant that `from_variant` maps to
-    /// another value.
     aliased: bool,
 }
 
@@ -32,17 +21,12 @@ fn side<F: Flag>(flag: &F, value: F::Value) -> Side<'_> {
 }
 
 impl CatalogBuilder {
-    /// While `flag` is `when`, `other` must be `then`.
+    /// Requires `other` to be `then` whenever `flag` is `when`. Declare the reverse separately.
+    /// A violation prevents declared startup or holds the offending published entry.
     ///
-    /// Both flags must already be declared. State each direction separately to
-    /// make the pair reciprocal; the order of the two calls, and of the two
-    /// declarations, changes nothing, because the catalog digest and the
-    /// manifest sort every relationship.
-    ///
-    /// Declared mode checks it once at startup; a control-plane snapshot
-    /// holds the published entry that would break it, with
-    /// [`HoldCause::InvariantUnmet`](crate::low_level::HoldCause::InvariantUnmet).
-    /// The call refuses a relationship the two code defaults already break.
+    /// # Errors
+    /// Rejects foreign handles, self-references, aliased or undeclared values, duplicate rules
+    /// and rules violated by code defaults.
     ///
     /// ```
     /// use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
@@ -61,16 +45,6 @@ impl CatalogBuilder {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`BuildError::ForeignHandle`] for a flag of another catalog,
-    /// [`BuildError::SelfInvariant`] for a flag related to itself,
-    /// [`BuildError::AliasedValue`] and [`BuildError::UndeclaredVariant`] for a
-    /// value the type cannot name unambiguously,
-    /// [`BuildError::DuplicateInvariant`] for a relationship already stated and
-    /// [`BuildError::DefaultsViolateInvariant`] for one the code defaults
-    /// break.
     pub fn requires<A: Flag, B: Flag>(
         &mut self,
         flag: &A,
@@ -81,15 +55,10 @@ impl CatalogBuilder {
         self.relate(InvariantRule::Requires, side(flag, when), side(other, then))
     }
 
-    /// `flag` at `when` and `other` at `then` must not both hold.
-    ///
-    /// The relationship is symmetric, so one call states it; it is stored on
-    /// `flag`. Declared mode checks it once at startup, and a control-plane
-    /// snapshot holds the published entry that would break it. The call
-    /// refuses a relationship the two code defaults already break.
+    /// Forbids `flag` at `when` and `other` at `then` from occurring together. One call covers
+    /// both directions.
     ///
     /// # Errors
-    ///
     /// As for [`requires`](Self::requires).
     pub fn conflicts<A: Flag, B: Flag>(
         &mut self,
@@ -105,9 +74,11 @@ impl CatalogBuilder {
         )
     }
 
-    /// Either both toggles are `on`, or neither is.
+    /// Requires both toggles to be on or both off. For enum flags, use
+    /// [`requires`](Self::requires) in each direction.
     ///
-    /// It exists only between toggles, which the signature enforces:
+    /// # Errors
+    /// As for [`requires`](Self::requires).
     ///
     /// ```compile_fail,E0271
     /// # use batter_flags_core::{CatalogBuilder, FlagValue, SettingsPrefix, Toggle};
@@ -124,14 +95,6 @@ impl CatalogBuilder {
     /// let checkout = builder.mode_flag("checkout", Checkout::Classic).declare().unwrap();
     /// let _ = builder.both_or_none(&toggle, &checkout);
     /// ```
-    ///
-    /// For enum flags state each direction with [`requires`](Self::requires).
-    /// The relationship is symmetric, so one call states it; it is stored on
-    /// `flag`. The call refuses a pair whose code defaults already break it.
-    ///
-    /// # Errors
-    ///
-    /// As for [`requires`](Self::requires).
     pub fn both_or_none<A, B>(&mut self, flag: &A, other: &B) -> Result<(), BuildError>
     where
         A: Flag<Value = Toggle>,
@@ -144,7 +107,6 @@ impl CatalogBuilder {
         )
     }
 
-    /// Validates one relationship and stores it on `flag`'s entry.
     fn relate(
         &mut self,
         rule: InvariantRule,

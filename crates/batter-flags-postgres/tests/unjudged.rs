@@ -1,6 +1,4 @@
-//! PostgreSQL 18 contracts for catalogs a strict write cannot judge: each
-//! cause is counted apart, because only one of them is fixed by a newer
-//! writer.
+//! Strict writes against catalogs the store cannot evaluate.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -51,7 +49,6 @@ fn deferral(outcome: &WriteOutcome) -> &Deferral {
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_catalog_this_writer_cannot_decode_refuses_a_strict_write() {
     let f = Fixture::migrated().await;
-    // A Live declarer whose manifest no version of this writer decodes.
     f.seed("ledger_v2", "mode", "toggle", "live").await;
     sqlx::query("UPDATE flags.flag_catalogs SET manifest = jsonb_build_object('future',(repeat('[',150) || '0' || repeat(']',150))::jsonb)")
         .execute(&f.pool).await.unwrap();
@@ -73,9 +70,6 @@ async fn a_catalog_this_writer_cannot_decode_refuses_a_strict_write() {
     f.close().await;
 }
 
-/// A decoded catalog with more governing switches held than the judgement
-/// enumerates is unjudged for that cause, not for an undecodable manifest:
-/// no newer writer would judge it.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_catalog_with_too_many_held_governors_is_unjudged_for_that_cause() {

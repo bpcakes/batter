@@ -1,14 +1,3 @@
-//! Pinned decisions: an admission-time decision, stored by the application
-//! and replayed on retry.
-//!
-//! Batter never writes a pin. The application takes one from a view with
-//! [`SnapshotView::pin`](crate::SnapshotView::pin), stores it in its own row,
-//! and replays it with
-//! [`SnapshotView::resolve_pinned`](crate::SnapshotView::resolve_pinned). A
-//! stored pin is untrusted application data: it is validated against the
-//! running declaration at every replay, and its origin stays data, never a
-//! control-plane fact.
-
 #[cfg(feature = "serde")]
 mod wire;
 
@@ -26,10 +15,8 @@ use crate::{
     view::SnapshotView,
 };
 
-/// Where a pin was taken: the source of the view it was taken from.
-///
-/// An origin is data the application stored. A replay compares nothing against
-/// it except that a [`Test`](Self::Test) origin only replays under a test view.
+/// View source stored with a pin. Only a [`Test`](Self::Test) origin restricts replay to a
+/// matching source.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PinOrigin {
     /// Taken in declared mode.
@@ -71,7 +58,6 @@ impl PinOrigin {
         }
     }
 
-    /// The origin of a pin taken from a view with `source`.
     pub(crate) fn of(source: Source) -> Self {
         match source {
             Source::Declared { revision } => Self::Declared { revision },
@@ -95,14 +81,8 @@ impl PinOrigin {
     }
 }
 
-/// Why a view refused to pin a flag: the decision it serves is an error, which
-/// a pin cannot carry, so a replay would honour a default nobody chose.
-///
-/// The causes a pin can meet are [`ErrorCause::ForeignCatalog`] and
-/// [`ErrorCause::NotOwned`] for a handle the view cannot answer for, and
-/// [`ErrorCause::ProviderNotReady`] before the first publication under a load
-/// policy that withholds readiness: defer the work and pin once a snapshot is
-/// published.
+/// The view returned an error decision for a foreign or unowned flag, or an unready provider.
+/// Pinning would persist a default that no caller chose.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("the flag cannot be pinned: its decision is an error ({})", .cause.error_type())]
 pub struct Unpinnable {
@@ -120,9 +100,7 @@ impl Unpinnable {
     }
 }
 
-/// Why a stored pin cannot be replayed against the running declaration.
-///
-/// No variant carries text from the stored pin.
+/// Reason the running declaration refused a pin. Diagnostics omit stored pin text.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum PinRejection {
     /// The flag handle belongs to another catalog.
@@ -157,19 +135,12 @@ pub enum PinRejection {
     /// A pin taken from test flags met a view that is not a test view.
     #[error("a test pin met a view that is not a test view")]
     TestProvenance,
-    /// The pin's variant requires settings that this process recorded as
-    /// absent or empty, as [`BaseBuilder::settings_absent`] does, so a row
-    /// selecting it would be held here.
-    ///
-    /// [`BaseBuilder::settings_absent`]: crate::low_level::BaseBuilder::settings_absent
+    /// This process lacks settings required by the pinned variant. See
+    /// [`BaseBuilder::settings_absent`](crate::low_level::BaseBuilder::settings_absent).
     #[error("the pin's variant requires settings this process lacks")]
     RequiresSettingsAbsent,
-    /// The flag is restricted with `only_in` to an environment class this
-    /// process runs outside, as [`BaseBuilder::outside_class`] records, so it
-    /// evaluates the flag at its code default, and the pin selects another
-    /// variant.
-    ///
-    /// [`BaseBuilder::outside_class`]: crate::low_level::BaseBuilder::outside_class
+    /// The pinned value differs from the code default outside the flag’s `only_in` class. See
+    /// [`BaseBuilder::outside_class`](crate::low_level::BaseBuilder::outside_class).
     #[error("the pin's variant is restricted to another environment class")]
     OutsideClass,
 }
@@ -198,11 +169,8 @@ impl PinRejection {
     }
 }
 
-/// The outcome of replaying a stored pin.
-///
-/// The checks run in a fixed order: the handle, then the pin against the
-/// running declaration, then the governing kill switch. A mismatched pin is
-/// therefore never reported as [`Overridden`](Self::Overridden).
+/// Replay checks the handle and stored pin against the running declaration before checking the
+/// switch. An invalid pin can never produce [`Overridden`](Self::Overridden).
 #[derive(Debug)]
 #[must_use = "a pin resolution says whether the pinned decision may run"]
 pub enum PinnedResolution<'v, T: FlagValue> {
@@ -231,20 +199,8 @@ impl<T: FlagValue> PinnedResolution<'_, T> {
     }
 }
 
-/// A stored pin that cannot be replayed, and the one way to act on that.
-///
-/// Only [`SnapshotView::resolve_pinned`] makes one, and only for a pin it
-/// refused. It is bound to that call's view, which it borrows, and to that
-/// flag, so a fallback cannot be taken without a refusal, for another flag or
-/// on another invocation's view. Taking the fallback consumes it.
-///
-/// A caller has exactly two ways forward. Reading the flag live from the same
-/// view is [`fall_back_to_live`](Self::fall_back_to_live). Deferring is not
-/// reading: the caller reports [`rejection`](Self::rejection) through its own
-/// error path and drops the refusal. A scheduled job with no admission-time
-/// decision, or a row that predates pinning, never has a refusal: those are
-/// facts only the application knows, so it reads live through its own explicit
-/// path and says why there.
+/// A refused pin bound to the flag and view that rejected it. Consuming the refusal allows one
+/// explicit live evaluation of that same flag.
 ///
 /// ```
 /// use batter_flags_core::{
@@ -261,12 +217,10 @@ impl<T: FlagValue> PinnedResolution<'_, T> {
 /// let base = BaseBuilder::new(catalog.build(), serving)?.finish();
 /// let view = base.declared_view();
 ///
-/// // A pin of another flag of the same type cannot be replayed here.
 /// let wrong_row: Pinned<Toggle> = view.pin(&fast_path)?;
 /// match view.resolve_pinned(&new_checkout, &wrong_row) {
 ///     PinnedResolution::Incompatible(refusal) => {
 ///         assert_eq!(refusal.rejection(), PinRejection::KeyMismatch);
-///         // The caller chose to read live; this is a separate evaluation.
 ///         assert_eq!(refusal.fall_back_to_live().value(), Toggle::Off);
 ///     }
 ///     _ => unreachable!("the pin names another flag"),
@@ -274,8 +228,6 @@ impl<T: FlagValue> PinnedResolution<'_, T> {
 /// # Ok(())
 /// # }
 /// ```
-///
-/// A refusal cannot be built, so the fallback cannot be reached without one:
 ///
 /// ```compile_fail,E0451
 /// use batter_flags_core::{PinRefusal, PinRejection, Toggle};
@@ -317,13 +269,8 @@ impl<'v, T: FlagValue> PinRefusal<'v, T> {
         self.rejection
     }
 
-    /// Reads the flag live from the view that refused the pin, as
-    /// [`SnapshotView::evaluate`] does, and emits that evaluation's own event.
-    ///
-    /// The refused pin's event is already emitted and carries no variant, so
-    /// the two are separate evaluations. A kind that may only resolve the
-    /// flag's pins, not own it, gets the `not_owned` error decision a live read
-    /// of it always gets.
+    /// Evaluates on the refusing view and emits a separate event. A pin-only reader receives
+    /// the `not_owned` error decision.
     pub fn fall_back_to_live(self) -> Decision<T> {
         self.view.evaluate_handle(&self.handle, self.default)
     }
@@ -340,30 +287,16 @@ impl<T: FlagValue> fmt::Debug for PinRefusal<'_, T> {
     }
 }
 
-/// A flag whose decision can be pinned: a release flag or a mode flag.
-///
-/// Implemented only by [`ReleaseFlag`] and [`ModeFlag`], and sealed with
-/// [`Flag`]: a kill switch acts through gates and is never pinned.
+/// A [`ReleaseFlag`] or [`ModeFlag`] whose decision can be pinned. Switches cannot implement
+/// this sealed trait.
 pub trait Pinnable: Flag {}
 
 impl<T: FlagValue> Pinnable for ReleaseFlag<T> {}
 impl<T: FlagValue> Pinnable for ModeFlag<T> {}
 
-/// A decision pinned for replay: the flag's key, kind, value type, the variant
-/// that was served and the origin it was taken from.
-///
-/// The envelope is versioned and carries no clock value, freshness or
-/// cancellation state. With the `serde` feature it serializes as
-/// `{"v":1,"key":…,"kind":…,"value_type":…,"variant":…,"origin":{…}}` and
-/// deserializes without ever failing on a version or a variant it does not
-/// know: the variant stays text until a replay compares it with the running
-/// declaration, so an unknown variant from a newer edge is a typed
-/// [`PinRejection`], not a decode error. Unknown fields inside version 1 are
-/// ignored.
-///
-/// A pin is only a record. A keyed enqueue whose payload embeds a pin that
-/// differs only in its origin is still an idempotency conflict, because the
-/// whole envelope is part of the request.
+/// Versioned decision for replay. Unknown versions and variants produce a typed
+/// [`PinRejection`] at replay. The entire envelope, including origin, participates in keyed
+/// enqueue identity.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Pinned<T: FlagValue> {
     repr: Repr,
@@ -373,8 +306,6 @@ pub struct Pinned<T: FlagValue> {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) enum Repr {
     V1(V1),
-    /// A pin this build cannot use, kept verbatim so that storing it again
-    /// does not destroy what a newer edge wrote.
     #[cfg(feature = "serde")]
     Unusable(wire::Unusable),
 }
@@ -396,7 +327,6 @@ impl<T: FlagValue> Pinned<T> {
         }
     }
 
-    /// A pin taken from `flag`'s evaluation.
     pub(crate) fn taken(
         (key, kind, value_type): (&str, &str, &str),
         variant: &str,
@@ -411,7 +341,6 @@ impl<T: FlagValue> Pinned<T> {
         }))
     }
 
-    /// The usable body of the pin, or why it cannot be used.
     pub(crate) fn body(&self) -> Result<&V1, PinRejection> {
         match &self.repr {
             Repr::V1(body) => Ok(body),

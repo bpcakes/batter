@@ -1,6 +1,3 @@
-//! Exercise the real command owner with an outstanding blocking task, like
-//! Tokio's resolver. No DNS timing or external database is needed. The shared
-//! Unix watchdog bounds failures even if runtime destruction blocks forever.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(
     clippy::expect_used,
@@ -130,7 +127,7 @@ pub(super) fn fixture() {
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         event("preflight-connected");
-        // Connection establishment happens after the command installs handlers.
+        // Reaching connect proves the process installed its signal handlers.
         if let End::Signal(signal) = end {
             assert!(
                 std::process::Command::new("kill")
@@ -174,9 +171,8 @@ pub(super) fn fixture() {
 }
 
 fn panicking(runtime: tokio::runtime::Runtime) -> ! {
-    // Only this isolated, intentionally panicking child suppresses its hook:
-    // the shared watchdog rejects panic text even for an expected exit 101.
-    // Libtest still observes the resumed panic and supplies the exit status.
+    // The watchdog rejects panic output even for exit 101. Suppress the hook only in the
+    // isolated child.
     std::panic::set_hook(Box::new(|_| {}));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         on_runtime(runtime, async {

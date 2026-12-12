@@ -1,5 +1,4 @@
-//! Relationships between declared flags are stated on the catalog, so a pair
-//! can be made reciprocal whichever flag was declared first.
+//! Catalog relationships between declared flags.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -31,8 +30,6 @@ fn rules(catalog: &Catalog, key: &str) -> Vec<(InvariantRule, String, String)> {
         .collect()
 }
 
-/// The pair a draft-level setter could not state in both directions: the flag
-/// declared first needs the handle of the flag declared second.
 #[test]
 fn a_pair_is_reciprocal_whichever_flag_was_declared_first() {
     let mut builder = vocabulary_builder();
@@ -113,18 +110,15 @@ fn the_order_of_declarations_and_of_statements_changes_no_digest() {
     assert_eq!(rules(&forward, "second"), rules(&reversed, "second"));
 }
 
-/// A reciprocal pair is checked in each direction against the code defaults.
 #[test]
 fn each_direction_must_hold_at_the_code_defaults() {
     let mut builder = vocabulary_builder();
     let quiet = flag(&mut builder, "quiet", Toggle::Off);
     let loud = flag(&mut builder, "loud", Toggle::On);
 
-    // `quiet` is off, so "quiet on requires loud on" is not yet in play.
     builder
         .requires(&quiet, Toggle::On, &loud, Toggle::On)
         .unwrap();
-    // `loud` is on and `quiet` is off, so "loud on requires quiet on" fails now.
     let refused = builder.requires(&loud, Toggle::On, &quiet, Toggle::On);
     assert!(matches!(
         refused,

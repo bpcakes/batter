@@ -1,21 +1,9 @@
-//! Flag values: closed, ordered lists of declared variant names.
-
 use std::{any::TypeId, fmt, hash::Hash};
 
 use crate::key::KeyError;
 
-/// A value a release or mode flag can take: one of a closed, ordered list of
-/// lower-case variant names.
-///
-/// Every value is a non-secret declared name. There are no strings, numbers or
-/// JSON values, and `bool` is deliberately not a `FlagValue`: a toggle is
-/// [`Toggle`].
-///
-/// Implement it for an application enum by listing the variant names in
-/// declaration order and mapping both ways. The catalog checks at build time
-/// that the list is non-empty, that every name follows the key grammar
-/// `[a-z][a-z0-9_]{0,63}`, that the names are unique and that
-/// `from_variant(value.variant()) == Some(value)` for each listed name.
+/// A closed set of nonsecret flag values. Declare unique names matching `[a-z][a-z0-9_]{0,63}`
+/// in order and map each name to its value and back. Use [`Toggle`] for two-state flags.
 ///
 /// ```
 /// use batter_flags_core::FlagValue;
@@ -46,8 +34,6 @@ use crate::key::KeyError;
 /// }
 /// ```
 ///
-/// A string is not a flag value, so a flag of strings does not compile:
-///
 /// ```compile_fail,E0277
 /// use batter_flags_core::{CatalogBuilder, CivilDate, Expiry, SettingsPrefix};
 ///
@@ -58,8 +44,6 @@ use crate::key::KeyError;
 ///     .release_flag::<String>("greeting", String::from("hello"), expiry)
 ///     .declare();
 /// ```
-///
-/// Nor is `bool`: a toggle is [`Toggle`].
 ///
 /// ```compile_fail,E0277
 /// use batter_flags_core::{CatalogBuilder, SettingsPrefix};
@@ -79,12 +63,8 @@ pub trait FlagValue: Copy + Eq + Hash + fmt::Debug + Send + Sync + 'static {
     fn from_variant(variant: &str) -> Option<Self>;
 }
 
-/// The two-state value of a toggle flag.
-///
-/// Its variants are `off` and `on`, the names digests, manifests and stored
-/// entries carry. A setting may spell a toggle as `true`/`false` or `on`/`off`
-/// in any ASCII letter case; [`from_setting`](Self::from_setting) is that one
-/// rule.
+/// Two-state flag stored as `off` or `on` in digests, manifests and rows.
+/// [`from_setting`](Self::from_setting) also accepts boolean spellings.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Toggle {
     /// The closed state.
@@ -94,12 +74,8 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    /// The toggle a setting's text names: `true` or `on` for [`Toggle::On`],
-    /// `false` or `off` for [`Toggle::Off`], in any ASCII letter case.
-    ///
-    /// Anything else, including a blank value, surrounding whitespace, `1`,
-    /// `yes` or a non-ASCII case variant, is `None`, so a mistyped value is
-    /// never read as a toggle.
+    /// Accepts `true` or `on` and `false` or `off` in any ASCII case. All other inputs,
+    /// including surrounding whitespace, return `None`.
     ///
     /// ```
     /// use batter_flags_core::Toggle;
@@ -140,10 +116,8 @@ impl FlagValue for Toggle {
     }
 }
 
-/// The closed library tag of a declaration's value type.
-///
-/// It is never a Rust type name: every toggle flag is `toggle`, every
-/// application enum is `enum`, and a kill switch is `switch`.
+/// Stable value-type tag used in storage. Application enums share the `enum` tag regardless of
+/// their Rust names.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -220,8 +194,6 @@ pub enum VariantsError {
     },
 }
 
-/// Checks a flag value type's variant list and returns the index of
-/// `default` within it.
 pub(crate) fn check_variants<T: FlagValue>(default: T) -> Result<usize, VariantsError> {
     if T::VARIANTS.is_empty() {
         return Err(VariantsError::Empty);
@@ -259,9 +231,6 @@ pub(crate) fn check_variants<T: FlagValue>(default: T) -> Result<usize, Variants
     Ok(index)
 }
 
-/// Whether `value` names a listed variant that `from_variant` maps to a
-/// different value. A name the type does not list is reported separately as
-/// undeclared.
 pub(crate) fn is_aliased<T: FlagValue>(value: T) -> bool {
     let name = value.variant();
     T::VARIANTS.contains(&name) && T::from_variant(name) != Some(value)
@@ -309,7 +278,6 @@ mod tests {
         ] {
             assert_eq!(Toggle::from_setting(refused), None, "{refused:?}");
         }
-        // Only ASCII case folds: a dotted capital I is not an ASCII "i".
         assert_eq!(Toggle::from_setting("\u{130}"), None);
     }
 

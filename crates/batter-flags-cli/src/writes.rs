@@ -1,7 +1,3 @@
-//! The write path: one audited mutation, with the coordinated-flip and
-//! invariant policies judged inside its transaction, and the report each
-//! outcome and failure ends with.
-
 use batter_flags_core::FlagKey;
 use batter_flags_postgres::{
     Basis, Coordination, Deferral, ErrorClass, PooledStore, Refusal, Request, StoreError,
@@ -12,9 +8,6 @@ use tokio::time::Instant;
 
 use crate::{commands::Failure, exit::Exit, output::Report};
 
-/// Writes once. A key a retained catalog declares coordinated, and a state
-/// that leaves a running declarer's invariant unmet, are refused in the
-/// write's own transaction unless `policy` accepts them.
 pub(crate) async fn write(
     name: &'static str,
     store: &PooledStore,
@@ -176,8 +169,6 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
     }
 }
 
-/// The written report, with one warning for each reason processes will not
-/// serve the state as written for now.
 fn deferred(mut report: Report, key: &FlagKey, deferral: &Deferral) -> Report {
     match deferral.flip {
         Coordination::Rolling => {}
@@ -204,8 +195,6 @@ fn deferred(mut report: Report, key: &FlagKey, deferral: &Deferral) -> Report {
     report
 }
 
-/// Why running declarer catalogs went unjudged, one clause per cause with
-/// its own remedy: only a newer manifest is fixed by upgrading the command.
 fn unjudged_text(catalogs: UnjudgedCatalogs) -> String {
     let mut causes = Vec::new();
     if catalogs.undecodable() > 0 {
@@ -275,7 +264,6 @@ fn deferral_data(deferral: &Deferral) -> Value {
     })
 }
 
-/// A store failure: certain, so nothing was written, except an unknown commit.
 pub(crate) fn failed(name: &'static str, error: &StoreError) -> Report {
     match (error.class(), error.sqlstate()) {
         (ErrorClass::Interrupted, _) => Report::new(

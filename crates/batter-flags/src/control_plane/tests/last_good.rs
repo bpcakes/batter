@@ -1,7 +1,3 @@
-//! The last-good file through the registered loader: published before the
-//! driver starts, served through an outage, and persisted after
-//! control-plane publications.
-
 use std::{path::PathBuf, time::Duration};
 
 use batter_flags_core::{
@@ -18,7 +14,6 @@ use crate::{
     low_level::capture_now,
 };
 
-/// A fresh directory under the system temporary directory, removed on drop.
 pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
@@ -56,7 +51,6 @@ impl Drop for Directory {
     }
 }
 
-/// A file at `version` with `halt` and `stale_halt` in the given states.
 pub(super) fn file_of(
     handles: &Handles,
     version: u64,
@@ -105,7 +99,6 @@ async fn a_usable_file_is_published_before_the_driver_starts_and_served_through_
     )
     .unwrap();
 
-    // Before the driver starts, every surface already sees the file.
     assert_eq!(
         flags.status().served,
         Served::PersistedFile {
@@ -130,8 +123,6 @@ async fn a_usable_file_is_published_before_the_driver_starts_and_served_through_
         capture_now(&flags).switch(&handles.stale_halt).value(),
         SwitchState::Released
     );
-    // The file's age counts from registration, so an engage-when-stale
-    // switch engages only after the maximum age.
     tokio::time::sleep(FILE_MAXIMUM_AGE + SECOND).await;
     let view = capture_now(&flags);
     assert_eq!(view.freshness(), Freshness::Stale);
@@ -179,7 +170,6 @@ async fn the_first_publication_rewrites_a_newer_file_and_later_ones_skip_a_newer
     directory.write(&file_of(&handles, 100, "engaged", "released"));
     let mut supervisor = supervisor();
     let policy = LoadPolicy::start_on_defaults(file_timing()).with_last_good(directory.open());
-    // A store restored to 90, below the file.
     let script = serve(&handles, 90, SwitchState::Released, Toggle::On);
     let (flags, fake) = register(&mut supervisor, input, policy, script).unwrap();
     let running = supervisor.start();
@@ -191,7 +181,6 @@ async fn the_first_publication_rewrites_a_newer_file_and_later_ones_skip_a_newer
         SwitchState::Released
     );
 
-    // Another writer leaves a newer file; this process's next version skips it.
     directory.write(&file_of(&handles, 200, "engaged", "released"));
     fake.set(serve(&handles, 91, SwitchState::Released, Toggle::On));
     until(|| matches!(capture_now(&flags).source(), Source::ControlPlane { version, .. } if version == Version::new(91))).await;
@@ -214,8 +203,6 @@ async fn a_held_switch_whose_state_came_from_the_file_is_written_without_it() {
     directory.write(&file_of(&handles, 100, "engaged", "released"));
     let mut supervisor = supervisor();
     let policy = LoadPolicy::start_on_defaults(file_timing()).with_last_good(directory.open());
-    // The control plane's halt row is undecodable, so halt is held and keeps
-    // the file's engaged state.
     let at = Version::new(101);
     let script = Script::Serve {
         version: at,
@@ -339,7 +326,6 @@ async fn a_held_directory_lock_is_busy_and_residue_is_removed() {
     let _ = running.shutdown().await;
 }
 
-/// Waits, for at most twenty seconds of real time, for `condition`.
 pub(super) async fn until(condition: impl Fn() -> bool) {
     for _ in 0..200 {
         if condition() {
@@ -361,7 +347,6 @@ async fn an_engagement_held_against_bad_tags_survives_a_restart() {
     let running = first.start();
     running.status().wait_ready().await.unwrap();
     until(|| directory.read().is_some_and(|file| file.version == 1)).await;
-    // Version 2 retags halt, so it is held, keeping its engaged state.
     let at = Version::new(2);
     fake.set(Script::Serve {
         version: at,
@@ -380,7 +365,6 @@ async fn an_engagement_held_against_bad_tags_survives_a_restart() {
     );
     let _ = running.shutdown().await;
 
-    // A restart into an outage serves the engagement from the file.
     let (input, handles) = resolved(&[]);
     let mut restarted = supervisor();
     let policy = LoadPolicy::start_on_defaults(file_timing()).with_last_good(directory.open());
@@ -427,7 +411,6 @@ async fn a_waiting_persist_is_retried_through_an_outage() {
     fake.set(failing(LoadCause::Unavailable));
     lock.unlock().unwrap();
     until(|| directory.read().is_some_and(|file| file.version == 3)).await;
-    // The failure does not outlive the write that replaced it.
     until(|| {
         flags.last_good()
             == LastGoodStatus::UpToDate {

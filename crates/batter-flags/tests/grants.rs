@@ -1,7 +1,4 @@
-//! Offline controls for the flags exact-role grant requirements.
-//!
-//! The expected privileges were read off the `batter-flags-postgres`
-//! statements for this source version, independently of the inventory.
+//! Exact-role grants for flags operations.
 #![cfg(feature = "postgres")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -49,7 +46,6 @@ fn prune_deletes_by_its_predicate_columns_and_locks_one_column_each() {
 
 #[test]
 fn history_is_read_whole_and_nothing_writes_the_audit() {
-    // The read guard first reads the installed schema revision.
     assert_eq!(
         rendered(FlagsGrant::operations(FlagsOperation::HistoryRead, [])),
         concat!(
@@ -83,7 +79,6 @@ fn the_serving_role_publishes_presence_without_any_write_authority() {
         )),
         "the role is exactly what register_in's components run"
     );
-    // A serving process never writes a state row or bumps the counter.
     for line in serving.lines() {
         if line.contains("\"flag_state\"") || line.contains("\"flag_control\"") {
             assert!(
@@ -112,9 +107,6 @@ fn the_operator_cli_is_the_union_of_its_parts() {
     assert!(cli.contains("UPDATE (\"version\") ON TABLE \"flags\".\"flag_control\""));
 }
 
-/// Every operator read runs `SELECT schema_revision FROM flags.flag_control
-/// WHERE singleton` in its own snapshot before reading anything else, so a
-/// login granted only that read can run it.
 #[test]
 fn every_operator_read_can_run_the_schema_guard() {
     for operation in [
@@ -146,8 +138,6 @@ fn another_schema_is_refused() {
 #[test]
 fn an_audited_write_reads_what_its_judgements_need() {
     let write = rendered(FlagsGrant::operations(FlagsOperation::AuditedWrite, []));
-    // The coordinated-flip refusal reads the flip discipline, and the
-    // invariant and governance judgement reads each running catalog's manifest.
     assert!(
         write.contains("SELECT (\"flip_discipline\") ON TABLE \"flags\".\"flag_catalog_entries\""),
         "{write}"

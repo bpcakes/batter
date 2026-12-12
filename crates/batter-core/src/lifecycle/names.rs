@@ -1,11 +1,7 @@
-//! The name checks a multi-part registration makes before it registers.
-
 use super::Supervisor;
 use crate::RegistrationError;
 
 impl Supervisor {
-    /// Refuses every name a registration of `components` and `cleanups`
-    /// would refuse, before anything is registered.
     pub(crate) fn check_names(
         &self,
         components: &[&'static str],

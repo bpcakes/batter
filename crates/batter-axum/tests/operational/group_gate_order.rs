@@ -23,7 +23,6 @@ use std::{
     time::Duration,
 };
 
-// A disabled request must drop an unread body before calling the renderer.
 struct UnreadBody(Arc<AtomicBool>);
 impl Drop for UnreadBody {
     fn drop(&mut self) {
@@ -159,7 +158,6 @@ fn browser_policy(rejections: Arc<AtomicUsize>) -> BrowserPolicy {
         MutationPolicy::exact_origin(BrowserOrigin::https("https://app.example").unwrap()),
         move |failure, parts| {
             rejections.fetch_add(1, Ordering::SeqCst);
-            // Redispatched renderer metadata cannot recover the gate view.
             let mut response = (failure.status(), failure.code()).into_response();
             response.extensions_mut().insert(parts.clone());
             response

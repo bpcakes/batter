@@ -39,8 +39,6 @@ impl ChangePlan {
             Self::Archive(row) | Self::Restore(row) => &row.state,
         }
     }
-    /// The state the change leaves its key serving; `None` for an archive,
-    /// which leaves nothing served.
     fn written(&self) -> Option<Written<'_>> {
         match self {
             Self::Archive(_) => None,
@@ -74,7 +72,6 @@ impl ChangePlan {
         }
         Ok(())
     }
-    // Nullable archive version is only the persisted wire representation.
     async fn update(
         &self,
         sql: &mut PgScopedSql<'_>,
@@ -100,9 +97,6 @@ pub(crate) async fn apply(
         ControlFlow::Continue(row) => row,
         ControlFlow::Break(refusal) => return Ok(Prepared::Rollback(RollbackDecision::Refused(refusal))),
     };
-    // The declarations, their processes, their catalogs and the fleet's
-    // reports come from one statement, so every judgement below, and the
-    // version the write is numbered with, sees the same fleet.
     let declared = Declared::read(sql, key, head).await?;
     let declarations = &declared.declarations;
     let plan = match preflight(sql, mutation, policy.flip, head, stored, &declared).await? {
@@ -144,8 +138,6 @@ pub(crate) async fn apply(
         }
         Some(_) | None => crate::Deferral::default(),
     };
-    // A policy that refuses a coordinated flip refused it above; one that
-    // accepts it says so in the outcome.
     if declarations.iter().any(|d| d.coordinated) {
         deferral.flip = crate::Coordination::Coordinated;
     }
@@ -156,13 +148,8 @@ pub(crate) async fn apply(
     {
         return Ok(Prepared::Rollback(RollbackDecision::Refused(refusal)));
     }
-    // After a restore or a failover to an older head, a Live process can
-    // have applied a version above it and would refuse anything lower.
-    // Numbering this write above every such process lets the fleet converge
-    // on it; otherwise the next version is the head's successor. A report is
-    // the serving role's own claim, so one at or beyond the window above the
-    // head was not read: it can neither refuse this write nor move the counter
-    // further than the guard trigger allows.
+    // After a restore, live readers reject lower versions. Advance past their reports only
+    // within the jump limit so an untrusted report cannot exhaust the counter.
     let next = declared
         .ahead
         .unwrap_or(head)
@@ -206,8 +193,6 @@ pub(crate) async fn apply(
     }))
 }
 
-/// What a strict flag write is refused for: flags it would newly hold, then
-/// catalogs nothing could be judged in.
 fn invariant_refusal(deferral: &crate::Deferral) -> Option<Refusal> {
     if !deferral.unmet.is_empty() {
         return Some(Refusal::InvariantUnmet {
@@ -218,10 +203,8 @@ fn invariant_refusal(deferral: &crate::Deferral) -> Option<Refusal> {
         .unjudged
         .map(|catalogs| Refusal::InvariantsUnjudged { catalogs })
 }
-/// The stored row's shape, or the one a new row takes: a running declarer's,
-/// because the most recently referenced catalog can be a stopped build's (a
-/// heartbeat refreshes a catalog's reference time at most daily), and a
-/// retained catalog's when nothing that has not stopped declares the key.
+// A stopped build can have the newest catalog timestamp. Prefer a running declarer when
+// choosing a new row’s shape.
 fn shape(stored: &StoredRow, declared: &Declared) -> Result<Option<Shape>, StoreError> {
     match (stored.existing(), declared.running_shape()) {
         (Some(row), _) => Ok(Some(row.shape)),
@@ -341,10 +324,6 @@ async fn preflight(
     }))
 }
 
-/// What the retained declarations, read in this transaction after the
-/// counter lock, refuse: an environment restriction, an undeclared value
-/// write, then a coordinated flip the request did not accept. A restore is a
-/// flip too: declaring processes move to the restored value poll by poll.
 fn declaration_refusal(
     mutation: &Request,
     flip: FlipPolicy,

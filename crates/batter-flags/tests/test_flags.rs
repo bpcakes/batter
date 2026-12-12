@@ -1,6 +1,4 @@
-//! The fixture path: injected values report `Source::Test`, derive reasons like
-//! a loaded view and apply the stale rules, and a mistake in a fixture is
-//! refused when it is built.
+//! Test flag values, sources and evaluation reasons.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -40,7 +38,6 @@ fn every_decision_reports_the_injected_version_and_freshness() {
             };
             assert_eq!(view.source(), expected);
             assert_eq!(view.freshness(), freshness);
-            // Set, unset, and a switch: every layer reports the view's source.
             assert_eq!(view.evaluate(&h.fast_path).source(), expected);
             assert_eq!(view.evaluate(&h.checkout_style).source(), expected);
             assert_eq!(view.switch(&h.checkout_halt).source(), expected);
@@ -115,17 +112,14 @@ fn an_injected_stale_engages_an_engage_when_stale_switch_without_a_database() {
         .build()
         .unwrap();
     let view = stale.view();
-    // `export_halt` engages when stale even though its published state is released.
     let export = view.switch(&h.export_halt);
     assert_eq!(export.value(), SwitchState::Engaged);
     assert_eq!(export.layer(), &Layer::StaleRule);
     assert_eq!(export.reason(), Reason::Stale);
-    // `checkout_halt` holds its last known state.
     let checkout = view.switch(&h.checkout_halt);
     assert_eq!(checkout.value(), SwitchState::Released);
     assert_eq!(checkout.layer(), &Layer::Entry);
 
-    // Fresh, the same fixture serves the published states.
     let (catalog, h) = world();
     let fresh = TestFlags::builder(catalog, h.worker.clone())
         .unwrap()
@@ -197,7 +191,6 @@ fn the_flags_a_surface_reads_are_the_same_fixture() {
     let from_flags = low_level::capture_now(flags.flags());
     assert_eq!(from_flags.source(), flags.view().source());
     assert_eq!(from_flags.evaluate(&h.fast_path).value(), Toggle::On);
-    // Cloned flags read the same fixture.
     let clone = flags.flags().clone();
     assert_eq!(
         low_level::capture_now(&clone).source(),
@@ -214,14 +207,11 @@ fn a_pin_taken_from_test_flags_replays_only_under_a_test_view() {
         .build()
         .unwrap();
     let pin = test.view().pin(&h.fast_path).unwrap();
-    // Under a test view it replays.
     let view = test.view();
     assert!(matches!(
         view.resolve_pinned(&h.fast_path, &pin),
         PinnedResolution::Honoured(_)
     ));
-    // Under a declared view of a real process it is refused: a test pin never
-    // stands in for one a surface served.
     let (catalog, h2) = world();
     let source = world::source_over(&world::required(world::As::ServingHosted), &[]);
     let resolved = batter_flags::declared::resolve(

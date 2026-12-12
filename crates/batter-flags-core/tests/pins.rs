@@ -1,8 +1,4 @@
-//! Pins: what a pin records, and the outcome table of replaying one.
-//!
-//! The arms that need a stored envelope this build did not write (an unknown
-//! envelope version, a malformed body, another kind or value type, a newer
-//! variant) are in `pins_serde.rs`.
+//! Pinned decision capture and replay.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -123,7 +119,6 @@ fn an_honoured_pin_is_cached_and_keeps_its_origin_as_data() {
         },
         "the origin is what was stored, not what the replaying view is"
     );
-    // The same pin replays under any view of the catalog, whatever its origin.
     let declared = base.declared_view();
     assert!(matches!(
         declared.resolve_pinned(&h.checkout_style, &pin),
@@ -173,7 +168,6 @@ fn a_governing_switch_engaged_where_the_pin_replays_overrides_an_honoured_pin() 
         "the view's, not the pin's"
     );
 
-    // A flag no switch governs is never overridden.
     let ungoverned = view.pin(&h.fast_path).unwrap();
     assert!(matches!(
         view.resolve_pinned(&h.fast_path, &ungoverned),
@@ -207,8 +201,6 @@ fn an_error_decision_is_never_pinned() {
     let (catalog, h) = world();
     let (_other_catalog, other) = world();
     let base = base(catalog, &h.serving, &[]);
-    // A handle the view cannot answer for used to be pinned at its code
-    // default, which a replay then honoured as a cached decision.
     let refused = base.declared_view().pin(&other.fast_path).unwrap_err();
     assert_eq!(refused.cause(), ErrorCause::ForeignCatalog);
     assert_eq!(
@@ -216,7 +208,6 @@ fn an_error_decision_is_never_pinned() {
         1,
         "it is still counted"
     );
-    // Before the first publication under a policy that withholds readiness.
     let unready = base.not_loaded_view(PrePublication::Unready, Freshness::Fresh);
     assert_eq!(
         unready.pin(&other.fast_path).unwrap_err().cause(),
@@ -230,12 +221,10 @@ fn an_error_decision_is_never_pinned() {
         unready.pin(&h.fast_path).unwrap_err().cause(),
         ErrorCause::ProviderNotReady
     );
-    // Serving defaults is a decision, so it pins.
     let defaults = base.not_loaded_view(PrePublication::ServeDefaults, Freshness::Fresh);
     assert!(defaults.pin(&h.fast_path).is_ok());
 }
 
-/// Each arm a pin the library itself took can reach.
 #[test]
 fn the_arms_reachable_from_a_pin_the_library_took() {
     let (catalog, h) = world();
@@ -244,25 +233,20 @@ fn the_arms_reachable_from_a_pin_the_library_took() {
     let other_base = self::base(other_catalog, &other.worker, &[]);
     let view = base.declared_view();
 
-    // The handle is checked first: another catalog's handle.
     let pin = view.pin(&h.fast_path).unwrap();
     assert_eq!(
         view.resolve_pinned(&other.fast_path, &pin).rejection(),
         Some(PinRejection::ForeignHandle)
     );
-    // A kind that neither owns the flag nor may resolve its pins.
     let worker_pin = other_base.declared_view().pin(&other.worker_mode).unwrap();
     assert_eq!(
         view.resolve_pinned(&h.worker_mode, &worker_pin).rejection(),
         Some(PinRejection::NotOwned)
     );
-    // A pin of another flag of the same value type, such as a row read for the
-    // wrong flag.
     assert_eq!(
         view.resolve_pinned(&h.new_checkout, &pin).rejection(),
         Some(PinRejection::KeyMismatch)
     );
-    // A test pin outside a test view, and inside one.
     let published = snapshot(&base, 3, []);
     let restored = file_snapshot(&base, 3, []);
     let test = base.test_view(&published, Freshness::Fresh).unwrap();
@@ -314,8 +298,6 @@ fn incompatible_is_decided_before_the_governing_switch() {
         [switch_row(&h.checkout_halt, SwitchState::Engaged, 6)],
     );
     let view = base.control_plane_view(&engaged, Freshness::Fresh).unwrap();
-    // `new_checkout` is governed by an engaged switch, yet each mismatched pin
-    // is reported as what is wrong with it.
     let pin = view.pin(&h.fast_path).unwrap();
     assert_eq!(
         view.resolve_pinned(&h.new_checkout, &pin).rejection(),
@@ -443,10 +425,8 @@ fn every_arm_maps_to_its_cause_and_semantic_convention_error_type() {
         assert_eq!(arm.cause(), cause, "{arm:?}");
         assert_eq!(arm.error_type(), error_type, "{arm:?}");
         assert_eq!(cause.error_type(), error_type, "{arm:?}");
-        // Every message is fixed text: no arm carries anything from the pin.
         assert!(!arm.to_string().is_empty());
     }
-    // An exhaustive match fails to compile when an arm is added without a row above.
     for (arm, _, _) in arms {
         match arm {
             PinRejection::ForeignHandle

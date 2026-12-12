@@ -1,5 +1,3 @@
-//! Returned evidence must reach core before the application future is dropped.
-
 use std::{
     future::Future,
     marker::PhantomPinned,
@@ -25,8 +23,6 @@ enum Returned {
     Fatal,
 }
 
-/// A valid !Unpin future that returns normally but whose destructor panics.
-/// Its output is fixed; like Ready, its caller must stop polling after Ready.
 struct ReturnThenPanic {
     returned: Returned,
     _pin: PhantomPinned,

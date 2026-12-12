@@ -10,13 +10,9 @@ use tokio::time::Instant;
 mod interrupt;
 pub use interrupt::WriteInterrupt;
 
-/// The furthest one audited write may move the version counter.
-///
-/// A write is numbered above the highest version a Live control-plane process
-/// reports, so that a fleet ahead of a restored store converges on it. That
-/// report is the serving role's own claim: one at or beyond this window above
-/// the stored head is ignored, and the counter guard refuses a wider step from
-/// any writer, so no report can refuse a write or exhaust the counter.
+/// Maximum counter advance per write. After a restore, writes advance past live reports within
+/// this window. Reports at or beyond the limit are ignored to bound the effect of an untrusted
+/// version.
 pub const MAX_VERSION_JUMP: i64 = 1_000_000;
 
 /// Whether a write or a restore may flip a key a retained catalog declares
@@ -36,18 +32,13 @@ pub enum InvariantPolicy {
     /// Refuse it with [`Refusal::InvariantUnmet`](crate::Refusal::InvariantUnmet),
     /// judged inside the write's transaction against the stored rows.
     RefuseUnmet,
-    /// Write it: a process whose kind owns both flags holds a flag of the
-    /// pair at its declared base until the invariant is met, and
-    /// [`WriteOutcome::Written`] lists each in its
-    /// [`Deferral`](crate::Deferral). The way to change a `both_or_none`
-    /// pair, or two flags that require each other, one write at a time.
+    /// Allows a change that breaks a relationship. Affected processes hold a flag at its
+    /// declared base until the pair agrees. [`WriteOutcome::Written`] reports the deferrals.
     AcceptHeld,
 }
 
-/// What a write accepts that processes will not apply as written at once.
-///
-/// [`WritePolicy::STRICT`] refuses both; an operator accepts each one
-/// explicitly.
+/// Changes that processes may apply later. [`WritePolicy::STRICT`] rejects both unless the
+/// operator chooses a more permissive policy.
 ///
 /// ```
 /// use batter_flags_postgres::{FlipPolicy, InvariantPolicy, WritePolicy};
@@ -106,12 +97,9 @@ impl Request {
 }
 
 impl PooledStore {
-    /// Runs one audited mutation that `interrupt` may stop before COMMIT is
-    /// sent: a signal while a connection is acquired or the transaction
-    /// begins, while it is being prepared, or before COMMIT, rolls it back and returns [`ErrorClass::Interrupted`], with
-    /// nothing written. Once COMMIT is sent it is never interrupted, so the
-    /// outcome reported is the real one. Dropping the sender interrupts
-    /// nothing. `policy` decides what is refused inside the transaction.
+    /// Applies the write policy inside one transaction. An interrupt before COMMIT leaves
+    /// nothing written. Once submission starts, the store waits for the outcome. Dropping the
+    /// sender never interrupts.
     pub async fn submit(
         &self,
         request: Request,
@@ -148,10 +136,9 @@ impl PooledStore {
             .await
     }
 
-    /// Write exactly once under the global counter lock. It never refuses a
-    /// coordinated flip or an unmet invariant; [`submit`](Self::submit) with
-    /// [`WritePolicy::STRICT`] does. Every refusal and no-op
-    /// acknowledges rollback. No transport or timeout result triggers retry.
+    /// Writes once under the counter lock. Coordinated flips and unmet invariants are allowed.
+    /// Use [`submit`](Self::submit) with [`WritePolicy::STRICT`] to refuse them. No-ops and
+    /// refusals acknowledge rollback.
     pub async fn write(&self, write: Write, deadline: Instant) -> Result<WriteOutcome, StoreError> {
         self.mutate(Request::Write(write), deadline).await
     }
@@ -199,9 +186,6 @@ impl PooledStore {
                 .await
                 .map_err(StoreError::from)
         });
-        // An interrupt while a connection is acquired, reset or begins its
-        // transaction drops the birth whole, as the acquire deadline would:
-        // nothing has been written, and nothing waits for an exhausted pool.
         let tx = tokio::select! {
             biased;
             () = interrupt.wait() => return Err(StoreError::classified(ErrorClass::Interrupted)),
@@ -210,9 +194,8 @@ impl PooledStore {
         let operation = tx.operation_until(deadline, async |sql| {
             self.prepare(sql, &mutation, policy, deadline).await
         });
-        // Until COMMIT is sent an interrupt drops the transaction whole: its
-        // connection is retired, so the server aborts it, and nothing waits
-        // for a statement still blocked on a lock.
+        // Dropping the owner retires the connection before COMMIT. Waiting for rollback here
+        // would make interruption depend on the stalled server.
         let (tx, result) = tokio::select! {
             biased;
             () = interrupt.wait() => return Err(StoreError::classified(ErrorClass::Interrupted)),
@@ -288,8 +271,7 @@ impl PooledStore {
         super::validate::apply(sql, mutation, policy, head).await
     }
 }
-// SQLSTATE ErrorResponse on COMMIT is a rejection, except connection/unknown
-// completion classes: these cannot prove the transaction's outcome.
+// Connection errors and unknown-completion SQLSTATEs cannot prove COMMIT was rejected.
 pub(crate) fn known_commit_rejection(error: &PgTransactionError) -> bool {
     match error {
         PgTransactionError::Query(failure) => failure

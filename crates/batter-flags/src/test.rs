@@ -1,15 +1,5 @@
-//! Test flags: the fixture path for handlers, jobs and components under test.
-//!
-//! Tests build a catalog's values directly and hand them to the surface under
-//! test, without a settings source or a control plane. Every decision of a
-//! test view reports `Source::Test` with the injected version and freshness,
-//! derives its reason like a loaded view does, and applies each kill switch's
-//! stale rule when the injected freshness is stale, so `EngageWhenStale` is
-//! testable without a database. This is the fixture path; the escape hatch in
-//! `low_level` is not.
-//!
-//! The module exists only with the `test-support` feature, or the facade's
-//! `flags-test-support`, so a production root cannot serve `Source::Test`.
+//! Inject typed flag values, versions and freshness without a store. Test views report
+//! `Source::Test` and apply the same stale switch rules as loaded views.
 
 use std::collections::BTreeSet;
 
@@ -22,14 +12,10 @@ use batter_flags_core::{
 
 use crate::{flags::Flags, reader::Reader};
 
-/// A row not yet written. The version it is written at is the one the fixture
-/// ends up with, so the order of the builder's calls changes nothing.
 type Row = Box<dyn FnOnce(Version) -> CandidateRow + Send + Sync>;
 
-/// Why test flags could not be built.
-///
-/// Every variant names a declared key or kind, never application data. The
-/// first mistake a builder met is the one reported.
+/// First fixture construction error. Diagnostics identify declared keys or kinds without
+/// application data.
 ///
 /// ```
 /// use batter_flags::{
@@ -47,8 +33,6 @@ type Row = Box<dyn FnOnce(Version) -> CandidateRow + Send + Sync>;
 /// let (catalog, serving, _flag) = build()?;
 /// let (_other_catalog, _other_kind, foreign_flag) = build()?;
 ///
-/// // A handle from another catalog would never be read by these flags, so the
-/// // fixture refuses it when it is built, instead of serving a default.
 /// let error = TestFlags::builder(catalog, serving)?
 ///     .set(&foreign_flag, Toggle::On)
 ///     .build()
@@ -135,16 +119,11 @@ pub struct TestFlags {
 }
 
 impl TestFlags {
-    /// Starts test flags for `kind` over `catalog`, with nothing injected,
-    /// version 1 and fresh.
-    ///
-    /// The kind decides what a handle may be injected for, because ownership
-    /// decides what a process evaluates: a test for a handler runs as the kind
-    /// that serves it.
+    /// Starts a fresh fixture at version 1 without overrides. Only handles owned by `kind` can
+    /// be injected.
     ///
     /// # Errors
-    ///
-    /// [`FixtureError::ForeignKind`] when `kind` belongs to another catalog.
+    /// Returns [`FixtureError::ForeignKind`] for a kind from another catalog.
     pub fn builder(catalog: Catalog, kind: ProcessKind) -> Result<TestFlagsBuilder, FixtureError> {
         if !catalog.process_kinds().contains(&kind) {
             return Err(FixtureError::ForeignKind {
@@ -185,11 +164,8 @@ impl std::fmt::Debug for TestFlags {
     }
 }
 
-/// Builds [`TestFlags`].
-///
-/// Each method injects one thing and returns the builder. A mistake, such as
-/// a handle from another catalog, is remembered and reported by
-/// [`build`](Self::build), so a fixture reads as one chain.
+/// Builds [`TestFlags`] by chaining injections. [`build`](Self::build) reports the first
+/// invalid injection.
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct TestFlagsBuilder {
     base: BaseBuilder,
@@ -293,12 +269,10 @@ impl TestFlagsBuilder {
         self
     }
 
-    /// Builds the flags.
+    /// Finishes the fixture.
     ///
     /// # Errors
-    ///
-    /// The first mistake any method met: [`FixtureError::ForeignHandle`],
-    /// [`FixtureError::NotOwned`] or [`FixtureError::Repeated`].
+    /// Reports the first foreign, unowned or repeated handle.
     pub fn build(self) -> Result<TestFlags, FixtureError> {
         if let Some(error) = self.failure {
             return Err(error);

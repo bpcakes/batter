@@ -1,5 +1,3 @@
-//! Decisions: what a view serves, why, and from where.
-
 use std::fmt;
 
 use crate::{
@@ -46,8 +44,6 @@ impl SwitchState {
         self == Self::Engaged
     }
 
-    /// The state `entry` serves where nothing supplies one: its safe state if
-    /// it is a kill switch.
     pub(crate) fn safe_for(entry: &Entry) -> Self {
         entry.safe_state.map_or(Self::Released, Self::from)
     }
@@ -62,12 +58,8 @@ impl From<SafeState> for SwitchState {
     }
 }
 
-/// Why a decision has its value, in the OpenTelemetry semantic-convention
-/// spelling of `feature_flag.result.reason`.
-///
-/// A reason is a pure function of the source, the layer and the view's
-/// freshness and load policy. Targeting and percentage reasons are not here:
-/// no decision is targeted.
+/// OpenTelemetry `feature_flag.result.reason` derived from the source, serving layer, freshness
+/// and load policy.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reason {
     /// A published or declared value was served as it stands.
@@ -106,12 +98,8 @@ impl fmt::Display for Reason {
     }
 }
 
-/// Whether a view's snapshot has been confirmed within the loader's maximum
-/// age, computed once by whoever published the view.
-///
-/// This crate reads no clock: [`Stale`](Self::Stale) is what a publisher
-/// asserted at capture. A stale view applies each kill switch's
-/// [`StaleRule`](crate::StaleRule).
+/// Freshness asserted by the publisher at capture. Evaluation reads no clock and applies each
+/// switch’s stale rule to a stale view.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Freshness {
     /// A control-plane read confirmed the snapshot within the maximum age.
@@ -155,10 +143,8 @@ impl fmt::Display for KillSwitchKey {
     }
 }
 
-/// The layer of a view that supplied a decision's value.
-///
-/// Release and mode flags layer a published entry over the declared base; a
-/// kill switch layers its settings floor, the stale rule and its served state.
+/// Source layer of a decision. A published entry overrides a flag’s base. A switch’s settings
+/// floor and stale rule can override its stored state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Layer {
     /// A declared setting or a published entry supplied the value.
@@ -183,12 +169,8 @@ pub enum Layer {
     },
 }
 
-/// Where a decision's information came from.
-///
-/// Every decision under a loaded view reports the view's version whichever
-/// layer supplied the value. A source is whatever the view's publisher
-/// asserted; this crate cannot tell the batter-flags reader from any other
-/// caller of [`low_level`](crate::low_level).
+/// Origin asserted by the view’s publisher. A loaded view reports its version for every
+/// decision, including values supplied by another layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
     /// Declared mode: the settings read at startup.
@@ -228,7 +210,6 @@ pub enum Source {
     },
 }
 
-/// A source's version or revision, as `feature_flag.version` spells it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SourceVersion {
     Version(Version),
@@ -245,8 +226,6 @@ impl fmt::Display for SourceVersion {
 }
 
 impl Source {
-    /// The version or revision `feature_flag.version` reports; for a pin, its
-    /// origin's.
     pub(crate) fn version_text(&self) -> SourceVersion {
         match *self {
             Self::Declared { revision } | Self::NotLoaded { revision } => {
@@ -260,12 +239,8 @@ impl Source {
     }
 }
 
-/// Why an evaluation could not be answered. Every decision whose reason is
-/// [`Reason::Error`] carries one, and no other decision does.
-///
-/// The causes after [`ProviderNotReady`](Self::ProviderNotReady) describe a
-/// refused pin ([`PinRejection`](crate::PinRejection)); a [`Decision`] never
-/// carries them, but their events and counts use the same closed vocabulary.
+/// Cause of a [`Reason::Error`] decision or refused pin. Evaluation events and counters share
+/// this vocabulary with [`PinRejection`](crate::PinRejection).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ErrorCause {
     /// The handle belongs to another catalog.
@@ -345,11 +320,8 @@ impl ErrorCause {
     }
 }
 
-/// What a view served for one evaluation, and why.
-///
-/// Fields are private and a decision has no public constructor: only a view
-/// builds one, so a value, its variant name, its reason, its layer and its
-/// source cannot disagree.
+/// A view’s evaluation result, tying the served value and variant to their reason, layer and
+/// source.
 ///
 /// ```compile_fail,E0451
 /// use batter_flags_core::{Decision, SwitchState};
@@ -374,7 +346,6 @@ pub struct Decision<T> {
 }
 
 impl<T> Decision<T> {
-    /// A decision some layer answered.
     pub(crate) fn served(
         (value, variant): (T, &'static str),
         reason: Reason,
@@ -392,7 +363,6 @@ impl<T> Decision<T> {
         }
     }
 
-    /// A decision that could not be answered: the value is the fallback.
     pub(crate) fn failed(
         (value, variant): (T, &'static str),
         cause: ErrorCause,

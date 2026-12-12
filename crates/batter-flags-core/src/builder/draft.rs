@@ -1,5 +1,3 @@
-//! The validation every declaration kind shares.
-
 use crate::{
     builder::CatalogBuilder,
     date::Expiry,
@@ -15,7 +13,6 @@ use crate::{
     vocabulary::{EnvironmentClass, ProcessKind},
 };
 
-/// What a declaration's kind fixes when it is declared.
 pub(super) struct Shape {
     pub(super) kind: Kind,
     pub(super) value_type: ValueType,
@@ -26,8 +23,6 @@ pub(super) struct Shape {
     pub(super) stale_rule: Option<StaleRule>,
 }
 
-/// A declaration is either editable or permanently rejected. Invalid input
-/// retains the first error and cannot mutate the remaining declaration.
 pub(super) struct Draft<'b> {
     builder: &'b mut CatalogBuilder,
     state: State,
@@ -301,8 +296,6 @@ impl Fields {
         Ok(())
     }
 
-    /// Validates the declaration against the catalog so far, records it and
-    /// returns its handle.
     fn finish(self, builder: &mut CatalogBuilder, shape: &Shape) -> Result<Handle, BuildError> {
         let key = self.key;
         if builder.keys.contains_key(&key) {
@@ -364,8 +357,6 @@ impl Fields {
     }
 }
 
-/// A pin reader that already owns the flag is a likely mistake: an owner can
-/// resolve pins, and listing it again would not say which was meant.
 fn check_pinned_by(
     key: &FlagKey,
     owners: &OwnedOwners,
@@ -384,7 +375,6 @@ fn check_pinned_by(
     }
 }
 
-/// Every kind that evaluates or resolves the flag must read its switch.
 fn check_governing(
     key: &FlagKey,
     switch: &GoverningSwitch,

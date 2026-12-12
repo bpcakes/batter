@@ -1,5 +1,4 @@
-//! Catalog queries: declarations, ownership, expiry, setting names and
-//! branded handles.
+//! Catalog queries for declarations, ownership, expiry and settings.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -131,7 +130,6 @@ fn expiry_is_compared_with_the_date_the_caller_passes() {
         "mode flags and switches never expire"
     );
 
-    // An expiry already past never fails the build.
     let mut builder = vocabulary_builder();
     let ancient = batter_flags_core::Expiry::on(date(1, 1, 1));
     builder

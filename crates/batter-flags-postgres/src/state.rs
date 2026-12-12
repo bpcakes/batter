@@ -1,4 +1,3 @@
-//! Decode database wire columns once into explicit row lifecycles.
 use crate::{ErrorClass, ExplicitValue, StoreError, request::RequestedValue};
 use sqlx::{Row, postgres::PgRow};
 
@@ -46,12 +45,6 @@ impl Shape {
             RequestedValue::Explicit(v) => self == Self::explicit(v),
         }
     }
-    /// Whether a declared flag's variant lies in this shape's closed
-    /// vocabulary. A toggle's is `on` and `off`, fixed by the type and so
-    /// judged whether or not any Live or Silent process declares the key; an
-    /// enumeration's vocabulary is each declaration's own and is judged
-    /// against the fleet. Requests other than a declared flag carry a typed
-    /// value and always pass.
     pub(crate) fn closed_vocabulary_admits(self, request: &RequestedValue) -> bool {
         use batter_flags_core::{FlagValue, Toggle};
         match (self, request) {
@@ -135,7 +128,8 @@ impl StoredRow {
     }
     pub(crate) fn version(&self) -> i64 {
         match self {
-            Self::Absent => 0, // Wire CAS contract; runtime absence is the enum arm.
+            // The compare-and-set protocol reserves version zero for an absent row.
+            Self::Absent => 0,
             Self::Active(row) | Self::Archived(row) => row.version,
         }
     }

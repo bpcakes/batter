@@ -1,12 +1,3 @@
-//! The declared base: what one process resolved from its settings.
-//!
-//! A [`Base`] owns the catalog it was built from, the process kind it was
-//! resolved for and, per declaration, the literal the process's settings
-//! supplied, if any. It is the bottom layer of every view: a flag with no
-//! published entry serves it, and a kill switch's settings floor lives in it.
-//! Its two [`Revision`]s are the stable, order-insensitive fingerprint of
-//! what the process resolved.
-
 use std::{fmt, sync::Arc};
 
 mod requirements;
@@ -24,38 +15,25 @@ use crate::{
     vocabulary::ProcessKind,
 };
 
-/// What a process's settings supplied for one declaration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BaseState {
-    /// A release or mode flag's literal, as an index into its variants.
     Flag(Option<usize>),
-    /// A kill switch's literal.
     Switch(Option<SwitchState>),
 }
 
-/// The shared, immutable body of a [`Base`].
 pub(crate) struct BaseInner {
     pub(crate) catalog: Catalog,
     pub(crate) kind: ProcessKind,
-    /// Per declaration, in declaration order.
     pub(crate) states: Box<[BaseState]>,
-    /// Per declaration, the variants whose required settings were absent or
-    /// empty when the process resolved.
     pub(crate) settings_absent: Box<[Vec<&'static str>]>,
-    /// Per declaration, whether it is restricted to an environment class this
-    /// process runs outside.
     pub(crate) outside_class: Box<[bool]>,
     pub(crate) revision: Revision,
     pub(crate) shared_revision: Revision,
     pub(crate) tally: ErrorTally,
 }
 
-/// The declared base of one process: its catalog, its kind and the settings
-/// it resolved.
-///
-/// Built once with [`BaseBuilder`], which consumes the catalog. A base reads
-/// no settings itself; whoever resolves settings reports each literal to the
-/// builder.
+/// One process’s catalog, kind and resolved settings. [`BaseBuilder`] consumes the catalog and
+/// records literals supplied by the settings reader.
 ///
 /// ```
 /// use batter_flags_core::{
@@ -97,11 +75,9 @@ impl Base {
         &self.inner.catalog
     }
 
-    /// The invariants between flags this base's kind owns that the base
-    /// itself breaks once a governing kill switch overrides a flag to its
-    /// code default. A control plane can engage any switch whose settings
-    /// floor does not, so no hold could meet such an invariant: a root in
-    /// control-plane mode refuses to start with one.
+    /// Lists owned invariants that a governing switch can break by forcing a code default.
+    /// Control-plane startup must reject these bases because holding the published row cannot
+    /// restore the invariant.
     ///
     /// ```
     /// use batter_flags_core::{
@@ -121,7 +97,6 @@ impl Base {
     /// let dependent = catalog.mode_flag("dependent", Toggle::Off).declare()?;
     /// catalog.requires(&dependent, Toggle::On, &governed, Toggle::On)?;
     ///
-    /// // Settings turn both on: engaging `halt` would serve `dependent` on alone.
     /// let mut base = BaseBuilder::new(catalog.build(), serving)?;
     /// let (dependent, governed) = (dependent.key().clone(), governed.key().clone());
     /// base.flag(&dependent, "on")?;
@@ -142,10 +117,8 @@ impl Base {
         &self.inner.kind
     }
 
-    /// The revision of every declaration's resolved variant: the digest, in
-    /// key order, of each key and the variant it resolved to. A declaration
-    /// this process kind does not own contributes its code default (a kill
-    /// switch its safe state).
+    /// Digests keys and resolved variants in key order. Unowned declarations contribute their
+    /// code defaults or switch safe states.
     pub fn revision(&self) -> Revision {
         self.inner.revision
     }
@@ -248,9 +221,7 @@ impl<'a> Resolution<'a> {
     }
 }
 
-/// Why a literal or a requirement could not be recorded.
-///
-/// No variant carries the text it refused.
+/// Failed to record a literal or requirement. Errors omit the rejected text.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum BaseError {
     /// The process kind belongs to another catalog.
@@ -280,15 +251,8 @@ pub enum BaseError {
     NotRestricted,
 }
 
-/// Builds a [`Base`] from the settings a process resolved.
-///
-/// The builder takes the catalog by value, so a catalog is consumed exactly
-/// once. Report each setting that was present with [`flag`](Self::flag) or
-/// [`switch`](Self::switch), and each enabling variant whose required settings
-/// were absent or empty with [`settings_absent`](Self::settings_absent), and
-/// each `only_in` flag restricted to a class the process runs outside with
-/// [`outside_class`](Self::outside_class); a declaration with no report
-/// resolved to its default.
+/// Consumes a catalog to build a [`Base`]. Record each supplied literal, missing variant
+/// requirement and environment restriction. Unreported declarations use their defaults.
 pub struct BaseBuilder {
     catalog: Catalog,
     kind: ProcessKind,
@@ -345,13 +309,10 @@ impl BaseBuilder {
             .ok_or(BaseError::UnknownKey)
     }
 
-    /// Records the variant a setting supplied for a release or mode flag.
+    /// Records a release or mode flag setting.
     ///
     /// # Errors
-    ///
-    /// [`BaseError::UnknownKey`], [`BaseError::WrongKind`] for a kill switch,
-    /// [`BaseError::NotOwned`], [`BaseError::UndeclaredVariant`] and
-    /// [`BaseError::RepeatedLiteral`].
+    /// Rejects unknown or unowned keys, switches, undeclared variants and repeated literals.
     pub fn flag(&mut self, key: &FlagKey, variant: &str) -> Result<(), BaseError> {
         let index = self.locate(key)?;
         let entry = &self.catalog.entries[index];
@@ -373,12 +334,10 @@ impl BaseBuilder {
         Ok(())
     }
 
-    /// Records the state a setting supplied for a kill switch.
+    /// Records a kill switch setting.
     ///
     /// # Errors
-    ///
-    /// [`BaseError::UnknownKey`], [`BaseError::WrongKind`] for a flag,
-    /// [`BaseError::NotOwned`] and [`BaseError::RepeatedLiteral`].
+    /// Rejects unknown or unowned keys, flags and repeated literals.
     pub fn switch(&mut self, key: &FlagKey, state: SwitchState) -> Result<(), BaseError> {
         let index = self.locate(key)?;
         let entry = &self.catalog.entries[index];

@@ -1,5 +1,3 @@
-//! Where the last-good file lives, and the directory opened for it.
-
 use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Read},
@@ -11,8 +9,6 @@ use std::{
 
 use super::{DirectoryError, format::LIMIT};
 
-/// The suffix every last-good file name ends with. The temporary and probe
-/// names a writer uses end otherwise, so no valid file name is another's.
 const SUFFIX: &str = ".bfsn";
 
 /// The last-good file's location: an absolute directory and a plain file
@@ -54,17 +50,11 @@ impl SnapshotFilePath {
         self.directory.join(&self.name)
     }
 
-    /// The fixed temporary name a persist writes before its rename.
     pub(crate) fn temporary(&self) -> PathBuf {
         self.directory.join(format!("{}.tmp", self.name))
     }
 
-    /// A name `open` creates and removes to prove the directory writable,
-    /// distinct for each attempt: the file name, `.probe-`, then this
-    /// process's id, the wall clock in nanoseconds and a process-wide count.
-    /// A probe a crashed process left behind, or one a concurrent opener of
-    /// the same path holds, therefore does not fail a later attempt: in the
-    /// unlikely event a name already exists, `open` retries under a new one.
+    // A crashed writer can leave a probe behind. Each attempt needs a distinct name.
     fn probe(&self) -> PathBuf {
         static ATTEMPT: AtomicU64 = AtomicU64::new(0);
         let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
@@ -79,23 +69,17 @@ impl SnapshotFilePath {
     }
 }
 
-/// How many distinct probe names `open` tries before calling a directory
-/// unwritable; only an existing name is retried.
 const PROBE_ATTEMPTS: usize = 4;
 
-/// What the directory held at startup.
 pub(crate) enum Initial {
-    /// No file: nothing to publish.
     Absent,
-    /// The file's bytes, at most one byte over the limit.
     Read { bytes: Vec<u8>, file: File },
-    /// The path exists but is not a readable regular file.
     Unreadable,
 }
 
 impl Initial {
-    /// Compare both the observed contents and the underlying regular file.
-    /// Keeping the startup descriptor open prevents inode reuse after unlink.
+    // Keep the startup descriptor open to prevent inode reuse. Compare the bytes as well to
+    // detect in-place edits.
     pub(super) fn still_names(&self, file: &File, bytes: &[u8]) -> std::io::Result<bool> {
         let Self::Read {
             bytes: initial,
@@ -113,11 +97,8 @@ impl Initial {
     }
 }
 
-/// A directory opened for the last-good file, with what it held at startup.
-///
-/// Open it in the root's protected initializer: an unusable directory fails
-/// startup there, while a missing, damaged or foreign file never does.
-/// Formatting shows the path and how much was read, never the bytes.
+/// Opened last-good directory and its startup contents. An unusable directory fails
+/// initialization. A missing, damaged or foreign file does not. Formatting omits file contents.
 ///
 /// ```no_run
 /// use batter_flags::control_plane::{SnapshotDirectory, SnapshotFilePath};
@@ -159,8 +140,6 @@ impl SnapshotDirectory {
     }
 }
 
-/// Creates and removes a fresh probe. An existing name, which only a
-/// leftover or a racing opener can explain, is retried under a new one.
 fn prove_writable(path: &SnapshotFilePath) -> Result<(), DirectoryError> {
     for _ in 0..PROBE_ATTEMPTS {
         let probe = path.probe();
@@ -195,14 +174,8 @@ impl std::fmt::Debug for SnapshotDirectory {
     }
 }
 
-/// Reads at most one byte over the limit from `path`, and only from a
-/// regular file, so a FIFO or a device never blocks the reader and an
-/// oversized file is never allocated whole.
-///
-/// The open never waits, since `O_NONBLOCK` returns at once for a FIFO
-/// without a writer, and the type is judged on the opened descriptor, so a
-/// path replaced after any earlier look cannot slip a FIFO past the check.
-/// `O_NONBLOCK` does not change reads of a regular file.
+// Open nonblocking before checking the file type. A substituted FIFO could otherwise hang
+// startup.
 pub(crate) fn read_bounded(path: &Path) -> Initial {
     let opened = OpenOptions::new()
         .read(true)

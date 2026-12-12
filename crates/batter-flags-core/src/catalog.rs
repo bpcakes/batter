@@ -1,5 +1,3 @@
-//! The built catalog: the one validated declaration an application has.
-
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
@@ -12,12 +10,8 @@ use crate::{
     vocabulary::{CatalogId, EnvironmentClass, ProcessKind},
 };
 
-/// A validated catalog of flags and kill switches.
-///
-/// Built once by [`CatalogBuilder::build`]. It is not `Clone`: a process
-/// consumes its catalog exactly once, by resolving it in declared mode or by
-/// building test flags from it, so two diverging copies of one declaration
-/// cannot exist.
+/// Validated declarations from [`CatalogBuilder::build`]. Resolving settings or building test
+/// flags consumes the catalog, preventing divergent copies of the same declarations.
 ///
 /// ```compile_fail,E0599
 /// # use batter_flags_core::{CatalogBuilder, SettingsPrefix};
@@ -26,8 +20,6 @@ use crate::{
 /// let catalog = builder.build();
 /// let _copy = catalog.clone();
 /// ```
-///
-/// A consumer that takes the catalog leaves nothing to reuse:
 ///
 /// ```compile_fail,E0382
 /// # use batter_flags_core::{Catalog, CatalogBuilder, SettingsPrefix};
@@ -44,10 +36,8 @@ pub struct Catalog {
     pub(crate) prefix: SettingsPrefix,
     pub(crate) process_kinds: Box<[ProcessKind]>,
     pub(crate) environment_classes: Box<[EnvironmentClass]>,
-    /// Declaration order; a handle's index points here.
     pub(crate) entries: Box<[Entry]>,
     pub(crate) by_key: BTreeMap<FlagKey, usize>,
-    /// Sorted by name.
     pub(crate) retired: Box<[Retired]>,
     pub(crate) digest: CatalogDigest,
 }
@@ -94,11 +84,8 @@ impl Catalog {
         &self.prefix
     }
 
-    /// The digest of everything resolution and evaluation depend on.
-    ///
-    /// It changes with the prefix, the vocabularies, the retired names and
-    /// every declaration's behaviour-bearing fields, and
-    /// not with expiry, flip discipline, migration notes or declaration order.
+    /// Digests the prefix, vocabularies, retired names and evaluation policy. Expiry, flip
+    /// discipline, migration notes and declaration order do not affect it.
     pub fn digest(&self) -> CatalogDigest {
         self.digest
     }
@@ -120,10 +107,7 @@ impl Catalog {
             .map(|&index| Declared::new(&self.prefix, &self.entries[index]))
     }
 
-    /// The declaration with `key`, if any.
-    ///
-    /// This reads declaration metadata for tooling and tests. Values are only
-    /// ever read through the typed handles the builder minted.
+    /// Looks up declaration metadata by key. Reading a value requires a typed handle.
     pub fn declaration(&self, key: &str) -> Option<Declared<'_>> {
         let key = FlagKey::new(key).ok()?;
         self.by_key
@@ -136,13 +120,10 @@ impl Catalog {
         &self.retired
     }
 
-    /// The keys `kind` owns, in key order, so a root's test can assert what
-    /// its kind evaluates live. Kinds that only resolve pins of a flag
-    /// through `pinned_by` do not own it.
+    /// Lists owned keys in key order. Permission to replay pins alone does not grant ownership.
     ///
     /// # Errors
-    ///
-    /// [`ForeignKind`] when `kind` belongs to another catalog.
+    /// Returns [`ForeignKind`] for a kind from another catalog.
     pub fn owned_by<'a>(
         &'a self,
         kind: &'a ProcessKind,
@@ -157,12 +138,8 @@ impl Catalog {
             .map(|(key, _)| key.clone()))
     }
 
-    /// The release flags whose last valid day lies before `on`, in key order.
-    ///
-    /// Expiry never changes a decision and never fails startup; this list is
-    /// for the people who clean release flags up. This crate reads no clock:
-    /// tests pass a fixed date, and an application's own CI gate passes the
-    /// date it reads.
+    /// Lists release flags whose last valid UTC day precedes `on`, in key order. The caller
+    /// supplies the date. Expiry affects neither startup nor evaluation.
     ///
     /// ```
     /// use batter_flags_core::{CatalogBuilder, CivilDate, Expiry, SettingsPrefix, Toggle};
@@ -179,8 +156,6 @@ impl Catalog {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// The wall-clock gate an application's CI runs:
     ///
     /// ```no_run
     /// # fn application_catalog() -> batter_flags_core::Catalog { unimplemented!() }

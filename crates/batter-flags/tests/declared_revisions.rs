@@ -1,10 +1,4 @@
-//! Revisions and the startup report: R-10 and R-11.
-//!
-//! The pinned values are the ones `batter-flags-core` pins for its own
-//! resolution path, computed independently of the implementation from the
-//! framing its `digest` module documents; resolving through declared mode must
-//! land on the same digests, because the revision is a function of the
-//! (key, resolved variant) pairs and nothing else.
+//! Declared revisions and startup reports.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -28,7 +22,6 @@ const EMPTY: &str = "95f804b8ecdfc355842bf949b70925985beb1110bd0c3ef6de4a7161818
 const KEY_AB_VARIANT_C: &str = "14b0cd9d1a4fe9b5c5c2c939b10453df552c641052573ee9842296ede0d92340";
 const KEY_A_VARIANT_BC: &str = "2444d7ae1499ae85887b38315c64e75375f3ac859ca9509790e216c862079c20";
 
-/// A one-variant value, so a catalog can declare the pair (`ab`, `c`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Short;
 
@@ -44,7 +37,6 @@ impl FlagValue for Short {
     }
 }
 
-/// A one-variant value, so a catalog can declare the pair (`a`, `bc`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Long;
 
@@ -99,8 +91,6 @@ fn a_catalog_with_nothing_declared_has_the_empty_revision() {
     assert_eq!(resolved.shared_revision().to_hex(), EMPTY);
 }
 
-/// The seven declarations of the `batter-flags-core` revision vectors, with
-/// the owners that decide which of them are shared.
 fn core_vectors_catalog() -> (Catalog, ProcessKind, ProcessKind, EnvironmentClass) {
     let (mut builder, serving, hosted) = builder();
     let worker = builder.process_kind("worker").unwrap();
@@ -151,7 +141,6 @@ fn core_vectors_catalog() -> (Catalog, ProcessKind, ProcessKind, EnvironmentClas
     (builder.build(), serving, worker, hosted)
 }
 
-/// (settings, revision over every declaration, revision over `Owners::All`).
 type Vector = (
     &'static [(&'static str, &'static str)],
     &'static str,
@@ -237,15 +226,12 @@ fn the_revision_does_not_depend_on_the_order_the_source_was_assembled_in() {
 
 #[test]
 fn the_revision_is_the_resolved_set_not_its_spelling() {
-    // `TRUE`, `on` and `On` are one variant: the same set, the same revision.
     let a = resolve_serving(&[("FLAG_FAST_PATH", "TRUE")]).unwrap().0;
     let b = resolve_serving(&[("FLAG_FAST_PATH", "on")]).unwrap().0;
     assert_eq!(a.revision(), b.revision());
-    // An explicit default is the same set as an absent setting.
     let explicit = resolve_serving(&[("FLAG_FAST_PATH", "off")]).unwrap().0;
     let absent = resolve_serving(&[]).unwrap().0;
     assert_eq!(explicit.revision(), absent.revision());
-    // A different resolved variant changes it, and the shared one too.
     assert_ne!(a.revision(), absent.revision());
     assert_ne!(a.shared_revision(), absent.shared_revision());
 }
@@ -299,8 +285,6 @@ fn the_report_lists_every_key_with_its_variant_and_source_and_both_revisions() {
             "{expected}: {lines:?}"
         );
     }
-    // The worker-only flags appear for every kind, at their defaults where the
-    // kind does not own them, and say that no value may be presented there.
     let worker_mode = report
         .entries()
         .iter()
@@ -324,7 +308,6 @@ fn the_report_lists_every_key_with_its_variant_and_source_and_both_revisions() {
     )));
 }
 
-/// How many entries of a report have each source.
 fn tally(resolved: &declared::Resolved) -> (usize, usize, usize) {
     let report = resolved.report();
     let count = |wanted: ValueSource| {
@@ -343,24 +326,14 @@ fn tally(resolved: &declared::Resolved) -> (usize, usize, usize) {
 
 #[test]
 fn a_narrowed_source_shows_as_every_applicable_key_absent() {
-    // The symptom the report exposes: a source that lost the flag names
-    // resolved every flag it could have set to its default. The keys no value
-    // may be presented for here do not hide it: they read `not_applicable`,
-    // not `absent`.
     let (resolved, _) = resolve_serving(&[]).unwrap();
-    // Seventeen declarations: eleven this kind may present a value for (one
-    // carried by the required setting every world source has), four it does
-    // not own and two restricted to the development class.
     assert_eq!(tally(&resolved), (1, 10, 6));
 }
 
 #[test]
 fn what_may_be_presented_depends_on_the_kind_and_the_class() {
-    // In `development`, the development-only flags are presentable too: the
-    // required one came from a setting, the other is absent.
     let (resolved, _) = resolve_development(&[]).unwrap();
     assert_eq!(tally(&resolved), (2, 11, 4));
-    // The worker owns its own flags and not the serving-only `new_checkout`.
     let (resolved, _) = resolve_worker(&[]).unwrap();
     let (literal, absent, not_applicable) = tally(&resolved);
     assert_eq!((literal, absent + not_applicable), (2, 15));

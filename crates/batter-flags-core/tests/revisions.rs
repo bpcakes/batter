@@ -1,9 +1,4 @@
-//! Revisions and snapshot digests: golden vectors, what each covers, and the
-//! determinism they promise between processes.
-//!
-//! The pinned values were computed independently of this crate, from the
-//! framing the `digest` module documents, so they check the specification
-//! rather than echo the implementation.
+//! Golden vectors for revisions and snapshot digests.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -25,7 +20,6 @@ const EMPTY: &str = "95f804b8ecdfc355842bf949b70925985beb1110bd0c3ef6de4a7161818
 const KEY_AB_VARIANT_C: &str = "14b0cd9d1a4fe9b5c5c2c939b10453df552c641052573ee9842296ede0d92340";
 const KEY_A_VARIANT_BC: &str = "2444d7ae1499ae85887b38315c64e75375f3ac859ca9509790e216c862079c20";
 
-/// A one-variant value, so a catalog can declare the pair (`ab`, `c`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Short;
 
@@ -41,7 +35,6 @@ impl FlagValue for Short {
     }
 }
 
-/// A one-variant value, so a catalog can declare the pair (`a`, `bc`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Long;
 
@@ -57,7 +50,6 @@ impl FlagValue for Long {
     }
 }
 
-/// The revision of a catalog that declares one mode flag.
 fn single<T: FlagValue>(key: &str, default: T) -> Revision {
     let (mut builder, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -79,7 +71,6 @@ fn revisions_frame_the_key_apart_from_the_variant() {
     assert_eq!(empty.shared_revision().to_hex(), EMPTY);
 }
 
-/// (literals, revision over every declaration, revision over `Owners::All`).
 type Vector = (&'static [Literal<'static>], &'static str, &'static str);
 
 const SERVING: [Vector; 3] = [
@@ -145,7 +136,6 @@ fn the_shared_revision_ignores_what_only_one_kind_resolves() {
     );
     assert_ne!(serving.revision(), worker.revision());
 
-    // Two processes of one kind that resolved alike agree on both.
     let (catalog, h) = world();
     let again = base(catalog, &h.serving, &[Literal::Flag("new_checkout", "on")]);
     assert_eq!(serving.revision(), again.revision());
@@ -160,8 +150,6 @@ const EMPTY_V7: &str = "6d38cd64de85159df1e1525176cf33edaf104b348612cdcf5899baad
 const BOUNDARY_A_BC: &str = "4b305d265ba375c4e011e3d369676306094f65308f7f5bb494218cbd2e5e9e84";
 const BOUNDARY_AB_C: &str = "909d523b7dee3a654ffdeee13963ad478786b5a5cc64bcff45c69f32e2d34f3c";
 
-/// A candidate with a published flag, a published switch, an unknown key and a
-/// held row, in an order no digest may depend on.
 fn rows(new_checkout_text: &str) -> Vec<CandidateRow> {
     let row = CandidateRow::new;
     vec![
@@ -210,7 +198,7 @@ fn snapshot_digests_are_pinned() {
     assert_eq!(digest_of(7, vec![]), EMPTY_V7);
     assert_eq!(digest_of(7, rows(ON)), ROWS_V7);
     assert_eq!(digest_of(8, rows(ON)), ROWS_V8);
-    // The jsonb spelling of the same state is different text, so a different digest.
+    // The digest includes the exact JSONB text, even when two spellings decode identically.
     assert_eq!(
         digest_of(7, rows(r#"{"variant": "on", "encoding": 1}"#)),
         ROWS_JSONB_TEXT_V7
@@ -229,7 +217,6 @@ fn a_snapshot_digest_covers_the_candidate_as_read() {
     reversed.reverse();
     assert_eq!(digest_of(7, reversed), reference, "rows sort by key");
 
-    // Held rows and unknown keys are part of what was read.
     let without = |index: usize| {
         let mut rows = rows(ON);
         rows.remove(index);
@@ -238,7 +225,6 @@ fn a_snapshot_digest_covers_the_candidate_as_read() {
     assert_ne!(digest_of(7, without(3)), reference, "the held row");
     assert_ne!(digest_of(7, without(2)), reference, "the unknown key");
 
-    // Version, `updated` and every text change it.
     assert_ne!(digest_of(8, rows(ON)), reference);
     let mut moved = rows(ON);
     moved[0] = CandidateRow::new("new_checkout", "release", "toggle", version(8), ON);
@@ -263,7 +249,6 @@ fn a_snapshot_digest_belongs_to_the_candidate_not_the_process() {
     assert_eq!(read(&first_base).to_hex(), ROWS_V7);
 }
 
-/// Everything a view reports about a decision except the handle behind it.
 fn shape<T: Copy>(decision: &Decision<T>) -> (T, &'static str, String) {
     (
         decision.value(),
@@ -291,7 +276,6 @@ fn two_processes_at_one_version_serve_identical_shared_values_whatever_their_sta
     let early = state(3, Toggle::On, Checkout::Express, SwitchState::Engaged);
     let latest = state(9, Toggle::Off, Checkout::Classic, SwitchState::Released);
 
-    // The serving process booted first, saw version 3 and then version 9.
     let (catalog, a) = world();
     let a_base = base(catalog, &a.serving, &[]);
     let scope = a_base.validation_scope();
@@ -311,7 +295,6 @@ fn two_processes_at_one_version_serve_identical_shared_values_whatever_their_sta
         .unwrap(),
     );
 
-    // The worker booted afterwards and read version 9 only.
     let (catalog, b) = world();
     let b_base = base(catalog, &b.worker, &[]);
     let b_late = snapshot(&b_base, 9, latest(&b));
@@ -337,9 +320,6 @@ fn two_processes_at_one_version_serve_identical_shared_values_whatever_their_sta
     );
 }
 
-/// The held kill switch is the one history-dependent exception: releasing a
-/// held engaged switch is unsafe, so a process that saw the engaged state keeps
-/// it while a process that never saw it serves its safe state.
 #[test]
 fn the_held_kill_switch_is_the_one_history_dependent_exception() {
     let held = |h: &world::Handles, at: u64| {

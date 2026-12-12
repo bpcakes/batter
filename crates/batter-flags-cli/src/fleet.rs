@@ -1,6 +1,3 @@
-//! The fleet reads: every process, the declarers of a key, and whether a
-//! version reached every Live process.
-
 use std::collections::BTreeMap;
 
 use batter_flags_core::FlagKey;
@@ -72,10 +69,7 @@ pub(crate) async fn report<F: From<batter_flags_postgres::StoreError>>(
     };
     let (fleet, rollout) = store.rollout(write, deadline).await?;
     let version = write.version().get();
-    // Live processes grouped by build, snapshot source and version, and
-    // declared revision; Silent and Stopped apart. The source is part of the
-    // key: a version restored from the last-good file is not one the control
-    // plane applied, and `rollout` counts such a process as behind.
+    // Equal versions from disk and the store have different rollout status.
     let mut groups: BTreeMap<(String, &'static str, Option<u64>, String), usize> = BTreeMap::new();
     let mut others = Vec::new();
     for p in fleet.processes() {
@@ -123,14 +117,9 @@ pub(crate) async fn report<F: From<batter_flags_postgres::StoreError>>(
         .with_data(json!({"head": fleet.head().get(), "rollout": reached, "live_groups": groups, "not_live": others})))
 }
 
-/// What one Live declarer's floor sample says about a switch.
 enum Floor {
-    /// The sample lists the switch: the floor keeps it engaged.
     Engaged,
-    /// The sample omits the switch but overflowed, so the floor may or may
-    /// not keep it engaged.
     Unknown,
-    /// The sample is complete and omits the switch.
     Clear,
 }
 
@@ -143,10 +132,6 @@ fn floor(process: &FleetProcess, switch: &FlagKey) -> Floor {
     }
 }
 
-/// Adds the warnings a released switch needs, over the Live processes whose
-/// catalog declares it: those whose settings floor sample lists it stay
-/// engaged, and those whose sample overflowed without listing it may. The two
-/// are counted apart, because an overflow omits keys without saying which.
 pub(crate) async fn floor_warning(
     store: &PooledStore,
     deadline: Instant,

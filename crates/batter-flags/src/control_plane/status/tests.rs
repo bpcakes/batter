@@ -1,6 +1,3 @@
-//! A status pairs a publication with the verdict of the read that made it:
-//! the refresh publishes and records its verdict in one critical section, and
-//! a status reads under that same lock.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -22,7 +19,6 @@ fn deadline() -> Instant {
     Instant::now() + MAXIMUM_AGE
 }
 
-/// The version the live record serves, if anything is published.
 fn served(shared: &Shared) -> Option<Version> {
     match &*shared.live().current() {
         Record::Unpublished(_) => None,
@@ -30,11 +26,6 @@ fn served(shared: &Shared) -> Option<Version> {
     }
 }
 
-/// While the shared state's lock is held, a concurrent publication cannot
-/// become visible: the writer installs its judged read and records the verdict inside
-/// that lock, so a status can never pair the new publication with the
-/// previous read's refusal. Were the writer run outside the lock, the record
-/// would change here while the test still holds it.
 #[test]
 fn a_publication_becomes_visible_only_together_with_its_own_verdict() {
     let (mut catalog, serving, _) =
@@ -54,7 +45,6 @@ fn a_publication_becomes_visible_only_together_with_its_own_verdict() {
         |version: u64| super::super::source::Fetched::scripted(Version::new(version), vec![]);
     let applied = shared.publish(&mut writer, candidate(2), &scope, deadline());
     assert_eq!(applied.1, Ok(()));
-    // A regressing read is refused and leaves version 2 served.
     let refused = shared.publish(&mut writer, candidate(1), &scope, deadline());
     assert_eq!(refused.1, Err(LoadCause::Regressed));
     let before = shared.status(Instant::now());

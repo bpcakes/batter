@@ -1,4 +1,4 @@
-//! PostgreSQL 18 prune contracts, over rows written by real heartbeats.
+//! Pruning heartbeat records on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -105,13 +105,11 @@ async fn prune_deletes_only_catalogs_unreferenced_for_thirty_days() {
         count(&f, "SELECT count(*) FROM flags.flag_catalogs").await,
         1
     );
-    // The pruned catalog's entries went with it; the kept one has three.
     assert_eq!(
         count(&f, "SELECT count(*) FROM flags.flag_catalog_entries").await,
         3
     );
 
-    // A heartbeat refreshes a reference older than a day.
     current
         .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
         .await
@@ -137,8 +135,6 @@ async fn prune_deletes_at_most_its_limit_and_passes_locked_rows_by() {
     }
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     let two = PruneLimit::new(2).unwrap();
-    // The heartbeats' own catalog is still referenced, so only the three
-    // unreferenced ones are due, and a limit of two leaves one of each.
     assert_eq!(
         f.store.prune(two, deadline()).await.unwrap(),
         Pruned {
@@ -147,7 +143,6 @@ async fn prune_deletes_at_most_its_limit_and_passes_locked_rows_by() {
         }
     );
 
-    // The last due rows, held by another transaction, are passed by at once.
     let mut holder = f.pool.begin().await.unwrap();
     sqlx::query("SELECT process_id FROM flags.flag_processes FOR UPDATE")
         .fetch_one(&mut *holder)
@@ -169,7 +164,6 @@ async fn prune_deletes_at_most_its_limit_and_passes_locked_rows_by() {
         "a prune never waits on a held row"
     );
     holder.commit().await.unwrap();
-    // Released, the held rows are due as before.
     assert_eq!(
         f.store.prune(two, deadline()).await.unwrap(),
         Pruned {

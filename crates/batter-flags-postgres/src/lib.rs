@@ -1,9 +1,6 @@
-//! Audited PostgreSQL 18 control-plane storage for Batter flags.
-//!
-//! [`PooledStore`] owns transaction ordering, deadlines and connection retirement
-//! through `batter-sqlx`. The six tables and migration ledger live in `flags`;
-//! evaluation and publication remain in `batter-flags-core` and `batter-flags`.
-//! No operation retries. Uncertain commits require application reconciliation.
+//! Audited PostgreSQL 18 storage for Batter flags. [`PooledStore`] owns transactions, deadlines
+//! and connection retirement. Operations never retry. Reconcile uncertain commits against audit
+//! history.
 //!
 //! ```no_run
 //! use batter_flags_core::{FlagKey, SwitchState};

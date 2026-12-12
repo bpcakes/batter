@@ -1,5 +1,3 @@
-//! Databases, a serving process and its helpers for the flags live tests.
-
 use std::time::Duration;
 
 use batter::{
@@ -29,7 +27,6 @@ use tokio::time::Instant;
 
 pub const SECOND: Duration = Duration::from_secs(1);
 
-/// A database on the admin cluster, by name.
 #[derive(Clone)]
 pub struct Database {
     admin: String,
@@ -77,8 +74,6 @@ impl Database {
             .unwrap()
     }
 
-    /// Ends every session on `name` and then runs `statement`, retrying
-    /// while a reconnecting session gets in first.
     pub async fn exclusive(&self, name: &str, statement: &str) {
         let mut connection = self.admin().await;
         for _ in 0..50 {
@@ -99,7 +94,6 @@ impl Database {
         panic!("the database stayed in use");
     }
 
-    /// Drops every named database, whatever its state.
     pub async fn drop_all(&self, names: &[String]) {
         let mut connection = self.admin().await;
         for name in names {
@@ -112,7 +106,6 @@ impl Database {
     }
 }
 
-/// Runs `body`, then always runs `cleanup`, and then fails as `body` did.
 pub async fn with_cleanup<B, C>(body: B, cleanup: C)
 where
     B: Future<Output = ()> + Send + 'static,
@@ -145,8 +138,6 @@ pub fn halt() -> FlagKey {
     FlagKey::new("halt").unwrap()
 }
 
-/// Advances the store's head to `version` by alternating explicit writes,
-/// which need no published catalog.
 pub async fn write_until(store: &PooledStore, version: u64) -> batter::flags::postgres::WriteId {
     loop {
         let head = store.load(deadline()).await.unwrap().version().get();
@@ -174,8 +165,6 @@ pub async fn write_until(store: &PooledStore, version: u64) -> batter::flags::po
     }
 }
 
-/// Registers and starts a serving process over the database `options` name,
-/// with its last-good file in `directory`.
 pub async fn start(
     options: &PgConnectOptions,
     directory: &std::path::Path,
@@ -236,7 +225,6 @@ pub async fn start(
     (flags, running)
 }
 
-/// Waits, for at most twenty seconds, for `condition`.
 pub async fn until(condition: impl Fn() -> bool) {
     for _ in 0..200 {
         if condition() {
@@ -247,7 +235,6 @@ pub async fn until(condition: impl Fn() -> bool) {
     panic!("the condition never held");
 }
 
-/// What the process's heartbeat row in `pool` reports, waiting for `expected`.
 pub async fn heartbeat_reports(pool: &PgPool, process: uuid::Uuid, expected: (&str, i64)) {
     for _ in 0..200 {
         let row: Option<(String, Option<i64>)> = sqlx::query_as("SELECT snapshot_source, snapshot_version FROM flags.flag_processes WHERE process_id = $1")

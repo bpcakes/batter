@@ -1,5 +1,4 @@
-//! PostgreSQL 18 coordinated-flip contracts: what refuses one and what says
-//! one was accepted.
+//! Coordinated flag changes on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -10,7 +9,6 @@ mod fixture;
 use batter_flags_postgres::*;
 use fixture::*;
 
-/// A catalog whose only process stopped declares `name` with `discipline`.
 async fn declare(f: &Fixture, name: &str, discipline: &str) {
     f.seed(name, "mode", "toggle", "stopped").await;
     sqlx::query("UPDATE flags.flag_catalog_entries SET flip_discipline = $2 WHERE key = $1")
@@ -29,8 +27,6 @@ fn deferral(outcome: &WriteOutcome) -> &Deferral {
     }
 }
 
-/// `write` accepts a coordinated flip and its outcome says so; it used to
-/// look exactly like a rolling write. `WritePolicy::STRICT` refuses it.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn an_accepted_coordinated_flip_is_recorded_and_strict_refuses_it() {
@@ -69,9 +65,6 @@ async fn an_accepted_coordinated_flip_is_recorded_and_strict_refuses_it() {
     f.close().await;
 }
 
-/// A restore moves declaring processes to the restored value poll by poll,
-/// so `WritePolicy::STRICT` refuses it for a coordinated key as it refuses a
-/// write; accepting the rolling flip restores it and says so.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn strict_refuses_restoring_a_coordinated_key_until_the_flip_is_accepted() {

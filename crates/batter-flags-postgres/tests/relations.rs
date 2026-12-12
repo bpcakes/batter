@@ -1,7 +1,4 @@
-//! PostgreSQL 18 invariant contracts: a write that leaves a running
-//! declarer's `requires`, `conflicts` or `both_or_none` invariant unmet is
-//! refused unless the hold is accepted, and a written flag whose governing
-//! switch is stored engaged reports the override.
+//! Write-side invariants for running catalogs on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -20,19 +17,6 @@ use fixture::*;
 use std::time::Duration;
 use support::report;
 
-/// A `serving` process of a catalog with every relation, heartbeating with
-/// `liveness` seconds:
-///
-/// | flag | relation |
-/// | --- | --- |
-/// | `ledger_v2` | `on` requires `ledger_audit` `on` |
-/// | `stage_three` | `on` requires `ledger_v2` `on` |
-/// | `fast_lane` | `on` conflicts with `slow_lane` `on` |
-/// | `pair_a` | both or none with `pair_b` |
-/// | `serving_side` | serving-only; `on` requires the worker-only `worker_side` `on` |
-/// | `new_checkout` | release flag governed by `checkout_halt` (safe state released) |
-/// | `checkout_report` | `on` requires `new_checkout` `on` |
-/// | `gated` | release flag governed by `gate_halt` (safe state engaged) |
 async fn declarer_with(f: &Fixture, liveness: u64) -> ProcessPresence {
     let (mut catalog, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -110,7 +94,6 @@ async fn declarer_with(f: &Fixture, liveness: u64) -> ProcessPresence {
     process
 }
 
-/// A Live declarer.
 async fn declarer(f: &Fixture) -> ProcessPresence {
     declarer_with(f, 60).await
 }
@@ -153,7 +136,6 @@ fn unmet(
     }
 }
 
-/// `ledger_v2` held for lacking `ledger_audit`.
 fn ledger(basis: Basis) -> UnmetInvariant {
     unmet(
         "ledger_v2",
@@ -184,11 +166,9 @@ async fn a_dependent_is_refused_until_what_it_requires_is_stored() {
     let f = Fixture::migrated().await;
     let _process = declarer(&f).await;
     let head = f.head().await;
-    // Judged against the code default of a flag with no row; nothing written.
     let refused = strict(&f, "ledger_v2", "on").await;
     assert_eq!(refused_for(&refused), [ledger(Basis::CodeDefault)]);
     assert_eq!(f.head().await, head, "a refusal rolls the counter back");
-    // The requirement first, then the dependent.
     assert_eq!(
         *deferral(&strict(&f, "ledger_audit", "on").await),
         Deferral::default()
@@ -197,10 +177,8 @@ async fn a_dependent_is_refused_until_what_it_requires_is_stored() {
         *deferral(&strict(&f, "ledger_v2", "on").await),
         Deferral::default()
     );
-    // Taking the requirement away holds the dependent, which was not held.
     let withdrawn = strict(&f, "ledger_audit", "off").await;
     assert_eq!(refused_for(&withdrawn), [ledger(Basis::StoredRows)]);
-    // The unguarded write never refuses, and reports the hold it accepted.
     let accepted = f
         .store
         .write(set("ledger_audit", "off", None), deadline())
@@ -215,7 +193,6 @@ async fn a_dependent_is_refused_until_what_it_requires_is_stored() {
 async fn a_hold_that_cascades_is_refused_where_it_would_newly_hold() {
     let f = Fixture::migrated().await;
     let _process = declarer(&f).await;
-    // `ledger_v2` is held already: its requirement was never written.
     let first = submit(
         &f,
         set("ledger_v2", "on", None),
@@ -223,8 +200,6 @@ async fn a_hold_that_cascades_is_refused_where_it_would_newly_hold() {
     )
     .await;
     assert_eq!(deferral(&first).unmet, [ledger(Basis::CodeDefault)]);
-    // `stage_three` requires the held `ledger_v2`, so it would be held too;
-    // the hold already in place is not reported again.
     let cascaded = strict(&f, "stage_three", "on").await;
     assert_eq!(
         refused_for(&cascaded),
@@ -236,7 +211,6 @@ async fn a_hold_that_cascades_is_refused_where_it_would_newly_hold() {
             Basis::StoredRows,
         )]
     );
-    // Writing the missing requirement releases the hold, so nothing is new.
     assert_eq!(
         *deferral(&strict(&f, "ledger_audit", "on").await),
         Deferral::default()
@@ -256,11 +230,9 @@ async fn a_counterpart_row_readers_cannot_decode_is_judged_at_its_code_default()
     let mut tx = f.pool.begin().await.unwrap();
     sqlx::raw_sql("SELECT set_config('batter_flags.actor','fixture',true),set_config('batter_flags.reason','newer encoding',true),set_config('batter_flags.guard','unconditional',true); UPDATE flags.flag_control SET version=version+1;")
         .execute(&mut *tx).await.unwrap();
-    // Valid JSONB with a future field deeper than the process JSON decoder accepts.
     sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) VALUES ('ledger_audit','mode','toggle',jsonb_build_object('encoding',2,'payload',(repeat('[',150) || '0' || repeat(']',150))::jsonb),1,1)")
         .execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    // Readers hold the newer row at its base, so `ledger_v2` would lack it.
     let refused = strict(&f, "ledger_v2", "on").await;
     assert_eq!(refused_for(&refused), [ledger(Basis::CodeDefault)]);
     assert!(matches!(
@@ -308,7 +280,6 @@ async fn conflicts_and_both_or_none_pairs_need_an_accepted_hold_or_the_right_ord
     .await;
     assert_eq!(deferral(&held).unmet, [conflict]);
 
-    // A both-or-none pair cannot be turned on one strict write at a time.
     let pair = unmet(
         "pair_a",
         InvariantRule::BothOrNone,
@@ -327,7 +298,6 @@ async fn conflicts_and_both_or_none_pairs_need_an_accepted_hold_or_the_right_ord
         Deferral::default()
     );
 
-    // No kind owns both flags of this invariant, so nothing judges it.
     assert_eq!(
         *deferral(&strict(&f, "serving_side", "on").await),
         Deferral::default()
@@ -372,7 +342,6 @@ async fn a_governed_flag_reports_its_engaged_switch_and_a_kill_switch_is_never_r
     let f = Fixture::migrated().await;
     let _process = declarer(&f).await;
     let kill = |name: &str, state| Write::kill(key(name), state, change(None));
-    // Engaged by its safe state alone: no row was ever written.
     assert_eq!(
         deferral(&strict(&f, "gated", "on").await).overridden_by,
         [key("gate_halt")]
@@ -393,7 +362,6 @@ async fn a_governed_flag_reports_its_engaged_switch_and_a_kill_switch_is_never_r
         Deferral::default()
     );
 
-    // Engaged by its stored row.
     assert_eq!(
         *deferral(&strict(&f, "new_checkout", "on").await),
         Deferral::default()
@@ -408,7 +376,6 @@ async fn a_governed_flag_reports_its_engaged_switch_and_a_kill_switch_is_never_r
         InvariantPolicy::RefuseUnmet,
     )
     .await;
-    // Engaging is never refused, and reports what it newly holds.
     assert_eq!(
         deferral(&engaged).unmet,
         [unmet(
@@ -439,15 +406,12 @@ async fn a_governor_readers_hold_is_judged_both_engaged_and_released() {
         *deferral(&strict(&f, "new_checkout", "on").await),
         Deferral::default()
     );
-    // A newer build wrote the switch: readers hold it and keep whichever
-    // state each last published.
     let mut tx = f.pool.begin().await.unwrap();
     sqlx::raw_sql("SELECT set_config('batter_flags.actor','fixture',true),set_config('batter_flags.reason','newer encoding',true),set_config('batter_flags.guard','unconditional',true); UPDATE flags.flag_control SET version=version+1;")
         .execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) SELECT 'checkout_halt','switch','switch','{\"encoding\":2,\"switch\":\"engaged\"}',version,version FROM flags.flag_control")
         .execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    // Engaged, `new_checkout` serves its default, so the report is held.
     let refused = strict(&f, "checkout_report", "on").await;
     assert_eq!(
         refused_for(&refused),
@@ -470,7 +434,6 @@ async fn a_governor_readers_hold_is_judged_both_engaged_and_released() {
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn independently_held_governors_are_judged_in_every_combination() {
     let f = Fixture::migrated().await;
-    // `pair_x` and `pair_y` are both or none, each governed by its own switch.
     let (mut catalog, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
     let expiry = Expiry::on(CivilDate::new(2027, 3, 31).unwrap());
@@ -503,8 +466,6 @@ async fn independently_held_governors_are_judged_in_every_combination() {
     let _ = submit(&f, set("pair_x", "on", None), InvariantPolicy::AcceptHeld).await;
     f.unreadable_switch("halt_x").await;
     f.unreadable_switch("halt_y").await;
-    // Both released or both engaged, the pair meets; with only `halt_x`
-    // engaged, `pair_x` serves off and the written `pair_y` would be held.
     let refused = strict(&f, "pair_y", "on").await;
     assert_eq!(
         refused_for(&refused),

@@ -1,5 +1,4 @@
-//! Manifest decoding: every tampered reference manifest is refused with the
-//! message of the rule it breaks.
+//! Rejection of tampered catalog manifests.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "serde")]
@@ -261,8 +260,6 @@ fn decoding_refuses_malformed_flag_fields_and_invariants() {
     assert_refused(&cases);
 }
 
-/// Every field only release and mode flags carry is refused on a kill switch,
-/// one clause at a time.
 #[test]
 fn decoding_refuses_each_flag_only_field_on_a_kill_switch() {
     let cases: [(&str, Tamper); 8] = [
@@ -297,8 +294,6 @@ fn decoding_refuses_each_flag_only_field_on_a_kill_switch() {
     assert_refused(&cases);
 }
 
-/// The remaining clauses of compound refusal conditions on flags, names and
-/// references, each reached by its own case.
 #[test]
 fn decoding_refuses_each_remaining_clause() {
     let cases: [(&str, Tamper); 10] = [

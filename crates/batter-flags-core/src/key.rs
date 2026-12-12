@@ -1,5 +1,3 @@
-//! Flag keys, the settings prefix and the setting names derived from them.
-
 use std::{fmt, sync::Arc};
 
 use thiserror::Error;
@@ -11,22 +9,16 @@ pub const MAX_PREFIX_LENGTH: usize = 64;
 /// Maximum length of a setting name in bytes.
 pub const MAX_SETTING_NAME_LENGTH: usize = 128;
 
-/// A validated flag key: `[a-z][a-z0-9_]{0,63}`.
-///
-/// Keys are the catalog-wide identity of a declaration. Their setting name is
-/// the catalog's [`SettingsPrefix`] followed by the key in upper case, which
-/// is injective because upper-casing is one-to-one on the key alphabet.
+/// Catalog key matching `[a-z][a-z0-9_]{0,63}`. Its setting name appends the uppercased key to
+/// the catalog’s [`SettingsPrefix`].
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FlagKey(Arc<str>);
 
 impl FlagKey {
-    /// Validates and constructs a key.
+    /// Validates a flag key.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the key is empty, longer than 64 bytes, does not
-    /// start with a lower-case ASCII letter, or contains a character outside
-    /// `[a-z0-9_]`.
+    /// The key must match `[a-z][a-z0-9_]{0,63}`.
     pub fn new(key: &str) -> Result<Self, KeyError> {
         validate_key(key)?;
         Ok(Self(Arc::from(key)))
@@ -65,9 +57,6 @@ impl AsRef<str> for FlagKey {
     }
 }
 
-/// `text` when it is a valid name, otherwise a placeholder: stored or decoded
-/// text is the application's and may be anything, so diagnostics show it only
-/// when it cannot be more than a name.
 pub(crate) fn name_or_placeholder(text: &str) -> String {
     if FlagKey::new(text).is_ok() {
         text.to_owned()
@@ -131,23 +120,16 @@ pub enum KeyError {
     },
 }
 
-/// The validated settings prefix dedicated to one catalog's flags:
-/// `[A-Z][A-Z0-9_]{0,62}_`.
-///
-/// Every setting name the catalog derives starts with it, and declared mode
-/// rejects every other name under it, so the trailing underscore keeps the
-/// namespace from matching unrelated settings that merely share its letters.
+/// Catalog prefix matching `[A-Z][A-Z0-9_]{0,62}_`. Declared mode rejects unknown setting names
+/// under this prefix.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct SettingsPrefix(Arc<str>);
 
 impl SettingsPrefix {
-    /// Validates and constructs a prefix.
+    /// Validates the catalog’s settings prefix.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the prefix is empty, longer than 64 bytes, does
-    /// not start with an upper-case ASCII letter, does not end with `_`, or
-    /// contains a character outside `[A-Z0-9_]`.
+    /// The prefix must match `[A-Z][A-Z0-9_]{0,62}_`.
     pub fn new(prefix: &str) -> Result<Self, PrefixError> {
         validate_prefix(prefix)?;
         Ok(Self(Arc::from(prefix)))
@@ -247,13 +229,10 @@ pub enum PrefixError {
 pub struct SettingName(Arc<str>);
 
 impl SettingName {
-    /// Validates and constructs a setting name.
+    /// Validates a setting name.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the name is empty, longer than 128 bytes, does
-    /// not start with an upper-case ASCII letter, or contains a character
-    /// outside `[A-Z0-9_]`.
+    /// The name must match `[A-Z][A-Z0-9_]{0,127}`.
     pub fn new(name: &str) -> Result<Self, SettingNameError> {
         let mut characters = name.chars();
         let Some(first) = characters.next() else {

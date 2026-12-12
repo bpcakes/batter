@@ -4,7 +4,6 @@ use batter_sqlx::PgReadOnlySnapshot;
 use sqlx::{Row, postgres::PgRow};
 use tokio::time::Instant;
 
-/// An audit read: the columns every history read selects, then `$tail`.
 macro_rules! audit {
     ($tail:literal) => {
         concat!(
@@ -113,14 +112,9 @@ impl std::fmt::Debug for HistoryEntry {
     }
 }
 impl PooledStore {
-    /// Reads one page of at most [`HISTORY_PAGE`] audit rows after `after`, in
-    /// commit order, and says whether more follow. `key = None` reads the
-    /// whole stream; pagination never uses offset or sequence allocation. The
-    /// read refuses a standby and a schema this build cannot read, in its own
-    /// snapshot, as [`preflight`](Self::preflight) does. No version above the
-    /// store's `bigint` range exists, so such an `after` reads a complete, empty
-    /// page, but only after the same guard: a standby or an unusable schema is
-    /// refused whatever the cursor.
+    /// Reads up to [`HISTORY_PAGE`] events after the cursor in commit order, across all keys
+    /// when `key` is `None`. Even an out-of-range cursor requires a primary with a compatible
+    /// schema.
     pub async fn history(
         &self,
         key: Option<&FlagKey>,
@@ -137,8 +131,7 @@ impl PooledStore {
                     next: Continuation::Complete,
                 });
             };
-            // One row beyond the page says whether more follow. A keyed
-            // read has its own statement, so it walks the keyed index.
+            // Separate keyed SQL lets PostgreSQL page through the key index.
             let limit = HISTORY_PAGE as i64 + 1;
             let rows = match key {
                 None => {
@@ -175,12 +168,8 @@ impl PooledStore {
         .map_err(crate::load::snapshot_error)
     }
 
-    /// Reads the newest [`HISTORY_PAGE`] audit events of `key`, in commit
-    /// order, and says whether older ones precede them: the events an
-    /// operator reconciling an uncertain write needs, in one bounded read
-    /// however long the key's history is. The read refuses a standby and a
-    /// schema this build cannot read, in its own snapshot, as
-    /// [`history`](Self::history) does.
+    /// Reads the newest [`HISTORY_PAGE`] events for one key in commit order and reports whether
+    /// earlier events exist. Refuses a standby or incompatible schema.
     ///
     /// ```no_run
     /// use batter_flags_core::FlagKey;
@@ -195,7 +184,6 @@ impl PooledStore {
     ///     println!("newest change: version {}", newest.write_id.version().get());
     /// }
     /// if recent.earlier == Earlier::Retained {
-    ///     // Older events: page forward from the start with `history`.
     /// }
     /// # Ok(()) }
     /// ```
@@ -207,8 +195,6 @@ impl PooledStore {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         PgReadOnlySnapshot::inspect_until(&self.pool, deadline, async |sql| {
             self.read_guard(sql, deadline).await?;
-            // Newest first, one row beyond the page saying whether older
-            // events follow, then back into commit order.
             let rows = sqlx::query(audit!(
                 "WHERE flag_name = $1 ORDER BY version DESC LIMIT $2"
             ))

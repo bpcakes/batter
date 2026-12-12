@@ -1,11 +1,3 @@
-//! Snapshots: a candidate that was validated entry by entry.
-//!
-//! Validation rejects a whole candidate only for structural corruption: a
-//! repeated key, or a candidate read for another scope. Everything
-//! else is decided per entry, because one bad row must never take the other
-//! flags down with it. Cross-flag invariants are judged last, over what the
-//! entries would serve, and hold the entry that leaves one unmet.
-
 mod relations;
 
 pub(crate) use relations::{
@@ -27,11 +19,8 @@ use crate::{
     version::Version,
 };
 
-/// What a candidate is validated against: the catalog, the process kind and
-/// which enabling variants had their required settings absent.
-///
-/// Taken from a [`Base`](crate::low_level::Base), so a scope cannot name a
-/// catalog that no base resolved.
+/// The resolved [`Base`](crate::low_level::Base) supplies the catalog, process kind and missing
+/// setting requirements for candidate validation.
 #[derive(Clone)]
 pub struct ValidationScope {
     pub(crate) base: Arc<BaseInner>,
@@ -52,20 +41,8 @@ impl fmt::Debug for ValidationScope {
     }
 }
 
-/// Why an entry is held: its row is kept out of the served rule set.
-///
-/// A held release or mode flag serves the declared base; a held kill switch
-/// keeps the state it last published, else its safe state. When several causes
-/// apply the first in this order is reported: [`EnvironmentRestricted`],
-/// [`EntryTypeMismatch`], [`UnknownRowEncoding`], [`UndeclaredVariant`],
-/// [`RequiresSettingsAbsent`], [`InvariantUnmet`].
-///
-/// [`EnvironmentRestricted`]: Self::EnvironmentRestricted
-/// [`EntryTypeMismatch`]: Self::EntryTypeMismatch
-/// [`UnknownRowEncoding`]: Self::UnknownRowEncoding
-/// [`UndeclaredVariant`]: Self::UndeclaredVariant
-/// [`RequiresSettingsAbsent`]: Self::RequiresSettingsAbsent
-/// [`InvariantUnmet`]: Self::InvariantUnmet
+/// First applicable hold reason in declaration order. Held flags use the declared base. A held
+/// switch keeps its last published state or, if none exists, uses its safe state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HoldCause {
     /// The row's kind or value type is not the declaration's.
@@ -101,9 +78,7 @@ impl HoldCause {
     }
 }
 
-/// Why a whole candidate was rejected: structural corruption only.
-///
-/// No variant carries text from the candidate.
+/// Structural corruption that invalidates the entire candidate. Errors omit candidate text.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SnapshotRejection {
     /// A row repeats the key of an earlier row.
@@ -123,13 +98,8 @@ pub enum SnapshotRejection {
 #[error("the snapshot was validated for another base")]
 pub struct ForeignSnapshot;
 
-/// Where a candidate was read from.
-///
-/// The two sources have different standing. The control plane is the
-/// authority; the last-good file is a stand-in read once at startup, which
-/// confirms nothing and is never an applied version. A snapshot remembers its
-/// provenance, and so does every kill-switch state it hands on, so a rule that
-/// depends on where a state came from can be decided later.
+/// Origin of a snapshot or carried switch state. Only the control plane can confirm a version.
+/// A startup file supplies provisional state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Provenance {
     /// A control-plane read.
@@ -148,7 +118,6 @@ impl Provenance {
     }
 }
 
-/// What a kill switch kept serving when its row was held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Carried {
     pub(crate) state: SwitchState,
@@ -156,12 +125,8 @@ pub(crate) struct Carried {
     pub(crate) provenance: Provenance,
 }
 
-/// A kill switch state a snapshot keeps serving because its row is held.
-///
-/// Holding never releases an engaged switch, so the state outlives the
-/// snapshot that published it; this says which state, since which version and
-/// where it was first read from. Persistence needs the last: only a state read
-/// from the control plane is last-good.
+/// A held switch’s last published state, version and original source. Only states originating
+/// in the control plane qualify for persistence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CarriedSwitch<'a> {
     key: &'a FlagKey,
@@ -192,28 +157,19 @@ impl<'a> CarriedSwitch<'a> {
     }
 }
 
-/// One declaration's state in a snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryState {
-    /// No row, or a row for another process kind.
     Absent,
-    /// A published variant: an index into the declaration's variants.
     Flag(usize),
-    /// A published kill-switch state.
     Switch(SwitchState),
-    /// A row that is kept out of the served rule set.
     Held {
         cause: HoldCause,
         carried: Option<Carried>,
     },
 }
 
-/// A candidate validated against a scope: per declaration, what the control
-/// plane published for this process kind, what is held and why.
-///
-/// A snapshot is immutable and cheap to share. Its [`digest`](Self::digest)
-/// covers the candidate exactly as read, held rows included, so a read that
-/// returns the same version and digest confirms the snapshot already served.
+/// Immutable result of validating one candidate against its scope. The digest includes held
+/// rows as read, so changes at the same version remain detectable.
 ///
 /// ```
 /// use batter_flags_core::{
@@ -234,7 +190,7 @@ pub(crate) enum EntryState {
 /// let snapshot = Snapshot::validate(candidate)?;
 ///
 /// assert_eq!(snapshot.version(), Version::new(7));
-/// assert_eq!(snapshot.unknown(), 1); // a key no declaration has is counted, never held
+/// assert_eq!(snapshot.unknown(), 1);
 /// assert_eq!(snapshot.held(batter_flags_core::Freshness::Fresh).count(), 0);
 /// # Ok(())
 /// # }
@@ -244,39 +200,18 @@ pub struct Snapshot {
     pub(crate) version: Version,
     provenance: Provenance,
     digest: SnapshotDigest,
-    /// Per declaration, in declaration order, as a fresh view serves them.
     pub(crate) entries: Box<[EntryState]>,
-    /// As a stale view serves them, when a stale rule engages a governing
-    /// switch and so changes which invariants hold.
     stale: Option<Box<[EntryState]>>,
     unknown: usize,
     not_owned: usize,
 }
 
 impl Snapshot {
-    /// Validates `candidate` against the scope it was read for.
-    ///
-    /// A row is ignored when it names no declaration (counted as
-    /// [`unknown`](Self::unknown)) or names a declaration this process kind
-    /// does not own (counted as [`not_owned`](Self::not_owned)); neither is
-    /// held, and validation emits no event. Any other row is either published
-    /// or held for one [`HoldCause`].
-    ///
-    /// Then every invariant between two flags this process kind owns is
-    /// judged over what a view would serve: the code default under an engaged
-    /// governing switch, else a published variant, else the declared base.
-    /// While one is unmet a published entry it involves is held with
-    /// [`HoldCause::InvariantUnmet`] and serves its base: the flag the
-    /// invariant is declared on first, unless only the other flag's base
-    /// meets it. Invariants are visited by key, so the outcome never depends
-    /// on declaration order. An invariant whose other flag this kind does not
-    /// own is not judged, as in declared mode. A stale rule can engage a
-    /// governing switch, so a stale view is judged on its own, and
-    /// [`held`](Self::held) takes the view's freshness.
+    /// Validates each owned row for publication or hold. Unknown and unowned rows are counted
+    /// separately and ignored. Validation emits no evaluation event.
     ///
     /// # Errors
-    ///
-    /// [`SnapshotRejection`] for a candidate that is structurally corrupt.
+    /// Returns [`SnapshotRejection`] for structural corruption.
     pub fn validate(candidate: Candidate) -> Result<Self, SnapshotRejection> {
         let Candidate {
             base,
@@ -335,7 +270,6 @@ impl Snapshot {
         })
     }
 
-    /// The entries a view of `freshness` serves.
     pub(crate) fn entries_for(&self, freshness: Freshness) -> &[EntryState] {
         match (freshness, &self.stale) {
             (Freshness::Stale, Some(stale)) => stale,
@@ -415,7 +349,6 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-/// Decides what one owned row is: published or held.
 fn classify(
     base: &BaseInner,
     index: usize,

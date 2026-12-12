@@ -1,4 +1,4 @@
-//! Invariants between flags: R-05.
+//! Invariants between declared flags.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -28,9 +28,7 @@ fn a_requires_invariant_between_flags_one_kind_owns_is_checked() {
         message(&error),
         "invariant broken: flag `ledger_v2` at `on` requires flag `ledger_audit` at `on`"
     );
-    // The audit alone is allowed: the invariant runs one way.
     assert!(resolve_worker(&[("FLAG_LEDGER_AUDIT", "on")]).is_ok());
-    // With both, the worker still owes `worker_sync`.
     let error =
         resolve_worker(&[("FLAG_LEDGER_V2", "on"), ("FLAG_LEDGER_AUDIT", "on")]).unwrap_err();
     assert!(
@@ -49,9 +47,6 @@ fn a_requires_invariant_between_flags_one_kind_owns_is_checked() {
 
 #[test]
 fn an_invariant_whose_other_flag_belongs_to_another_kind_is_not_checked() {
-    // `serving` owns `ledger_v2` but not `worker_sync`: it cannot know what the
-    // worker resolves, so it does not guess from the default. Residual,
-    // recorded in the module's documentation.
     assert!(resolve_serving(&[("FLAG_LEDGER_V2", "on"), ("FLAG_LEDGER_AUDIT", "on")]).is_ok());
 }
 
@@ -94,15 +89,12 @@ fn an_invariant_is_judged_over_a_flag_restricted_to_another_class_at_its_default
         .unwrap();
         declared::resolve(catalog, &source, serving, class, today())
     };
-    // Hosted: `debug_panel` can never be set, so it evaluates off, and
-    // `ledger_v2` cannot be on there.
     let error = resolve("hosted", &[("FLAG_LEDGER_V2", "on")]).unwrap_err();
     assert!(
         matches!(&error, DeclaredError::Invariant { flag, other, .. }
             if flag.as_str() == "ledger_v2" && other.as_str() == "debug_panel"),
         "{error}"
     );
-    // Development: it holds once `debug_panel` is on, and not while it is off.
     assert!(
         resolve(
             "development",
@@ -159,8 +151,6 @@ fn a_both_or_none_invariant_fails_when_exactly_one_is_on() {
     assert!(resolve_serving(&[]).is_ok());
 }
 
-// R-06: a development-only flag outside its class.
-
 #[test]
 fn a_governed_flag_is_judged_at_its_default_while_its_switch_resolves_engaged() {
     let resolve = |safe: batter_flags::core::SafeState, pairs: &[(&str, &str)]| {
@@ -200,7 +190,6 @@ fn a_governed_flag_is_judged_at_its_default_while_its_switch_resolves_engaged() 
     let both = [("FLAG_DEPENDENT", "on"), ("FLAG_GOVERNED", "on")];
     let released = batter_flags::core::SafeState::Released;
     assert!(resolve(released, &both).is_ok());
-    // Engaged by its literal, the switch serves `governed` at its default off.
     let engaged = [both[0], both[1], ("FLAG_HALT", "engaged")];
     let error = resolve(released, &engaged).unwrap_err();
     assert!(
@@ -208,6 +197,5 @@ fn a_governed_flag_is_judged_at_its_default_while_its_switch_resolves_engaged() 
             if flag.as_str() == "dependent" && other.as_str() == "governed"),
         "{error}"
     );
-    // Engaged by its safe state, with no literal, the same.
     assert!(resolve(batter_flags::core::SafeState::Engaged, &both).is_err());
 }

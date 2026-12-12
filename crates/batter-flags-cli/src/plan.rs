@@ -1,11 +1,8 @@
-//! Turning parsed arguments into a validated plan, before any connection.
-
 use batter_flags_core::{FlagKey, SwitchState, Version};
 use batter_flags_postgres::{Archive, Request, Variant, Write, WritePolicy};
 
 use crate::commands::{Command, Guard, KillState, ListFilter};
 
-/// A command whose arguments were all validated before any connection.
 pub(crate) enum Plan {
     List(ListFilter),
     Show(FlagKey),
@@ -26,21 +23,15 @@ pub(crate) enum FleetQuery {
     Rollout(batter_flags_postgres::WriteId),
 }
 
-/// Which audited events a history read shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HistoryWindow {
-    /// The newest page.
     Newest,
-    /// The page after a version.
     After(Version),
 }
 
-/// What a write reports beyond its outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AfterWrite {
     Nothing,
-    /// A released switch: count the Live processes whose settings floor
-    /// keeps it engaged.
     FloorWarning,
 }
 
@@ -56,8 +47,6 @@ impl Plan {
     }
 }
 
-/// Validates every argument of `command`, so a bad one is a usage error
-/// whatever the database's state.
 pub(crate) fn plan(command: Command) -> Result<Plan, String> {
     let name = command.name();
     let key =

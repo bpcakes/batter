@@ -1,5 +1,3 @@
-//! The fleet view: every process row read in one snapshot with the store's
-//! head, classified on the server's clock.
 use crate::{
     ErrorClass, KeySample, PooledStore, ProcessId, SnapshotReport, StoreError,
     load::{snapshot_error, version},
@@ -11,11 +9,8 @@ use sqlx::{Row, postgres::PgRow};
 use std::num::NonZeroUsize;
 use tokio::time::Instant;
 
-/// A process row's state on the server clock when the fleet was read. Every
-/// row of one [`Fleet`] is classified at the same server instant, the start of
-/// the read's transaction, which precedes the snapshot the rows come from: a
-/// row the snapshot shows expired had expired before the snapshot was taken,
-/// so a heartbeat renewed after it cannot make a Live process read Silent.
+/// Process state at the fleet transaction’s start on the server clock. Using one instant before
+/// the snapshot prevents a concurrent heartbeat from making a live process appear silent.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ProcessState {
     /// Not stopped, and its heartbeat has not expired.
@@ -144,17 +139,9 @@ pub struct Fleet {
     processes: Vec<FleetProcess>,
 }
 
-/// Whether a version reached every Live process.
-///
-/// Only a control-plane publication at or above the version, and no higher
-/// than the head read with it, counts: a process serving a persisted file or
-/// its declared base has not applied it, and one reporting a version above the
-/// head applied a store this one is not, such as the store before a restore.
-/// For an in-range report, the publication identity must also match the
-/// immutable event in this history. Legacy version-only reports remain pending.
-/// The writer ignores a report beyond the jump window, and that process then
-/// refuses the write as a regression, so it is listed as behind. Silent and
-/// Stopped processes are not counted either way.
+/// Whether every live process reports a control-plane publication in this history between the
+/// target and current head. Reports from files, other histories or versions without publication
+/// IDs remain pending.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rollout {
     /// The requested audit event is absent from this history.
@@ -187,7 +174,6 @@ impl Fleet {
         &self.processes
     }
 
-    /// Answers "did `version` reach every Live process?".
     fn confirmed_rollout(&self, version: Version) -> Rollout {
         let live = self
             .processes
@@ -209,10 +195,8 @@ impl Fleet {
 }
 
 impl PooledStore {
-    /// Reads every process row with the head in one REPEATABLE READ READ
-    /// ONLY transaction on the primary; a standby is
-    /// [`ErrorClass::Standby`](crate::ErrorClass::Standby), because its rows
-    /// can lag the primary's.
+    /// Reads all process rows and the head in one read-only, repeatable-read snapshot. Refuses
+    /// standbys to avoid reporting stale fleet state.
     pub async fn fleet(&self, deadline: Instant) -> Result<Fleet, StoreError> {
         self.read_fleet(None, deadline, async |fleet, _| Ok(fleet))
             .await
@@ -261,14 +245,11 @@ impl PooledStore {
     ) -> Result<T, StoreError> {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         PgReadOnlySnapshot::inspect_until(&self.pool, deadline, async |sql| {
-            // A standby can lag: a process still heartbeating on the primary
-            // may read as expired or be missing, which would let a pending
-            // rollout read as reached. The guard refuses it, and a schema
-            // this build cannot read.
+            // A lagging standby can omit a live process and make a pending rollout look
+            // complete.
             self.read_guard(sql, deadline).await?;
-            // The guard's first statement took the snapshot; the cutoff below
-            // is the transaction's start, before it, so every row is judged
-            // at an instant no later than the state it shows.
+            // Use transaction start as the cutoff. A later clock could expire a row renewed
+            // after the snapshot.
             let head = version(sqlx::query_scalar("SELECT version FROM flags.flag_control WHERE singleton").fetch_one(sql.executor()).await?)?;
             let processes = sqlx::query("SELECT p.process_id, p.application, p.environment, p.build, \
                 CASE WHEN p.stopped_at IS NOT NULL THEN 'stopped' WHEN p.expires_at > transaction_timestamp() THEN 'live' ELSE 'silent' END AS state, \

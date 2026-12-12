@@ -1,12 +1,3 @@
-//! The resolution plan: every check of declared mode, run before anything is
-//! recorded.
-//!
-//! The plan reads the source and the catalog and mutates neither, so a
-//! failure leaves nothing half-built, and every refusal is decided in one
-//! place and one order. It keeps one [`Record`] per declaration, carrying what
-//! each later phase needs, so no phase has to re-derive a declaration's facts or
-//! line two sequences up by position.
-
 use std::collections::BTreeMap;
 
 use batter_core::settings::SettingsSource;
@@ -20,28 +11,19 @@ use super::{
     read::{Literal, read},
 };
 
-/// One declaration, with what every phase of resolution needs of it.
 struct Record {
     key: FlagKey,
     applicability: Applicability,
     literal: Option<Literal>,
-    /// A release or mode flag's code default; none for a kill switch.
     default_variant: Option<&'static str>,
-    /// Each enabling variant with the settings it requires.
     requires: Vec<(&'static str, Vec<SettingName>)>,
-    /// The invariants declared on this flag.
     invariants: Vec<Invariant>,
-    /// The kill switch governing this release flag, if any.
     governed_by: Option<FlagKey>,
-    /// A kill switch's safe state; none for a flag.
     safe_state: Option<SafeState>,
-    /// Enabling variants whose required settings are absent or empty here.
     settings_absent: Vec<&'static str>,
 }
 
 impl Record {
-    /// The variant a release or mode flag resolved to: its setting's, else its
-    /// code default. A kill switch resolves to a state, not a variant.
     fn variant(&self) -> Option<&'static str> {
         match self.literal {
             Some(Literal::Variant(variant)) => Some(variant),
@@ -50,13 +32,11 @@ impl Record {
     }
 }
 
-/// Every check passed; what remains is to record it.
 pub(super) struct Plan {
     records: Vec<Record>,
 }
 
 impl Plan {
-    /// Runs every check of declared mode against `source`.
     pub(super) fn read(
         catalog: &Catalog,
         process: Process<'_>,
@@ -70,7 +50,6 @@ impl Plan {
         Ok(plan)
     }
 
-    /// Every declared setting, in key order.
     fn declared(
         catalog: &Catalog,
         process: Process<'_>,
@@ -97,13 +76,7 @@ impl Plan {
         Ok(Self { records })
     }
 
-    /// The settings an enabling variant needs, for each flag this process
-    /// evaluates or replays pins of: present and non-empty where the flag
-    /// resolved to that variant, and recorded as absent where it did not, so
-    /// neither a published row nor a replayed pin serves the variant here. A
-    /// `pinned_by` kind presents no value, so it is never refused, only
-    /// recorded. A flag this process neither evaluates nor replays owes
-    /// nothing.
+    // Pin readers can lack settings the writer had, even for flags they never evaluate live.
     fn required_settings(&mut self, source: &SettingsSource) -> Result<(), DeclaredError> {
         for record in &mut self.records {
             if !record.applicability.replays_pins() {
@@ -135,15 +108,6 @@ impl Plan {
         Ok(())
     }
 
-    /// The invariants between flags this process evaluates, over what each
-    /// serves: its code default while a governing kill switch resolves
-    /// engaged, else what it resolved to.
-    ///
-    /// An invariant whose other flag belongs to another kind is not checked:
-    /// this process cannot know what that kind resolves, and the code default
-    /// would be a guess that could fail a correct deployment. A flag restricted
-    /// to another class is checked at its code default, because that is what
-    /// this process evaluates.
     fn invariants(&self) -> Result<(), DeclaredError> {
         let engaged = |switch: &FlagKey| {
             self.records
@@ -189,7 +153,6 @@ impl Plan {
         Ok(())
     }
 
-    /// Records the plan in `builder`.
     pub(super) fn apply(self, builder: &mut BaseBuilder) -> Result<(), DeclaredError> {
         for record in self.records {
             let recorded = match record.literal {
@@ -213,7 +176,6 @@ impl Plan {
     }
 }
 
-/// A retired name that is present.
 fn retired(catalog: &Catalog, source: &SettingsSource) -> Result<(), DeclaredError> {
     for retired in catalog.retired() {
         if source.get(retired.name().as_str()).is_some() {
@@ -226,11 +188,7 @@ fn retired(catalog: &Catalog, source: &SettingsSource) -> Result<(), DeclaredErr
     Ok(())
 }
 
-/// Every other name under the prefix.
-///
-/// `select_environment` names no key, so the error names the prefix. It runs
-/// after every declared and retired name has had its own diagnostic, which is
-/// why a typo is the last thing reported and never masks a specific failure.
+// Check known and retired names first so a generic prefix error cannot hide a migration note.
 fn unknown(catalog: &Catalog, source: &SettingsSource) -> Result<(), DeclaredError> {
     let known: Vec<SettingName> = catalog
         .declarations()

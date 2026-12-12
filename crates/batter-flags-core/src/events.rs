@@ -1,29 +1,3 @@
-//! The evaluation event and the tally of evaluation errors.
-//!
-//! One `tracing` event is emitted per library evaluation, even when its result
-//! is unchanged, named `feature_flag.evaluation` after the OpenTelemetry
-//! semantic convention (v1.45.0). Its target is `batter::flags`, so
-//! `batter=warn` filters it like the rest of Batter and `batter::flags=debug`
-//! brings it back. It is emitted under the dispatcher captured with the view,
-//! with the span current at capture as its explicit parent: a view captured
-//! outside any span emits a root event, never one under whatever span happens
-//! to be current at evaluation.
-//!
-//! Attributes, all text: `feature_flag.key`, `feature_flag.result.variant`
-//! (omitted when no variant was served), `feature_flag.result.reason`,
-//! `feature_flag.version`, `feature_flag.set.id` (the catalog digest),
-//! `feature_flag.provider.name`, `error.type` on an error and on no other
-//! evaluation, and `batter.flags.cause` beside `flag_not_found` for a foreign or
-//! not-owned handle. `feature_flag.context.id`, `feature_flag.result.value`,
-//! `feature_flag.error.message` and `error.message` are never emitted, and no
-//! event carries pin contents or any other application-supplied text.
-//!
-//! Levels: ordinary evaluations are DEBUG. A gate evaluation is DEBUG while the
-//! switch is released and INFO while it is engaged. An error evaluation is WARN
-//! the first time a handle meets a cause in a catalog's lifetime and DEBUG
-//! afterwards; no other evaluation event is WARN. Every error evaluation is
-//! counted whatever the level.
-
 use std::{collections::HashSet, sync::Mutex};
 
 use tracing::{Dispatch, Span, span::Id};
@@ -34,16 +8,12 @@ use crate::{
     vocabulary::CatalogId,
 };
 
-/// The target of every flags event.
 pub(crate) const TARGET: &str = "batter::flags";
 
-/// The `feature_flag.provider.name` of every evaluation.
 pub(crate) const PROVIDER: &str = "batter-flags";
 
-/// The dispatcher and parent span current when a view was captured.
-///
-/// The parent is always given to the event explicitly, `None` included, so a
-/// root capture stays a root event.
+// An explicit absent parent keeps root captures at the root even when evaluation runs inside
+// another span.
 pub(crate) struct EventContext {
     dispatch: Dispatch,
     parent: Span,
@@ -62,7 +32,6 @@ impl EventContext {
     }
 }
 
-/// Which surface evaluated, which decides an event's level.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Surface {
     Ordinary,
@@ -70,10 +39,8 @@ pub(crate) enum Surface {
     GateEngaged,
 }
 
-/// The handle an error evaluation was made for: its catalog and entry.
 pub(crate) type HandleId = (CatalogId, usize);
 
-/// One evaluation to report.
 pub(crate) struct Evaluation<'a> {
     pub(crate) key: &'a str,
     pub(crate) variant: Option<&'a str>,
@@ -90,14 +57,11 @@ enum Severity {
     Debug,
 }
 
-/// How often a handle has met a cause.
 enum Occurrence {
     First,
     Repeat,
 }
 
-/// Counts every error evaluation and remembers which handle and cause pairs
-/// have already been reported at WARN.
 #[derive(Default)]
 pub(crate) struct ErrorTally {
     state: Mutex<TallyState>,
@@ -132,7 +96,6 @@ impl ErrorTally {
     }
 }
 
-/// Reports one evaluation.
 pub(crate) fn emit(
     context: &EventContext,
     tally: &ErrorTally,
@@ -152,7 +115,6 @@ pub(crate) fn emit(
     context.scope(|parent| fire(severity, parent, set, evaluation));
 }
 
-/// One callsite per level: a callsite's level is fixed where it is written.
 macro_rules! evaluation_event {
     ($level:expr, $parent:expr, $set:expr, $evaluation:expr) => {
         tracing::event!(
@@ -180,9 +142,8 @@ fn fire(severity: Severity, parent: Option<Id>, set: &CatalogDigest, evaluation:
     }
 }
 
-// One expansion per function: how much code `tracing::event!` expands to
-// depends on the `tracing` features the whole build unifies, so a function
-// holding all three would pass alone and fail inside the workspace.
+// Keep one event expansion per function. Unified tracing features can push a combined expansion
+// past the workspace lint limit.
 fn at_warn(parent: Option<Id>, set: &CatalogDigest, evaluation: &Evaluation<'_>) {
     evaluation_event!(tracing::Level::WARN, parent, set, evaluation);
 }

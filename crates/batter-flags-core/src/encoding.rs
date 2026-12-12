@@ -1,42 +1,24 @@
-//! State encoding 1, decoded strictly.
-//!
-//! A stored row's state is `jsonb` text: `{"encoding":1,"variant":"on"}` for a
-//! release or mode flag and `{"encoding":1,"switch":"engaged"}` or
-//! `{"encoding":1,"switch":"released"}` for a kill switch. Encoding 1 admits
-//! exactly those two fields: a higher encoding, a missing field, an extra
-//! field, a repeated field or a field of the wrong shape is not encoding 1.
-//!
-//! The bare crate carries no JSON library, and `serde_json` would accept a
-//! repeated field (the last wins), so this module scans the one shape it
-//! needs. It accepts any member order and any JSON whitespace, because
-//! `jsonb` normalizes both, and the escapes JSON defines inside strings.
-
 use std::borrow::Cow;
 
 use crate::decision::SwitchState;
 
-/// What a row's state decoded to.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Decoded<'a> {
-    /// A release or mode flag's variant name, not yet checked against its
-    /// declaration.
     Flag(Cow<'a, str>),
-    /// A kill switch's state.
     Switch(SwitchState),
 }
 
-/// The shape a row's declaration expects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Expect {
     Flag,
     Switch,
 }
 
-/// The state text is not exactly encoding 1.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Undecodable;
 
-/// Decodes `text` as encoding 1 of the expected shape.
+// JSONB normalizes whitespace and member order. Encoding v1 still rejects duplicate members
+// that a map decoder could silently overwrite.
 pub(crate) fn decode(text: &str, expect: Expect) -> Result<Decoded<'_>, Undecodable> {
     Scanner { text, at: 0 }.state(expect)
 }
@@ -46,7 +28,6 @@ struct Scanner<'a> {
     at: usize,
 }
 
-/// The two required members, accepted in either order and exactly once.
 enum Members<'a> {
     Empty,
     Encoding,
@@ -106,7 +87,6 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The whole state object, with nothing after it.
     fn state(mut self, expect: Expect) -> Result<Decoded<'a>, Undecodable> {
         let payload_name = match expect {
             Expect::Flag => "variant",
@@ -152,8 +132,6 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The characters of a JSON number, left for the caller to compare: the
-    /// only number encoding 1 admits is the token `1`.
     fn number_token(&mut self) -> Result<&'a str, Undecodable> {
         let start = self.at;
         while matches!(
@@ -169,7 +147,6 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// A JSON string, borrowed when it holds no escape.
     fn string(&mut self) -> Result<Cow<'a, str>, Undecodable> {
         self.expect(b'"')?;
         let start = self.at;
@@ -208,7 +185,6 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The character after a backslash.
     fn escape(&mut self) -> Result<char, Undecodable> {
         let byte = self.peek().ok_or(Undecodable)?;
         self.at += 1;
@@ -226,7 +202,6 @@ impl<'a> Scanner<'a> {
         })
     }
 
-    /// A `\u` escape, joining a surrogate pair into one character.
     fn unicode(&mut self) -> Result<char, Undecodable> {
         let first = self.hex4()?;
         let code = match first {

@@ -1,6 +1,3 @@
-//! One READ COMMITTED transaction for the unaudited operations: presence,
-//! stop and prune. The audited write keeps its own completion, because its
-//! uncertain commit is a [`WriteOutcome`](crate::WriteOutcome), not an error.
 use crate::{
     CommitUncertainty, ErrorClass, PooledStore, StoreError,
     errors::ErrorKind,
@@ -11,9 +8,6 @@ use batter_sqlx::{PgCommitError, PgDeadlineError, PgScopeFailure, PgScopedSql};
 use tokio::time::Instant;
 
 impl crate::ServingStore {
-    /// Runs `work` in one transaction with the store's timeouts set locally,
-    /// commits it, and rolls it back on any error. A commit whose outcome is
-    /// unknown is [`ErrorClass::CommitUnknown`]; nothing here is replayed.
     pub(crate) async fn atomically<T>(
         &self,
         deadline: Instant,
@@ -58,8 +52,6 @@ impl crate::ServingStore {
     }
 }
 impl PooledStore {
-    /// Sets the statement, lock and idle timeouts for this transaction only,
-    /// each capped by what is left of the deadline.
     pub(crate) async fn limit(
         &self,
         sql: &mut PgScopedSql<'_>,
@@ -72,7 +64,6 @@ impl PooledStore {
     }
 }
 
-/// How a transaction body's deadline or scope failure reads as a store error.
 pub(crate) fn scope_error(
     error: PgDeadlineError<PgScopeFailure<StoreError>, StoreError>,
 ) -> StoreError {

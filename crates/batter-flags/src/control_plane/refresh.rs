@@ -1,11 +1,3 @@
-//! The refresh: one periodic component, the only loader, validator and
-//! writer after registration.
-//!
-//! Each run reads once, then validates, publishes and records the outcome
-//! synchronously after the read's last await. A deadline or drain that
-//! destroys a run before then publishes nothing; a publication reached in the
-//! same poll completes.
-
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -34,9 +26,6 @@ use crate::{
     reader::Writer,
 };
 
-/// Everything one run needs, shared by every run of the component. The
-/// writer is dropped when the component ends, which readers see as
-/// `LoaderState::Stopped`.
 struct Refresh {
     source: LoadSource,
     writer: Mutex<Writer>,
@@ -45,23 +34,17 @@ struct Refresh {
     persistence: Persistence,
 }
 
-/// Whether each run persists what it published.
 pub(crate) enum Persistence {
     Off,
     File(Persister),
 }
 
-/// What the next run does with a failure.
 #[derive(Clone, Copy)]
 enum Tolerance {
-    /// The first run under `start_on_defaults`: it acknowledges startup
-    /// whatever its outcome.
     FirstRun,
-    /// Every later run, and every run under `unready_until_loaded`.
     Strict,
 }
 
-/// The refresh, validated and ready to register.
 pub(crate) struct Prepared {
     refresh: Arc<Refresh>,
     policy: PeriodicPolicy,
@@ -105,7 +88,6 @@ pub(crate) fn prepare(
 }
 
 impl Prepared {
-    /// Registers `flags.refresh`.
     pub(crate) fn register<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,
@@ -144,8 +126,7 @@ impl Prepared {
 impl Refresh {
     async fn run(&self, deadline: Instant) -> Result<(), LoadFailed> {
         let fetched = self.source.fetch(work_deadline(deadline)).await;
-        // Everything below is synchronous: a run either publishes in this
-        // poll or not at all.
+        // Keep the verdict and publication in this poll so cancellation cannot separate them.
         let (previous, result) = match fetched {
             Err(error) => {
                 let previous = match error.classification() {
@@ -155,9 +136,8 @@ impl Refresh {
                 (previous, Err(error))
             }
             Ok(fetched) => {
-                // Only a version the queue would take is copied for the
-                // file: a confirming read of a version it already holds,
-                // settled or found too large builds nothing.
+                // A confirming read can revisit a settled or oversized version. Check the queue
+                // before copying its rows.
                 let rows = match &self.persistence {
                     Persistence::Off => None,
                     Persistence::File(persister) => persister
@@ -183,12 +163,11 @@ impl Refresh {
                 .copied()
                 .map_err(|error| error.classification().cause()),
         );
-        // Whatever this run read, a publication still waiting is retried.
+        // A failed read must not strand a pending write from an earlier publication.
         self.persist(deadline).await;
         result
     }
 
-    /// Queues the published control-plane snapshot for the last-good file.
     fn offer(&self, rows: &[CandidateRow]) {
         let Persistence::File(persister) = &self.persistence else {
             return;
@@ -202,9 +181,6 @@ impl Refresh {
         }
     }
 
-    /// Writes what waits for the last-good file. The persister records a
-    /// failure against the publication still waiting, for
-    /// `RegisteredFlags::last_good`, and it never changes the run's outcome.
     async fn persist(&self, deadline: Instant) {
         let Persistence::File(persister) = &self.persistence else {
             return;
@@ -213,11 +189,6 @@ impl Refresh {
         let _ = persister.attempt(by).await;
     }
 
-    /// Judges one read and publishes it if it may be published. Core's
-    /// publisher refuses a version below the applied one whatever its rows
-    /// hold, carries the held switch states it serves, validates the rows and
-    /// decides. Nothing is published once the run's deadline has passed,
-    /// however long judging took.
     fn publish(&self, fetched: Fetched, deadline: Instant) -> (LastRun, Result<(), LoadCause>) {
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         self.shared
@@ -225,9 +196,6 @@ impl Refresh {
     }
 }
 
-/// How loud a run's `flags.load` event is: WARN when a failure's cause differs
-/// from the previous run's, INFO when a run recovers, DEBUG otherwise, so a
-/// hundred failing polls with one cause are one warning.
 pub(crate) fn level(previous: LastRun, result: Result<(), LoadCause>) -> tracing::Level {
     match (result, previous) {
         (Ok(()), LastRun::Failed(_)) => tracing::Level::INFO,
@@ -237,7 +205,6 @@ pub(crate) fn level(previous: LastRun, result: Result<(), LoadCause>) -> tracing
     }
 }
 
-/// Emits the run's `flags.load` event at [`level`].
 fn report(previous: LastRun, result: Result<(), LoadCause>) {
     let (outcome, cause) = match result {
         Ok(()) => ("loaded", ""),
@@ -255,7 +222,6 @@ fn report(previous: LastRun, result: Result<(), LoadCause>) {
 
 #[cfg(test)]
 thread_local! {
-    /// Every load event this thread's runs emitted, with its cause.
     pub(crate) static EMITTED: std::cell::RefCell<Vec<(tracing::Level, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

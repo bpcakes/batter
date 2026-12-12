@@ -31,46 +31,20 @@ pub static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
     migrator.create_schema("flags");
     migrator
 });
-/// Where the store's own session resolves unqualified names once the `flags`
-/// schema exists. The probe makes it exist, so there is no "cannot tell".
 enum Resolution {
-    /// The effective search path does not include the `flags` schema.
     Elsewhere,
-    /// It does, so unqualified host names, SQLx's default
-    /// `_sqlx_migrations` among them, can resolve into `flags`.
     IntoFlags,
 }
 
-/// The store's session, as one rolled-back probe sees it.
 struct Session {
     version: i32,
     resolution: Resolution,
 }
 
 impl PooledStore {
-    /// Refuse older servers, then run the flags-only ledger through a retiring
-    /// Batter lease with server timeouts. Allows later flags migrations while validating known checksums.
-    ///
-    /// Refuses with [`ErrorClass::SearchPath`](crate::ErrorClass::SearchPath)
-    /// when a session of the store's pool resolves unqualified names into the
-    /// `flags` schema, before anything is migrated. PostgreSQL's
-    /// `current_schemas` lists only existing schemas, so the probe creates the
-    /// schema if it is absent, inside a transaction that it always rolls
-    /// back, and lets PostgreSQL resolve the session's default path against
-    /// it; a first migration is judged exactly like a later one. The probe
-    /// needs only the database `CREATE` privilege SQLx's own
-    /// `CREATE SCHEMA IF NOT EXISTS` needs on every run.
-    ///
-    /// The probe and the migration use separate connections: those of one
-    /// pool share their default path unless the login's role or database
-    /// settings or the pool's connect options changed while it held
-    /// connections, which the check cannot see. Sessions of other pools or
-    /// logins are the application's to configure.
-    ///
-    /// A server, schema-revision or search-path refusal applies nothing. A
-    /// failure while migrating can follow committed migrations, whatever its
-    /// class, because SQLx commits each migration on its own; a rerun applies
-    /// nothing twice.
+    /// Applies the flags ledger on PostgreSQL 18+ using a retiring lease. A separate pool
+    /// session probes the default search path before migration. Keep pool defaults stable.
+    /// Failures can follow committed migrations.
     pub async fn migrate(&self, deadline: Instant) -> Result<(), StoreError> {
         let session = self.inspect_session(deadline).await?;
         check_server(session.version)?;
@@ -102,10 +76,6 @@ impl PooledStore {
             })
     }
 
-    /// Reads the server version and where this pool's sessions resolve
-    /// unqualified names once a `flags` schema exists, in one transaction
-    /// that is always rolled back, so the schema it may create is never
-    /// committed.
     async fn inspect_session(&self, deadline: Instant) -> Result<Session, StoreError> {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         let tx = bounded(deadline, async {
@@ -126,19 +96,15 @@ impl PooledStore {
                 .fetch_one(sql.executor())
                 .await
                 .map_err(StoreError::from)?;
-                // `current_schemas` names only schemas that exist, so make
-                // `flags` exist here: the transaction rolls back below, and
-                // a schema that already exists is left as it is.
+                // PostgreSQL omits nonexistent schemas from current_schemas. Create the schema
+                // inside the probe’s rollback so the first migration gets the same check as
+                // later ones.
                 sqlx::query("CREATE SCHEMA IF NOT EXISTS flags")
                     .execute(sql.executor())
                     .await?;
-                // Acquisition ran DISCARD ALL, so the session default
-                // `reset_val` is the path, and `current_user` the login, that
-                // this pool's sessions use; sessions of one pool share them
-                // unless role, database or connect-option defaults changed
-                // while the pool held connections. Let PostgreSQL resolve it
-                // (quoting, `"$user"`, existing schemas only) for one fully
-                // qualified statement, then restore the hardened path.
+                // DISCARD ALL restored the login defaults. PostgreSQL must resolve quoting and
+                // "$user" itself. Pool sessions can disagree if those defaults change while
+                // connections are open.
                 sqlx::query(
                     "SELECT pg_catalog.set_config('search_path', reset_val, true) \
                      FROM pg_catalog.pg_settings WHERE name OPERATOR(pg_catalog.=) 'search_path'",
@@ -169,9 +135,6 @@ impl PooledStore {
             })
             .await
             .map_err(scope_error)?;
-        // Roll back everything the probe did, a schema it created included.
-        // If the rollback cannot be confirmed in time, dropping the owner
-        // retires its connection, which ends the transaction uncommitted.
         let rolled_back = bounded(deadline, async {
             tx.rollback().await.map_err(StoreError::from)
         })

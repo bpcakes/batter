@@ -1,4 +1,4 @@
-//! Construction-time handle checks agree with evaluation and emit nothing.
+//! Handle validation and evaluation agree without emitting events during validation.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -33,7 +33,6 @@ fn a_kind_checks_what_it_owns_and_refuses_the_rest() {
     assert_eq!(base.check_flag(&h.new_checkout), Ok(()));
     assert_eq!(base.check_flag(&h.fast_path), Ok(()));
     assert_eq!(base.check_switch(&h.checkout_halt), Ok(()));
-    // `worker_mode` and `export_halt` belong to `worker` alone.
     assert_eq!(
         base.check_flag(&h.worker_mode),
         Err(HandleRefusal::NotOwned)
@@ -47,8 +46,6 @@ fn a_kind_checks_what_it_owns_and_refuses_the_rest() {
 #[test]
 fn a_pinner_that_does_not_own_a_flag_is_refused_for_live_use() {
     let (catalog, h) = world();
-    // `new_checkout` is `pinned_by` the worker, which replays pins and never
-    // evaluates the flag live.
     let base = base(catalog, &h.worker, &[]);
     assert_eq!(
         base.check_flag(&h.new_checkout),
@@ -61,7 +58,6 @@ fn another_catalogs_handle_is_refused_whatever_its_name() {
     let (catalog, h) = world();
     let (_other_catalog, other) = world();
     let base = base(catalog, &h.serving, &[]);
-    // Same keys, same shapes: the catalog identity is what differs.
     assert_eq!(
         base.check_flag(&other.new_checkout),
         Err(HandleRefusal::ForeignCatalog)
@@ -72,8 +68,6 @@ fn another_catalogs_handle_is_refused_whatever_its_name() {
     );
 }
 
-/// A check refuses a flag exactly when evaluating it answers with an error,
-/// and for the same cause.
 fn agree_on_flag<F: Flag>(base: &Base, view: &SnapshotView, flag: &F) {
     let decision = view.evaluate(flag);
     match (base.check_flag(flag), decision.error()) {
@@ -144,8 +138,6 @@ fn a_builder_applies_the_rule_before_the_base_is_finished() {
         builder.check_switch(&h.export_halt),
         Err(HandleRefusal::NotOwned)
     );
-    // A same-named switch of another catalog would match `BaseBuilder::switch`
-    // by key; the handle check is what tells it apart.
     assert_eq!(
         builder.check_switch(&other.checkout_halt),
         Err(HandleRefusal::ForeignCatalog)

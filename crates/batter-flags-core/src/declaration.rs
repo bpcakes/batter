@@ -1,5 +1,3 @@
-//! Declaration kinds, per-declaration policy and the view of a declaration.
-
 use std::fmt;
 
 use crate::{
@@ -37,11 +35,8 @@ impl Kind {
     }
 }
 
-/// What an absent setting means in declared mode, judged only where a value
-/// may be presented: in an owning process kind and, for an `only_in` flag,
-/// inside its class. Elsewhere the setting must be absent and its absence is
-/// never an error, so a restricted owner list and `only_in` combine with either
-/// variant.
+/// Absence policy for an owning kind within the flag’s permitted environment. Elsewhere the
+/// setting must be absent.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -65,13 +60,8 @@ impl Absence {
     }
 }
 
-/// Whether a declaration's processes may change value independently.
-///
-/// `Coordinated` is manifest metadata for deployment tooling: it marks a flag
-/// whose processes must change together. No fleet-atomic flip exists, so a
-/// control-plane write to a `Coordinated` key still reaches processes poll by
-/// poll; the operator command refuses such a write unless the operator accepts
-/// that explicitly.
+/// Deployment coordination required for a change. Even coordinated writes reach processes poll
+/// by poll. The operator must explicitly accept a rolling change.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -95,16 +85,8 @@ impl FlipDiscipline {
     }
 }
 
-/// The state a kill switch serves where no entry exists for it.
-///
-/// In declared mode that is an absent setting. In control-plane mode it is
-/// the state before the first publication, for an absent row (a store loads an
-/// archived key as absent) and for a held entry with no last published state,
-/// beneath the settings floor and the stale rule.
-///
-/// Hazard: `Engaged`, whatever the stale rule, engages the switch on every
-/// process that starts during a control-plane outage without a usable
-/// last-good file, so a rolling restart or scale-out engages it progressively.
+/// Switch state used for a missing setting or row, before publication, or for a held row with
+/// no prior state. The settings floor and stale rule can still force engagement.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -128,12 +110,9 @@ impl SafeState {
     }
 }
 
-/// What a kill switch does while its view is stale.
-///
-/// No rule releases an engaged switch on staleness. Hazard: `EngageWhenStale`,
-/// whatever the safe state, engages the switch fleet-wide after an outage or
-/// pool exhaustion longer than the loader's maximum age, including one present
-/// at boot, because age runs from registration.
+/// Switch policy for stale views. Staleness never releases an engaged switch. `EngageWhenStale`
+/// can engage the entire fleet during an outage, even at boot, because age starts at
+/// registration.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -157,12 +136,8 @@ impl StaleRule {
     }
 }
 
-/// Which process kinds own a declaration, as [`Declared::owners`] reports it.
-///
-/// Ownership governs where a value may be presented, which control-plane
-/// entries apply and where the flag evaluates live. A kind that does not own
-/// a flag and is not listed in its `pinned_by` neither evaluates nor resolves
-/// it. A declaration is restricted with `owned_only_by`; this only reads it.
+/// Process kinds that can supply settings, receive published values and evaluate live. A
+/// non-owner listed in `pinned_by` may only resolve pins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Owners<'a> {
     /// Every process kind owns the declaration.
@@ -171,7 +146,6 @@ pub enum Owners<'a> {
     Only(&'a [ProcessKind]),
 }
 
-/// The owners a declaration stores.
 #[derive(Clone, Debug)]
 pub(crate) enum OwnedOwners {
     All,
@@ -194,29 +168,24 @@ impl OwnedOwners {
     }
 }
 
-/// The settings an enabling variant needs, outside the flag prefix, sorted.
 #[derive(Clone, Debug)]
 pub(crate) struct RequiredSettings {
     pub(crate) variant: &'static str,
     pub(crate) names: Box<[SettingName]>,
 }
 
-/// The kill switch that governs a release flag.
 #[derive(Clone, Debug)]
 pub(crate) struct GoverningSwitch {
     pub(crate) index: usize,
     pub(crate) key: FlagKey,
 }
 
-/// One built declaration.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub(crate) key: FlagKey,
     pub(crate) kind: Kind,
     pub(crate) value_type: ValueType,
-    /// Wire variant names in the value type's declaration order; empty for a switch.
     pub(crate) variants: &'static [&'static str],
-    /// The code default's wire variant name; `None` for a switch.
     pub(crate) default_variant: Option<&'static str>,
     pub(crate) absence: Absence,
     pub(crate) owners: OwnedOwners,
@@ -227,15 +196,12 @@ pub(crate) struct Entry {
     pub(crate) safe_state: Option<SafeState>,
     pub(crate) stale_rule: Option<StaleRule>,
     pub(crate) governed_by: Option<GoverningSwitch>,
-    /// Sorted by variant name.
     pub(crate) requires_settings: Box<[RequiredSettings]>,
-    /// Declared on this flag, sorted.
     pub(crate) invariants: Box<[Invariant]>,
     pub(crate) fingerprint: DeclarationFingerprint,
 }
 
 impl Entry {
-    /// This declaration's catalog-digest inputs.
     pub(crate) fn digest_view(&self) -> EntryView<'_> {
         EntryView {
             key: self.key.as_str(),
@@ -427,8 +393,6 @@ impl InvariantRule {
         }
     }
 
-    /// Whether the relation holds between a flag resolved to `variant`, which
-    /// the invariant names as `named`, and the other flag likewise.
     pub(crate) fn admits(self, (variant, named): (&str, &str), other: (&str, &str)) -> bool {
         let (this, that) = (variant == named, other.0 == other.1);
         match self {
@@ -451,11 +415,8 @@ impl PartialOrd for InvariantRule {
     }
 }
 
-/// A cross-flag invariant: declared mode refuses a pair breaking it, a snapshot holds an entry.
-///
-/// It relates this flag at [`variant`](Self::variant) to the other flag at
-/// [`other_variant`](Self::other_variant) by [`rule`](Self::rule). The build
-/// refuses an invariant the two code defaults already break.
+/// Relationship between two flag variants. Code defaults must satisfy it. Violations reject
+/// declared startup or hold a published entry.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Invariant {
     pub(crate) rule: InvariantRule,

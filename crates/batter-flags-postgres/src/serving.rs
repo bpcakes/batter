@@ -1,4 +1,3 @@
-//! The session owner for refresh, presence and pruning.
 use crate::{Loaded, PooledStore, ProcessPresence, PruneLimit, Pruned, StoreError, StoreTiming};
 use batter_sqlx::{
     PgProfiledPool, PgReadOnlySnapshot, PgReadOnlySql, PgSessionProfile,

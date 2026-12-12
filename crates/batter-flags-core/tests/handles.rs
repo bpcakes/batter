@@ -1,6 +1,4 @@
-//! Handles: a handle from another catalog or a kind that does not own the
-//! flag yields its own default with a counted error, and the base, snapshot and
-//! view of one catalog never serve another's.
+//! Foreign and unowned handle rejection.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -15,7 +13,6 @@ use batter_flags_core::{
 use fixtures::Checkout;
 use world::{Literal, base, flag_row, snapshot, world};
 
-/// Row: a foreign or not-owned handle.
 #[test]
 fn a_foreign_or_not_owned_handle_yields_its_default_with_an_error() {
     let (catalog, h) = world();
@@ -57,7 +54,6 @@ fn a_foreign_or_not_owned_handle_yields_its_default_with_an_error() {
         "a foreign switch yields its own safe state"
     );
 
-    // `worker_mode` is owned by `worker` alone, and `export_halt` likewise.
     let not_owned = view.evaluate(&h.worker_mode);
     assert_eq!(not_owned.value(), Toggle::Off);
     assert_eq!(not_owned.error(), Some(ErrorCause::NotOwned));
@@ -66,11 +62,9 @@ fn a_foreign_or_not_owned_handle_yields_its_default_with_an_error() {
         (not_owned_switch.value(), not_owned_switch.error()),
         (SwitchState::Engaged, Some(ErrorCause::NotOwned))
     );
-    // A kind that only replays pins of `new_checkout` cannot evaluate it live.
     assert_eq!(base.error_count(ErrorCause::ForeignCatalog), 3);
     assert_eq!(base.error_count(ErrorCause::NotOwned), 2);
 
-    // The owned handles still answer.
     assert_eq!(view.evaluate(&h.checkout_style).value(), Checkout::Express);
 }
 
@@ -106,7 +100,6 @@ fn two_catalogs_in_one_process_never_read_each_others_handles() {
         second_view.evaluate(&first.fast_path).error(),
         Some(ErrorCause::ForeignCatalog)
     );
-    // The same declarations, built twice, have the same digests and different handles.
     assert_eq!(
         first_base.catalog().digest(),
         second_base.catalog().digest()

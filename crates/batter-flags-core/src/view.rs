@@ -1,28 +1,3 @@
-//! The snapshot view: one frozen evaluation context.
-//!
-//! A view captures a [`Base`], at most one [`Snapshot`], a source, the
-//! freshness its publisher computed and the dispatcher and span current at
-//! capture. Evaluation reads only that captured state, is synchronous,
-//! infallible and does no I/O.
-//!
-//! # Layers
-//!
-//! A release or mode flag layers a published entry over the declared base.
-//! The base is the setting's literal if the process had one, else the code
-//! default; declared mode serves the literal as an entry instead.
-//!
-//! A kill switch is engaged if, in this order:
-//!
-//! 1. its settings floor is set (an explicit `engaged` literal), whatever is
-//!    published and before anything is;
-//! 2. the view is stale and the switch's rule is `EngageWhenStale`;
-//! 3. its served state is engaged: the published entry, or for a held entry
-//!    the state it last published, else its safe state.
-//!
-//! Declared mode has no control plane: the literal if present, else the safe
-//! state. A release flag whose governing switch is engaged serves its code
-//! default with [`crate::Layer::Override`], live or pinned.
-
 mod decide;
 mod gate;
 mod replay;
@@ -59,7 +34,6 @@ pub enum ViewError {
     },
 }
 
-/// Which loaded source a view reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Loaded {
     ControlPlane,
@@ -67,9 +41,7 @@ enum Loaded {
     Test,
 }
 
-/// What a control-plane view has published.
 enum Control {
-    /// Nothing is published yet.
     NotLoaded(PrePublication),
     Loaded {
         snapshot: Arc<Snapshot>,
@@ -82,14 +54,8 @@ enum Mode {
     Control(Control),
 }
 
-/// One frozen evaluation context: what a request, a job invocation or a
-/// periodic run evaluates against.
-///
-/// A view has private fields and no public constructor: it is built from a
-/// [`Base`] through the disclosed [`low_level`](crate::low_level) path, by a
-/// publisher that asserts its [`Source`] and [`Freshness`]. A view never
-/// changes after capture; evaluation reflects the state it captured however
-/// long it lives.
+/// Frozen evaluation context for a request, job or periodic run. The publisher asserts source
+/// and freshness at capture. Evaluations use that same evidence throughout the view’s lifetime.
 ///
 /// ```compile_fail,E0451
 /// use batter_flags_core::SnapshotView;
@@ -119,7 +85,6 @@ enum Mode {
 /// base.flag(new_checkout.key(), "on")?;
 /// let base = base.finish();
 ///
-/// // Declared mode: the setting's literal is an entry.
 /// let decision = base.declared_view().evaluate(&new_checkout);
 /// assert_eq!(decision.value(), Toggle::On);
 /// assert_eq!(decision.reason(), Reason::Static);
@@ -175,15 +140,12 @@ impl SnapshotView {
         self.freshness
     }
 
-    /// Evaluates a release or mode flag, and emits one evaluation event.
-    ///
-    /// A handle from another catalog, or for a flag this process kind does not
-    /// own, yields its code default with reason `error`.
+    /// Evaluates one flag and emits one event. An unowned or foreign handle returns its code
+    /// default with reason `error`.
     pub fn evaluate<F: Flag>(&self, flag: &F) -> Decision<F::Value> {
         self.evaluate_handle(flag.handle(), flag.code_default())
     }
 
-    /// Evaluates the flag a handle names and emits one evaluation event.
     pub(crate) fn evaluate_handle<T: FlagValue>(&self, handle: &Handle, default: T) -> Decision<T> {
         let decision = self.flag_decision(handle, default, decide::Use::Evaluate);
         self.report(handle, &decision, Surface::Ordinary);
@@ -197,21 +159,11 @@ impl SnapshotView {
         decision
     }
 
-    /// Pins the decision this view serves for `flag`: its variant and this
-    /// view's origin, ready to store in the application's own row.
-    ///
-    /// The pin records the effective decision, so a flag whose governing
-    /// switch is engaged is pinned at its code default. A replay still checks
-    /// the governing switch of the view it runs under. Emits one evaluation
-    /// event.
+    /// Pins the effective variant and its origin, including a code default forced by a
+    /// governing switch. Replay checks the switch again.
     ///
     /// # Errors
-    ///
-    /// [`Unpinnable`] when the decision is an error: a handle this view cannot
-    /// answer for, such as another catalog's, or a view captured before the
-    /// first publication under a load policy that withholds readiness, even
-    /// when an engaged governing switch would answer `evaluate`. The error is
-    /// counted and reported as [`evaluate`](Self::evaluate) counts one.
+    /// Returns [`Unpinnable`] for an error decision.
     pub fn pin<F: Pinnable>(&self, flag: &F) -> Result<Pinned<F::Value>, Unpinnable> {
         let handle = flag.handle();
         let default = flag.code_default();
@@ -231,15 +183,9 @@ impl SnapshotView {
         ))
     }
 
-    /// Replays a stored pin and emits one evaluation event.
-    ///
-    /// The handle is checked first, then the pin against the running
-    /// declaration and this process's absent required settings, then the
-    /// governing kill switch, so a mismatched pin is never reported as
-    /// [`PinnedResolution::Overridden`]. A kind may replay
-    /// pins of a flag it owns or whose `pinned_by` lists it. An incompatible
-    /// pin's event carries no variant, and its [`PinRefusal`] is the only way
-    /// to read the flag live in its place.
+    /// Replays a pin for an owner or authorized pin reader and emits one event. The handle,
+    /// declaration and required settings must pass validation before a governing switch can
+    /// override the pin.
     pub fn resolve_pinned<'v, F: Pinnable>(
         &'v self,
         flag: &F,
@@ -319,12 +265,8 @@ impl Base {
         SnapshotView::new(self, Mode::Declared, Freshness::Fresh)
     }
 
-    /// A view captured before anything was published, as
-    /// [`Source::NotLoaded`].
-    ///
-    /// `pre_publication` is the load policy's class, and `freshness` is
-    /// whatever the publisher asserts: a process that has waited longer than
-    /// the maximum age is stale and applies each switch's stale rule.
+    /// Captures [`Source::NotLoaded`] under `pre_publication`. The caller supplies freshness
+    /// from registration so stale switch rules can apply before the first publication.
     pub fn not_loaded_view(
         &self,
         pre_publication: PrePublication,
@@ -337,14 +279,10 @@ impl Base {
         )
     }
 
-    /// A view of a snapshot loaded from the control plane, as
-    /// [`Source::ControlPlane`].
+    /// Builds a [`Source::ControlPlane`] view with caller-supplied freshness.
     ///
     /// # Errors
-    ///
-    /// [`ViewError::ForeignSnapshot`] when `snapshot` was validated for another
-    /// base, and [`ViewError::WrongProvenance`] when it was read from the
-    /// last-good file.
+    /// Rejects snapshots from another base or a persisted file.
     pub fn control_plane_view(
         &self,
         snapshot: &Arc<Snapshot>,
@@ -353,15 +291,11 @@ impl Base {
         self.loaded_view(snapshot, Loaded::ControlPlane, freshness)
     }
 
-    /// A view of a snapshot restored from the last-good file, as
-    /// [`Source::PersistedFile`]. Its entries report reason `stale`: the file
-    /// carries no clock.
+    /// Builds a [`Source::PersistedFile`] view. Entries report `stale` because the file carries
+    /// no clock.
     ///
     /// # Errors
-    ///
-    /// [`ViewError::ForeignSnapshot`] when `snapshot` was validated for another
-    /// base, and [`ViewError::WrongProvenance`] when it was read from the
-    /// control plane.
+    /// Rejects snapshots from another base or the control plane.
     pub fn persisted_file_view(
         &self,
         snapshot: &Arc<Snapshot>,
@@ -370,14 +304,10 @@ impl Base {
         self.loaded_view(snapshot, Loaded::PersistedFile, freshness)
     }
 
-    /// A view of injected test flags, as [`Source::Test`]: it derives reasons
-    /// like a control-plane view, and a test pin replays only under it. It
-    /// accepts a snapshot of either provenance, because it claims neither.
+    /// Builds a [`Source::Test`] view from either provenance. Only test views replay test pins.
     ///
     /// # Errors
-    ///
-    /// [`ViewError::ForeignSnapshot`] when `snapshot` was validated for another
-    /// base.
+    /// Returns [`ViewError::ForeignSnapshot`] for another base’s snapshot.
     pub fn test_view(
         &self,
         snapshot: &Arc<Snapshot>,

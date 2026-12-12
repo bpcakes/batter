@@ -1,12 +1,4 @@
-//! The flags control plane through the facade against a dedicated
-//! disposable PostgreSQL 18 cluster: the migration ledger shared with
-//! Runledger and Runlimit, and convergence after a restore. Run explicitly:
-//!
-//! ```text
-//! BATTER_SQLX_ADMIN_URL=postgres://... \
-//!   cargo test -p batter --features runledger,runlimit-postgres,flags-postgres \
-//!   --test flags_live -- --ignored --test-threads=1
-//! ```
+//! Flags, Runledger and Runlimit on a shared PostgreSQL database.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -54,7 +46,6 @@ async fn runledger_runlimit_and_flags_migrate_in_that_order_into_one_database() 
             limiter.migrate().await.unwrap();
             let store = PooledStore::new(pool.clone(), timing());
             store.migrate(deadline()).await.unwrap();
-            // Every package's ledger tolerates the others' rows, in either rerun.
             store.migrate(deadline()).await.unwrap();
             batter::runledger::native::postgres::migrate_after_idempotency_cutover(&runledger)
                 .await
@@ -109,7 +100,6 @@ async fn restore_remedy(
     directory: std::path::PathBuf,
 ) {
     let writes = reach_100_with_a_restore_point_at_90(&database, &restored).await;
-    // A serving process applies 100, persists it and reports it.
     let (flags, running) = start(&database.options, &directory).await;
     until(|| matches!(capture_now(&flags).source(), Source::ControlPlane { version, .. } if version == Version::new(100))).await;
     let probe = database.pool().await;
@@ -119,7 +109,6 @@ async fn restore_remedy(
     running.shutdown_checked().await.unwrap();
 }
 
-/// The store reaches 90, is copied as a restore point, then reaches 100.
 async fn reach_100_with_a_restore_point_at_90(
     database: &Database,
     restored: &str,
@@ -141,10 +130,6 @@ async fn reach_100_with_a_restore_point_at_90(
     (kept, lost)
 }
 
-/// The database name now serves the restore point at 90 under the running
-/// process, which keeps 100, refuses the lower head and reports 100. The next
-/// write is numbered 101, above the process, which then applies it without a
-/// restart.
 async fn fail_over_under_the_running_process(
     database: &Database,
     restored: &str,

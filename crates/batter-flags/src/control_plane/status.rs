@@ -1,6 +1,3 @@
-//! What a registered loader reports: its status, as separate loader, served
-//! and latest-read facts, and the readiness condition built on it.
-
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -53,13 +50,9 @@ impl LoadCause {
     }
 }
 
-/// What a registered loader reports: whether it still runs, what views serve
-/// and what the latest judged read did.
-///
-/// The three are separate facts, read together in one critical section with
-/// the publication they describe, so a refusal never hides what is served and
-/// a status never pairs one publication with another read's verdict. A
-/// [`Gate`] is judged from one status with [`satisfies`](Self::satisfies).
+/// Loader liveness, served publication and latest read verdict captured together. A refusal
+/// leaves the served publication visible. Use [`satisfies`](Self::satisfies) to judge
+/// readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotStatus {
     /// Whether the refresh still runs.
@@ -175,17 +168,12 @@ impl SnapshotStatus {
     }
 }
 
-/// The name of the flags readiness condition, for either gate.
 pub(crate) const CONDITION: &str = "flags.snapshot";
 
-/// The cause of the latest run, for event deduplication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LastRun {
-    /// No run has finished.
     None,
-    /// The latest run published or confirmed.
     Loaded,
-    /// The latest run failed for this cause.
     Failed(LoadCause),
 }
 
@@ -248,10 +236,6 @@ impl State {
     }
 }
 
-/// What the loader shares with the registered flags.
-///
-/// Its lock is held while the refresh publishes, so a status read under it
-/// pairs a publication with that same read's verdict.
 pub(crate) struct Shared {
     reader: Arc<Reader>,
     live: LiveRecord,
@@ -275,9 +259,7 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Judges the fetched candidate under writer ownership, then installs and records
-    /// what it did, in one critical section of the shared state, and returns
-    /// the cause of the run before it and this run's outcome.
+    // Installation and its verdict must be visible to status readers under the same lock.
     pub(crate) fn publish(
         &self,
         writer: &mut Writer,
@@ -294,7 +276,6 @@ impl Shared {
         )
     }
 
-    /// Records a read that found the schema behind.
     pub(crate) fn schema_behind(&self, found: i32) -> LastRun {
         let mut state = self.state();
         state.latest_read = Judgement::SchemaBehind(found);
@@ -304,7 +285,6 @@ impl Shared {
         )
     }
 
-    /// Records a read that failed before it could be judged.
     pub(crate) fn failed(&self, cause: LoadCause) -> LastRun {
         std::mem::replace(&mut self.state().last_run, LastRun::Failed(cause))
     }
@@ -317,7 +297,6 @@ impl Shared {
         self.state().last_rejection
     }
 
-    /// Capture the served record and the accepted read's evidence under the publication lock.
     pub(crate) fn heartbeat_record(
         &self,
     ) -> (
@@ -336,14 +315,12 @@ impl Shared {
         &self.reader
     }
 
-    /// The control plane's side of the reader.
     pub(crate) fn live(&self) -> &LiveRecord {
         &self.live
     }
 
     pub(crate) fn status(&self, now: Instant) -> SnapshotStatus {
-        // The refresh publishes under this lock, so the record and the
-        // verdict read here belong to the same read.
+        // Take this lock before reading the live record to exclude a concurrent publication.
         let state = self.state();
         let loader = if self.live.writer_gone() {
             LoaderState::Stopped
@@ -373,7 +350,6 @@ impl Shared {
         }
     }
 
-    /// Whether `gate` is satisfied now, judged from one status.
     pub(crate) fn satisfies(&self, gate: Gate) -> bool {
         self.status(Instant::now()).satisfies(gate)
     }

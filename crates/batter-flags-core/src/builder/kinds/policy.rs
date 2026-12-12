@@ -1,4 +1,3 @@
-//! Consuming single-assignment policy transitions, independent of ownership.
 use super::{KillSwitch, ModeDeclaration, ReleaseDeclaration};
 use crate::{FlagValue, vocabulary::EnvironmentClass};
 use std::marker::PhantomData;

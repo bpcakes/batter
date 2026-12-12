@@ -1,5 +1,4 @@
-//! The standing of what a process serves: which snapshot may be applied,
-//! confirmed or refused, and where a held kill-switch state came from.
+//! Snapshot application, confirmation and refusal.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,8 +17,6 @@ use batter_flags_core::{
 };
 use world::{base, file_snapshot, flag_row, snapshot, switch_row, undecodable_row, version, world};
 
-/// A read at the applied version confirms only with the same digest: a held
-/// row's text, and a row's own version, are part of what was read.
 #[test]
 fn the_digest_and_not_the_version_alone_decides_confirmation() {
     let (catalog, h) = world();
@@ -67,8 +64,6 @@ fn a_candidate_says_where_it_was_read_from() {
     assert_eq!(Provenance::LastGoodFile.as_str(), "last_good_file");
 }
 
-/// A held switch keeps serving what it last published, and keeps saying where
-/// that state was first read from, however many holds later.
 #[test]
 fn a_held_switch_keeps_the_provenance_of_where_its_state_was_first_read() {
     let (catalog, h) = world();
@@ -98,7 +93,6 @@ fn a_held_switch_keeps_the_provenance_of_where_its_state_was_first_read() {
             .collect()
     };
 
-    // Engaged in the file, then held by the control plane, then held again.
     let restored = file_snapshot(
         &base,
         100,
@@ -124,7 +118,6 @@ fn a_held_switch_keeps_the_provenance_of_where_its_state_was_first_read() {
         "still the file's, since version 100"
     );
 
-    // Engaged by the control plane, then held.
     let published = snapshot(
         &base,
         7,
@@ -139,7 +132,6 @@ fn a_held_switch_keeps_the_provenance_of_where_its_state_was_first_read() {
             Provenance::ControlPlane
         )]
     );
-    // A hold with nothing last published carries nothing.
     assert_eq!(
         carried(&snapshot(
             &base,
@@ -150,8 +142,6 @@ fn a_held_switch_keeps_the_provenance_of_where_its_state_was_first_read() {
     );
 }
 
-/// A view names the source of its snapshot, so the snapshot's provenance has to
-/// agree; a test view claims neither source and takes either.
 #[test]
 fn a_view_refuses_a_snapshot_read_from_the_other_source() {
     let (catalog, h) = world();
@@ -186,7 +176,6 @@ fn a_view_refuses_a_snapshot_read_from_the_other_source() {
         assert!(base.test_view(snapshot, Freshness::Fresh).is_ok());
     }
 
-    // The base is checked first, and the messages name no snapshot text.
     let (other_catalog, other) = world();
     let other_base = self::base(other_catalog, &other.serving, &[]);
     assert_eq!(
@@ -205,8 +194,6 @@ fn a_view_refuses_a_snapshot_read_from_the_other_source() {
     );
 }
 
-/// Carrying only ever carries a state some snapshot served: from one that
-/// served none, a held switch has nothing to keep and serves its safe state.
 #[test]
 fn carrying_a_snapshot_that_served_no_switch_state_carries_nothing() {
     let (catalog, h) = world();

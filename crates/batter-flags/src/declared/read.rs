@@ -1,5 +1,3 @@
-//! Reading one declaration's setting: applicability and strict literals.
-
 use std::{env::VarError, ffi::OsStr};
 
 use batter_core::settings::SettingsSource;
@@ -12,27 +10,17 @@ use super::{
     error::{DeclaredError, ValueProblem},
 };
 
-/// What a setting supplied, already checked against its declaration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Literal {
-    /// A release or mode flag's variant.
     Variant(&'static str),
-    /// A kill switch's state.
     Switch(SwitchState),
 }
 
-/// What reading a declaration's setting found.
 pub(super) struct Read {
     pub(super) applicability: Applicability,
     pub(super) literal: Option<Literal>,
 }
 
-/// Reads the setting a declaration names.
-///
-/// A value presented where none may be fails before it is parsed, so a blank
-/// or mistyped value for a flag the process does not own reports the
-/// ownership, which is what an operator has to fix. Absence is judged only
-/// where a value may be presented.
 pub(super) fn read(
     source: &SettingsSource,
     declared: &Declared<'_>,

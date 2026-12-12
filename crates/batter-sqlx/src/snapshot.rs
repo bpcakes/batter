@@ -166,8 +166,7 @@ impl<'a> Inspection<'a> {
 
     async fn finish(mut self, end: End) -> Result<(), PgTransactionError> {
         let connection = self.lease.connection_mut();
-        // The private guard proves continuity and recovers an aborted statement
-        // before revalidation on the rejection path.
+        // Recover an aborted statement before revalidating the transaction on rejection.
         match end {
             End::Accepted => self.guard.release(connection).await?,
             End::Rejected => self.guard.rollback(connection).await?,

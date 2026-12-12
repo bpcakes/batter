@@ -1,15 +1,9 @@
-//! Registration evidence for adapter-owned dependencies.
 use super::{CleanupFuture, CleanupSlot, CleanupStack, Hook};
 use crate::BoxError;
 use std::{future::Future, sync::Arc};
 
-/// Evidence that a finalizer was installed in one particular cleanup stack.
-///
-/// Created by [`CleanupSlot::register_tracked`]. This proves registration,
-/// not execution or the meaning of a caller-supplied finalizer. Adapters keep
-/// it with their resource to check ownership through
-/// [`crate::registration::Registration::owns_cleanup`]. Moving the stack
-/// preserves its identity; extracting it from a supervisor transfers ownership.
+/// Identifies the cleanup stack where [`CleanupSlot::register_tracked`] installed a finalizer.
+/// The identity follows the stack when moved. Registration alone cannot prove execution.
 ///
 /// ```compile_fail,E0451
 /// let forged = batter_core::cleanup::CleanupRegistration {
@@ -22,10 +16,8 @@ pub struct CleanupRegistration {
 }
 
 impl CleanupSlot<'_> {
-    /// Install a finalizer and return evidence of its owning stack.
-    ///
-    /// Like [`Self::register`], this is manual acquisition glue. The evidence
-    /// cannot certify that an arbitrary callback closes the right resource.
+    /// Installs a finalizer and identifies its owning stack. As with [`Self::register`],
+    /// callers must ensure the callback closes the intended resource.
     ///
     /// ```
     /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}, registration::RegistrationTarget};

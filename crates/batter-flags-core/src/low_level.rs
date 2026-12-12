@@ -1,53 +1,6 @@
-//! The disclosed publication path.
-//!
-//! Rust has no friend crates, so everything `batter-flags` needs to mint a
-//! view is public here. That makes this a weaker path than the canonical one:
-//! a caller of this module asserts the [`Source`](crate::Source) and the
-//! [`Freshness`](crate::Freshness) of every view it builds, and this crate has
-//! no way to tell the `batter-flags` reader from any other caller. There is no
-//! "unverified" marker, because it would be on every view or on none.
-//!
-//! The views the protected surfaces hand to application code (an admitted HTTP
-//! request, a job invocation, a periodic run) are captured by `batter-flags`
-//! from its own reader, and none of them accepts a view built here. This module
-//! is not a provider interface and never the way to test: injected test flags
-//! are `batter-flags`'s `TestFlags`, which builds on it.
-//!
-//! The path, in order: a [`BaseBuilder`] consumes the catalog and records what
-//! the process's settings supplied, giving a [`Base`]. A loader keeps one
-//! [`Publisher`] over the base's [`ValidationScope`], started
-//! [`new`](Publisher::new) or [restored](Publisher::restore) from the
-//! last-good file. Each [`Candidate`] it reads goes through
-//! [`Publisher::judge`] and [`Judged::publish`], and readers build a
-//! [`SnapshotView`](crate::SnapshotView) from the [`Record`] it serves with
-//! [`Base::record_view`], so a view's freshness is always judged from the
-//! evidence of the snapshot it serves. The publisher carries held kill-switch
-//! states into every read, refuses regressions and drift, and counts a file's
-//! age from registration: none of those is left to the loader.
-//!
-//! [`Snapshot::validate`] and the `*_view` constructors on [`Base`] also build
-//! standalone snapshots and views, for evaluation over a snapshot no
-//! publisher judged. Such a view asserts its own freshness, and a standalone
-//! candidate carries only what [`Candidate::carrying`] gives it.
-//!
-//! # Caller obligations
-//!
-//! Nothing on this path can tell a complete record from an incomplete one, so
-//! each of these is the caller's to meet:
-//!
-//! - Record every literal the process's settings supplied. An unrecorded
-//!   literal serves the declared default.
-//! - Record every enabling variant whose required settings were absent or
-//!   empty, with [`BaseBuilder::settings_absent`]. An unrecorded absence
-//!   counts the settings as present, so a row selecting that variant is served
-//!   and not held. A kind listed in a flag's `pinned_by` records them too, or
-//!   a pin selecting that variant is honoured where it cannot be served.
-//! - Record every `only_in` flag restricted to a class the process runs
-//!   outside, with [`BaseBuilder::outside_class`]. An unrecorded restriction
-//!   lets a pin replay a variant the process would never evaluate.
-//! - Assert the freshness of every standalone view truthfully. Its source
-//!   follows from the snapshot's [`Provenance`]: a view refuses a snapshot
-//!   read from the other source.
+//! Manual publication and evaluation. Callers must attest source and freshness, and carry prior
+//! switch states for standalone snapshots. Protected gates capture their own views. Use
+//! `TestFlags` for injection.
 //!
 //! ```
 //! use batter_flags_core::{

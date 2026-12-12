@@ -1,5 +1,4 @@
-//! Governance: a flag whose governing kill switch is engaged serves its code
-//! default with `Layer::Override`, whichever layer engaged the switch.
+//! Flag defaults under an engaged kill switch.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,7 +17,6 @@ use batter_flags_core::{
 use fixtures::Checkout;
 use world::{Literal, base, flag_row, snapshot, switch_row, undecodable_row, version, world};
 
-/// Row: a governing switch engaged, live.
 #[test]
 fn an_engaged_governing_switch_overrides_the_flag() {
     let (catalog, h) = world();
@@ -58,7 +56,6 @@ fn an_engaged_governing_switch_overrides_the_flag() {
     assert_eq!(overridden.source(), view.source());
     assert_eq!(overridden.error(), None);
 
-    // A flag no switch governs is untouched, and the switch's own read is.
     assert_eq!(view.evaluate(&h.fast_path).layer(), &Layer::Base);
     assert_eq!(view.switch(&h.checkout_halt).value(), SwitchState::Engaged);
 }
@@ -97,8 +94,6 @@ fn declared_mode_and_a_floor_govern_flags_too() {
     );
 }
 
-/// The governor is read through the one kill-switch function, so a held state
-/// and a stale rule engage it exactly as they engage the switch itself.
 #[test]
 fn a_held_or_stale_engaged_governor_overrides_like_a_published_one() {
     let (catalog, h) = world();
@@ -127,7 +122,6 @@ fn a_held_or_stale_engaged_governor_overrides_like_a_published_one() {
     let view = base.control_plane_view(&held, Freshness::Fresh).unwrap();
     assert_eq!(view.evaluate(&h.new_checkout).reason(), Reason::Disabled);
 
-    // Without a carried state the held switch serves its safe state, released.
     let forgotten = snapshot(
         &base,
         10,
@@ -154,8 +148,7 @@ fn a_stale_view_overrides_when_the_governors_rule_engages_it() {
         .kill_switch("hold", SafeState::Released, StaleRule::HoldLastKnown)
         .declare()
         .unwrap();
-    // The enum's default is its second variant, so "the code default" is not
-    // the first variant by accident.
+    // A nonfirst default catches code that silently takes the first enum variant.
     let strict = builder
         .release_flag("strict_mode", Checkout::Express, fixtures::expiry())
         .governed_by(&halt)
@@ -196,7 +189,6 @@ fn a_stale_view_overrides_when_the_governors_rule_engages_it() {
         panic!("expected an override layer");
     };
     assert_eq!(by.as_str(), "halt");
-    // A governor that holds its last known state does not engage on staleness.
     let held = stale.evaluate(&lenient);
     assert_eq!(
         (held.value(), held.reason()),
@@ -204,13 +196,8 @@ fn a_stale_view_overrides_when_the_governors_rule_engages_it() {
     );
 }
 
-/// Before the first publication under `Unready`, an engaged governor still
-/// answers `evaluate`, but `pin` refuses: the code default it would record is
-/// not a published decision, and a replay would honour it as cached once the
-/// switch is released.
 #[test]
 fn an_unready_view_pins_no_governed_flag() {
-    // A settings floor engages the governor before anything is published.
     let (catalog, h) = world();
     let floor = base(
         catalog,
@@ -222,11 +209,9 @@ fn an_unready_view_pins_no_governed_flag() {
     let refused = unready.pin(&h.new_checkout).unwrap_err();
     assert_eq!(refused.cause(), ErrorCause::ProviderNotReady);
     assert_eq!(floor.error_count(ErrorCause::ProviderNotReady), 1);
-    // Serving defaults is a decision, so the governed default pins.
     let defaults = floor.not_loaded_view(PrePublication::ServeDefaults, Freshness::Fresh);
     assert!(defaults.pin(&h.new_checkout).is_ok());
 
-    // A governor whose safe state is engaged serves it before publication.
     let (mut builder, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
     let halt = builder

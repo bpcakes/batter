@@ -1,5 +1,4 @@
-//! Replaying a stored pin: one event per call, no variant when the pin is
-//! refused, the `error.type` of each arm, and no stored text in any event.
+//! Evaluation events for pinned decisions and refusals.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "serde")]
@@ -37,8 +36,6 @@ fn control_plane() -> Value {
     json!({"class": "control_plane", "version": 7})
 }
 
-/// Each arm a stored pin can reach, every stored string carrying the marker
-/// wherever the arm allows it.
 fn arms() -> Vec<(PinRejection, Pinned<Checkout>)> {
     let secret = |name: &str| format!("{MARKER}-{name}");
     vec![

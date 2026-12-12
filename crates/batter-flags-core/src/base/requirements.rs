@@ -1,14 +1,7 @@
-//! What a process lacks to serve a flag's variants: required settings that
-//! were absent, and an environment class it runs outside. Both are recorded
-//! for the kinds that may replay a flag's pins, owners and `pinned_by` kinds
-//! alike, because a replayed pin is served wherever it is honoured.
-
 use super::{BaseBuilder, BaseError};
 use crate::{declaration::Kind, key::FlagKey};
 
 impl BaseBuilder {
-    /// The index of a release or mode flag this base's kind owns or lists in
-    /// its `pinned_by`.
     fn replayable(&self, key: &FlagKey) -> Result<usize, BaseError> {
         let index = self.locate(key)?;
         let entry = &self.catalog.entries[index];
@@ -21,19 +14,11 @@ impl BaseBuilder {
         Ok(index)
     }
 
-    /// Records that the settings an enabling `variant` requires were absent or
-    /// empty. A published entry that selects the variant is then held instead
-    /// of served, and a pin that selects it is refused on replay.
-    ///
-    /// A kind listed in the flag's `pinned_by` records it too: it never
-    /// evaluates the flag live, but it serves the pins it replays.
+    /// Marks required settings as missing or empty for an owner or pin reader. The process
+    /// holds published entries for this variant and refuses its pins.
     ///
     /// # Errors
-    ///
-    /// [`BaseError::UnknownKey`], [`BaseError::WrongKind`] for a kill switch,
-    /// [`BaseError::NotOwned`] for a kind that neither owns the flag nor is
-    /// listed in its `pinned_by`, [`BaseError::UndeclaredVariant`] and
-    /// [`BaseError::NoRequiredSettings`].
+    /// Rejects unknown or ineligible flags and variants without declared requirements.
     pub fn settings_absent(&mut self, key: &FlagKey, variant: &str) -> Result<(), BaseError> {
         let index = self.replayable(key)?;
         let entry = &self.catalog.entries[index];
@@ -57,10 +42,11 @@ impl BaseBuilder {
         Ok(())
     }
 
-    /// Records that the flag is restricted with `only_in` to an environment
-    /// class this process runs outside. Such a process evaluates the flag at
-    /// its code default, so a pin that selects any other variant is refused
-    /// on replay. Recording it twice is the same as once.
+    /// Restricts this process to the code default outside a flag’s `only_in` class. Replay
+    /// rejects pins for other variants. Repeated calls have no effect.
+    ///
+    /// # Errors
+    /// Rejects unknown, unrestricted or ineligible flags and kill switches.
     ///
     /// ```
     /// use batter_flags_core::{
@@ -77,19 +63,11 @@ impl BaseBuilder {
     ///     .only_in(&development)
     ///     .declare()?;
     ///
-    /// // A hosted process serves `preview` at its code default only.
     /// let mut base = BaseBuilder::new(catalog.build(), serving)?;
     /// base.outside_class(preview.key())?;
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`BaseError::UnknownKey`], [`BaseError::WrongKind`] for a kill switch,
-    /// [`BaseError::NotOwned`] for a kind that neither owns the flag nor is
-    /// listed in its `pinned_by`, and [`BaseError::NotRestricted`] for a flag
-    /// without `only_in`.
     pub fn outside_class(&mut self, key: &FlagKey) -> Result<(), BaseError> {
         let index = self.replayable(key)?;
         if self.catalog.entries[index].only_in.is_none() {

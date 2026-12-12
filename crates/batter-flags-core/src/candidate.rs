@@ -1,5 +1,3 @@
-//! Candidates: what a loader read, before anything has judged it.
-
 use std::{fmt, sync::Arc};
 
 use crate::{
@@ -12,13 +10,8 @@ use crate::{
     version::Version,
 };
 
-/// One stored row as read: the key, kind and value-type text, the version the
-/// row was last written at and its state text exactly as the store returned it.
-///
-/// Nothing about a row is checked until [`Snapshot::validate`]: a candidate
-/// may hold rows for keys no declaration has, rows of the wrong type and
-/// states of an encoding this build does not know. An archived key is not a
-/// row: a loader omits it, so it loads as absent.
+/// Unchecked stored row, including its original state text. [`Snapshot::validate`] checks the
+/// row against the running catalog. Loaders omit archived keys.
 ///
 /// ```
 /// use batter_flags_core::{Version, low_level::CandidateRow};
@@ -33,16 +26,12 @@ pub struct CandidateRow {
     pub(crate) value_type: Box<str>,
     pub(crate) updated: Version,
     pub(crate) state: Box<str>,
-    /// The declaration this row was written for, when its source records one.
     pub(crate) written_for: WrittenFor,
 }
 
-/// Which declaration a row was written for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WrittenFor {
-    /// The source does not say; the store's rows carry no fingerprint.
     Unrecorded,
-    /// The declaration with this fingerprint.
     Declaration(DeclarationFingerprint),
 }
 
@@ -65,10 +54,8 @@ impl CandidateRow {
         }
     }
 
-    /// Records the fingerprint of the declaration this row was written for,
-    /// as the last-good file does. A row whose fingerprint differs from the
-    /// running declaration's is held with cause `entry_type_mismatch`, even
-    /// when its kind and value type still match.
+    /// Attaches the original declaration fingerprint from a last-good file. A mismatch holds
+    /// the row with `entry_type_mismatch` even if its kind and value type still match.
     ///
     /// ```
     /// use batter_flags_core::{
@@ -164,13 +151,9 @@ impl fmt::Debug for CandidateRow {
     }
 }
 
-/// Everything one read of the control plane or the last-good file returned:
-/// the version it was read at and its rows.
-///
-/// A candidate is read *for* one scope, which it keeps, and at one version,
-/// given when it is made, so neither can be missing or validated against
-/// another scope; a [`Publisher`](crate::low_level::Publisher) refuses one
-/// read for another scope.
+/// Rows from one store or file read at a single version. A
+/// [`Publisher`](crate::low_level::Publisher) rejects candidates read for another validation
+/// scope.
 ///
 /// ```
 /// use batter_flags_core::{
@@ -193,7 +176,6 @@ pub struct Candidate {
     pub(crate) version: Version,
     pub(crate) provenance: Provenance,
     pub(crate) rows: Vec<CandidateRow>,
-    /// Per declaration, the state a held kill switch keeps serving.
     pub(crate) carried: Vec<Option<Carried>>,
 }
 
@@ -204,14 +186,9 @@ impl Candidate {
         Self::read_from(scope, version, Provenance::ControlPlane)
     }
 
-    /// An empty candidate read from the last-good file for `scope` at
-    /// `version`.
-    ///
-    /// A snapshot validated from it serves only a standalone view: a
-    /// [`Publisher`](crate::low_level::Publisher) publishes a file only
-    /// through [`restore`](crate::low_level::Publisher::restore), as its first
-    /// publication, never confirms or replaces a control-plane snapshot with
-    /// one, and no state it serves is last-good again.
+    /// Starts a standalone file candidate. A publisher accepts files only through
+    /// [`restore`](crate::low_level::Publisher::restore), before its first publication. A file
+    /// cannot confirm a store snapshot.
     pub fn from_last_good_file(scope: &ValidationScope, version: Version) -> Self {
         Self::read_from(scope, version, Provenance::LastGoodFile)
     }
@@ -240,19 +217,11 @@ impl Candidate {
         self
     }
 
-    /// Carries the kill-switch states `previous` served into this candidate,
-    /// so that a switch whose row is held keeps serving its last published
-    /// state instead of falling back to its safe state: holding an entry never
-    /// releases an engaged switch.
-    ///
-    /// This is for a standalone snapshot whose view the caller assembles. A
-    /// [`Publisher`](crate::low_level::Publisher) carries from what it serves
-    /// into every read it judges and replaces whatever a candidate carried, so
-    /// a loader never calls this.
+    /// Carries the previous switch states into a standalone snapshot so holding a row cannot
+    /// release an engaged switch. A publisher replaces this input with its own served states.
     ///
     /// # Errors
-    ///
-    /// [`ForeignSnapshot`] when `previous` was validated for another base.
+    /// Returns [`ForeignSnapshot`] if the previous snapshot belongs to another base.
     pub fn carrying(mut self, previous: &Snapshot) -> Result<Self, ForeignSnapshot> {
         if !Arc::ptr_eq(&self.base, &previous.base) {
             return Err(ForeignSnapshot);
@@ -261,8 +230,6 @@ impl Candidate {
         Ok(self)
     }
 
-    /// Replaces every carried state with what `previous`, of this
-    /// candidate's own base, serves.
     pub(crate) fn carry_from(&mut self, previous: &Snapshot) {
         debug_assert!(
             Arc::ptr_eq(&self.base, &previous.base),
@@ -281,7 +248,6 @@ impl Candidate {
         }
     }
 
-    /// Drops every carried state, as a first publication has none.
     pub(crate) fn carry_nothing(&mut self) {
         self.carried.fill(None);
     }

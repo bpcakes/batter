@@ -1,5 +1,3 @@
-//! Every status field, each gate's answer, and the load events.
-
 use std::time::Duration;
 
 use batter_flags_core::{
@@ -15,7 +13,6 @@ use super::super::{
 use super::support::*;
 use crate::low_level::capture_now;
 
-/// A running loader serving control-plane version 5 at `freshness`.
 fn serving_five(freshness: Freshness, latest_read: LatestRead) -> SnapshotStatus {
     SnapshotStatus {
         loader: LoaderState::Running,
@@ -55,8 +52,6 @@ async fn regression_drift_and_rejection_never_renew_freshness() {
     );
     assert_eq!(gates(&flags), (true, true));
 
-    // A read below the applied version is a regression, and the status still
-    // says what is served: the applied version, fresh until it ages.
     fake.set(serve(&handles, 4, SwitchState::Released, Toggle::Off));
     sleep(POLL + SECOND).await;
     let regressed = LatestRead::Refused {
@@ -85,7 +80,6 @@ async fn regression_drift_and_rejection_never_renew_freshness() {
     assert_eq!(gates(&flags), (true, false));
     assert_eq!(flags.status(), serving_five(Freshness::Stale, regressed));
 
-    // The applied version with other content is drift.
     fake.set(serve(&handles, 5, SwitchState::Released, Toggle::On));
     sleep(POLL + SECOND).await;
     assert_eq!(
@@ -102,7 +96,6 @@ async fn regression_drift_and_rejection_never_renew_freshness() {
         SwitchState::Engaged
     );
 
-    // A structurally invalid read is rejected; the served record stays.
     let at = Version::new(6);
     fake.set(Script::Serve {
         version: at,
@@ -117,7 +110,6 @@ async fn regression_drift_and_rejection_never_renew_freshness() {
         observed: at,
     };
     assert_eq!(flags.status().latest_read, rejected);
-    // An outage does not clear a rejection; a publication does.
     fake.set(failing(LoadCause::Unavailable));
     sleep(POLL + SECOND).await;
     assert_eq!(flags.status().latest_read, rejected);
@@ -152,7 +144,6 @@ async fn a_rejection_before_any_publication_says_why_nothing_loads() {
     .unwrap();
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
-    // The refusal and what is served are separate: the declared base serves.
     let status = flags.status();
     assert!(
         matches!(status.served, Served::DeclaredBase { .. }),
@@ -238,7 +229,6 @@ async fn not_loaded_is_unready_for_both_gates_and_a_publication_satisfies_both()
     fake.set(serve(&handles, 1, SwitchState::Released, Toggle::On));
     sleep(POLL + SECOND).await;
     assert_eq!(gates(&flags), (true, true));
-    // A standby read never renews: the view ages into Stale but stays published.
     fake.set(failing(LoadCause::Standby));
     sleep(MAXIMUM_AGE + POLL).await;
     assert!(is_stale(flags.status()), "{:?}", flags.status());
@@ -302,7 +292,6 @@ async fn a_confirming_read_clears_a_refusal_and_a_regression_outranks_corruption
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
 
-    // A version-4 read that is also corrupt is a regression first.
     let at = Version::new(4);
     fake.set(Script::Serve {
         version: at,
@@ -322,7 +311,6 @@ async fn a_confirming_read_clears_a_refusal_and_a_regression_outranks_corruption
             observed: Version::new(4),
         }
     );
-    // The applied snapshot read again confirms it and clears the refusal.
     fake.set(serve(&handles, 5, SwitchState::Engaged, Toggle::On));
     sleep(POLL).await;
     assert!(is_fresh(flags.status()), "{:?}", flags.status());
@@ -357,7 +345,6 @@ async fn an_unready_load_that_outlasts_its_allowance_drains() {
 
 #[tokio::test(start_paused = true)]
 async fn presence_skips_its_heartbeat_while_the_schema_is_behind_and_prunes_every_ten_intervals() {
-    // The store is unreachable, so a heartbeat that runs fails recoverably.
     let mut supervisor = supervisor();
     let (input, handles) = resolved(&[]);
     let script = serve(&handles, 1, SwitchState::Released, Toggle::On);
@@ -391,7 +378,6 @@ async fn presence_skips_its_heartbeat_while_the_schema_is_behind_and_prunes_ever
         after.recoverable_failures, before.recoverable_failures,
         "no heartbeat reached the store"
     );
-    // Each skip is a skip, never a success.
     assert!(
         after.skipped > before.skipped,
         "a heartbeat while the schema is behind is skipped"
@@ -405,7 +391,6 @@ async fn presence_skips_its_heartbeat_while_the_schema_is_behind_and_prunes_ever
         "every store call returned within its run"
     );
 
-    // The prune runs immediately, then every 50 s.
     assert_eq!(flags.prune().invocations, 1);
     sleep(Duration::from_secs(50)).await;
     assert_eq!(flags.prune().invocations, 2);

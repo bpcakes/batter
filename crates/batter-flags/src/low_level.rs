@@ -1,34 +1,12 @@
-//! Disclosed, non-canonical access to the live snapshot.
-//!
-//! The canonical paths capture one view per request, invocation or run from
-//! the registered flags, and hand it to application code through a surface
-//! that gated it. The escape hatch here is deliberately weaker: a caller that
-//! captures a view itself takes on the obligations the rustdoc of
-//! [`capture_now`] discloses, and no protected surface accepts what it
-//! produces.
+//! Independent snapshot access outside protected work. A capture can differ from the view that
+//! admitted an invocation. Protected surfaces always capture their own view.
 
 use batter_flags_core::SnapshotView;
 
 use crate::flags::Flags;
 
-/// Captures a view of `flags` as of now.
-///
-/// This is not the canonical path. A view is frozen when it is captured, and
-/// whatever the caller does with it afterwards is the caller's:
-///
-/// - A view captured here is not the view any gate, job wrapper or periodic
-///   run used. Evaluating it in the middle of work that was gated by another
-///   capture can show a different state than the one the work was admitted
-///   under.
-/// - No protected surface accepts it: an HTTP route group, a job wrapper and a
-///   periodic gate read only views they captured themselves, so passing this
-///   view to one is not possible.
-/// - It is not a fixture. Tests build views from
-///   `test::TestFlags`, behind the `test-support` feature, which reports
-///   `Source::Test`.
-///
-/// It takes `&Flags` and never fails: it does no I/O, never panics and emits
-/// no event until the view evaluates something.
+/// Takes an independent frozen view without I/O or an evaluation event. Use the admitting view
+/// when decisions must agree with the gate. Use `TestFlags` for fixtures.
 ///
 /// ```
 /// use batter_core::settings::SettingsSource;

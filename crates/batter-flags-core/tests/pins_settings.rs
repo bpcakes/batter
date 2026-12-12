@@ -1,6 +1,4 @@
-//! Pins replayed by a process whose settings or environment class differ from
-//! the one that took them: a variant this process cannot serve is refused, not
-//! honoured, whether it owns the flag or only replays its pins.
+//! Pin replay after settings or environment changes.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -15,9 +13,6 @@ use batter_flags_core::{
 };
 use world::{Literal, base, flag_row, snapshot, switch_row, world};
 
-/// A pin taken where an enabling variant's settings were present meets a
-/// process whose base records them absent: a row selecting that variant is
-/// held there, so the pin is refused too, before any governing switch.
 #[test]
 fn a_pin_whose_variant_needs_settings_the_replaying_process_lacks_is_refused() {
     let (catalog, h) = world();
@@ -55,7 +50,6 @@ fn a_pin_whose_variant_needs_settings_the_replaying_process_lacks_is_refused() {
             "{label}"
         );
     }
-    // The variant that needs nothing still replays on the same process.
     let off = taking.declared_view().pin(&h.new_checkout).unwrap();
     assert!(matches!(
         replaying
@@ -65,8 +59,6 @@ fn a_pin_whose_variant_needs_settings_the_replaying_process_lacks_is_refused() {
     ));
 }
 
-/// A `pinned_by` kind never evaluates the flag, but it serves the pins it
-/// replays, so the settings it lacks are recorded and refuse them too.
 #[test]
 fn a_pin_only_kind_lacking_a_variants_settings_refuses_its_pin() {
     let (catalog, h) = world();
@@ -85,7 +77,6 @@ fn a_pin_only_kind_lacking_a_variants_settings_refuses_its_pin() {
             .rejection(),
         Some(PinRejection::RequiresSettingsAbsent)
     );
-    // The variant that needs nothing still replays on the pin-only kind.
     let (off_catalog, o) = world();
     let off = base(off_catalog, &o.serving, &[])
         .declared_view()
@@ -99,9 +90,6 @@ fn a_pin_only_kind_lacking_a_variants_settings_refuses_its_pin() {
     ));
 }
 
-/// An `only_in` flag evaluates at its code default outside its class, so a
-/// pin taken inside the class for another variant is refused there, and one
-/// for the default still replays.
 #[test]
 fn a_pin_of_a_restricted_flag_is_refused_outside_its_class() {
     let (catalog, h) = world();
@@ -134,8 +122,6 @@ fn a_pin_of_a_restricted_flag_is_refused_outside_its_class() {
     ));
 }
 
-/// Both records name a flag the kind owns or replays pins of; an
-/// unrestricted flag has no class to run outside.
 #[test]
 fn the_replay_records_refuse_kinds_and_flags_they_cannot_describe() {
     let (catalog, h) = world();

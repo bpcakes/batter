@@ -1,16 +1,4 @@
-//! A criterion-free micro-benchmark of the evaluation hot path.
-//!
-//! Ignored by default, because a timing is not a pass or a fail:
-//!
-//! ```text
-//! cargo test --release -p batter-flags-core --test hot_path -- --ignored --nocapture
-//! ```
-//!
-//! It prints nanoseconds per call for each surface under three dispatchers: none
-//! current when the view was captured, one that filters the event out, and one
-//! that receives it. The numbers are unverified: one local run on one machine
-//! says nothing about another, and this is the case contributed to the
-//! `batter-xgy4` benchmark method, not a measurement it accepts.
+//! Evaluation hot-path microbenchmark.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -41,7 +29,6 @@ use world::{Handles, Literal, base, flag_row, snapshot, switch_row, world};
 
 const ITERATIONS: u32 = 500_000;
 
-/// Counts the events it receives and does nothing else.
 struct Count(Arc<AtomicU64>);
 
 impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Count {
@@ -111,16 +98,13 @@ fn evaluation_cost() {
     let (catalog, h) = world();
     let resolved = base(catalog, &h.serving, &[Literal::Flag("fast_path", "on")]);
 
-    // No dispatcher current when the view was captured: the event is dropped.
     surfaces("no dispatcher", &views(&resolved, &h), &h);
 
-    // A dispatcher that filters the event out.
     let (filtered, received) = dispatch(LevelFilter::WARN);
     let view = tracing::dispatcher::with_default(&filtered, || views(&resolved, &h));
     surfaces("dispatcher at WARN (filtered)", &view, &h);
     assert_eq!(received.load(Ordering::Relaxed), 0, "nothing reached it");
 
-    // A dispatcher that receives every event, without recording anything.
     let (receiving, received) = dispatch(LevelFilter::DEBUG);
     let view = tracing::dispatcher::with_default(&receiving, || views(&resolved, &h));
     surfaces("dispatcher at DEBUG (counting)", &view, &h);

@@ -109,11 +109,8 @@ impl PgProfiledPool {
         self
     }
 
-    /// Whether `target` owns the pool closure installed by [`crate::pool_in`].
-    /// Caller-owned pools and pools registered in another or extracted stack
-    /// return false. A true result proves registration only, not pool liveness.
-    /// See [`crate::pool_in`] for construction; adapters must check this before
-    /// registering dependent work on the same borrowed target.
+    /// Checks that `target` owns the pool cleanup installed by [`crate::pool_in`]. Caller-owned
+    /// pools and extracted stacks fail this check. Registration cannot prove the pool is live.
     ///
     /// ```
     /// use batter_core::registration::RegistrationTarget;

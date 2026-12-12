@@ -1,5 +1,4 @@
-//! Catalog build rules: vocabularies, keys, setters, ownership and
-//! governing switches.
+//! Catalog vocabularies, key validation and ownership.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -30,7 +29,6 @@ fn release<'b>(builder: &'b mut CatalogBuilder, key: &str) -> ReleaseDeclaration
 #[test]
 fn vocabulary_names_follow_the_grammar_and_are_unique() {
     let prefix = || batter_flags_core::SettingsPrefix::new("FLAG_").unwrap();
-    // The constructor names the first kind and class by the same grammar.
     assert!(matches!(
         CatalogBuilder::new(prefix(), "Serving", "hosted"),
         Err(BuildError::InvalidProcessKind {
@@ -73,12 +71,9 @@ fn vocabulary_names_follow_the_grammar_and_are_unique() {
             name: "hosted".into()
         })
     );
-    // The vocabularies are separate namespaces.
     builder.environment_class("serving").unwrap();
 }
 
-/// A catalog is started with both vocabularies, so an empty one cannot be
-/// built; the smallest catalog builds with no declarations.
 #[test]
 fn a_catalog_starts_with_both_vocabularies() {
     let (both, serving, hosted) = builder("serving", "hosted");
@@ -112,7 +107,6 @@ fn vocabulary_values_from_another_catalog_are_build_errors() {
     assert!(
         matches!(class, Err(BuildError::ForeignEnvironmentClass { class, .. }) if &*class == "development")
     );
-    // A same-named value from this catalog is accepted.
     builder.environment_class("staging").unwrap();
 }
 
@@ -148,7 +142,6 @@ fn an_invalid_key_outranks_every_later_error() {
         .requires_settings(Toggle::On, &["FLAG_UNDER_PREFIX"])
         .declare();
     assert!(matches!(result, Err(BuildError::InvalidKey { .. })));
-    // Otherwise the first error is the one reported.
     let first = builder
         .mode_flag("strict_mode", Toggle::Off)
         .owned_only_by(&foreign_kind)
@@ -157,8 +150,6 @@ fn an_invalid_key_outranks_every_later_error() {
     assert!(matches!(first, Err(BuildError::ForeignProcessKind { .. })));
 }
 
-/// A catalog with one flag whose every setter with a single possible meaning is
-/// applied `times` times.
 fn repeated(times: usize) -> batter_flags_core::Catalog {
     let (mut builder, serving, _) = builder("serving", "hosted");
     let worker = builder.process_kind("worker").unwrap();
@@ -174,8 +165,6 @@ fn repeated(times: usize) -> batter_flags_core::Catalog {
     builder.build()
 }
 
-/// Repeating a setter that can mean only one thing is not an error: there is
-/// nothing to choose between, so it changes nothing.
 #[test]
 fn setters_with_one_possible_meaning_are_idempotent() {
     let once = repeated(1);
@@ -236,15 +225,11 @@ fn invalid_drafts_preserve_the_first_error_across_later_valid_mutations() {
     assert!(catalog.build().declaration("fast").is_none());
 }
 
-/// Empty owner lists, pin readers without a restriction and a second
-/// restriction do not compile (see the doctests on `owned_only_by` and
-/// `pinned_by`). What is left to check is a relation between values.
 #[test]
 fn owners_and_pin_readers_are_validated() {
     let (mut builder, serving, _) = builder("serving", "hosted");
     let worker = builder.process_kind("worker").unwrap();
 
-    // A kind cannot both own the flag and be a pin reader, whichever came first.
     let owner_pins = strict_mode(&mut builder)
         .owned_only_by(&serving)
         .pinned_by(&serving)
@@ -261,7 +246,6 @@ fn owners_and_pin_readers_are_validated() {
         matches!(reader_owns, Err(BuildError::PinnedByOwner { kind, .. }) if &*kind == "worker")
     );
 
-    // Naming a kind twice is not a conflict: the lists are sets.
     strict_mode(&mut builder)
         .owned_only_by(&serving)
         .and_owned_by(&serving)
@@ -284,8 +268,6 @@ fn owners_and_pin_readers_are_validated() {
     );
 }
 
-/// Owners are kept sorted by name, so the order they were added in changes no
-/// digest.
 #[test]
 fn owners_are_canonical_whatever_order_they_were_added_in() {
     let build = |worker_first: &[&str]| {

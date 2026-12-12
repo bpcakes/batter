@@ -1,4 +1,4 @@
-//! PostgreSQL 18 guards contracts.
+//! PostgreSQL 18 write guards.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -112,8 +112,6 @@ async fn nonowner_writer_cannot_bypass_audit_counter_or_append_only_guards() {
     f.close().await;
 }
 
-/// One audited step may move the counter by the jump window and no further,
-/// whoever writes it.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn the_counter_guard_bounds_one_step_to_the_jump_window() {

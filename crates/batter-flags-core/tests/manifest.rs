@@ -1,4 +1,4 @@
-//! The manifest: pinned canonical bytes and decoding round trips.
+//! Canonical manifest bytes and decoding round trips.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![cfg(feature = "serde")]
@@ -13,7 +13,6 @@ use fixtures::{Change, reference};
 use manifest_json::{REFERENCE_MANIFEST, decode, flag_mut, reference_value};
 use serde_json::json;
 
-/// Computed independently over [`REFERENCE_MANIFEST`] in the documented framing.
 const REFERENCE_MANIFEST_DIGEST: &str =
     "8db7fc16f32be7147da10236408c28e370286204b22407097956c94b8ad21380";
 

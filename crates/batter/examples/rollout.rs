@@ -1,15 +1,4 @@
-//! A release flag and a kill switch: declared mode from settings, or the
-//! audited PostgreSQL control plane when `DATABASE_URL` is set.
-//!
-//! Declared mode resolves `FLAG_NEW_CHECKOUT` and `FLAG_OUTBOUND_HALT` once
-//! and changes them by restart. `rollout migrate` is the finite migration
-//! command: run it with `DATABASE_URL` naming a login that owns the flags
-//! schema, before the build that needs it serves. Serving with `DATABASE_URL`
-//! never migrates: it registers the control plane over the pool `pool_in`
-//! owns, under a serving login granted only `FlagsRole::ServingProcess`, with a
-//! last-good file in the required `FLAGS_LAST_GOOD_DIR`, a directory this
-//! process owns, and serves on defaults, or on its last-good file, through an
-//! outage. In both modes a maintenance run is gated by the kill switch.
+//! A gated periodic task using declared flags or the PostgreSQL control plane.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -51,13 +40,11 @@ use batter::{
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-/// The handles the application evaluates through.
 pub(crate) struct Handles {
     pub(crate) new_checkout: ReleaseFlag<Toggle>,
     pub(crate) outbound_halt: KillSwitch,
 }
 
-/// The one catalog of this application, resolved against `settings`.
 pub(crate) fn resolve(
     settings: &SettingsSource,
     today: CivilDate,
@@ -88,7 +75,6 @@ pub(crate) fn resolve(
     ))
 }
 
-/// Today's civil date in UTC, from the system clock.
 pub(crate) fn today() -> Result<CivilDate, BoxError> {
     Ok(CivilDate::from_unix_time(
         SystemTime::now().duration_since(UNIX_EPOCH)?,
@@ -124,8 +110,6 @@ impl std::fmt::Debug for ServiceFailure {
 }
 impl std::error::Error for ServiceFailure {}
 
-/// Both modes transfer their initialized readers only after readiness. A failed
-/// handoff retains the service's full completion, including cleanup failures.
 async fn serve_for<T>(
     initialize: impl AsyncFnOnce(&mut batter::startup::ProtectedStartupScope) -> Result<T, BoxError>
     + Initializer<BoxError, Output = T>,
@@ -160,8 +144,6 @@ async fn serve_for<T>(
     }
 }
 
-/// Registers the maintenance run the kill switch gates. Core counts runs
-/// that did their work as successes and the runs the switch kept out as skips.
 pub(crate) fn gate_maintenance(
     flags: &Flags,
     supervisor: &mut impl RegistrationTarget,
@@ -175,8 +157,6 @@ pub(crate) fn gate_maintenance(
             GatedPeriodicPolicy::new(Duration::from_secs(1), Duration::from_secs(1))?,
             &handles.outbound_halt,
             move |_, view| {
-                // The run's one view: the switch let it run, and the flag it reads
-                // cannot change under it.
                 let checkout = view.evaluate(&new_checkout).value();
                 println!(
                     "maintenance ran with new_checkout={}",
@@ -188,7 +168,6 @@ pub(crate) fn gate_maintenance(
         .map_err(Into::into)
 }
 
-/// Declared mode: the settings decide until the next restart.
 pub(crate) async fn run_declared(settings: &SettingsSource) -> Result<u64, BoxError> {
     let (resolved, handles) = resolve(settings, today()?)?;
     println!("{}", resolved.report());
@@ -212,7 +191,6 @@ enum MigrationError {
     Store(#[from] batter::flags::postgres::StoreError),
 }
 
-/// Prepare a finite command. The root selects the Unix signal policy.
 fn migration(
     options: PgConnectOptions,
 ) -> Result<
@@ -248,9 +226,6 @@ fn migration(
     ))
 }
 
-/// Control-plane mode: an audited store decides, refreshed every poll. It
-/// never migrates and connects lazily, so a restart during an outage serves
-/// its last-good file or the declared base instead of failing.
 async fn run_control_plane(
     settings: &SettingsSource,
     options: PgConnectOptions,
@@ -275,11 +250,9 @@ async fn run_control_plane(
                 options,
                 profile,
             )?;
-            // Required: the file restores kill-switch states at startup, so it lives
-            // in a directory this process owns, never a shared temporary one.
             let path = SnapshotFilePath::new(directory, "rollout.bfsn")?;
-            // The protected initializer bounds the wait for this single blocking open.
-            // A syscall already submitted can outlive that wait.
+            // The startup deadline bounds the wait. An already submitted blocking open can
+            // outlive it.
             let last_good =
                 tokio::task::spawn_blocking(move || SnapshotDirectory::open(path)).await??;
             let policy =
@@ -365,7 +338,7 @@ fn main() -> ExitCode {
             Invocation::Declared => run_declared(&settings).await.map(|_| ()),
         }
     });
-    // A persist the drain abandoned may still be writing; give it a bound.
+    // A blocking write may still be running after drain.
     runtime.shutdown_timeout(Duration::from_secs(5));
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,18 +1,3 @@
-//! Cross-flag invariants over what a snapshot's views would serve.
-//!
-//! Declared mode refuses to start when two flags this process kind owns
-//! resolve to a pair an invariant forbids. The control plane cannot refuse a
-//! row that is already stored, so it holds one instead: a published entry
-//! goes back to the declared base until every invariant between owned flags
-//! is met. An invariant whose other flag this kind does not own is not
-//! judged, as in declared mode: this process cannot know what the other kind
-//! serves.
-//!
-//! A flag whose governing kill switch is engaged serves its code default, so
-//! it is judged at that default. Whether a switch is engaged can depend on
-//! the view's freshness through its stale rule, so the judgement is made for
-//! a fresh and for a stale view.
-
 use super::{Carried, EntryState, HoldCause};
 use crate::{
     base::{BaseInner, BaseState},
@@ -21,20 +6,12 @@ use crate::{
     invariants::{FlagStanding, Relation, judge},
 };
 
-/// Why a kill switch of a control-plane view is engaged whatever its
-/// snapshot entry says, checked in this order before the entry is read. The
-/// view's decision and the invariant judgement both read a switch through
-/// [`switch_override`] and then [`entry_switch`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SwitchOverride {
-    /// The settings literal engaged it.
     Floor,
-    /// The view is stale and the switch engages when stale.
     StaleRule,
 }
 
-/// What overrides the switch at `index` in a control-plane view of
-/// `freshness`, if anything does.
 pub(crate) fn switch_override(
     base: &BaseInner,
     index: usize,
@@ -48,19 +25,13 @@ pub(crate) fn switch_override(
         .then_some(SwitchOverride::StaleRule)
 }
 
-/// What a kill switch serves from its snapshot entry when nothing overrides
-/// it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntrySwitch {
-    /// The snapshot published this state.
     Published(SwitchState),
-    /// The row is held and the switch keeps a state it published earlier.
     Carried(Carried),
-    /// Nothing published it: the safe state.
     Safe(SwitchState),
 }
 
-/// What `declared`, a kill switch, serves from `entry`.
 pub(crate) fn entry_switch(declared: &Entry, entry: &EntryState) -> EntrySwitch {
     match entry {
         EntryState::Switch(state) => EntrySwitch::Published(*state),
@@ -74,8 +45,6 @@ pub(crate) fn entry_switch(declared: &Entry, entry: &EntryState) -> EntrySwitch 
     }
 }
 
-/// Whether the switch at `index` is engaged in a view of `freshness` over
-/// `entries`.
 fn engaged(base: &BaseInner, entries: &[EntryState], index: usize, freshness: Freshness) -> bool {
     switch_override(base, index, freshness).is_some()
         || match entry_switch(&base.catalog.entries[index], &entries[index]) {
@@ -84,11 +53,8 @@ fn engaged(base: &BaseInner, entries: &[EntryState], index: usize, freshness: Fr
         }
 }
 
-/// Holds published entries, judged for a view of `freshness`, until every
-/// invariant between flags this process kind owns is met.
 pub(super) fn hold_unmet(base: &BaseInner, entries: &mut [EntryState], freshness: Freshness) {
     let catalog = &base.catalog;
-    // The judged flags: release and mode flags this kind owns, by position.
     let mut nodes = Vec::new();
     let mut node_of = vec![None; catalog.entries.len()];
     for (index, entry) in catalog.entries.iter().enumerate() {
@@ -126,11 +92,8 @@ pub(super) fn hold_unmet(base: &BaseInner, entries: &mut [EntryState], freshness
         .map(|&(index, _)| &catalog.entries[index].key)
         .collect();
     let standings: Vec<_> = nodes.iter().map(|&(_, standing)| standing).collect();
-    // A relation left unresolved has both flags at a value no hold changes.
-    // Declared resolution checks the base, and control-plane registration
-    // refuses one an engaged governor breaks, so only a base built with the
-    // low-level `BaseBuilder` and never checked can leave one; nothing here
-    // can serve otherwise, so it is left as the base has it.
+    // Only an unchecked low-level base can leave both sides fixed in violation. Protected
+    // startup rejects that base even under a governor override.
     for hold in judge(&keys, &standings, &relations).holds {
         entries[nodes[hold.flag].0] = EntryState::Held {
             cause: HoldCause::InvariantUnmet,
@@ -139,9 +102,6 @@ pub(super) fn hold_unmet(base: &BaseInner, entries: &mut [EntryState], freshness
     }
 }
 
-/// What the flag at `index` serves before invariants: its code default under
-/// an engaged governing switch, else its published variant, else its base.
-/// `None` for a kill switch, which no invariant names.
 fn standing<'a>(
     base: &'a BaseInner,
     entries: &[EntryState],
@@ -167,13 +127,6 @@ fn standing<'a>(
     })
 }
 
-/// The invariants between flags this kind owns that the declared base itself
-/// breaks for some reachable state of the governing kill switches involved,
-/// a governed flag serving its code default while its switch is engaged.
-///
-/// In a control plane an operator can engage or release any switch at any
-/// time, unless its settings floor keeps it engaged, so no hold can meet
-/// such an invariant: every flag a hold could move already serves its base.
 pub(crate) fn governed_breaks(base: &BaseInner) -> Vec<&Invariant> {
     let catalog = &base.catalog;
     let judged = |index: usize| {
@@ -194,7 +147,6 @@ pub(crate) fn governed_breaks(base: &BaseInner) -> Vec<&Invariant> {
             if !judged(other) {
                 continue;
             }
-            // The governors whose state is open: at most one per flag.
             let mut open: Vec<usize> = [index, other]
                 .iter()
                 .filter_map(|&flag| catalog.entries[flag].governed_by.as_ref())
@@ -216,7 +168,8 @@ pub(crate) fn governed_breaks(base: &BaseInner) -> Vec<&Invariant> {
                 };
                 !invariant.holds(served(index), served(other))
             };
-            // Every subset of the open governors engaged, the empty one first.
+            // Each flag has at most one governor, so checking every subset takes at most four
+            // combinations.
             let assignments: Vec<&[usize]> = match open.len() {
                 0 => vec![&[]],
                 1 => vec![&[], &open[..1]],
@@ -230,8 +183,6 @@ pub(crate) fn governed_breaks(base: &BaseInner) -> Vec<&Invariant> {
     breaks
 }
 
-/// A release or mode flag's declared base: its literal, else its code
-/// default.
 fn based(base: &BaseInner, index: usize) -> &'static str {
     let entry = &base.catalog.entries[index];
     match base.states[index] {

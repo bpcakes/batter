@@ -1,8 +1,4 @@
-//! Control-plane invariants against a disposable PostgreSQL 18 database: a
-//! registered serving process holds each published flag that leaves a
-//! `requires`, `conflicts` or `both_or_none` invariant unmet, or that needs
-//! settings it lacked, reports each in its heartbeat's held keys, and
-//! serves a governed flag's code default while its switch is engaged.
+//! Control-plane invariants on PostgreSQL 18.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -49,10 +45,6 @@ struct Flags {
     outbound: ReleaseFlag<Toggle>,
 }
 
-/// `ledger_v2` on requires `ledger_audit` on, `fast_lane` on conflicts with
-/// `slow_lane` on, `pair_a` and `pair_b` are both or none, `new_checkout` is
-/// governed by `halt`, and `outbound` on needs `OUTBOUND_URL`, which this
-/// process lacks.
 fn resolved() -> (declared::Resolved, Flags) {
     let (mut catalog, serving, hosted) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -109,7 +101,6 @@ fn timing() -> StoreTiming {
     StoreTiming::new(SECOND * 2, SECOND * 2, SECOND, SECOND * 2).unwrap()
 }
 
-/// Writes every state in order, accepting each hold, and returns the head.
 async fn write(store: &PooledStore, states: &[(&str, &str)]) -> Version {
     let mut head = Version::new(0);
     for (name, value) in states {
@@ -136,8 +127,6 @@ async fn write(store: &PooledStore, states: &[(&str, &str)]) -> Version {
     head
 }
 
-/// Waits until the process applied `head` and its heartbeat reported it,
-/// then returns the held keys that heartbeat reported.
 async fn applied(flags: &RegisteredFlags, probe: &PgPool, head: Version) -> Vec<String> {
     for _ in 0..300 {
         let published = matches!(capture_now(flags).source(), Source::ControlPlane { version, .. } if version == head);
@@ -160,7 +149,6 @@ async fn applied(flags: &RegisteredFlags, probe: &PgPool, head: Version) -> Vec<
     panic!("the process never reported version {}", head.get());
 }
 
-/// A serving process of [`resolved`] that polls every 2 s.
 async fn serving(options: PgConnectOptions) -> (RegisteredFlags, RunningSupervisor, Flags) {
     let (resolved, f) = resolved();
     let budget = CleanupBudget::new(SECOND * 5, SECOND * 5, SECOND * 5).unwrap();
@@ -195,9 +183,7 @@ async fn serving(options: PgConnectOptions) -> (RegisteredFlags, RunningSupervis
     .unwrap();
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
-    // Readiness follows the first load, not the first heartbeat: wait until
-    // a heartbeat has published the declaring catalog, or a write could find
-    // no declarer and be refused as undeclared.
+    // Readiness can precede the heartbeat that publishes the declaring catalog.
     for _ in 0..100 {
         if flags.presence().succeeded > 0 {
             break;
@@ -232,9 +218,6 @@ async fn every_relation_is_held_or_overridden_in_the_control_plane_and_reported(
 
     let (flags, running, f) = serving(options).await;
 
-    // Each dependent published without its partner, a conflicting pair, half
-    // a both-or-none pair, a governed flag under its engaged switch and a
-    // variant whose settings this process lacks.
     let head = write(
         &store,
         &[
@@ -272,8 +255,6 @@ async fn every_relation_is_held_or_overridden_in_the_control_plane_and_reported(
         governed.layer()
     );
 
-    // Meeting every relation serves each value as written; only the
-    // variant this process lacks settings for stays held.
     let head = write(
         &store,
         &[

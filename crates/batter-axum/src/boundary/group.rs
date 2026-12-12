@@ -190,10 +190,8 @@ impl BrowserPolicy {
     }
 }
 
-/// Request policy, optional browser policy and optional gate for one guarded route group.
-///
-/// A [`RequestPolicy`] converts into a group policy without browser policy, so
-/// `HttpBoundary::new(request_policy)` keeps its meaning.
+/// Request policy with an optional browser policy and gate for one guarded route group.
+/// Converting a [`RequestPolicy`] leaves both unset.
 #[derive(Clone)]
 #[must_use = "pass the group policy to HttpBoundary::new or RouteGroup::new"]
 pub struct GroupPolicy {
@@ -221,10 +219,7 @@ impl GroupPolicy {
         }
     }
 
-    /// Admit requests, then capture one gate value or render disablement.
-    ///
-    /// See [`GroupGate`] for an example and method/fallback scope. This constructor
-    /// accepts exactly one gate; there is no setter that can replace its source.
+    /// Installs one [`GroupGate`] after admission. The gate cannot be replaced once installed.
     pub fn gated(request: RequestPolicy, gate: GroupGate) -> Self {
         Self {
             request,
@@ -233,10 +228,9 @@ impl GroupPolicy {
         }
     }
 
-    /// Admit requests, run the gate, then check browser mutation signals.
+    /// Runs the gate after admission and before browser mutation checks. Private response
+    /// headers also cover disabled responses.
     ///
-    /// Private browser response headers also cover disabled responses.
-    /// Use this in place of [`Self::gated`] when the group carries cookies:
     /// ```
     /// use batter_axum::{BrowserPolicy, GroupGate, GroupPolicy, RequestPolicy};
     /// fn group(request: RequestPolicy, browser: BrowserPolicy, gate: GroupGate) -> GroupPolicy {

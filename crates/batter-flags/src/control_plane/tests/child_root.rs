@@ -1,7 +1,3 @@
-//! A whole root with its database unreachable at boot, run as a child of
-//! the test binary (re-executed with a marker, so no executable root is
-//! added): the protected path from `pool_in` to readiness.
-
 use std::process::Command;
 
 use batter_flags_core::SwitchState;
@@ -17,8 +13,6 @@ const MODE: &str = "BATTER_FLAGS_CHILD_ROOT";
 const DIRECTORY: &str = "BATTER_FLAGS_CHILD_DIRECTORY";
 const CHILD: &str = "control_plane::tests::child_root::child";
 
-/// Runs only as the child: registers through `register_in` with a store no
-/// connection can reach, starts the supervisor, and prints what it serves.
 #[test]
 fn child() {
     let Ok(mode) = std::env::var(MODE) else {
@@ -69,8 +63,6 @@ fn child() {
         .unwrap();
         let running = supervisor.start();
         running.status().wait_ready().await.unwrap();
-        // The probe a root installs: lifecycle readiness narrowed by the
-        // flags condition, asked as an HTTP readiness probe asks it.
         let (condition, satisfied) = flags.readiness_condition(Gate::Published);
         let probe = batter_core::readiness::ReadinessEvaluator::lifecycle_only(running.status())
             .with_condition(condition, satisfied);
@@ -108,8 +100,6 @@ fn run_child(mode: &str, directory: Option<&std::path::Path>) -> String {
 #[test]
 fn a_boot_time_outage_without_a_file_serves_the_base_with_the_floor_and_is_not_published() {
     let stdout = run_child("base", None);
-    // Ready on defaults, the settings floor engaged, and `Gate::Published`
-    // declining the bare base.
     assert!(
         stdout.contains(
             "child: ready=true published=false halt=engaged stale_halt=released persisted=false"
@@ -155,8 +145,6 @@ fn an_outage_restart_with_a_usable_file_serves_it_and_is_published() {
     .unwrap();
     let stdout = run_child("file", Some(&directory));
     let _ = std::fs::remove_dir_all(&directory);
-    // The file's engaged switch stays engaged, the floor still engages halt,
-    // and a published file satisfies `Gate::Published`.
     assert!(
         stdout.contains(
             "child: ready=true published=true halt=engaged stale_halt=engaged persisted=true"

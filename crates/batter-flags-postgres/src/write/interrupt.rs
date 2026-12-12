@@ -1,5 +1,3 @@
-//! One interrupt protocol across preparation and commit validation.
-
 /// A command's interrupt, retained across reads, write preparation and settlement.
 ///
 /// ```

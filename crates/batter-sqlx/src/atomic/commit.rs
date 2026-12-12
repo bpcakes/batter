@@ -3,14 +3,9 @@ use crate::deadline::until;
 use std::{error::Error, fmt};
 use tokio::time::Instant;
 
-/// Why a deadline-bound commit did not return an acknowledgement of success.
-///
-/// `Interrupted`, `DeadlineBeforeCommit` and `Validation` mean COMMIT was never
-/// sent: nothing committed and the connection is retired. Every returned owner
-/// already passed continuity validation after its last SQL, so a failed check
-/// here cannot hide transaction control that committed earlier work.
-/// `AcknowledgementDeadline` and `Unconfirmed` leave the outcome unknown; a
-/// missing acknowledgement never authorizes replay.
+/// Interruption, validation failure and expiry before submission retire the connection without
+/// sending COMMIT. [`AcknowledgementDeadline`](Self::AcknowledgementDeadline) and
+/// [`Unconfirmed`](Self::Unconfirmed) leave the outcome unknown and never authorize replay.
 pub enum PgCommitError {
     /// The interrupt completed before submission.
     Interrupted,
@@ -51,14 +46,9 @@ impl Error for PgCommitError {
 }
 
 impl PgAtomicTransaction {
-    /// Validate continuity under the absolute deadline, then check the clock
-    /// again immediately before polling COMMIT. Interrupts stop validation.
-    /// Once submission starts, wait for the native result or the deadline.
-    /// Dropping this future during submission can lose the acknowledgement.
-    ///
-    /// Migration: `commit_unless(interrupt)` is replaced by
-    /// `commit_until(deadline, interrupt)`. An outer timeout around the former
-    /// could not tell expiry before COMMIT from a lost acknowledgement.
+    /// Interrupts can stop validation. After submission, only the native result or deadline
+    /// ends the wait. Dropping the future can lose acknowledgement.
+    /// Migration: replace `commit_unless(interrupt)` with `commit_until(deadline, interrupt)`.
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction, deadline: tokio::time::Instant) -> Result<(), batter_sqlx::PgCommitError> {
@@ -81,8 +71,7 @@ impl PgAtomicTransaction {
     }
 }
 
-// Only the first poll hands COMMIT to SQLx. Cancellation of a pending native
-// send can no longer establish whether the server committed.
+// A first poll can submit COMMIT. Cancelling afterwards cannot prove rollback.
 async fn submit<T>(
     deadline: Instant,
     command: impl Future<Output = Result<T, CommitUnconfirmed>>,
@@ -90,8 +79,8 @@ async fn submit<T>(
     if Instant::now() >= deadline {
         return Err(PgCommitError::DeadlineBeforeCommit);
     }
-    // timeout_at polls the command first. From that poll onward a missing
-    // acknowledgement can no longer establish that nothing committed.
+    // timeout_at polls the command before checking expiry. Check the clock first to distinguish
+    // a missed submission from a lost acknowledgement.
     tokio::time::timeout_at(deadline, command)
         .await
         .map_err(|_| PgCommitError::AcknowledgementDeadline)?

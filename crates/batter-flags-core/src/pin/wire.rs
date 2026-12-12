@@ -1,5 +1,3 @@
-//! The JSON form of a pin.
-
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::SerializeStruct,
 };
@@ -8,10 +6,8 @@ use serde_json::{Map, Value};
 use super::{PinOrigin, PinRejection, Pinned, Repr, V1};
 use crate::{digest::Revision, value::FlagValue, version::Version};
 
-/// The only envelope version this build reads.
 const ENVELOPE_VERSION: u64 = 1;
 
-/// A pin this build cannot use, with the JSON it was read from.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Unusable {
     raw: Value,
@@ -68,11 +64,8 @@ impl<T: FlagValue> Serialize for Pinned<T> {
 }
 
 impl<'de, T: FlagValue> Deserialize<'de> for Pinned<T> {
-    /// Decodes a pin object without failing on what a newer edge may have
-    /// written: an envelope version other than 1 and a malformed body decode
-    /// into a pin that every replay refuses with a typed
-    /// [`PinRejection`]. Only a value that is not a pin envelope at all, an
-    /// object with an integer `v`, is a decode error.
+    /// Decodes objects with an integer `v`. An unsupported version or malformed body produces a
+    /// pin that replay refuses. A missing envelope is a decode error.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(deserializer)?;
         let Some(object) = raw.as_object() else {
@@ -100,8 +93,6 @@ impl<'de, T: FlagValue> Deserialize<'de> for Pinned<T> {
     }
 }
 
-/// Version 1: the key, kind, value type and variant as text and a valid
-/// origin. Other fields are ignored.
 fn decode_body(object: &Map<String, Value>) -> Option<V1> {
     let text = |name: &str| object.get(name)?.as_str().map(Box::from);
     Some(V1 {
@@ -113,9 +104,6 @@ fn decode_body(object: &Map<String, Value>) -> Option<V1> {
     })
 }
 
-/// An origin's class decides which one field it carries: a revision for
-/// `declared` and `not_loaded`, a version for the rest. A class with the
-/// other class's field, or none, is malformed.
 fn decode_origin(origin: &Map<String, Value>) -> Option<PinOrigin> {
     let class = origin.get("class")?.as_str()?;
     let revision = || origin.get("revision")?.as_str()?.parse::<Revision>().ok();

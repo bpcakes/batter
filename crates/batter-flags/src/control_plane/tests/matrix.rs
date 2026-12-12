@@ -1,6 +1,3 @@
-//! Every kill switch reading: publication × safe state × settings literal,
-//! through the one gate path every surface reads its switch through.
-
 use batter_core::settings::SettingsSource;
 use batter_flags_core::{
     CatalogBuilder, CivilDate, Expiry, KillSwitch, SafeState, SettingsPrefix, StaleRule,
@@ -13,7 +10,6 @@ use super::super::{LoadCause, LoadPolicy, source::fake::Script};
 use super::support::*;
 use crate::{declared, flags::gate::SwitchGate};
 
-/// What a gate reads, by class, and the switch value behind it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Read {
     Awaiting(SwitchState),
@@ -37,9 +33,7 @@ fn name(safe: SafeState, literal: Option<&str>) -> String {
     format!("{}_{}", safe.as_str(), literal.unwrap_or("absent"))
 }
 
-/// What the matrix expects for one cell.
 fn expected(row: Row, safe: SafeState, literal: Option<&str>) -> Read {
-    // A settings floor engages the switch whatever is or is not published.
     if literal == Some("engaged") {
         return Read::Tripped;
     }

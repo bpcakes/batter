@@ -1,4 +1,3 @@
-//! The example's declared mode, run whole.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 
 use batter::settings::SettingsSource;

@@ -1,5 +1,4 @@
-//! Evaluation: every row of the reason table, written out, plus governance,
-//! foreign and not-owned handles and typed values.
+//! Evaluation reasons, governance and freshness.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -28,7 +27,6 @@ fn views_cross_threads() {
     shareable::<Decision<SwitchState>>();
 }
 
-/// Row: declared mode, literal present or absent.
 #[test]
 fn declared_mode_serves_the_literal_or_the_default() {
     let (catalog, h) = world();
@@ -85,7 +83,6 @@ fn declared_mode_serves_a_switch_its_safe_state_when_no_literal_is_present() {
     );
 }
 
-/// Row: a control plane is configured and nothing is published yet.
 #[test]
 fn before_the_first_publication_the_load_policy_decides() {
     let (catalog, h) = world();
@@ -96,7 +93,6 @@ fn before_the_first_publication_the_load_policy_decides() {
         revision: base.revision(),
     };
     assert_eq!(serve.source(), source);
-    // The base is served as the base, even where a setting supplied it.
     let served = serve.evaluate(&h.fast_path);
     assert_eq!(
         (
@@ -131,7 +127,6 @@ fn before_the_first_publication_the_load_policy_decides() {
     assert_eq!(base.error_count(ErrorCause::ProviderNotReady), 2);
 }
 
-/// Row: a published entry, and when it reads as stale.
 #[test]
 fn a_published_entry_is_static_unless_stale_or_from_the_file() {
     let (catalog, h) = world();
@@ -166,7 +161,6 @@ fn a_published_entry_is_static_unless_stale_or_from_the_file() {
         );
         assert_eq!(flag.source(), view.source(), "{label}");
         let switch = view.switch(&h.checkout_halt);
-        // checkout_halt holds its last state, so a stale view still serves the entry.
         assert_eq!(
             (switch.value(), switch.reason(), switch.layer()),
             (SwitchState::Engaged, reason, &Layer::Entry),
@@ -205,8 +199,6 @@ fn a_published_entry_is_static_unless_stale_or_from_the_file() {
     }
 }
 
-/// Row: no entry (a store loads an archived key as absent), held, or a row for
-/// another kind.
 #[test]
 fn without_a_usable_entry_the_base_is_served() {
     let (catalog, h) = world();
@@ -219,15 +211,10 @@ fn without_a_usable_entry_the_base_is_served() {
         &base,
         4,
         [
-            // `fast_path` has no row at all
-            // held: an encoding this build cannot read
             undecodable_row("checkout_style", "mode", "enum", 4),
-            // held: a well-formed row for a declaration the control plane never supplies
             flag_row(&h.debug_panel, Toggle::On, 2),
-            // a row for a key no declaration has, and one for a kind that does not own it
             undecodable_row("retired_flag", "mode", "toggle", 1),
             flag_row(&h.worker_mode, Toggle::On, 2),
-            // a held kill switch with nothing last published
             undecodable_row("checkout_halt", "switch", "switch", 4),
         ],
     );
@@ -282,12 +269,10 @@ fn without_a_usable_entry_the_base_is_served() {
     }
 }
 
-/// Row: a held kill switch with a last published state.
 #[test]
 fn a_held_switch_keeps_the_state_it_last_published() {
     let (catalog, h) = world();
     let base = base(catalog, &h.serving, &[]);
-    // The row was written at 3 and served by the snapshot read at 8.
     let first = snapshot(
         &base,
         8,
@@ -316,7 +301,6 @@ fn a_held_switch_keeps_the_state_it_last_published() {
         },
         "the source is the view's snapshot whichever layer supplied the value"
     );
-    // The carried state survives a second held read, keeping its original `since`.
     let again = Candidate::new(&scope, version(12))
         .row(undecodable_row("checkout_halt", "switch", "switch", 12))
         .carrying(&held)
@@ -329,7 +313,6 @@ fn a_held_switch_keeps_the_state_it_last_published() {
     );
 }
 
-/// Row: a switch engaged by its settings floor.
 #[test]
 fn an_engaged_literal_is_a_floor_a_released_literal_is_nothing() {
     let (catalog, h) = world();
@@ -386,7 +369,6 @@ fn an_engaged_literal_is_a_floor_a_released_literal_is_nothing() {
     );
 }
 
-/// Row: a stale view engaging an `EngageWhenStale` switch.
 #[test]
 fn a_stale_view_applies_each_switchs_stale_rule() {
     let (catalog, h) = world();
@@ -418,7 +400,6 @@ fn a_stale_view_applies_each_switchs_stale_rule() {
         (SwitchState::Released, Reason::Stale, &Layer::Entry),
         "HoldLastKnown keeps its served state"
     );
-    // A boot-time outage: nothing published and already stale.
     let boot = base.not_loaded_view(PrePublication::ServeDefaults, Freshness::Stale);
     assert_eq!(boot.switch(&h.export_halt).layer(), &Layer::StaleRule);
     assert_eq!(

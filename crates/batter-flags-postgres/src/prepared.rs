@@ -1,4 +1,3 @@
-//! Private transaction decisions. Public outcomes require native completion proof.
 use crate::{Deferral, Refusal, StoredState, UndeclaredBasis, WriteOutcome};
 use batter_flags_core::Version;
 use batter_sqlx::{PgCommitConfirmed, PgRollbackConfirmed};

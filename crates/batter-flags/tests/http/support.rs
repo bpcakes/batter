@@ -1,4 +1,3 @@
-//! Small HTTP fixture; requests always cross the sealed boundary.
 #![allow(dead_code, reason = "shared support; each HTTP test uses part of it")]
 
 use std::time::Duration;

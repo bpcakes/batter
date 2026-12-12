@@ -1,4 +1,3 @@
-//! Pin outcomes are read inside a native invocation, not a fabricated JobFlags.
 use super::*;
 use batter_flags_core::{CivilDate, Expiry, PinRejection, Pinned, PinnedResolution, Toggle};
 struct Check<F>(F);

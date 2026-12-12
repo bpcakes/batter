@@ -53,14 +53,7 @@ pub enum PeriodicFailure<E> {
 /// ```
 pub type PeriodicRun<E> = Result<(), PeriodicFailure<E>>;
 
-/// What a periodic run that returned `Ok` did.
-///
-/// A run registered with [`register_skippable_in`](super::register_skippable_in)
-/// returns `Ok(PeriodicOutcome::Ran)` when it did its work, and
-/// `Ok(PeriodicOutcome::Skipped)` when it decided not to, such as a run a
-/// tripped gate keeps out:
-/// counted in [`PeriodicSummary::skipped`](super::PeriodicSummary::skipped),
-/// never as a success, and never acknowledging startup.
+/// Outcome of an admitted run under [`register_skippable_in`](super::register_skippable_in).
 ///
 /// ```
 /// use batter_core::periodic::{PeriodicFailure, PeriodicOutcome};
@@ -69,24 +62,19 @@ pub type PeriodicRun<E> = Result<(), PeriodicFailure<E>>;
 ///     if !gate_open {
 ///         return Ok(PeriodicOutcome::Skipped);
 ///     }
-///     // The work.
 ///     Ok(PeriodicOutcome::Ran)
 /// }
 /// assert_eq!(run(false).unwrap(), PeriodicOutcome::Skipped);
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeriodicOutcome {
-    /// The run did its work.
+    /// Completed the scheduled work. This counts toward first-success startup.
     Ran,
-    /// The run did not do its work this time.
+    /// Counts as an invocation without recording success or acknowledging startup.
     Skipped,
 }
 
-/// The success value of a periodic run: `()` for a run that did its work, or
-/// a [`PeriodicOutcome`] for one registered with
-/// [`register_skippable_in`](super::register_skippable_in).
 pub(crate) trait PeriodicSuccess: Send + 'static {
-    /// What the run did.
     fn outcome(self) -> PeriodicOutcome;
 }
 

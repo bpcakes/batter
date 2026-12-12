@@ -1,5 +1,4 @@
-//! Catalog build rules: required settings, retired names, invariants and
-//! flag value types.
+//! Required settings, retired names and catalog invariants.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -75,7 +74,6 @@ fn required_settings_are_validated_names_outside_the_prefix() {
         twice,
         Err(BuildError::DuplicateRequiresSettings { variant: "on", .. })
     ));
-    // A name sharing the prefix's letters but not its namespace is outside it.
     new_checkout(&mut builder)
         .requires_settings(Toggle::On, &["PAYMENT_URL", "FLAGSHIP_URL"])
         .declare()
@@ -89,8 +87,6 @@ fn required_settings_are_validated_names_outside_the_prefix() {
     assert_eq!(names, ["FLAGSHIP_URL", "PAYMENT_URL"]);
 }
 
-/// The store's jsonb cannot hold NUL: a catalog with one could never be
-/// published, so it is refused here rather than at every heartbeat.
 #[test]
 fn a_migration_note_holding_nul_is_refused() {
     let mut builder = vocabulary_builder();
@@ -117,7 +113,6 @@ fn retired_names_are_validated_and_never_in_use() {
         builder.retired("ENABLE_X", "again"),
         Err(BuildError::DuplicateRetiredName { .. })
     ));
-    // A retired name under the prefix is a declared flag's name only once declared.
     builder
         .retired("FLAG_OLD_MODE", "use FLAG_STRICT_MODE")
         .unwrap();
@@ -158,7 +153,6 @@ fn retired_names_are_validated_and_never_in_use() {
     assert_eq!(catalog.retired()[0].migration_note(), "set FLAG_X instead");
 }
 
-/// A catalog with the flags the relationship tests relate.
 struct Related {
     builder: CatalogBuilder,
     payments: batter_flags_core::ModeFlag<Toggle>,
@@ -204,7 +198,6 @@ fn a_relationship_names_this_catalog_and_two_different_flags() {
         ..
     } = related();
 
-    // A handle of another catalog, on either side.
     let foreign_other = builder.requires(&checkout, Checkout::Express, &foreign, Toggle::On);
     assert!(
         matches!(foreign_other, Err(BuildError::ForeignHandle { handle, .. }) if handle.as_str() == "payments_v2")
@@ -213,7 +206,6 @@ fn a_relationship_names_this_catalog_and_two_different_flags() {
     assert!(
         matches!(foreign_flag, Err(BuildError::ForeignHandle { key, .. }) if key.as_str() == "payments_v2")
     );
-    // A flag cannot be related to itself.
     let itself = builder.requires(&checkout, Checkout::Express, &checkout, Checkout::Express);
     assert!(
         matches!(itself, Err(BuildError::SelfInvariant { key }) if key.as_str() == "checkout_style")
@@ -284,7 +276,6 @@ fn relationships_are_stored_sorted_on_the_flag_they_were_stated_on() {
     let catalog = builder.build();
     let invariants = catalog.declaration("checkout_style").unwrap().invariants();
     assert_eq!(invariants.len(), 2);
-    // Invariants sort by rule tag text: conflicts before requires.
     assert_eq!(invariants[0].rule(), InvariantRule::Conflicts);
     assert_eq!(invariants[1].rule(), InvariantRule::Requires);
     assert_eq!(
@@ -357,7 +348,6 @@ fn flag_value_types_are_checked_at_declaration() {
         VariantsError::DefaultUndeclared { .. }
     ));
 
-    // A value outside VARIANTS cannot be named by an invariant or required settings.
     let partial = builder
         .mode_flag("partial", Partial::Listed)
         .declare()
@@ -388,9 +378,6 @@ fn flag_value_types_are_checked_at_declaration() {
     ));
 }
 
-/// Two values that share the variant name `first`, as a copy-pasted match
-/// arm would produce. Every listed name round-trips, so only a supplied
-/// value's identity can be wrong.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Shadowed {
     First,
@@ -420,7 +407,6 @@ impl FlagValue for Shadowed {
 #[test]
 fn typed_values_keep_their_identity() {
     let mut builder = vocabulary_builder();
-    // A default that shares a listed name with another value is refused.
     let default = builder.mode_flag("a", Shadowed::Shadow).declare();
     assert_eq!(
         cause(default),
@@ -433,7 +419,6 @@ fn typed_values_keep_their_identity() {
         .declare()
         .unwrap();
     let toggle = builder.mode_flag("toggle", Toggle::Off).declare().unwrap();
-    // So are aliased values on either side of an invariant and in required settings.
     let subject = builder
         .mode_flag("subject", Shadowed::First)
         .declare()
@@ -460,7 +445,6 @@ fn typed_values_keep_their_identity() {
             ..
         })
     ));
-    // The value that owns the name is accepted in each position.
     let accepted = builder
         .mode_flag("accepted", Shadowed::Second)
         .requires_settings(Shadowed::First, &["PAYMENT_URL"])

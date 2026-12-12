@@ -1,10 +1,8 @@
 use std::{error::Error, fmt, future::Future};
 use tokio::time::Instant;
 
-/// A bounded native operation's failure, without inventing database evidence.
-/// `F` is the ordinary boundary failure; `E` is an already observed application
-/// rejection retained when its recovery cannot acknowledge before the deadline.
-/// Every deadline path retires its owner. Retirement proves no remote rollback.
+/// Bounded operation failure. `E` retains an observed application rejection when recovery times
+/// out. Expiry retires the owner without proving remote rollback.
 pub enum PgDeadlineError<F, E> {
     /// Deadline before a complete application rejection was observed, or while
     /// validating an otherwise successful provisional result.

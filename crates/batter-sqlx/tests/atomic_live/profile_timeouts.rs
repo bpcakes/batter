@@ -52,8 +52,6 @@ async fn transaction_profiles_distinguish_startup_defaults_session_settings_and_
         assert_eq!(values(&mut connection).await?, (20_000, 30_000));
         discard_all(&mut connection).await?;
         assert_eq!(values(&mut connection).await?, (10_000, 15_000));
-        // A cap tightens the declared timeout even over different startup defaults. Re-capping
-        // can tighten the bound and cannot widen an earlier cap.
         for (first, second, expected) in [(20, 30, 11_000), (5, 8, 5_000), (20, 3, 3_000)] {
             let cap = |seconds| Duration::from_secs(seconds);
             let profile = complete(&login, cap(11), cap(16))

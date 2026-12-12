@@ -1,7 +1,4 @@
-//! Control-plane invariants: a published entry that would leave a
-//! `requires`, `conflicts` or `both_or_none` invariant unmet is held and
-//! serves the declared base, so a snapshot never serves a pair declared mode
-//! refuses to start with.
+//! Holds for published values that violate catalog invariants.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -19,15 +16,6 @@ use batter_flags_core::{
 };
 use world::{Literal, base, flag_row, snapshot};
 
-/// The flags of [`relations`].
-///
-/// | declaration | relation |
-/// | --- | --- |
-/// | `ledger_v2` | `on` requires `ledger_audit` `on`, whose `on` needs `AUDIT_SINK_URL` |
-/// | `stage_three` | `on` requires `ledger_v2` `on` |
-/// | `fast_lane` | `on` conflicts with `slow_lane` `on` |
-/// | `pair_a` | both or none with `pair_b` |
-/// | `serving_side` | owned by `serving`; `on` requires the `worker`-only `worker_side` `on` |
 struct Flags {
     serving: ProcessKind,
     ledger_v2: ModeFlag<Toggle>,
@@ -108,7 +96,6 @@ fn unmet(keys: &[&str]) -> Vec<(String, HoldCause)> {
         .collect()
 }
 
-/// What `flag` serves from `snapshot`, with its reason and layer.
 fn served(
     base: &Base,
     snapshot: &Arc<Snapshot>,
@@ -134,7 +121,6 @@ fn a_dependent_published_without_what_it_requires_is_held_at_its_base() {
         (Toggle::Off, Reason::Default, Layer::Base),
         "the held dependent serves its declared base"
     );
-    // Once what it requires is published too, both are served.
     let both = snapshot(
         &base,
         4,
@@ -148,7 +134,6 @@ fn a_dependent_published_without_what_it_requires_is_held_at_its_base() {
         served(&base, &both, &f.ledger_v2),
         (Toggle::On, Reason::Static, Layer::Entry)
     );
-    // Taking the requirement away again holds the dependent, not the requirement.
     let withdrawn = snapshot(
         &base,
         5,
@@ -176,7 +161,6 @@ fn holding_one_flag_holds_whatever_required_it_in_turn() {
             flag_row(&f.ledger_v2, Toggle::On, 2),
         ],
     );
-    // `ledger_v2` lacks `ledger_audit`, and `stage_three` then lacks `ledger_v2`.
     assert_eq!(held(&chain), unmet(&["ledger_v2", "stage_three"]));
     assert_eq!(
         served(&base, &chain, &f.stage_three),
@@ -187,7 +171,6 @@ fn holding_one_flag_holds_whatever_required_it_in_turn() {
 #[test]
 fn a_requirement_turned_off_under_a_dependent_on_in_the_base_is_held_instead() {
     let (catalog, f) = relations();
-    // The settings turned both on; the control plane then turns the requirement off.
     let base = base(
         catalog,
         &f.serving,
@@ -270,7 +253,6 @@ fn a_both_or_none_pair_is_served_only_together() {
 fn an_invariant_on_a_flag_another_kind_owns_is_not_judged() {
     let (catalog, f) = relations();
     let base = base(catalog, &f.serving, &[]);
-    // `worker_side` is the worker's: this process cannot know what it serves.
     let read = snapshot(&base, 3, [flag_row(&f.serving_side, Toggle::On, 2)]);
     assert_eq!(held(&read), []);
     assert_eq!(
@@ -287,7 +269,6 @@ fn a_held_entry_keeps_its_first_cause_before_any_invariant_is_judged() {
         &f.serving,
         &[Literal::SettingsAbsent("ledger_audit", "on")],
     );
-    // `ledger_audit` on is held for its settings, so `ledger_v2` lacks it.
     let read = snapshot(
         &base,
         3,
@@ -305,7 +286,6 @@ fn a_held_entry_keeps_its_first_cause_before_any_invariant_is_judged() {
     );
 }
 
-/// `a` on conflicts with `b` on, and `b` on with `c` on, declared in `order`.
 fn chain_in(order: [&str; 3]) -> (Catalog, ProcessKind, Vec<ModeFlag<Toggle>>) {
     let (mut builder, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -318,7 +298,6 @@ fn chain_in(order: [&str; 3]) -> (Catalog, ProcessKind, Vec<ModeFlag<Toggle>>) {
         .collect();
     flags.sort_by(|a, b| a.0.cmp(&b.0));
     let flags: Vec<_> = flags.into_iter().map(|(_, flag)| flag).collect();
-    // State the relationships in the declaration order too.
     let pairs = [(0, 1), (1, 2)];
     for &(left, right) in if order[0] == "a" {
         &pairs[..]
@@ -361,7 +340,6 @@ fn a_judgement_that_no_hold_can_meet_is_reported_unresolved() {
     use batter_flags_core::FlagStanding;
     let (catalog, _) = relations();
     let manifest = catalog.manifest();
-    // Both stand fixed on, so `fast_lane`'s conflict cannot be met.
     let judgement = manifest.invariant_holds("serving", |entry| {
         Some(match entry.key().as_str() {
             "fast_lane" | "slow_lane" => FlagStanding::Fixed("on"),

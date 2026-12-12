@@ -1,4 +1,4 @@
-//! A real server rejection followed by a missing savepoint recovery acknowledgement.
+//! Server rejection followed by a missing savepoint recovery acknowledgement.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,

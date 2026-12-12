@@ -73,8 +73,6 @@ async fn disabled_response(app: &InProcessClient, method: Method, path: &str) {
 #[tokio::test]
 async fn default_gate_covers_native_declared_and_all_guarded_fallbacks_method_blindly() {
     let control = ready();
-    // The default Axum fallback and the explicit root/nested fallback paths
-    // differ internally; exercise both, with and without declared dispatch.
     for declared in [false, true] {
         for custom_fallback in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -283,9 +281,6 @@ async fn absent_and_wrong_typed_views_are_sanitized_internal_failures() {
     }
 }
 
-/// A handler that extracts a view no gate of its group captured gets the
-/// sanitized 500, and its completion event names the wiring error, so it is
-/// told apart from a server fault in the logs.
 #[test]
 fn an_unmatched_gate_view_is_named_in_the_completion_event() {
     for gated in [false, true] {

@@ -1,6 +1,3 @@
-//! What an operator reads: every key the store holds or a retained catalog
-//! declares, and the guard every read runs inside its own snapshot.
-
 use crate::{
     ErrorClass, PooledStore, REQUIRED_SCHEMA_REVISION, RevisionGuard, StoreError, StoredState,
     WriteId,
@@ -90,13 +87,8 @@ pub struct KeyListing {
 }
 
 impl PooledStore {
-    /// Refuses a standby and a schema older than this build requires, by one
-    /// plain read with no explicit lock. An absent schema reads as revision 0.
-    ///
-    /// [`keys`](Self::keys), [`key`](Self::key), [`history`](Self::history)
-    /// and the fleet reads make the same checks inside their own snapshot, so
-    /// a command need not call this first; it answers "can this store be
-    /// used" without reading anything else.
+    /// Checks primary status and schema revision without an explicit lock. An absent schema has
+    /// revision zero. Operator reads repeat both checks inside their own snapshots.
     pub async fn preflight(&self, deadline: Instant) -> Result<(), StoreError> {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         PgReadOnlySnapshot::inspect_until(&self.pool, deadline, async |sql| {
@@ -106,9 +98,6 @@ impl PooledStore {
         .map_err(snapshot_error)
     }
 
-    /// The checks every operator read makes first, in the snapshot it reads:
-    /// the store's timeouts, a primary, and an installed schema this build can
-    /// read. A missing table or schema reads as revision 0.
     pub(crate) async fn read_guard(
         &self,
         sql: &mut PgReadOnlySql<'_>,

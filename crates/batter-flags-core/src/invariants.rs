@@ -1,11 +1,3 @@
-//! The one invariant judgement: which published flags a process holds so
-//! that every cross-flag invariant between flags it owns is met.
-//!
-//! Snapshot validation runs it over what a view would serve, and a writer
-//! replays it over a manifest and the stored rows through
-//! [`Manifest::invariant_holds`](crate::Manifest::invariant_holds), so the two
-//! cannot disagree about which flag an unmet invariant holds.
-
 use crate::{declaration::InvariantRule, key::FlagKey};
 
 /// What a release or mode flag serves before invariants are judged.
@@ -30,7 +22,6 @@ impl<'a> FlagStanding<'a> {
         }
     }
 
-    /// What a hold leaves the flag serving; `None` when nothing can be held.
     fn held(self) -> Option<Self> {
         match self {
             Self::Published { base, .. } => Some(Self::Fixed(base)),
@@ -39,7 +30,6 @@ impl<'a> FlagStanding<'a> {
     }
 }
 
-/// One invariant between two judged flags, by their positions.
 pub(crate) struct Relation<'a> {
     pub(crate) rule: InvariantRule,
     pub(crate) flag: usize,
@@ -55,15 +45,12 @@ impl Relation<'_> {
     }
 }
 
-/// A flag the judgement held, and the relation that held it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Hold {
     pub(crate) flag: usize,
     pub(crate) relation: usize,
 }
 
-/// What the judgement decided: the holds it made, and the relations it left
-/// unmet because neither flag could be held.
 pub(crate) struct Judgement {
     pub(crate) holds: Vec<Hold>,
     #[cfg_attr(
@@ -76,18 +63,8 @@ pub(crate) struct Judgement {
     pub(crate) unresolved: Vec<usize>,
 }
 
-/// Holds published flags until every relation is met.
-///
-/// Relations are visited in a canonical order, by the declaring flag's key,
-/// the rule, the variant, the other flag's key and its variant, so the
-/// outcome depends on what the catalog states and never on the order its
-/// declarations were made in. For an unmet relation the flag held is, in
-/// this order, the flag it is declared on or the other flag: the first
-/// holdable one whose base meets the relation against the other's served
-/// variant, else the first holdable one. A hold can leave another relation
-/// unmet, so the visit repeats; each round holds at least one more flag, so
-/// it ends. A relation no hold can meet, both its flags fixed, is returned
-/// as unresolved.
+// Canonical traversal makes the choice of held flag independent of declaration order. A hold
+// can break another relation, but each repeat fixes at least one more flag at its base.
 pub(crate) fn judge(
     keys: &[&FlagKey],
     standings: &[FlagStanding<'_>],
@@ -111,7 +88,6 @@ pub(crate) fn judge(
                 b.other_variant,
             ))
     });
-    // A hold is the one transition: a published flag becomes fixed at its base.
     let mut standings = standings.to_vec();
     let mut holds = Vec::new();
     loop {
@@ -142,8 +118,6 @@ pub(crate) fn judge(
     }
 }
 
-/// The flag to hold for `relation`, with what the hold leaves it serving,
-/// if the relation is unmet and a hold is possible.
 fn unmet<'a>(
     relation: &Relation<'_>,
     standings: &[FlagStanding<'a>],

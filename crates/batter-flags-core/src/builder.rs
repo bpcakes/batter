@@ -1,5 +1,3 @@
-//! The catalog builder: vocabularies, declarations and retired names.
-
 mod draft;
 mod kinds;
 mod relations;
@@ -21,15 +19,8 @@ use crate::{
     vocabulary::{CatalogId, EnvironmentClass, ProcessKind},
 };
 
-/// Builds a [`Catalog`]: the one declaration of every flag, kill switch,
-/// process kind, environment class and retired name an application has.
-///
-/// Each declaration method returns a declaration builder whose `declare`
-/// validates it and mints its handle. Relationships between two declared flags
-/// are stated on the builder afterwards, with [`requires`](Self::requires),
-/// [`conflicts`](Self::conflicts) and [`both_or_none`](Self::both_or_none),
-/// because they need both handles; [`build`](Self::build) validates the whole
-/// catalog and returns it.
+/// Builds the catalog and issues typed handles when a declaration succeeds. Use both handles to
+/// define relationships before calling [`build`](Self::build).
 ///
 /// ```
 /// use batter_flags_core::{
@@ -64,27 +55,17 @@ pub struct CatalogBuilder {
     pub(crate) prefix: SettingsPrefix,
     pub(crate) process_kinds: Vec<ProcessKind>,
     pub(crate) environment_classes: Vec<EnvironmentClass>,
-    /// Declaration order; a handle's index points here.
     pub(crate) entries: Vec<Entry>,
     pub(crate) keys: BTreeMap<FlagKey, usize>,
     pub(crate) retired: BTreeMap<SettingName, Retired>,
 }
 
 impl CatalogBuilder {
-    /// Starts a catalog whose flags read settings under `prefix`, with its
-    /// first process kind and environment class, and returns their handles.
-    ///
-    /// A catalog without either could never be resolved by a process, so it
-    /// cannot be started without them; add more with
-    /// [`process_kind`](Self::process_kind) and
-    /// [`environment_class`](Self::environment_class). The prefix is part of
-    /// the catalog digest and the manifest. Declared mode refuses every name
-    /// under the prefix that the catalog does not declare.
+    /// Starts a catalog with a settings prefix, process kind and environment class. Declared
+    /// mode rejects unknown names under this prefix.
     ///
     /// # Errors
-    ///
-    /// As for [`process_kind`](Self::process_kind) and
-    /// [`environment_class`](Self::environment_class).
+    /// Rejects invalid process or environment names.
     pub fn new(
         prefix: SettingsPrefix,
         process_kind: &str,
@@ -104,13 +85,10 @@ impl CatalogBuilder {
         Ok((builder, kind, class))
     }
 
-    /// Declares a process kind and returns the only value that names it.
+    /// Declares a process kind and returns its catalog handle.
     ///
     /// # Errors
-    ///
-    /// [`BuildError::InvalidProcessKind`] for a name outside
-    /// `[a-z][a-z0-9_]{0,63}`, [`BuildError::DuplicateProcessKind`] for a name
-    /// this catalog already declared.
+    /// The name must be unique and match `[a-z][a-z0-9_]{0,63}`.
     pub fn process_kind(&mut self, name: &str) -> Result<ProcessKind, BuildError> {
         let name = vocabulary_name(name).map_err(|cause| BuildError::InvalidProcessKind {
             name: Box::from(name),
@@ -126,13 +104,10 @@ impl CatalogBuilder {
         Ok(kind)
     }
 
-    /// Declares an environment class and returns the only value that names it.
+    /// Declares an environment class and returns its catalog handle.
     ///
     /// # Errors
-    ///
-    /// [`BuildError::InvalidEnvironmentClass`] for a name outside
-    /// `[a-z][a-z0-9_]{0,63}`, [`BuildError::DuplicateEnvironmentClass`] for a
-    /// name this catalog already declared.
+    /// The name must be unique and match `[a-z][a-z0-9_]{0,63}`.
     pub fn environment_class(&mut self, name: &str) -> Result<EnvironmentClass, BuildError> {
         let name = vocabulary_name(name).map_err(|cause| BuildError::InvalidEnvironmentClass {
             name: Box::from(name),
@@ -152,11 +127,8 @@ impl CatalogBuilder {
         Ok(class)
     }
 
-    /// Starts a temporary release flag with its code default and its
-    /// mandatory expiry, the last valid UTC day.
-    ///
-    /// Expiry never changes a decision; [`Catalog::expired`] lists the flags
-    /// past it.
+    /// Starts a release flag with a code default and a last valid UTC day. [`Catalog::expired`]
+    /// reports expiry without changing decisions.
     pub fn release_flag<T: FlagValue>(
         &mut self,
         key: &str,
@@ -172,11 +144,8 @@ impl CatalogBuilder {
         ModeDeclaration::new(self, key, default)
     }
 
-    /// Starts a permanent kill switch with the state it serves where no entry
-    /// exists and what it does while its view is stale.
-    ///
-    /// Both are mandatory because each choice carries a disclosed hazard: see
-    /// [`SafeState`] and [`StaleRule`].
+    /// Starts a permanent kill switch. Choose a [`SafeState`] for missing entries and a
+    /// [`StaleRule`] for stale views.
     pub fn kill_switch(
         &mut self,
         key: &str,
@@ -186,20 +155,11 @@ impl CatalogBuilder {
         SwitchDeclaration::new(self, key, safe_state, stale_rule)
     }
 
-    /// Retires a setting name: declared mode fails startup while it is
-    /// present and reports `migration_note`.
-    ///
-    /// The name may lie under the flag prefix or outside it.
+    /// Retires a setting inside or outside the prefix. Declared startup fails with
+    /// `migration_note` if the setting is present.
     ///
     /// # Errors
-    ///
-    /// [`BuildError::InvalidRetiredName`] for a name outside the setting-name
-    /// grammar, [`BuildError::EmptyMigrationNote`] for a blank note,
-    /// [`BuildError::MigrationNoteContainsNul`] for a note holding NUL, which
-    /// the store could not publish,
-    /// [`BuildError::DuplicateRetiredName`] for a name retired twice and
-    /// [`BuildError::RetiredNameInUse`] for a declared flag's setting name or
-    /// a setting a variant requires.
+    /// Rejects invalid, reused or already retired names and blank or NUL-containing notes.
     pub fn retired(&mut self, name: &str, migration_note: &str) -> Result<(), BuildError> {
         let name = SettingName::new(name).map_err(|cause| BuildError::InvalidRetiredName {
             name: Box::from(name),

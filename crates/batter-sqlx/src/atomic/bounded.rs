@@ -3,11 +3,9 @@ use crate::{PgDeadlineError, deadline::until};
 use tokio::time::Instant;
 
 impl PgAtomicTransaction {
-    /// Run a savepoint operation under one absolute deadline, retaining an
-    /// observed application rejection across bounded recovery. Unlike wrapping
-    /// [`Self::operation`] in an outer timeout, recovery cannot erase that error.
-    /// All failures retire; no owner returns after a deadline. External future
-    /// cancellation still discards the result and proves no remote rollback.
+    /// Runs a savepoint operation and recovery under one deadline, retaining an observed
+    /// rejection if recovery times out. Expiry retires the owner. Dropping the outer future can
+    /// still lose the result.
     ///
     /// ```no_run
     /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {

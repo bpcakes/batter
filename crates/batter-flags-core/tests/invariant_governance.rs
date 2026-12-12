@@ -1,7 +1,4 @@
-//! Control-plane invariants under governance: a flag whose governing kill
-//! switch is engaged serves its code default, so a flag requiring it is held;
-//! a stale rule engaging a governor holds only in a stale view; and a base an
-//! engaged governor would break is reported before any snapshot.
+//! Invariant checks for flags governed by kill switches.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -29,8 +26,6 @@ fn unmet(keys: &[&str]) -> Vec<(String, HoldCause)> {
         .collect()
 }
 
-/// `dependent` on requires `governed` on; `governed` is a release flag
-/// governed by `halt`, a switch that engages when stale.
 fn governed_world() -> (
     Catalog,
     ProcessKind,
@@ -74,16 +69,13 @@ fn a_flag_requiring_one_its_engaged_switch_overrides_is_held_too() {
             world::switch_row(&halt, state, 3),
         ]
     };
-    // Released: both are served on.
     let released = snapshot(&base, 3, rows(batter_flags_core::SwitchState::Released));
     assert_eq!(held(&released), []);
-    // Engaged: `governed` serves its default, so `dependent` is held.
     let engaged = snapshot(&base, 4, rows(batter_flags_core::SwitchState::Engaged));
     assert_eq!(held(&engaged), unmet(&["dependent"]));
     let view = base.control_plane_view(&engaged, Freshness::Fresh).unwrap();
     assert_eq!(view.evaluate(&governed).value(), Toggle::Off);
     assert_eq!(view.evaluate(&dependent).value(), Toggle::Off);
-    // A settings floor engages it the same way.
     let (catalog, serving, dependent, governed, halt) = governed_world();
     let floored = world::base(
         catalog,
@@ -138,13 +130,11 @@ fn a_stale_rule_that_engages_a_governing_switch_holds_only_in_a_stale_view() {
 #[test]
 fn a_base_an_engaged_governor_would_break_is_reported_before_any_snapshot() {
     let (catalog, serving, ..) = governed_world();
-    // Without settings both serve their defaults, which always meet.
     assert!(
         base(catalog, &serving, &[])
             .governed_invariant_breaks()
             .is_empty()
     );
-    // Settings turn both on: engaging `halt` would serve `dependent` on alone.
     let (catalog, serving, ..) = governed_world();
     let both = base(
         catalog,

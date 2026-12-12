@@ -1,4 +1,4 @@
-//! PostgreSQL 18 migrations contracts.
+//! PostgreSQL 18 flags migrations.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -31,8 +31,6 @@ fn first_migration_checksum_is_immutable() {
     assert_eq!(REQUIRED_SCHEMA_REVISION, 2);
 }
 
-/// The keyed audit index is the second migration; it changes no column, so
-/// that migration left the required schema revision at 1.
 #[test]
 fn second_migration_checksum_is_immutable() {
     let checksum: String = Sha384::digest(INDEX_AUDIT_BY_FLAG_SQL.as_bytes())
@@ -66,7 +64,6 @@ fn publication_identity_migration_checksum_is_immutable() {
     );
 }
 
-/// The flags migrations this build ships.
 const MIGRATIONS: i64 = 3;
 fn host() -> Migrator {
     Migrator::with_migrations(vec![Migration::new(
@@ -270,7 +267,6 @@ const FLAGS_ON_PATH: &str = "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET s
 const DEFAULT_PATH: &str =
     "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I RESET search_path', current_database()); END $$";
 
-/// Sets or resets the leased database's `search_path` for new sessions.
 async fn database_search_path(f: &Fixture, statement: &'static str) {
     sqlx::query(statement).execute(&f.pool).await.unwrap();
 }
@@ -306,11 +302,6 @@ async fn migrate_refuses_a_session_whose_search_path_resolves_into_flags() {
     database_search_path(&f, FLAGS_ON_PATH).await;
     let pool = fresh_pool(&f).await;
     let store = PooledStore::new(pool.clone(), timing());
-    // No flags schema yet. The probe creates one only inside a transaction it
-    // rolls back, so even the first migration is refused before it runs.
-    // SQLx's migration lock is held elsewhere: only a refusal before the
-    // migrator can answer `SearchPath`, since the migrator itself would wait
-    // for the lock and fail on its lock budget.
     {
         use sqlx::migrate::Migrate;
         let mut holder = f.pool.acquire().await.unwrap();
@@ -327,7 +318,6 @@ async fn migrate_refuses_a_session_whose_search_path_resolves_into_flags() {
     );
     pool.close().await;
 
-    // A session whose path leaves `flags` out migrates.
     database_search_path(&f, DEFAULT_PATH).await;
     let pool = fresh_pool(&f).await;
     PooledStore::new(pool.clone(), timing())
@@ -337,8 +327,6 @@ async fn migrate_refuses_a_session_whose_search_path_resolves_into_flags() {
     assert_eq!(applied(&f).await, MIGRATIONS);
     pool.close().await;
 
-    // With the schema in place, the path is refused before the next
-    // migration as well, and nothing is applied twice.
     database_search_path(&f, FLAGS_ON_PATH).await;
     let pool = fresh_pool(&f).await;
     let again = PooledStore::new(pool.clone(), timing())

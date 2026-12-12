@@ -1,4 +1,3 @@
-//! The `BFSN` v1 format and how a file is judged against a base.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -19,8 +18,6 @@ use super::{
     read_file, scope_label,
 };
 
-/// The snapshot a file restores, through the same read and restore that
-/// registration uses.
 fn load(base: &Base, bytes: &[u8]) -> Result<Arc<Snapshot>, FileProblem> {
     let file = read_file(base, bytes)?;
     let (publisher, restored) =
@@ -72,8 +69,6 @@ fn file(base: &Base, entries: Vec<FileEntry>) -> FileSnapshot {
     }
 }
 
-/// The bytes the format document defines, assembled field by field without
-/// the encoder.
 fn by_hand(file: &FileSnapshot) -> Vec<u8> {
     let mut out = b"BFSN\x01".to_vec();
     out.extend_from_slice(&(file.scope.len() as u16).to_be_bytes());
@@ -111,7 +106,6 @@ fn the_encoder_and_parser_match_the_documented_layout() {
     let bytes = by_hand(&file);
     assert_eq!(encode(&file).unwrap(), bytes);
     assert_eq!(decode(&bytes).unwrap(), file);
-    // The fixed header: magic, format version, then the scope label's length.
     assert_eq!(&bytes[..7], b"BFSN\x01\x00\x0d");
     assert_eq!(&bytes[7..20], b"FLAG_:serving");
 }
@@ -144,8 +138,6 @@ fn damage_of_every_kind_is_refused_by_name() {
     assert_eq!(decode(&[]), Err(FileProblem::Truncated));
 }
 
-/// A file of `count` 1024-byte entries under a `scope_length` scope: 1023
-/// entries under a 909-byte scope fill the limit exactly.
 fn sized(scope_length: usize, count: usize) -> FileSnapshot {
     let entry = |index: usize| FileEntry {
         key: format!("k{index:06}"),
@@ -171,7 +163,6 @@ fn encoding_fills_the_limit_exactly_and_refuses_one_byte_more() {
     assert_eq!(decode(&full).unwrap(), sized(909, 1023));
     assert_eq!(encode(&sized(910, 1023)), Err(FileProblem::TooLarge));
     assert_eq!(encode(&sized(909, 1024)), Err(FileProblem::TooLarge));
-    // Far over the limit, refusal comes from the first entry past it.
     assert_eq!(encode(&sized(0, 1 << 16)), Err(FileProblem::TooLarge));
 }
 
@@ -179,7 +170,6 @@ fn encoding_fills_the_limit_exactly_and_refuses_one_byte_more() {
 fn a_usable_file_loads_as_persisted_and_is_matched_entry_by_entry() {
     let base = base();
     let mut other_catalog = file(&base, vec![halt(&base, "engaged")]);
-    // Another catalog digest is not foreign: entries are matched one by one.
     other_catalog.catalog_digest = [0; 32];
     other_catalog.manifest_digest = [1; 32];
     let snapshot = load(&base, &encode(&other_catalog).unwrap()).unwrap();
@@ -342,7 +332,6 @@ fn a_held_switch_is_written_with_its_carried_state_only_when_engaged() {
         );
         let candidate = Candidate::new(&scope, first).rows(vec![published]);
         assert_eq!(publisher.judge(candidate).publish(1), Disposition::Applied);
-        // Version 2 retags halt, so it is held, carrying the published state.
         let at = Version::new(2);
         let rows = vec![CandidateRow::new(
             "halt",
@@ -360,7 +349,6 @@ fn a_held_switch_is_written_with_its_carried_state_only_when_engaged() {
         let carried: Vec<_> = snapshot.carried().map(|kept| kept.state()).collect();
         assert_eq!(carried, [state], "the hold carries the published state");
         let file = super::file_of(&base, snapshot, &rows).unwrap();
-        // EntryValue has no Debug, so a failure never prints a state.
         let [entry] = file.entries.as_slice() else {
             panic!("only halt is written");
         };

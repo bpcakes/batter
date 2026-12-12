@@ -1,22 +1,6 @@
-//! The protected registration of the audited `PostgreSQL` control plane.
-//!
-//! [`register_in`] turns a [`Resolved`] into [`RegisteredFlags`]: it
-//! registers the loader that reads, validates and publishes snapshots
-//! (`flags.refresh`), the process heartbeat (`flags.presence`), the prune of
-//! expired rows (`flags.presence_prune`) and the stop marker that runs before
-//! the application's pool closes (`flags.presence.stopped`). Nothing else
-//! publishes to the returned flags.
-//!
-//! What a process serves before and between publications is the root's
-//! choice, made explicit: under [`LoadPolicy::unready_until_loaded`] it is not
-//! ready until a control-plane read is published, while
-//! [`LoadPolicy::start_on_defaults`] serves the declared base until then. A
-//! readiness condition narrows readiness further: [`Gate::Published`] declines
-//! the bare base but accepts a Stale publication, and [`Gate::Fresh`] accepts
-//! only a recently confirmed one. Without a condition, staleness is visible in
-//! [`RegisteredFlags::status`] and the `flags.load` events, and every view
-//! applies each switch's stale rule once its data is older than the maximum
-//! age.
+//! Registers PostgreSQL snapshot refresh, heartbeats, pruning and a stop marker that runs
+//! before pool cleanup. [`LoadPolicy`] controls startup. A [`Gate`] can require a published or
+//! fresh snapshot for readiness.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -61,9 +45,6 @@
 //! # Ok(()) }
 //! ```
 //!
-//! [`RegisteredFlags`] dereferences to [`Flags`], so it has the same surfaces
-//! and no way to read a view directly:
-//!
 //! ```compile_fail,E0624
 //! fn read(flags: &batter_flags::control_plane::RegisteredFlags) {
 //!     let _view = flags.capture();
@@ -106,16 +87,12 @@ use crate::{
     reader::Reader,
 };
 
-/// The component and finalizer names the control plane registers.
 pub(crate) const REFRESH: &str = "flags.refresh";
 pub(crate) const PRESENCE: &str = "flags.presence";
 pub(crate) const PRUNE: &str = "flags.presence_prune";
 pub(crate) const STOP_MARKER: &str = "flags.presence.stopped";
 
-/// Flags whose values a registered loader keeps current.
-///
-/// It dereferences to [`Flags`], the same surface declared mode has, and adds
-/// the loader's status and the readiness condition built on it.
+/// Loader-backed [`Flags`] with publication status and a readiness condition.
 pub struct RegisteredFlags {
     flags: Flags,
     shared: Arc<Shared>,
@@ -127,17 +104,14 @@ pub struct RegisteredFlags {
     last_good: LastGoodReader,
 }
 
-/// Where a registered loader's last-good status is read.
 enum LastGoodReader {
     Disabled,
     File(last_good::StatusReader),
 }
 
-/// The store a registered control plane reads and heartbeats through.
-///
-/// [`register_in`] verifies that [`batter_sqlx::pool_in`] registered the pool
-/// with that same target before it installs any flags work. Caller-owned pools,
-/// other owners and extracted cleanup stacks are refused.
+/// Pool for refresh and presence. [`register_in`] requires [`batter_sqlx::pool_in`] to have
+/// registered cleanup on the same target. Extracting the cleanup stack invalidates that
+/// ownership.
 #[derive(Clone, Debug)]
 pub struct ControlPlaneStore {
     store: ServingStore,
@@ -169,10 +143,8 @@ impl RegisteredFlags {
         self.shared.status(Instant::now())
     }
 
-    /// The readiness condition for `gate`, named `flags.snapshot` for either,
-    /// to pass to `ReadinessEvaluator::with_condition`. [`Gate::Fresh`]
-    /// implies [`Gate::Published`], so a root installs one, and adds it first,
-    /// because the first unsatisfied condition is the one reported.
+    /// Builds the `flags.snapshot` readiness condition. [`Gate::Fresh`] implies
+    /// [`Gate::Published`]. Only the first unmet condition is reported.
     pub fn readiness_condition(
         &self,
         gate: Gate,
@@ -217,10 +189,8 @@ impl RegisteredFlags {
         }
     }
 
-    /// The heartbeat component's runs so far. A heartbeat skipped while the
-    /// schema is behind, or after the stop marker recorded the stop, counts in
-    /// [`skipped`](PeriodicSummary::skipped), never in `succeeded`: it did not
-    /// reach the store, so `succeeded` counts heartbeats the store recorded.
+    /// Heartbeat results. A schema lag or recorded stop skips the heartbeat, so only heartbeats
+    /// recorded by the store count as successful.
     pub fn presence(&self) -> PeriodicSummary {
         self.presence.snapshot()
     }
@@ -266,11 +236,8 @@ pub enum RegisterError {
         /// The shortest allowance the cadence and the store's timing allow.
         minimum: Duration,
     },
-    /// The declared base breaks a cross-flag invariant once a governing kill
-    /// switch overrides a flag to its code default, a combination no hold
-    /// could meet, since the control plane can engage the switch at any time.
-    /// The settings name a literal the invariant cannot keep under the
-    /// override; change the settings or the catalog.
+    /// A governing switch could force a code default that breaks an invariant. Holding the
+    /// entry cannot repair the declared base.
     #[error(
         "the flags settings for {flag} break an invariant with {other} while a governing switch is engaged"
     )]
@@ -294,12 +261,8 @@ pub enum RegisterError {
     Registration(RegistrationError),
 }
 
-/// Registers the control plane for `resolved` and returns its flags.
-///
-/// Every input is validated, and every component and finalizer name checked,
-/// before anything is registered, so registration installs the whole loader
-/// or nothing: the stop marker's cleanup slot, the refresh, the heartbeat and
-/// the prune.
+/// Installs refresh, heartbeat, pruning and the stop finalizer together. Validates all inputs
+/// and registration names before installing any component.
 pub fn register_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     store: ControlPlaneStore,
@@ -330,7 +293,6 @@ fn register_with<T: RegistrationTarget + ?Sized>(
     policy: LoadPolicy,
     presence: Presence,
 ) -> Result<RegisteredFlags, RegisterError> {
-    // Validate everything before registering anything.
     let budgets = Budgets::for_policy(store.timing(), &policy);
     let startup = policy.startup(budgets)?;
     let timing = policy.timing();
@@ -382,8 +344,8 @@ fn register_with<T: RegistrationTarget + ?Sized>(
         budgets.refresh,
         startup,
     )?;
-    // Every name is checked while this exclusive authority is held, so the
-    // registrations below cannot be refused part way.
+    // Keep the exclusive registration borrow across the name checks and installation to prevent
+    // partial registration.
     target
         .registration()
         .check_names(&[REFRESH, PRESENCE, PRUNE], &[STOP_MARKER])
@@ -412,9 +374,6 @@ fn register_with<T: RegistrationTarget + ?Sized>(
     })
 }
 
-/// The publisher, restored from a usable last-good file before the driver
-/// starts, so the first view of every surface sees it. A file that cannot be
-/// used is recorded and publishes nothing.
 fn restore_file(
     base: &Base,
     scope: &ValidationScope,

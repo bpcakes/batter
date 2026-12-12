@@ -1,16 +1,9 @@
-//! The UTC calendar date that expiry is declared and compared against.
-//!
-//! This crate reads no clock. A root passes the date it read, and tests pass a
-//! fixed one, so expiry never depends on where or when a check runs.
-
 use std::{fmt, str::FromStr, time::Duration};
 
 use thiserror::Error;
 
-/// A proleptic Gregorian calendar date, year 1 to 9999, with no time or zone.
-///
-/// Displays and parses as `YYYY-MM-DD`. With the `serde` feature it is a
-/// string in that form.
+/// Proleptic Gregorian date in years 1 through 9999. Text and optional Serde representations
+/// use `YYYY-MM-DD`.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CivilDate {
     year: u16,
@@ -19,12 +12,10 @@ pub struct CivilDate {
 }
 
 impl CivilDate {
-    /// Validates and constructs a date.
+    /// Constructs a Gregorian date.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the year is outside 1..=9999, the month outside
-    /// 1..=12 or the day outside the month's length in that year.
+    /// Rejects years outside `1..=9999` and invalid months or days.
     pub fn new(year: u16, month: u8, day: u8) -> Result<Self, CivilDateError> {
         if !(1..=9999).contains(&year) {
             return Err(CivilDateError::Year { year });
@@ -54,10 +45,10 @@ impl CivilDate {
         self.day
     }
 
-    /// The UTC date of an instant given as its distance from the Unix epoch.
+    /// Converts elapsed time since the Unix epoch to a UTC date.
     ///
-    /// A pure conversion: this crate reads no clock, so a root that wants
-    /// today's date reads the system clock itself and passes the result.
+    /// # Errors
+    /// Returns [`CivilDateError::OutOfRange`] after 9999-12-31.
     ///
     /// ```
     /// use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,14 +58,9 @@ impl CivilDate {
     /// let date = CivilDate::from_unix_time(Duration::from_secs(1_793_750_400)).unwrap();
     /// assert_eq!(date.to_string(), "2026-11-04");
     ///
-    /// // At a root:
     /// let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     /// let _today = CivilDate::from_unix_time(since_epoch).unwrap();
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CivilDateError::OutOfRange`] for an instant after 9999-12-31.
     pub fn from_unix_time(since_epoch: Duration) -> Result<Self, CivilDateError> {
         const SECONDS_PER_DAY: u64 = 86_400;
         // Days from 0000-03-01 to 1970-01-01 in the proleptic Gregorian calendar.
@@ -207,13 +193,8 @@ pub enum CivilDateError {
     OutOfRange,
 }
 
-/// The last valid UTC day of a release flag.
-///
-/// Expiry is manifest metadata for the people who clean release flags up. It
-/// never changes a decision and never fails production startup:
-/// [`Catalog::expired`](crate::Catalog::expired) lists the flags whose last
-/// valid day lies before the date a caller passes, and declared mode reports
-/// them once at WARN.
+/// Last valid UTC day of a release flag. [`Catalog::expired`](crate::Catalog::expired) reports
+/// expired flags without changing decisions or failing startup.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Expiry(CivilDate);
 

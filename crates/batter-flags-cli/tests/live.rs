@@ -1,5 +1,4 @@
-//! The operator command against a disposable PostgreSQL 18 database, spawned
-//! as a binary over catalogs that real heartbeats published.
+//! Operator commands against PostgreSQL 18.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![allow(clippy::expect_used, reason = "a panic fails the test")]
@@ -74,7 +73,6 @@ async fn refused_writes_exit_3_and_write_nothing() {
     assert_eq!(accepted.code, 0, "{accepted:?}");
     let accepted = accepted.json();
     assert_eq!(accepted["outcome"], "written");
-    // An accepted coordinated flip is named in the outcome and warned about.
     assert_eq!(accepted["data"]["deferral"]["flip"], "coordinated");
     let warnings = accepted["warnings"].as_array().unwrap();
     assert!(
@@ -158,8 +156,6 @@ async fn the_read_commands_report_revisions_filters_history_and_the_fleet() {
         0,
         "an absent key is revision 0"
     );
-    // A key neither stored nor declared has no kind or value type: null, not
-    // an empty string.
     let unknown = db.cli_args(&["show", "never_declared"]);
     assert_eq!(unknown.code, 0, "{unknown:?}");
     let unknown = unknown.json();
@@ -207,7 +203,6 @@ async fn the_read_commands_report_revisions_filters_history_and_the_fleet() {
     let history = db.cli_args(&["history", "fast_path"]).json();
     assert_eq!(history["data"][0]["actor"], "ops");
     assert_eq!(history["data"][0]["version"], 1);
-    // The event carries the audit row's own timestamp, as RFC 3339.
     let recorded =
         chrono::DateTime::parse_from_rfc3339(history["data"][0]["recorded_at"].as_str().unwrap())
             .unwrap();
@@ -243,9 +238,6 @@ async fn the_read_commands_report_revisions_filters_history_and_the_fleet() {
     db.close().await;
 }
 
-/// The command reads one bounded page: by default the newest, so the event an
-/// uncertain write points to is shown however long the history is, with a
-/// warning that older events are retained; `--after` walks them forward.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn history_shows_the_newest_page_and_walks_older_events_forward() {
@@ -329,17 +321,14 @@ async fn no_sentinel_reaches_either_stream() {
     const SENTINEL: &str = "SENTINEL-7f3a";
     let db = Database::seeded().await;
     let cases: Vec<(String, Vec<&str>)> = vec![
-        // Connection refused.
         (
             format!("postgres://ops:{SENTINEL}@127.0.0.1:1/flags?sslmode=disable"),
             vec!["show", "fast_path"],
         ),
-        // URL policy refusal.
         (
             format!("postgres://ops:{SENTINEL}@db.example.invalid/flags?sslmode=disable"),
             vec!["show", "fast_path"],
         ),
-        // A guard refusal over a live connection, with the sentinel in the reason.
         (
             db.url_with_password(SENTINEL),
             vec![
@@ -427,7 +416,6 @@ fn arguments_are_validated_before_any_connection() {
 
 #[test]
 fn a_signal_during_a_stalled_preflight_ends_the_command_at_once() {
-    // A server that accepts and never answers holds the preflight open.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
         "postgres://ops@{}/flags?sslmode=disable",

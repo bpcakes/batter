@@ -1,6 +1,3 @@
-//! Writing the last-good file: one writer at a time, under a directory lock,
-//! through a fixed temporary file and a rename.
-
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -17,13 +14,10 @@ use super::{
     path::{Initial, read_bounded},
 };
 
-/// The special first-write authority is tied to the opened startup file.
 #[derive(Clone)]
 enum Written {
     Startup(Arc<SnapshotDirectory>),
-    /// The first publication preserved another writer's file.
     Preserved,
-    /// The last version this process replaced, even if syncing failed.
     At(u64),
 }
 
@@ -36,29 +30,21 @@ impl Written {
     }
 }
 
-/// The latest publication offered, and what became of it. Every variant but
-/// `Empty` names its version: offering that version again, as each confirming
-/// read does, changes nothing, and only a newer publication replaces it.
 enum Queue {
-    /// Nothing has been offered yet.
     Empty,
-    /// The latest publication needs no write: it was written, or the file on
-    /// disk was already newer.
-    Settled { version: u64 },
-    /// The latest publication not yet written, and why the last attempt at it
-    /// failed. It is retried every run, whatever that run read, until it is
-    /// written or a newer one replaces it.
+    Settled {
+        version: u64,
+    },
     Waiting {
         file: Arc<FileSnapshot>,
         failure: Option<PersistFailure>,
     },
-    /// The latest publication does not fit the file, so it is never retried;
-    /// a newer publication replaces it.
-    TooLarge { version: u64 },
+    TooLarge {
+        version: u64,
+    },
 }
 
 impl Queue {
-    /// The version of the publication this queue holds or has settled.
     fn version(&self) -> Option<u64> {
         match self {
             Self::Empty => None,
@@ -67,8 +53,6 @@ impl Queue {
         }
     }
 
-    /// Whether a publication of `version` replaces this queue's: only a
-    /// newer one does.
     fn admits(&self, version: u64) -> bool {
         self.version().is_none_or(|held| held < version)
     }
@@ -78,22 +62,17 @@ struct State {
     written: Written,
     queue: Queue,
     phase: Phase,
-    /// The number the next selection takes.
     selections: u64,
 }
 
-/// Whether a write is in flight, which selection owns it and the version it
-/// writes.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
     Ready,
     Writing { selection: u64, version: u64 },
 }
 
-/// Exclusive ownership of one selected write. Finishing records the outcome
-/// and releases admission in one critical section; destruction releases it
-/// only if this selection still holds it, even if encoding, blocking-task
-/// delivery or the write itself unwinds.
+// A late destructor may release only its own selection. A newer write can already own the slot
+// after settlement.
 struct Selected {
     state: Arc<Mutex<State>>,
     file: Arc<FileSnapshot>,
@@ -118,10 +97,8 @@ impl Selected {
                 }
                 self.settle(&mut state, self.settled());
             }
-            // The rename replaced the file and only its durability is in
-            // doubt, so the first-write authority is spent: the retry, which
-            // stays queued, must not replace a newer file another process
-            // writes meanwhile.
+            // Rename already replaced the file. A durability failure cannot restore permission
+            // to overwrite the startup version.
             Err(PersistFailure::NotDurable) => {
                 state.written = Written::At(self.file.version);
                 self.failed(&mut state, PersistFailure::NotDurable);
@@ -134,14 +111,12 @@ impl Selected {
         outcome
     }
 
-    /// The queue once this write's publication needs no further write.
     fn settled(&self) -> Queue {
         Queue::Settled {
             version: self.file.version,
         }
     }
 
-    /// Records that this publication can never be written to the file.
     fn too_large(self) {
         let mut state = lock(&self.state);
         let version = self.file.version;
@@ -149,8 +124,6 @@ impl Selected {
         self.release(&mut state);
     }
 
-    /// Replaces the queue with `next` if it still holds this write's
-    /// publication.
     fn settle(&self, state: &mut State, next: Queue) {
         if let Queue::Waiting { file, .. } = &state.queue
             && file.version == self.file.version
@@ -159,8 +132,6 @@ impl Selected {
         }
     }
 
-    /// Records why this attempt failed, if the queue still holds its
-    /// publication.
     fn failed(&self, state: &mut State, failure: PersistFailure) {
         if let Queue::Waiting {
             file,
@@ -172,7 +143,6 @@ impl Selected {
         }
     }
 
-    /// Releases admission if this selection still holds it.
     fn release(&self, state: &mut State) {
         if let Phase::Writing { selection, .. } = state.phase
             && selection == self.selection
@@ -189,32 +159,22 @@ impl Drop for Selected {
     }
 }
 
-/// What an attempt did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Persisted {
-    /// Nothing was waiting.
     Idle,
     Written,
-    /// Another file already holds this version or a newer one.
     Preserved,
 }
 
 pub(crate) struct Persister {
     path: SnapshotFilePath,
-    /// Shared with the blocking writer, which records its own success, so a
-    /// write the deadline abandoned still counts once it completes.
     state: Arc<Mutex<State>>,
-    /// Test builds only: holds the next blocking write until the test sends,
-    /// so a test can abandon a write through [`Persister::attempt`].
     #[cfg(test)]
     hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    /// Test builds only: pauses the selected attempt before disk submission, so
-    /// a test can show that no in-flight write can change what it selected.
     #[cfg(test)]
     pause: Mutex<Option<Pause>>,
 }
 
-/// Signals that an attempt reached the pause, and resumes it.
 #[cfg(test)]
 type Pause = (
     tokio::sync::oneshot::Sender<()>,
@@ -242,8 +202,6 @@ impl Persister {
         }
     }
 
-    /// Pauses the next admitted attempt after encoding: the receiver
-    /// completes when it gets there, and sending resumes it.
     #[cfg(test)]
     fn pause_before_submission(
         &self,
@@ -257,8 +215,6 @@ impl Persister {
         (reached_rx, resume)
     }
 
-    /// A persister whose next blocking write waits until the returned sender
-    /// sends or is dropped.
     #[cfg(test)]
     fn held(directory: Arc<SnapshotDirectory>) -> (Self, std::sync::mpsc::Sender<()>) {
         let (release, hold) = std::sync::mpsc::channel();
@@ -270,11 +226,6 @@ impl Persister {
         (persister, release)
     }
 
-    /// Queues a control-plane publication newer than the one the queue holds
-    /// or has settled. A confirming read can offer the version it serves
-    /// again, so an equal offer must keep what the queue already knows: a
-    /// version written or dropped for a newer file stays settled, one too
-    /// large for the file is not retried, and a waiting one keeps its failure.
     pub(crate) fn offer(&self, file: FileSnapshot) {
         let mut state = lock(&self.state);
         if state.queue.admits(file.version) {
@@ -285,27 +236,21 @@ impl Persister {
         }
     }
 
-    /// Whether an [`offer`](Self::offer) of `version` would replace what the
-    /// queue holds or has settled. A refresh asks before it copies a fetch's
-    /// rows, so a confirming read builds no file; `offer` judges again under
-    /// its lock, so an answer gone stale by then only costs a discarded copy.
     pub(crate) fn wants(&self, version: u64) -> bool {
         lock(&self.state).queue.admits(version)
     }
 
-    /// What the persister is doing now, read under its one lock.
     #[cfg(test)]
     pub(crate) fn status(&self) -> LastGoodStatus {
         status(&lock(&self.state))
     }
 
-    /// A reader of [`status`](Self::status) that outlives no write.
     pub(crate) fn reader(&self) -> StatusReader {
         StatusReader(self.state.clone())
     }
 
-    /// Selection and exclusive admission happen under one lock. A completing
-    /// abandoned write cannot change the first-write rule between these steps.
+    // Select and admit under one lock so a previous write cannot change first-write eligibility
+    // between them.
     fn select(&self) -> Result<Option<Selected>, PersistFailure> {
         let mut state = lock(&self.state);
         match state.phase {
@@ -330,9 +275,8 @@ impl Persister {
         }))
     }
 
-    /// Writes what is waiting, within `deadline`. A write the deadline
-    /// abandons finishes in the background, holds the slot until it does and
-    /// records its own outcome.
+    // The blocking writer retains admission and records its outcome even if the async wait
+    // times out.
     pub(crate) async fn attempt(&self, deadline: Instant) -> Result<Persisted, PersistFailure> {
         check_deadline(deadline)?;
         let selected = match self.select()? {
@@ -366,14 +310,12 @@ impl Persister {
             return selected.finish(Err(error));
         }
         let Ok(bytes) = encoded else {
-            // It can never fit, so it is not retried; a newer one replaces it.
             selected.too_large();
             return Err(PersistFailure::TooLarge);
         };
         let task = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(hold) = hold {
-                // A dropped sender releases the write too.
                 let _ = hold.recv();
             }
             let outcome = write(&path, &bytes, &selected.written, selected.file.version);
@@ -395,7 +337,6 @@ fn check_deadline(deadline: Instant) -> Result<(), PersistFailure> {
     }
 }
 
-/// A shared reader of a persister's status.
 #[derive(Clone)]
 pub(crate) struct StatusReader(Arc<Mutex<State>>);
 
@@ -427,8 +368,6 @@ fn status(state: &State) -> LastGoodStatus {
     }
 }
 
-/// The blocking write: lock the directory, compare with the file on disk,
-/// then write the temporary file, sync it, rename it and sync the directory.
 fn write(
     path: &SnapshotFilePath,
     bytes: &[u8],
@@ -457,7 +396,6 @@ fn write(
             };
             if !inherited && format::decode(&current).is_ok_and(|f| f.version >= version) {
                 if written.last() == Some(version) && current == bytes {
-                    // The earlier rename succeeded but syncing the directory failed.
                     directory
                         .sync_all()
                         .map_err(|_| PersistFailure::NotDurable)?;
@@ -467,9 +405,8 @@ fn write(
             }
         }
     }
-    // Residue of an abandoned write is ours to remove: only a holder of the
-    // directory lock writes the temporary file, and no valid file name is
-    // another file's temporary name.
+    // The directory lock excludes live writers and the temporary name cannot refer to a
+    // snapshot.
     match std::fs::remove_file(path.temporary()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -485,8 +422,8 @@ fn write(
     temporary.sync_all().map_err(|_| PersistFailure::Io)?;
     drop(temporary);
     std::fs::rename(path.temporary(), path.file()).map_err(|_| PersistFailure::Io)?;
-    // The file is replaced from here on; only its durability is in doubt.
-    // Directory fsync durability on macOS is unverified; see the format doc.
+    // Rename has taken effect. Only durability is uncertain, and directory fsync on macOS
+    // remains unverified.
     directory
         .sync_all()
         .map_err(|_| PersistFailure::NotDurable)?;

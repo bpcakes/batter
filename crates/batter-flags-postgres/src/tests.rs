@@ -218,12 +218,6 @@ fn a_schema_observation_survives_a_failed_cleanup() {
     );
 }
 
-/// `load`, `preflight` and every operator read refuse a standby before they
-/// read any schema or row: on a store that was never migrated, the standby
-/// refusal wins over the schema refusal. The store's test hook makes the
-/// recovery check read as a standby, because no suite runs a replica and a
-/// read snapshot pins `search_path`, so no session can stand in for one; a
-/// real replica's `pg_is_in_recovery()` stays unexercised.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn every_read_and_the_load_refuse_a_standby_before_reading_anything() {

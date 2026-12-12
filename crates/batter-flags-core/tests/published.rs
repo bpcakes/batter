@@ -1,6 +1,4 @@
-//! The publisher and its record: one immutable value replaced whole on every
-//! read, advanced only by the publisher, so a snapshot is never judged against
-//! another snapshot's evidence and no step of a publication is the loader's.
+//! Publication and replacement of immutable snapshot records.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -22,18 +20,14 @@ use world::{base, flag_row, snapshot, switch_row, undecodable_row, version, worl
 
 const MAX_AGE: u64 = 60;
 
-/// The loader's judgement: `now`, in ticks, is within the maximum age of the
-/// record's evidence.
 fn recent(now: u64) -> impl Fn(&u64) -> bool {
     move |origin| now - origin <= MAX_AGE
 }
 
-/// A control-plane read of `rows` at `at` for `base`.
 fn read(base: &Base, at: u64, rows: impl IntoIterator<Item = CandidateRow>) -> Candidate {
     Candidate::new(&base.validation_scope(), version(at)).rows(rows)
 }
 
-/// A publisher that published `rows` at version 5 with evidence at tick 100.
 fn serving(base: &Base, rows: impl IntoIterator<Item = CandidateRow>) -> Publisher<u64> {
     let mut publisher = Publisher::new(&base.validation_scope(), 0);
     assert_eq!(
@@ -108,7 +102,6 @@ fn a_restored_file_ages_from_registration_and_confirms_nothing() {
             version: version(100)
         }
     );
-    // Age runs from registration, so an old file goes stale however fresh its rows.
     let late = base.published_view(first, recent(200)).unwrap();
     assert_eq!(late.freshness(), Freshness::Stale);
 }
@@ -154,7 +147,6 @@ fn the_first_control_plane_read_replaces_the_file_at_any_version_and_renews_age(
     let view = base.published_view(applied, recent(120)).unwrap();
     assert_eq!(view.freshness(), Freshness::Fresh);
     assert!(matches!(view.source(), Source::ControlPlane { version: at, .. } if at == version(5)));
-    // A record handed out earlier is untouched.
     assert_eq!(*file.age_origin(), 10);
 }
 
@@ -230,7 +222,6 @@ fn a_refused_read_changes_nothing_but_the_recorded_refusal() {
     }
 }
 
-/// A version below the applied one is a regression whatever its rows hold.
 #[test]
 fn a_regressed_read_is_refused_before_its_rows_are_judged() {
     let (catalog, h) = world();
@@ -248,7 +239,6 @@ fn a_regressed_read_is_refused_before_its_rows_are_judged() {
     );
 }
 
-/// A refusal stays until a read applies or confirms.
 #[test]
 fn a_refusal_clears_only_through_a_publication_or_a_confirming_read() {
     let (catalog, h) = world();
@@ -259,7 +249,6 @@ fn a_refusal_clears_only_through_a_publication_or_a_confirming_read() {
         .judge(read(&base, 4, rows(Toggle::On)))
         .publish(110);
 
-    // Another refusal replaces the recorded one.
     let _ = publisher
         .judge(read(&base, 5, rows(Toggle::Off)))
         .publish(120);
@@ -284,8 +273,6 @@ fn a_refusal_clears_only_through_a_publication_or_a_confirming_read() {
     assert_eq!(publisher.record().last_refusal(), None, "applied");
 }
 
-/// A refusal of the first read used to be dropped, because a record could
-/// not exist before something was published.
 #[test]
 fn a_refusal_before_the_first_publication_is_recorded() {
     let (catalog, h) = world();
@@ -312,7 +299,6 @@ fn a_refusal_before_the_first_publication_is_recorded() {
     assert_eq!(publisher.record().last_refusal(), None);
 }
 
-/// A file is only ever restored: offered as a read, even first, it is refused.
 #[test]
 fn a_file_offered_as_a_read_is_refused_even_before_anything_is_published() {
     let (catalog, h) = world();
@@ -331,8 +317,6 @@ fn a_file_offered_as_a_read_is_refused_even_before_anything_is_published() {
     assert!(matches!(publisher.record(), Record::Unpublished(_)));
 }
 
-/// A second file offered right after a restore is refused, and the restored
-/// record keeps its snapshot, standing and age origin.
 #[test]
 fn a_second_file_after_a_restore_is_refused_and_changes_nothing() {
     let (catalog, h) = world();
@@ -367,7 +351,6 @@ fn a_second_file_after_a_restore_is_refused_and_changes_nothing() {
     assert_eq!(after.last_refusal(), Some(Refusal::FileAfterPublication));
 }
 
-/// A loader whose deadline passes while a read is judged drops the judgement.
 #[test]
 fn a_judged_read_that_is_not_published_changes_nothing() {
     let (catalog, h) = world();
@@ -384,8 +367,6 @@ fn a_judged_read_that_is_not_published_changes_nothing() {
     assert_eq!((*record.age_origin(), record.last_refusal()), (100, None));
 }
 
-/// Holding never releases an engaged switch: the publisher carries what it
-/// serves into each read, whatever the candidate carried.
 #[test]
 fn the_publisher_carries_held_switch_states_into_every_read() {
     let (catalog, h) = world();
@@ -395,7 +376,6 @@ fn the_publisher_carries_held_switch_states_into_every_read() {
         &base,
         [switch_row(&h.checkout_halt, SwitchState::Engaged, 3)],
     );
-    // A candidate that carried another, released snapshot.
     let released = snapshot(
         &base,
         4,
@@ -420,7 +400,6 @@ fn the_publisher_carries_held_switch_states_into_every_read() {
     );
     assert_eq!(switch.layer(), &Layer::Held { since: version(5) });
 
-    // A second held read keeps the original `since`.
     let again = read(
         &base,
         7,
@@ -435,7 +414,6 @@ fn the_publisher_carries_held_switch_states_into_every_read() {
         &Layer::Held { since: version(5) }
     );
 
-    // A first publication carries nothing, whatever its candidate carried.
     let engaged = snapshot(
         &base,
         3,
@@ -460,8 +438,6 @@ fn the_publisher_carries_held_switch_states_into_every_read() {
     );
 }
 
-/// The reason for the record: the evidence that decides freshness is the
-/// evidence of the snapshot being served, and cannot be taken from another.
 #[test]
 fn a_view_judges_the_evidence_of_the_record_it_was_built_from() {
     let (catalog, h) = world();
@@ -472,7 +448,6 @@ fn a_view_judges_the_evidence_of_the_record_it_was_built_from() {
         .judge(read(&base, 6, [flag_row(&h.fast_path, Toggle::Off, 5)]))
         .publish(200);
 
-    // The same question, "was the evidence taken at tick 100?", of two records.
     let was_at_100 = |origin: &u64| *origin == 100;
     let first = base
         .record_view(early.record(), PrePublication::Unready, was_at_100)

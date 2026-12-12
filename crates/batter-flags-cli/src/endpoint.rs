@@ -1,11 +1,7 @@
-//! A native parser for the captured URL and the transport policy it must
-//! meet: a host off the loopback interface requires `verify-full`.
-
 use std::{fmt, net::IpAddr, path::PathBuf};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 
-/// Where the command connects. Its formatting never shows the password.
 pub(crate) struct Endpoint {
     host: String,
     port: u16,
@@ -22,14 +18,10 @@ enum Tls {
     VerifyFull { root: Option<PathBuf> },
 }
 
-/// Why the URL was refused. It never echoes the URL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EndpointError {
     Malformed,
-    /// Only `sslmode=disable`, `require` or `verify-full`, and `sslrootcert`
-    /// with an absolute path, are accepted.
     UnsupportedParameter,
-    /// A host off the loopback interface requires `sslmode=verify-full`.
     Unverified,
 }
 
@@ -52,7 +44,6 @@ impl fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// Parses `postgres://[user[:password]@]host[:port]/database[?query]`.
     pub(crate) fn parse(url: &str) -> Result<Self, EndpointError> {
         let rest = url
             .strip_prefix("postgres://")
@@ -112,7 +103,6 @@ impl Endpoint {
         })
     }
 
-    /// The connection options, built through setters with no pgpass.
     pub(crate) fn options(&self) -> PgConnectOptions {
         let mut options = PgConnectOptions::new_without_pgpass()
             .host(&self.host)
@@ -139,7 +129,6 @@ impl Endpoint {
 fn split_host(hostport: &str) -> Result<(String, u16), EndpointError> {
     let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
         let (host, rest) = rest.split_once(']').ok_or(EndpointError::Malformed)?;
-        // A bracketed host is an IPv6 address, followed by nothing or a port.
         if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(EndpointError::Malformed);
         }
@@ -161,7 +150,6 @@ fn split_host(hostport: &str) -> Result<(String, u16), EndpointError> {
     Ok((host.to_owned(), port))
 }
 
-/// Percent-decodes one URL component.
 fn decode(text: &str) -> Result<String, EndpointError> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -181,8 +169,8 @@ fn decode(text: &str) -> Result<String, EndpointError> {
             }
         }
     }
-    // A NUL would end the field in the NUL-delimited startup packet and let
-    // the rest of the component name another startup parameter.
+    // PostgreSQL terminates startup fields with NUL. The remaining bytes could be read as
+    // another parameter.
     if out.contains(&0) {
         return Err(EndpointError::Malformed);
     }

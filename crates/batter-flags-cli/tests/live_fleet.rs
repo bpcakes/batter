@@ -1,6 +1,4 @@
-//! The operator command's fleet reports against a disposable PostgreSQL 18
-//! database: what a rollout groups apart, and what an overflowing settings
-//! floor sample can and cannot say.
+//! Fleet reports from the flags command on PostgreSQL 18.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![allow(clippy::expect_used, reason = "a panic fails the test")]
@@ -10,10 +8,6 @@ mod support;
 
 use support::*;
 
-/// A version restored from the last-good file is not one the control plane
-/// applied: a process serving it shares build, revision and version with one
-/// that applied it, but stands in its own group, and the rollout lists it as
-/// behind.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_restored_file_version_is_grouped_apart_from_an_applied_one() {
@@ -43,9 +37,6 @@ async fn a_restored_file_version_is_grouped_apart_from_an_applied_one() {
         fleet["data"]["live_groups"][0]["snapshot_source"],
         "control_plane"
     );
-    // A process that restored version 1 from its last-good file has not
-    // applied it from the control plane: same build, revision and version,
-    // but its own group, and the rollout lists it as behind.
     sqlx::query(
         "UPDATE flags.flag_processes SET snapshot_source = 'persisted_file', snapshot_version = 1 WHERE process_id = (SELECT process_id FROM flags.flag_processes WHERE stopped_at IS NULL ORDER BY process_id LIMIT 1)",
     )
@@ -95,10 +86,6 @@ async fn a_restored_file_version_is_grouped_apart_from_an_applied_one() {
     db.close().await;
 }
 
-/// An overflowing floor sample omits keys without naming them: a declarer
-/// whose sample overflowed without listing the switch may keep it engaged,
-/// and is reported apart from one whose sample lists it; a process whose
-/// catalog does not declare the switch is not counted at all.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn an_overflowing_floor_sample_is_reported_as_unknown_not_engaged() {
@@ -147,9 +134,6 @@ async fn an_overflowing_floor_sample_is_reported_as_unknown_not_engaged() {
     db.close().await;
 }
 
-/// A release the store already holds is unchanged, yet a Live process's
-/// settings floor can still keep the switch engaged: the operator sees the
-/// same warning that explains why it is still tripped.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn releasing_an_already_released_switch_still_warns_about_floors() {

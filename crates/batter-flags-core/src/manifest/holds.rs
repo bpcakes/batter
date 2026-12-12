@@ -1,5 +1,3 @@
-//! The invariant judgement a process makes, replayed over a manifest.
-
 use super::{Manifest, ManifestEntry, ManifestInvariant, ManifestOwners};
 use crate::{
     invariants::{FlagStanding, Relation, judge},
@@ -30,11 +28,9 @@ pub struct InvariantJudgement {
 }
 
 impl Manifest {
-    /// The holds a process of `kind` would make for unmet invariants, given
-    /// what each flag stands at before invariants are judged: the same
-    /// judgement snapshot validation makes, over the flags `kind` owns.
-    /// `standing` returns `None` for a kill switch, which no invariant names.
-    /// An unknown `kind` owns only the flags every kind owns.
+    /// Computes the same invariant holds as snapshot validation for this kind’s owned flags.
+    /// Supply each flag’s standing before invariant checks and `None` for switches. Unknown
+    /// kinds own only universally owned flags.
     ///
     /// ```
     /// use batter_flags_core::{CatalogBuilder, SettingsPrefix, FlagStanding, Toggle};
@@ -46,7 +42,6 @@ impl Manifest {
     /// builder.requires(&ledger_v2, Toggle::On, &ledger_audit, Toggle::On)?;
     /// let manifest = builder.build().manifest();
     ///
-    /// // `ledger_v2` is published on; `ledger_audit` stands at its default.
     /// let holds = manifest.invariant_holds("serving", |entry| {
     ///     Some(match entry.key().as_str() {
     ///         "ledger_v2" => FlagStanding::Published { variant: "on", base: "off" },

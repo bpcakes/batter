@@ -1,17 +1,7 @@
-//! The one refusal type of every gate and wrapper constructor.
-
 use batter_flags_core::{FlagKey, low_level::HandleRefusal};
 
-/// Why a gate or a job wrapper was refused when it was built.
-///
-/// One type serves the HTTP gate builders and the job wrapper constructors, so
-/// a root handles one set of refusals whichever surface it gates. A refusal
-/// happens at construction, before any traffic: evaluation, by contrast, always
-/// answers, with the code default and an `error` decision, because a request
-/// must get an answer.
-///
-/// Every variant that names a switch carries its key, a declared name and never
-/// application data.
+/// Construction-time refusal for a gate or job wrapper. A rejected switch is identified by its
+/// declared key before any request or job runs.
 ///
 /// ```
 /// use batter_flags::GateError;
@@ -52,7 +42,6 @@ pub enum GateError {
 }
 
 impl GateError {
-    /// The refusal for a switch the flags' base cannot read, naming `key`.
     pub(crate) fn refused(key: &FlagKey, refusal: HandleRefusal) -> Self {
         match refusal {
             HandleRefusal::ForeignCatalog => Self::ForeignHandle { key: key.clone() },

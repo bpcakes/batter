@@ -1,5 +1,3 @@
-//! A catalog, a scripted store and a supervisor for the loader contracts.
-
 use std::{sync::Arc, time::Duration};
 
 use batter_core::{
@@ -24,18 +22,13 @@ use super::super::{
 use crate::declared::{self, Resolved};
 
 pub(super) const SECOND: Duration = Duration::from_secs(1);
-/// Poll every 5 s; views stay fresh 10 s. The store's timing gives a 4 s
-/// refresh budget, so 9 s is the shortest maximum age.
 pub(super) const POLL: Duration = Duration::from_secs(5);
 pub(super) const MAXIMUM_AGE: Duration = Duration::from_secs(10);
 
-/// A running loader whose latest read loaded and whose control-plane
-/// publication is served fresh: the old `SnapshotStatus::Fresh`.
 pub(super) fn is_fresh(status: SnapshotStatus) -> bool {
     status.satisfies(Gate::Fresh)
 }
 
-/// The same with the publication served stale: the old `SnapshotStatus::Stale`.
 pub(super) fn is_stale(status: SnapshotStatus) -> bool {
     status.loader == LoaderState::Running
         && status.latest_read == LatestRead::Loaded
@@ -54,8 +47,6 @@ pub(super) struct Handles {
     pub(super) stale_halt: KillSwitch,
 }
 
-/// A catalog with a toggle, a held-last-known switch and an engage-when-stale
-/// switch, resolved against `settings`.
 pub(super) fn resolved(settings: &[(&str, &str)]) -> (Resolved, Handles) {
     let (mut catalog, serving, hosted) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -103,7 +94,6 @@ pub(super) fn resolved(settings: &[(&str, &str)]) -> (Resolved, Handles) {
     )
 }
 
-/// A store no heartbeat or prune can reach.
 pub(super) fn unreachable_store() -> ServingStore {
     let pool = batter_sqlx::low_level::connect_profiled_pool_lazy(
         "postgres://flags@127.0.0.1:1/flags".parse().unwrap(),
@@ -128,8 +118,6 @@ pub(super) fn timing() -> RefreshTiming {
     RefreshTiming::new(POLL, MAXIMUM_AGE).unwrap()
 }
 
-/// With a last-good file the run budget grows by the 2 s file sub-deadline,
-/// so the shortest maximum age is 11 s.
 pub(super) const FILE_MAXIMUM_AGE: Duration = Duration::from_secs(12);
 
 pub(super) fn file_timing() -> RefreshTiming {
@@ -156,7 +144,6 @@ pub(super) fn supervisor() -> Supervisor {
     )
 }
 
-/// Registers the loader over a scripted store.
 pub(super) fn register(
     supervisor: &mut Supervisor,
     resolved: Resolved,
@@ -175,7 +162,6 @@ pub(super) fn register(
     Ok((flags, fake))
 }
 
-/// The store at `version`, with the switch and the toggle as given.
 pub(super) fn serve(handles: &Handles, version: u64, halt: SwitchState, flag: Toggle) -> Script {
     let at = Version::new(version);
     Script::Serve {

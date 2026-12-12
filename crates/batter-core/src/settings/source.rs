@@ -7,13 +7,8 @@ use std::{
     path::Path,
 };
 
-/// An explicit source whose formatting hides both keys and values.
-///
-/// A source remembers whether any layer of it was narrowed by
-/// [`select_dedicated`](Self::select_dedicated) or
-/// [`select_environment`](Self::select_environment), so a reader that needs
-/// every name the process was given, such as a flag catalog's resolution, can
-/// refuse a narrowed one instead of reading absent names as defaults.
+/// Settings source with redacted keys and values. Selecting names from any layer marks the
+/// source as narrowed, so readers that require a complete environment can reject it.
 #[derive(Clone, Default)]
 pub struct SettingsSource {
     values: BTreeMap<OsString, OsString>,

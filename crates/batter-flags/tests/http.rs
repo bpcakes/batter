@@ -1,4 +1,4 @@
-//! The flags adapter's public contracts through protected HTTP assembly.
+//! Flags through protected HTTP assembly.
 #![cfg(feature = "axum")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]

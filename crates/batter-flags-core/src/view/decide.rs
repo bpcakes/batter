@@ -1,9 +1,3 @@
-//! How a view decides: the layers of a flag, the one kill-switch function, the
-//! governing override and who may evaluate a handle.
-//!
-//! Everything here reads only the state a view captured. The public surface
-//! and the events are in the parent module, pin replay in `replay`.
-
 use super::{Control, Loaded, Mode, SnapshotView};
 use crate::{
     base::BaseState,
@@ -18,7 +12,6 @@ use crate::{
     value::FlagValue,
 };
 
-/// What a kill switch's layers add up to, before a decision is assembled.
 pub(super) struct SwitchOutcome {
     pub(super) state: SwitchState,
     pub(super) layer: Layer,
@@ -47,7 +40,6 @@ impl SnapshotView {
         &self.base.catalog.entries[handle.index()]
     }
 
-    /// Why this view cannot answer for `handle`, if it cannot.
     pub(super) fn refusal(&self, handle: &Handle, reach: Reach) -> Option<HandleRefusal> {
         self.base.refusal(handle, reach)
     }
@@ -91,7 +83,6 @@ impl SnapshotView {
         self.layered(handle.index(), entry, default)
     }
 
-    /// The code default, because a governing switch is engaged.
     pub(super) fn overridden<T: FlagValue>(&self, default: T, by: &FlagKey) -> Decision<T> {
         Decision::served(
             (default, default.variant()),
@@ -103,7 +94,6 @@ impl SnapshotView {
         )
     }
 
-    /// A release or mode flag's value from the base and the published entry.
     fn layered<T: FlagValue>(&self, index: usize, entry: &Entry, default: T) -> Decision<T> {
         let source = self.source();
         let literal = match self.base.states[index] {
@@ -155,8 +145,6 @@ impl SnapshotView {
         }
     }
 
-    /// A published entry is `static`, unless the view is stale or the source is
-    /// the last-good file, whose age no clock confirms.
     fn entry_reason(&self, kind: Loaded) -> Reason {
         if self.freshness == Freshness::Stale || kind == Loaded::PersistedFile {
             Reason::Stale
@@ -165,9 +153,6 @@ impl SnapshotView {
         }
     }
 
-    /// The one total function every surface reads a kill switch through. In
-    /// control-plane mode it reads [`switch_override`] and then
-    /// [`entry_switch`], as the invariant judgement does.
     pub(super) fn switch_outcome(&self, index: usize) -> SwitchOutcome {
         let entry = &self.base.catalog.entries[index];
         let safe = SwitchState::safe_for(entry);

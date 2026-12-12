@@ -1,22 +1,14 @@
-//! The `BFSN` v1 last-good snapshot file, as `docs/snapshot-file-v1.md`
-//! defines it: a header, length-prefixed entries and a SHA-256 trailer over
-//! every byte before it.
-
 use sha2::{Digest, Sha256};
 
 use super::FileProblem;
 
 const MAGIC: &[u8; 4] = b"BFSN";
 const FORMAT_VERSION: u8 = 1;
-/// The largest file this build reads or writes.
 pub(crate) const LIMIT: usize = 1 << 20;
 const TRAILER: usize = 32;
 
-/// One file's content, before any catalog has judged it. Formatting shows
-/// the version and the keys, never a state.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct FileSnapshot {
-    /// Which process scope wrote it: the settings prefix and process kind.
     pub(crate) scope: String,
     pub(crate) catalog_digest: [u8; 32],
     pub(crate) manifest_digest: [u8; 32],
@@ -24,8 +16,6 @@ pub(crate) struct FileSnapshot {
     pub(crate) entries: Vec<FileEntry>,
 }
 
-/// One persisted row, with the fingerprint of the declaration it was
-/// written for.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct FileEntry {
     pub(crate) key: String,
@@ -36,14 +26,10 @@ pub(crate) struct FileEntry {
     pub(crate) value: EntryValue,
 }
 
-/// What an entry holds. On disk an absent value is a state of length zero,
-/// which no state encoding produces.
+// A zero-length state denotes absence on disk. No valid state encoding is empty.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) enum EntryValue {
-    /// The row's state in state encoding 1.
     State(String),
-    /// The entry was held and its last value did not come from the control
-    /// plane, so none is written: a reader serves the declared base for it.
     Absent,
 }
 
@@ -69,9 +55,6 @@ impl std::fmt::Debug for FileEntry {
     }
 }
 
-/// Encodes `file`, refusing it as `TooLarge` as soon as the body and its
-/// trailer would pass the limit, so an oversized catalog is never buffered
-/// or hashed whole.
 pub(crate) fn encode(file: &FileSnapshot) -> Result<Vec<u8>, FileProblem> {
     let mut out = Body(Vec::with_capacity(256));
     out.put(MAGIC)?;
@@ -100,7 +83,6 @@ pub(crate) fn encode(file: &FileSnapshot) -> Result<Vec<u8>, FileProblem> {
     Ok(out)
 }
 
-/// A file body that never grows past the room the limit leaves its trailer.
 struct Body(Vec<u8>);
 
 impl Body {
@@ -175,7 +157,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<FileSnapshot, FileProblem> {
     })
 }
 
-/// The width of a text field's length prefix.
 #[derive(Clone, Copy)]
 enum Width {
     One,
@@ -188,7 +169,6 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// The next `count` bytes of the body, which ends before the trailer.
     fn take(&mut self, count: usize) -> Result<&'a [u8], FileProblem> {
         let end = self.at.checked_add(count).ok_or(FileProblem::Truncated)?;
         let body_end = self.bytes.len().saturating_sub(TRAILER);

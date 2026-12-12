@@ -1,9 +1,5 @@
-//! Concurrent opens and delayed first writes to the same cache.
-
 use super::*;
 
-/// A delayed first publication must compare under the directory lock, even
-/// when the path was empty at startup.
 #[tokio::test]
 async fn delayed_first_writer_keeps_another_writers_newer_publication() {
     let directory = Directory::new();
@@ -27,9 +23,6 @@ async fn delayed_first_writer_keeps_another_writers_newer_publication() {
     assert_eq!(on_disk(&directory), 2);
 }
 
-/// Both writers open the same pre-restore file. The winner republishes its
-/// exact bytes by rename; the delayed writer offers different contents at
-/// the same version. A contents-only startup check would overwrite the winner.
 #[tokio::test]
 async fn a_byte_identical_replacement_spends_the_first_write_exception() {
     let directory = Directory::new();
@@ -47,8 +40,6 @@ async fn a_byte_identical_replacement_spends_the_first_write_exception() {
     assert_eq!(std::fs::read(directory.path().file()).unwrap(), bytes);
 }
 
-/// An in-place edit to the inherited inode also invalidates the exception.
-/// An unreadable path keeps the write pending until it can be compared.
 #[tokio::test]
 async fn retry_compares_again_after_a_destination_becomes_unreadable() {
     let directory = Directory::new();

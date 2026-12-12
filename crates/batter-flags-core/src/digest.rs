@@ -1,34 +1,3 @@
-//! SHA-256 digests in the length-framed form every batter-flags digest uses.
-//!
-//! Framing: the digest's own label is the first field; every field is its
-//! length as a big-endian `u64` followed by its bytes; every list is preceded
-//! by its element count as a big-endian `u64`; an optional field is the count
-//! 0, or the count 1 followed by the field. Two inputs that differ only in how
-//! their bytes split into fields therefore digest differently, which the
-//! golden vectors in the tests pin. Every sorted list is ordered by the bytes
-//! of its text fields, so an independent implementation can reproduce it.
-//!
-//! The catalog digest frames, in order: the label `batter.flags.catalog.v1`; the
-//! settings prefix; the sorted process-kind names; the
-//! sorted environment-class names; the sorted retired names; then the count of
-//! declarations and, for each in key order, its key, kind tag, value-type tag,
-//! sorted variants, optional default variant, absence tag, owners (`all`, or
-//! `only` followed by the sorted kind names), sorted `pinned_by` names,
-//! optional `only_in` class, optional safe-state tag, optional stale-rule tag,
-//! optional governing-switch key, the count of `requires_settings` entries with
-//! each variant and its sorted names in variant order, and the count of
-//! invariants with each rule tag, variant, other key and other variant,
-//! sorted by those four texts in that order (so `both_or_none` < `conflicts` <
-//! `requires`). Expiry, flip discipline and migration notes are not framed.
-//!
-//! The revision digest, `batter.flags.revision.v1`, frames the count of
-//! declarations and, in key order, each key and the variant it resolved to (a
-//! kill switch's variant is `engaged` or `released`). The snapshot digest,
-//! `batter.flags.snapshot.v1`, frames the candidate's version as eight
-//! big-endian bytes, the count of rows and, in key order, each row's key, kind
-//! tag, value-type tag, updated version as eight big-endian bytes and state
-//! text, exactly as read.
-
 use std::fmt;
 
 use sha2::{Digest, Sha256};
@@ -46,13 +15,13 @@ pub(crate) const SNAPSHOT_LABEL: &str = "batter.flags.snapshot.v1";
 #[cfg(feature = "serde")]
 pub(crate) const MANIFEST_LABEL: &str = "batter.flags.manifest.v1";
 
-/// A hasher applying the framing above.
+// V1 prefixes fields with big-endian u64 lengths and lists with counts. The label is the first
+// field, so different digest domains cannot share a framing.
 pub(crate) struct Framing {
     hasher: Sha256,
 }
 
 impl Framing {
-    /// Starts a digest whose first field is `label`.
     pub(crate) fn new(label: &str) -> Self {
         let mut framing = Self {
             hasher: Sha256::new(),
@@ -61,18 +30,15 @@ impl Framing {
         framing
     }
 
-    /// One length-prefixed field.
     pub(crate) fn field(&mut self, bytes: &[u8]) {
         self.hasher.update((bytes.len() as u64).to_be_bytes());
         self.hasher.update(bytes);
     }
 
-    /// The element count that precedes a list.
     pub(crate) fn count(&mut self, count: usize) {
         self.hasher.update((count as u64).to_be_bytes());
     }
 
-    /// A list of string fields: its count, then each field.
     pub(crate) fn list<'a>(&mut self, items: impl ExactSizeIterator<Item = &'a str>) {
         self.count(items.len());
         for item in items {
@@ -80,14 +46,12 @@ impl Framing {
         }
     }
 
-    /// A list of string fields in sorted order.
     pub(crate) fn sorted_list<'a>(&mut self, items: impl Iterator<Item = &'a str>) {
         let mut sorted: Vec<&str> = items.collect();
         sorted.sort_unstable();
         self.list(sorted.into_iter());
     }
 
-    /// An optional field: the count 0, or the count 1 and the field.
     pub(crate) fn optional(&mut self, item: Option<&str>) {
         match item {
             None => self.count(0),
@@ -106,8 +70,7 @@ impl Framing {
 macro_rules! digest_type {
     ($name:ident, $label:expr, $description:literal) => {
         #[doc = $description]
-        ///
-        /// A SHA-256 digest in the batter-flags framing, labelled
+        /// SHA-256 digest with domain label
         #[doc = concat!("`", $label, "`. Displays as 64 lower-case hex digits.")]
         #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name([u8; 32]);
@@ -146,7 +109,6 @@ macro_rules! digest_type {
         impl std::str::FromStr for $name {
             type Err = DigestParseError;
 
-            /// Parses 64 lower-case hex digits.
             fn from_str(text: &str) -> Result<Self, Self::Err> {
                 parse_hex(text).map(Self)
             }
@@ -222,8 +184,6 @@ digest_type!(
 );
 
 impl DeclarationFingerprint {
-    /// The fingerprint of a declaration: label, key, kind tag, value-type tag,
-    /// then the variants as a sorted list.
     pub(crate) fn compute(key: &str, kind: &str, value_type: &str, variants: &[&str]) -> Self {
         let mut framing = Framing::new(DECLARATION_LABEL);
         framing.field(key.as_bytes());
@@ -236,8 +196,6 @@ impl DeclarationFingerprint {
     }
 }
 
-/// The inputs of a catalog digest, as text. [`CatalogDigest::compute`] sorts
-/// every list itself, so callers may pass them in any order.
 pub(crate) struct DigestInput<'a> {
     pub(crate) prefix: &'a str,
     pub(crate) process_kinds: Vec<&'a str>,
@@ -246,7 +204,6 @@ pub(crate) struct DigestInput<'a> {
     pub(crate) entries: Vec<EntryView<'a>>,
 }
 
-/// One declaration's digest inputs, as text.
 pub(crate) struct EntryView<'a> {
     pub(crate) key: &'a str,
     pub(crate) kind: Kind,
@@ -254,7 +211,7 @@ pub(crate) struct EntryView<'a> {
     pub(crate) variants: Vec<&'a str>,
     pub(crate) default_variant: Option<&'a str>,
     pub(crate) absence: Absence,
-    /// `None` when every kind owns the declaration.
+    // None means all process kinds, which differs from an empty owner list.
     pub(crate) owners: Option<Vec<&'a str>>,
     pub(crate) pinned_by: Vec<&'a str>,
     pub(crate) only_in: Option<&'a str>,
@@ -262,7 +219,7 @@ pub(crate) struct EntryView<'a> {
     pub(crate) stale_rule: Option<StaleRule>,
     pub(crate) governed_by: Option<&'a str>,
     pub(crate) requires_settings: Vec<(&'a str, Vec<&'a str>)>,
-    /// Rule, variant, other key and other variant.
+    // Canonical order is rule, variant, other key, other variant.
     pub(crate) invariants: Vec<(InvariantRule, &'a str, &'a str, &'a str)>,
 }
 
@@ -320,7 +277,6 @@ fn frame_entry(framing: &mut Framing, mut entry: EntryView<'_>) {
 }
 
 impl Revision {
-    /// The revision of `(key, resolved variant)` pairs in any order.
     pub(crate) fn compute(mut pairs: Vec<(&str, &str)>) -> Self {
         pairs.sort_unstable();
         let mut framing = Framing::new(REVISION_LABEL);
@@ -333,7 +289,6 @@ impl Revision {
     }
 }
 
-/// One candidate row as the snapshot digest frames it.
 pub(crate) struct DigestRow<'a> {
     pub(crate) key: &'a str,
     pub(crate) kind: &'a str,
@@ -343,7 +298,6 @@ pub(crate) struct DigestRow<'a> {
 }
 
 impl SnapshotDigest {
-    /// The digest of a candidate at `version` with `rows` in any order.
     pub(crate) fn compute(version: Version, mut rows: Vec<DigestRow<'_>>) -> Self {
         rows.sort_unstable_by(|left, right| left.key.cmp(right.key));
         let mut framing = Framing::new(SNAPSHOT_LABEL);
@@ -362,8 +316,6 @@ impl SnapshotDigest {
 
 #[cfg(feature = "serde")]
 impl ManifestDigest {
-    /// The digest of canonical manifest bytes: the label, then the bytes as
-    /// one field.
     pub(crate) fn compute(canonical: &[u8]) -> Self {
         let mut framing = Framing::new(MANIFEST_LABEL);
         framing.field(canonical);

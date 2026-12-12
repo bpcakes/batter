@@ -1,4 +1,4 @@
-//! Writer vectors decode through the existing candidate/snapshot contract.
+//! Writer state vectors decoded through the snapshot API.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -144,8 +144,6 @@ async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks(
             .bind(key_name).bind(kind).bind(value_type).bind(&state).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         assert_held(&f).await;
-        // Unknown encoding precedes CAS-above-head, live archive refusal and
-        // restore no-op, and remains first even once raw SQL archives the row.
         for phase in [RowPhase::Active, RowPhase::Archived] {
             if let RowPhase::Archived = phase {
                 let mut tx = f.pool.begin().await.unwrap();

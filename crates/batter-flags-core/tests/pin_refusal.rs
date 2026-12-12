@@ -1,5 +1,4 @@
-//! A refused pin: reading the flag live in its place is possible only through
-//! the refusal the replay returned, on that view and for that flag.
+//! Explicit live evaluation after a pin refusal.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,8 +17,6 @@ use batter_flags_core::{
 use capture::Capture;
 use world::{Literal, base, flag_row, snapshot, switch_row, world};
 
-/// The one way to get a refusal here: replay a pin of another flag of the same
-/// type, such as a row read for the wrong flag.
 #[test]
 fn a_refused_pin_reads_live_only_through_its_refusal_with_an_event_of_its_own() {
     let capture = Capture::new();
@@ -43,7 +40,6 @@ fn a_refused_pin_reads_live_only_through_its_refusal_with_an_event_of_its_own() 
     assert_eq!(refused[0].field("feature_flag.result.variant"), None);
     assert_eq!(refused[0].field("error.type"), Some("type_mismatch"));
 
-    // Reading live is a separate evaluation of the same flag on the same view.
     capture.clear();
     let live = refusal.fall_back_to_live();
     assert_eq!(live.value(), Toggle::On);
@@ -74,7 +70,6 @@ fn the_fallback_reads_the_view_that_refused_the_pin() {
     else {
         panic!("another flag's pin is refused");
     };
-    // Whatever other views exist, the refusal reads through the one that refused.
     let live = refusal.fall_back_to_live();
     assert_eq!(live.value(), Toggle::On);
     assert_eq!(live.source(), refusing.source());
@@ -111,7 +106,6 @@ fn a_kind_that_only_resolves_pins_cannot_read_the_flag_live_even_through_a_refus
     let (catalog, h) = world();
     let worker = base(catalog, &h.worker, &[]);
     let view = worker.declared_view();
-    // `new_checkout` is owned by `serving` and pinned by `worker`.
     let wrong_row = view.pin(&h.fast_path).unwrap();
     let PinnedResolution::Incompatible(refusal) = view.resolve_pinned(&h.new_checkout, &wrong_row)
     else {
@@ -131,7 +125,6 @@ fn only_a_refusal_carries_the_fallback() {
     let pin = view.pin(&h.fast_path).unwrap();
     let honoured = view.resolve_pinned(&h.fast_path, &pin);
     assert_eq!(honoured.rejection(), None);
-    // An honoured pin has no refusal to give; the match has nowhere to get one.
     match honoured {
         PinnedResolution::Honoured(decision) => assert_eq!(decision.reason(), Reason::Cached),
         PinnedResolution::Incompatible(_) | PinnedResolution::Overridden { .. } => {

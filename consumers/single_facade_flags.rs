@@ -1,6 +1,3 @@
-//! The flags steps of the single-facade consumer: declared mode, then the
-//! audited control plane, reached through `batter::flags` alone.
-
 use std::time::Duration;
 
 use batter::cleanup::CleanupBudget;
@@ -32,7 +29,6 @@ struct Handles {
     halt: KillSwitch,
 }
 
-/// One catalog: a pinnable release flag governed by a kill switch.
 fn resolve(settings: &[(&str, &str)]) -> Outcome<(Resolved, Handles)> {
     let (mut catalog, serving, hosted) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_")?, "serving", "hosted")?;
@@ -74,9 +70,7 @@ fn change() -> Outcome<Change> {
     ))
 }
 
-/// Runs every flags step against the database `options` names.
 pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
-    // Declared mode: resolve once, pin a decision, keep the pin in a row.
     let (resolved, handles) = resolve(&[("FLAG_EXPRESS_CHECKOUT", "on")])?;
     println!("facade consumer: declared catalog resolved");
     let declared = resolved.into_flags();
@@ -94,7 +88,6 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         .await?;
     println!("facade consumer: pinned decision stored in row");
 
-    // The control plane: migrate as a finite step, then seed the store.
     let timing = StoreTiming::new(SECOND * 3, SECOND * 3, SECOND * 2, SECOND * 3)?;
     let store = PooledStore::new(pool.clone(), timing);
     store.migrate(Instant::now() + SECOND * 30).await?;
@@ -147,8 +140,6 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         presence,
     )?;
     let running = supervisor.start();
-    // The steps; whatever they return, the shutdown that records the stop and
-    // closes the pool is awaited, and both outcomes are reported.
     let steps = async {
         running
             .status()
@@ -162,7 +153,6 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         }
         println!("facade consumer: control-plane snapshot loaded before readiness");
 
-        // The pin from the row replays the declared decision.
         let stored: serde_json::Value =
             sqlx::query_scalar("SELECT pin FROM consumer_pins WHERE id = 1")
                 .fetch_one(&pool)
@@ -174,7 +164,6 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         }
         println!("facade consumer: pinned decision executed");
 
-        // Engaging the governing kill switch overrides the pin.
         let engaged = store
             .write(
                 Write::explicit(halt, ExplicitValue::Switch(SwitchState::Engaged), change()?),
@@ -202,7 +191,6 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         }
         println!("facade consumer: kill switch overrode a pin");
 
-        // The heartbeat names this build and the version it applied.
         let mut recorded = false;
         for _ in 0..100 {
             let row: Option<(String, Option<i64>)> = sqlx::query_as(

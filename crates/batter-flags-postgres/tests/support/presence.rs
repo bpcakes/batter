@@ -1,5 +1,4 @@
 #![allow(dead_code, reason = "shared by independently compiled test targets")]
-//! Catalogs and processes for the presence, prune and fleet contracts.
 use batter_flags_core::{
     CatalogBuilder, CivilDate, Expiry, SafeState, SettingsPrefix, StaleRule, Toggle,
     low_level::BaseBuilder,
@@ -7,16 +6,12 @@ use batter_flags_core::{
 use batter_flags_postgres::*;
 use std::time::Duration;
 
-/// Which catalog a build was compiled with.
 #[derive(Clone, Copy)]
 pub enum Build {
-    /// `fast_path` (a toggle) and `halt` (a kill switch).
     Base,
-    /// The base plus the `checkout` toggle.
     Extended,
 }
 
-/// A process of `build`, named `label`, with its own cadence in seconds.
 pub fn process(
     store: &PooledStore,
     build: Build,
@@ -55,7 +50,6 @@ pub fn process(
     ProcessPresence::new(store, labels, &base, cadence)
 }
 
-/// A heartbeat reporting `snapshot`, holding nothing.
 pub fn report(snapshot: SnapshotReport) -> PresenceReport {
     PresenceReport {
         snapshot,
@@ -64,7 +58,6 @@ pub fn report(snapshot: SnapshotReport) -> PresenceReport {
     }
 }
 
-/// Waits until a row with one-second liveness has expired on the server.
 pub async fn until_silent() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
 }

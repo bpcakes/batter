@@ -1,5 +1,4 @@
-//! The rules a catalog declares: R-02, R-04, R-05, R-06, R-07 and R-14, and a
-//! kind or class that is not the catalog's.
+//! Catalog policies during declared resolution.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -19,9 +18,6 @@ fn message(error: &DeclaredError) -> String {
     error.to_string()
 }
 
-// R-02: absence is a closed state, or the flag is required where a value may
-// be presented.
-
 #[test]
 fn a_required_flag_must_be_present_where_a_value_may_be_presented() {
     let (catalog, h) = world();
@@ -40,7 +36,6 @@ fn a_required_flag_must_be_present_where_a_value_may_be_presented() {
 
 #[test]
 fn a_required_flag_is_judged_only_in_owning_kinds_and_inside_its_class() {
-    // `worker_region` is required of the worker alone: serving does not owe it.
     assert!(resolve_serving(&[]).is_ok());
     let (catalog, h) = world();
     let only_region = source_over(&[("FLAG_REGION_LOCK", "off")], &[]);
@@ -49,7 +44,6 @@ fn a_required_flag_is_judged_only_in_owning_kinds_and_inside_its_class() {
         matches!(&error, DeclaredError::Missing { key, .. } if key.as_str() == "worker_region"),
         "{error}"
     );
-    // `dev_tools` is required only inside `development`.
     let (catalog, h) = world();
     let error =
         declared::resolve(catalog, &only_region, h.serving, h.development, today()).unwrap_err();
@@ -100,8 +94,6 @@ fn a_required_flag_that_is_present_resolves_like_any_other() {
     );
 }
 
-// R-04: an enabling variant declares the settings it requires.
-
 #[test]
 fn an_enabling_variant_needs_its_settings_present_and_non_empty() {
     let error = resolve_serving(&[("FLAG_NEW_CHECKOUT", "on")]).unwrap_err();
@@ -117,7 +109,6 @@ fn an_enabling_variant_needs_its_settings_present_and_non_empty() {
         }
         other => panic!("expected RequiredSettings, found {other}"),
     }
-    // Present but empty is absent.
     let error = resolve_serving(&[
         ("FLAG_NEW_CHECKOUT", "on"),
         ("PAYMENT_API_URL", ""),
@@ -129,7 +120,6 @@ fn an_enabling_variant_needs_its_settings_present_and_non_empty() {
             if names.len() == 1 && names[0].as_str() == "PAYMENT_API_URL"),
         "{error}"
     );
-    // Both present and non-empty: the flag resolves.
     let (resolved, h) = resolve_serving(&[
         ("FLAG_NEW_CHECKOUT", "on"),
         ("PAYMENT_API_URL", "https://payments.example"),
@@ -144,8 +134,6 @@ fn an_enabling_variant_needs_its_settings_present_and_non_empty() {
 
 #[test]
 fn the_requirement_is_read_from_the_variant_the_flag_resolved_to() {
-    // `off` needs nothing, and the enabling variant's settings are not
-    // inferred from being present: enablement is the flag's own value.
     let (resolved, h) = resolve_serving(&[
         ("PAYMENT_API_URL", "https://payments.example"),
         ("PAYMENT_API_REGION", "eu"),
@@ -160,15 +148,9 @@ fn the_requirement_is_read_from_the_variant_the_flag_resolved_to() {
 
 #[test]
 fn a_kind_that_does_not_own_the_flag_owes_no_settings() {
-    // The worker replays pins of `new_checkout` and never evaluates it.
     assert!(resolve_worker(&[]).is_ok());
 }
 
-// R-05: invariants between flags.
-
-/// A flag restricted to another class is not set in this process, but it is
-/// still evaluated, at its code default: an invariant that depends on it is
-/// judged over that default, not skipped.
 #[test]
 fn a_development_only_flag_fails_outside_its_class() {
     let error = resolve_serving(&[("FLAG_DEBUG_PANEL", "on")]).unwrap_err();
@@ -177,12 +159,10 @@ fn a_development_only_flag_fails_outside_its_class() {
             if key.as_str() == "debug_panel" && class == "development"),
         "{error}"
     );
-    // The value is irrelevant: even `off` presents a value where none may be.
     assert!(matches!(
         resolve_serving(&[("FLAG_DEBUG_PANEL", "off")]).unwrap_err(),
         DeclaredError::OutsideClass { .. }
     ));
-    // Inside the class it resolves; absent it is the default everywhere.
     let (resolved, h) = resolve_development(&[("FLAG_DEBUG_PANEL", "on")]).unwrap();
     assert_eq!(
         resolved.startup_view().evaluate(&h.debug_panel).value(),
@@ -190,8 +170,6 @@ fn a_development_only_flag_fails_outside_its_class() {
     );
     assert!(resolve_serving(&[]).is_ok());
 }
-
-// R-07: a value for a kind that does not own the flag.
 
 #[test]
 fn a_value_for_a_flag_the_kind_does_not_own_fails() {
@@ -202,7 +180,6 @@ fn a_value_for_a_flag_the_kind_does_not_own_fails() {
         "{error}"
     );
     assert!(resolve_worker(&[("FLAG_WORKER_MODE", "on")]).is_ok());
-    // A kill switch the kind does not own.
     assert!(matches!(
         resolve_serving(&[("FLAG_EXPORT_HALT", "engaged")]).unwrap_err(),
         DeclaredError::NotOwned { .. }
@@ -212,16 +189,12 @@ fn a_value_for_a_flag_the_kind_does_not_own_fails() {
 
 #[test]
 fn a_pinning_kind_does_not_own_the_flag_it_replays() {
-    // `new_checkout` is `pinned_by` the worker: a pin is replayed there, but a
-    // value is never presented.
     let error = resolve_worker(&[("FLAG_NEW_CHECKOUT", "off")]).unwrap_err();
     assert!(matches!(error, DeclaredError::NotOwned { .. }), "{error}");
 }
 
 #[test]
 fn ownership_is_judged_before_the_value_is_read() {
-    // A blank value for a flag the kind does not own reports what the operator
-    // has to fix: where the value was put.
     assert!(matches!(
         resolve_serving(&[("FLAG_WORKER_MODE", "")]).unwrap_err(),
         DeclaredError::NotOwned { .. }
@@ -231,8 +204,6 @@ fn ownership_is_judged_before_the_value_is_read() {
         DeclaredError::OutsideClass { .. }
     ));
 }
-
-// R-14: retired names.
 
 #[test]
 fn a_retired_name_fails_with_its_migration_note() {
@@ -258,8 +229,6 @@ fn a_retired_name_outside_the_prefix_fails_whatever_its_value() {
         );
     }
 }
-
-// A kind or class that is not the catalog's.
 
 #[test]
 fn a_process_kind_from_another_catalog_is_refused() {
@@ -311,6 +280,5 @@ fn the_names_resolution_reads_are_declared_and_retired_ones_in_name_order() {
     ] {
         assert!(names.iter().any(|name| name == expected), "{expected}");
     }
-    // The settings a variant requires are not flag settings.
     assert!(!names.iter().any(|name| name.starts_with("PAYMENT_")));
 }

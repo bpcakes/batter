@@ -1,5 +1,3 @@
-//! The startup report: what a process resolved, with no setting values.
-
 use std::fmt;
 
 use batter_flags_core::{
@@ -9,23 +7,16 @@ use batter_flags_core::{
 
 use crate::declared::{Applicability, Process};
 
-/// Where a resolved variant came from.
-///
-/// `Absent` is meaningful only because the other two are separate: it says a
-/// value may be presented for the key in this process and none was, so the key
-/// served its code default (a kill switch its safe state). When an application
-/// expected a setting to be present, `Absent` on the keys it should have set is
-/// the visible symptom of a source that was narrowed without the flag names.
+/// Origin of a resolved variant. `Absent` means a setting was permitted but missing.
+/// `NotApplicable` means the process could not supply it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ValueSource {
     /// A setting supplied the variant.
     Literal,
     /// A value may be presented for the key here, and no setting was present.
     Absent,
-    /// No value may be presented for the key here: the process kind does not
-    /// own the declaration, or it is restricted to another environment class.
-    /// The variant is its code default, and a setting for it would have failed
-    /// startup.
+    /// This kind or environment cannot supply the setting. The flag uses its default and a
+    /// supplied setting would fail startup.
     NotApplicable,
 }
 
@@ -40,8 +31,6 @@ impl ValueSource {
         }
     }
 
-    /// What a resolution's source means for a declaration the process may or
-    /// may not present a value for.
     fn of(applicability: &Applicability, source: ResolutionSource) -> Self {
         match (applicability.may_present(), source) {
             (false, ResolutionSource::Literal | ResolutionSource::Absent) => Self::NotApplicable,
@@ -51,11 +40,8 @@ impl ValueSource {
     }
 }
 
-/// One declaration as a process resolved it.
-///
-/// It names the key, the variant it resolved to (a declared variant name, or
-/// `engaged` or `released` for a kill switch) and its [`ValueSource`]. The
-/// setting's own text is never kept, so it cannot be reported.
+/// The declared key, resolved variant and [`ValueSource`] for one flag or switch. The original
+/// setting text is discarded.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportEntry {
     key: FlagKey,
@@ -92,13 +78,8 @@ impl fmt::Display for ReportEntry {
     }
 }
 
-/// What a process resolved at startup: every declaration's variant and source,
-/// and the two revisions a fleet compares.
-///
-/// The report holds declared names and digests only; formatting it with `{}`,
-/// `{:?}` or `{:#?}` can never show a setting's text. A root logs it once at
-/// startup so an operator can see which flags came from settings and which
-/// fell back to their defaults.
+/// Startup resolutions and revisions for fleet comparison. Formatting reports declared names
+/// and digests without the original settings.
 ///
 /// ```
 /// use batter_flags::{ValueSource, core::{CatalogBuilder, CivilDate, Expiry, SettingsPrefix, Toggle}, declared};

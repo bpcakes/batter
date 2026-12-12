@@ -1,5 +1,3 @@
-//! Flags as a root gets them in declared mode, and the refusal texts every gate
-//! shares.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -11,7 +9,6 @@ use batter_flags_core::{
 
 use crate::{Flags, GateError, declared};
 
-/// Flags of a one-switch catalog, resolved from `pairs` as `serving`.
 fn declared_flags(pairs: &[(&str, &str)]) -> (Flags, KillSwitch) {
     let (mut builder, serving, hosted) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
@@ -37,7 +34,6 @@ fn a_gate_over_declared_flags_reads_the_setting_the_process_resolved() {
     assert_eq!(entered.reading.decision().value(), SwitchState::Engaged);
     assert!(matches!(entered.view.source(), Source::Declared { .. }));
 
-    // Declared mode has no waiting window: an absent setting is the safe state.
     let (flags, halt) = declared_flags(&[]);
     let entered = flags.gate(&halt).unwrap().enter();
     assert_eq!(entered.reading.decision().value(), SwitchState::Released);
@@ -78,14 +74,12 @@ mod fixture_order {
 
     use crate::test::TestFlags;
 
-    /// Where in the chain the version is set.
     #[derive(Clone, Copy)]
     enum Placement {
         First,
         Last,
     }
 
-    /// One fixture, built with the version set first or last.
     fn digest(order: Placement, version: u64) -> batter_flags_core::SnapshotDigest {
         let (mut catalog, serving, _hosted) = batter_flags_core::CatalogBuilder::new(
             batter_flags_core::SettingsPrefix::new("FLAG_").unwrap(),
@@ -130,7 +124,6 @@ mod fixture_order {
     #[test]
     fn the_order_of_the_builders_calls_changes_nothing() {
         assert_eq!(digest(Placement::First, 7), digest(Placement::Last, 7));
-        // The digest does cover the version, so the equality above is not vacuous.
         assert_ne!(digest(Placement::First, 7), digest(Placement::First, 8));
     }
 }

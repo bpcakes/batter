@@ -90,8 +90,8 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 /// response returned by their inner middleware. Without it, 5xx responses emit WARN and other responses
 /// emit INFO. A future dropped before a response still emits WARN. This changes
 /// only event severity: actual status, HTTP outcome, sanitized fields and the
-/// number of events stay unchanged. A disabled group gate replaces a renderer's
-/// override with its own configured level (INFO by default; see [`GroupGate`]).
+/// number of events stay unchanged. When a [`GroupGate`] disables a request,
+/// its configured level (INFO by default) overrides the renderer's choice.
 /// The `batter.http` span remains at INFO.
 /// Completion events carry their own sanitized HTTP fields even if that span is
 /// disabled. Correlation supplied by application spans still depends on those spans.
@@ -156,8 +156,7 @@ pub struct RequestPolicy {
 /// extensions. The application cannot construct one with a different request
 /// or policy. Its metadata excludes every private request record that
 /// [`InProcessClient::request`] lists, so redispatch cannot mutate the original
-/// observer, admit the new request or present gate or cookie decisions under
-/// the original request's policy.
+/// observer, admit the new request or reuse gate or cookie decisions.
 /// Public correlation and application extensions remain available.
 /// The final responder sharing a custom renderer’s request metadata releases
 /// that metadata under the dispatcher captured with it. If that dispatcher
@@ -367,16 +366,9 @@ pub enum HttpFailure {
     DeadlineExceeded,
     /// A concurrency/admission boundary rejected this request.
     Overloaded,
-    /// A route group's gate disabled this request.
-    ///
-    /// This is a permanent, unconditional batter-axum contract. It survives
-    /// withdrawal of the gate seam that first produces it. The default is 503
-    /// with code `disabled`; application renderers still own the actual status.
-    ///
-    /// Migration: exhaustive `HttpFailure` matches must add `HttpFailure::Disabled`;
-    /// wildcard matches should handle it explicitly when intentional disablement
-    /// differs from other infrastructure failures. No deprecated shim can make
-    /// the former variant set represent this new state.
+    /// The group gate disabled the request. The default response is 503 with code `disabled`.
+    /// Migration: add `HttpFailure::Disabled` to exhaustive matches and review wildcard
+    /// handling.
     Disabled,
     /// An unexpected internal problem with no safe client detail.
     Internal,

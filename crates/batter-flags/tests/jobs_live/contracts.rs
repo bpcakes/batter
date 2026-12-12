@@ -29,9 +29,8 @@ pub async fn continuation_and_release(pool: &PgPool) -> Result {
     let probe = Probe::new(NAME);
     let calls = probe.calls.clone();
     let body_pool = pool.clone();
-    // Native completion schedules from clock_timestamp(), whereas an attempt's
-    // finished_at is transaction-start now(). Bracket the completion clock with
-    // server observations; subtracting finished_at adds transaction elapsed time.
+    // Native scheduling uses clock_timestamp() but finished_at uses transaction start. Bracket
+    // completion with server observations to exclude transaction time.
     let before: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
         .fetch_one(pool)
         .await?;
@@ -50,8 +49,6 @@ pub async fn continuation_and_release(pool: &PgPool) -> Result {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         Ok(())
     }).await?;
-    // Rebuild the fixture as released; the next native claims run the retained
-    // jobs at their persisted next_run_at, with no clock or queue manipulation.
     let (released, halt) = super::support::flags(SwitchState::Released)?;
     let probe = Probe::new(NAME);
     let calls = probe.calls.clone();

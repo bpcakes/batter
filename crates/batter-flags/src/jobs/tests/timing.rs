@@ -1,10 +1,7 @@
-//! Exact delay endpoints, independent of database transaction timestamps.
 use super::*;
 
 #[test]
 fn fixed_job_identities_reach_both_spread_endpoints() {
-    // Fixed vectors protect the actual delay bound independently of the live
-    // test's necessarily bracketed observation of the native completion clock.
     for (id, expected) in [
         (
             "00000000-0000-0000-0000-0000000016c5",

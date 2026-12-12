@@ -1,5 +1,3 @@
-//! Catalog build errors.
-
 use thiserror::Error;
 
 use crate::{
@@ -8,13 +6,9 @@ use crate::{
     value::VariantsError,
 };
 
-/// Why a vocabulary value, declaration, retired name or catalog was refused.
-///
-/// Every variant names declared, non-secret identifiers only. Each
-/// vocabulary, declaring, retiring and relation method reports the first
-/// error it met; [`CatalogBuilder::build`] cannot fail.
-///
-/// [`CatalogBuilder::build`]: crate::CatalogBuilder::build
+/// First error from a declaration, relationship, retirement or vocabulary change. Diagnostics
+/// use declared identifiers only. [`CatalogBuilder::build`](crate::CatalogBuilder::build) is
+/// infallible.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum BuildError {
     /// A process-kind name broke the name grammar `[a-z][a-z0-9_]{0,63}`.

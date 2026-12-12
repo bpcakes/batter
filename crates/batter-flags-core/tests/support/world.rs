@@ -1,5 +1,3 @@
-//! A catalog with every declaration shape, and helpers that resolve and
-//! publish it.
 #![allow(dead_code, reason = "shared support; each test crate uses part of it")]
 
 use std::sync::Arc;
@@ -12,17 +10,6 @@ use batter_flags_core::{
 
 use crate::fixtures::{Checkout, expiry};
 
-/// The handles of [`world`].
-///
-/// | declaration | shape |
-/// | --- | --- |
-/// | `checkout_halt` | kill switch, every kind, safe state released, holds its last state |
-/// | `export_halt` | kill switch, `worker` only, safe state engaged, engages when stale |
-/// | `new_checkout` | release toggle owned by `serving`, `pinned_by` `worker`, governed by `checkout_halt`, `on` needs `PAYMENT_API_URL` |
-/// | `fast_path` | release toggle, every kind |
-/// | `checkout_style` | mode flag over [`Checkout`], every kind |
-/// | `debug_panel` | mode toggle, every kind, only in `development` |
-/// | `worker_mode` | mode toggle owned by `worker` alone |
 pub struct Handles {
     pub serving: ProcessKind,
     pub worker: ProcessKind,
@@ -35,7 +22,6 @@ pub struct Handles {
     pub worker_mode: ModeFlag<Toggle>,
 }
 
-/// Builds the catalog and its handles.
 pub fn world() -> (Catalog, Handles) {
     let (mut builder, serving, development) = CatalogBuilder::new(
         SettingsPrefix::new("FLAG_").unwrap(),
@@ -103,20 +89,14 @@ pub fn world() -> (Catalog, Handles) {
     (catalog, handles)
 }
 
-/// What a process's settings supplied.
 #[derive(Clone, Copy, Debug)]
 pub enum Literal<'a> {
-    /// A flag's variant.
     Flag(&'a str, &'a str),
-    /// A kill switch's state.
     Switch(&'a str, SwitchState),
-    /// An enabling variant whose required settings were absent.
     SettingsAbsent(&'a str, &'a str),
-    /// An `only_in` flag restricted to a class the process runs outside.
     OutsideClass(&'a str),
 }
 
-/// Resolves `catalog` for `kind` with the given settings.
 pub fn base(catalog: Catalog, kind: &ProcessKind, literals: &[Literal<'_>]) -> Base {
     let mut builder = BaseBuilder::new(catalog, kind.clone()).unwrap();
     let key = |builder: &BaseBuilder, name: &str| {
@@ -149,7 +129,6 @@ pub fn version(counter: u64) -> Version {
     Version::new(counter)
 }
 
-/// Validates `rows` read at `at` for `base`.
 pub fn snapshot(
     base: &Base,
     at: u64,
@@ -160,7 +139,6 @@ pub fn snapshot(
     Arc::new(Snapshot::validate(candidate).unwrap())
 }
 
-/// Validates `rows` read at `at` from the last-good file for `base`.
 pub fn file_snapshot(
     base: &Base,
     at: u64,
@@ -171,12 +149,10 @@ pub fn file_snapshot(
     Arc::new(Snapshot::validate(candidate).unwrap())
 }
 
-/// A switch row at encoding 1.
 pub fn switch_row(switch: &KillSwitch, state: SwitchState, updated: u64) -> CandidateRow {
     CandidateRow::switch(switch, state, version(updated))
 }
 
-/// A flag row at encoding 1.
 pub fn flag_row<F: batter_flags_core::Flag>(
     flag: &F,
     variant: F::Value,
@@ -185,7 +161,6 @@ pub fn flag_row<F: batter_flags_core::Flag>(
     CandidateRow::flag(flag, variant, version(updated))
 }
 
-/// A row whose state this build cannot decode.
 pub fn undecodable_row(key: &str, kind: &str, value_type: &str, updated: u64) -> CandidateRow {
     CandidateRow::new(
         key,

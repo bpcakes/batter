@@ -1,5 +1,3 @@
-//! The machine-readable export of a catalog and the digest of its bytes.
-
 mod entry;
 mod holds;
 mod validate;
@@ -19,23 +17,9 @@ use crate::{
     vocabulary::{EnvironmentClass, ProcessKind},
 };
 
-/// The versioned JSON export of a catalog for deployment tooling: names,
-/// setting names, kinds, owners, `pinned_by` kinds, environment classes,
-/// defaults, expiry, retired names, invariants and flip discipline.
-///
-/// Every list is sorted, so the canonical bytes, and with them the
-/// [`ManifestDigest`], depend only on the declarations, never on their order.
-/// The manifest covers everything the [`CatalogDigest`] does plus expiry,
-/// flip discipline and migration notes.
-///
-/// Decoding is a validating constructor: it accepts version 1 only, ignores
-/// unknown fields, normalizes list order, and checks the structure each kind
-/// requires, the references between entries, uniqueness, every declaration
-/// fingerprint and the catalog digest. A decoded manifest satisfies every
-/// catalog rule its data can express: non-empty vocabularies, retired names
-/// that no setting uses, governing switches owned by every kind that owns or
-/// pins the flag, and invariants that hold at the code defaults. Only rules
-/// about Rust values, such as variant round-trips, are left to the builder.
+/// Versioned catalog export with sorted lists and a stable [`ManifestDigest`]. Decoding accepts
+/// v1, ignores unknown fields and validates references, policies, fingerprints and the catalog
+/// digest.
 ///
 /// ```
 /// use batter_flags_core::{CatalogBuilder, CivilDate, Expiry, Manifest, SettingsPrefix, Toggle};
@@ -67,7 +51,6 @@ pub struct Manifest {
     retired: Vec<ManifestRetired>,
 }
 
-/// The only manifest version this build writes and reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Version;
 
@@ -133,13 +116,7 @@ impl Manifest {
         &self.retired
     }
 
-    /// The canonical bytes: compact JSON with fields in declaration order and
-    /// every list sorted.
-    ///
-    /// # Panics
-    ///
-    /// Never: every field serializes to JSON without a fallible map key or
-    /// writer.
+    /// Compact canonical JSON with fields in declaration order and sorted lists.
     pub fn to_canonical_json(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a manifest always serializes to JSON")
     }
@@ -197,10 +174,8 @@ impl Catalog {
         }
     }
 
-    /// The digest of this catalog's canonical manifest bytes (feature
-    /// `serde`): the identity of a published catalog. Unlike the
-    /// [`digest`](Self::digest), it also changes with expiry, flip discipline
-    /// and migration notes.
+    /// Identifies the published manifest. Unlike [`digest`](Self::digest), it includes expiry,
+    /// flip discipline and migration notes.
     pub fn manifest_digest(&self) -> ManifestDigest {
         self.manifest().digest()
     }

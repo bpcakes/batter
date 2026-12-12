@@ -6,10 +6,11 @@
 //!
 //! The default feature set is empty. Enable only the namespaces an application
 //! uses: `at-rest`, `axum`, `metrics`, `otlp`, `outbound-http`, `sqlx`, `runledger`, `runlimit`,
-//! `flags`, `test-support`, or the narrower bridge features `runlimit-memory`,
-//! `runlimit-postgres`, `runlimit-axum`, `runlimit-native-http`, `runlimit-native-axum`,
-//! `runledger-test-support`, `sqlx-test-support`, `flags-postgres`, `flags-axum`,
-//! `flags-runledger` and `flags-test-support`.
+//! `test-support`, or the narrower bridge features `runlimit-memory`, `runlimit-postgres`,
+//! `runlimit-axum`, `runlimit-native-http`, `runlimit-native-axum`,
+//! `runledger-test-support`, and `sqlx-test-support`.
+//! Enable `flags` for declared settings or choose `flags-postgres`, `flags-axum`,
+//! `flags-runledger` or `flags-test-support` for the corresponding integration.
 //!
 //! # Important limits
 //!
@@ -441,18 +442,9 @@ pub mod runlimit {
     pub use batter_runlimit::*;
 }
 
-/// Typed flags and kill switches: declared mode and the optional control plane.
-///
-/// Enabled by the `flags` feature, which is experimental. The implementation
-/// remains [`batter_flags`]; `flags::core` is the `batter-flags-core` catalog
-/// crate itself, so handles, decisions and views keep one type identity through
-/// the direct and facade paths. `flags-postgres` adds `flags::postgres` and the
-/// protected `flags::control_plane` registration, the `flags::grants`
-/// inventory and selects `sqlx`, so `batter::sqlx::pool_in` owns the pool the
-/// control plane takes; `flags-axum` adds `flags::http` and selects `axum`;
-/// `flags-runledger` adds `flags::jobs` and selects `runledger`;
-/// `flags-test-support` adds `flags::test::TestFlags`, for test builds only. The
-/// `rollout` example shows declared mode and the control plane.
+/// Experimental typed flags and kill switches from [`batter_flags`]. Use `flags` for declared
+/// settings, `flags-postgres` for the control plane, `flags-axum` or `flags-runledger` for
+/// gates and `flags-test-support` for fixtures.
 #[cfg(feature = "flags")]
 pub mod flags {
     pub use batter_flags::*;

@@ -1,20 +1,14 @@
-//! The report every command ends with: one JSON document under
-//! `--output json`, readable lines under `--output text`.
-
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::exit::Exit;
 
-/// How the report is written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub(crate) enum Output {
     Text,
     Json,
 }
 
-/// The command's report: the experimental scripting contract. Renaming a
-/// field is a breaking change.
 #[derive(Debug, Serialize)]
 pub(crate) struct Report {
     pub(crate) command: &'static str,
@@ -54,7 +48,6 @@ impl Report {
         self
     }
 
-    /// The report as written under `output`: always one document for JSON.
     pub(crate) fn render(&self, output: Output) -> String {
         match output {
             Output::Json => serde_json::to_string(self).unwrap_or_else(|_| {

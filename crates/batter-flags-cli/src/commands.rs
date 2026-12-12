@@ -1,5 +1,3 @@
-//! The commands: what each reads or writes, and the report it ends with.
-
 use batter_flags_core::FlagKey;
 use batter_flags_postgres::{
     Actor, Change, ChangeReason, Continuation, Coordination, Declaration, Earlier, Expiry,
@@ -15,54 +13,57 @@ use crate::{
     plan::{AfterWrite, HistoryWindow, Plan},
 };
 
-/// A command.
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Command {
-    /// Lists every stored or declared key.
+    #[command(about = "Lists every stored or declared key")]
     List {
         #[command(flatten)]
         filter: ListFilter,
     },
-    /// Shows one key and the `revision_guard` accepted by `--if-revision`.
+    #[command(about = "Shows one key and the `revision_guard` accepted by `--if-revision`")]
     Show { key: String },
-    /// Sets a release or mode flag to a variant.
+    #[command(about = "Sets a release or mode flag to a variant")]
     Set {
         key: String,
         variant: String,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Engages or releases a kill switch.
+    #[command(about = "Engages or releases a kill switch")]
     Kill {
         switch: String,
         state: KillState,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Archives a key no Live or Silent process declares.
+    #[command(about = "Archives a key no Live or Silent process declares")]
     Archive {
         key: String,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Restores an archived key.
+    #[command(about = "Restores an archived key")]
     Restore {
         key: String,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Shows a key's newest audited events, or one page after a version.
+    #[command(about = "Shows a key's newest audited events, or one page after a version")]
     History {
         key: String,
-        /// Read the page of events after this version instead of the newest
-        /// page; `0` starts from the first event.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Read the page of events after this version instead of the newest page; `0` starts from the first event"
+        )]
         after: Option<u64>,
     },
-    /// Shows the fleet, or whether a version reached every Live process.
+    #[command(about = "Shows the fleet, or whether a version reached every Live process")]
     Fleet {
-        #[arg(long, conflicts_with = "flag")]
-        /// Check the VERSION/UUID from a write report or audit history.
+        #[arg(
+            long,
+            conflicts_with = "flag",
+            help = "Check the VERSION/UUID from a write report or audit history"
+        )]
         write: Option<batter_flags_postgres::WriteId>,
         #[arg(long)]
         flag: Option<String>,
@@ -72,14 +73,17 @@ pub(crate) enum Command {
 #[derive(Debug, clap::Args)]
 #[group(id = "filter", multiple = false)]
 pub(crate) struct ListFilter {
-    /// Only declared release flags past their expiry on the server's date.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Only declared release flags past their expiry on the server's date"
+    )]
     expired: bool,
-    /// Only keys whose declaring catalogs no process row references.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Only keys whose declaring catalogs no process row references"
+    )]
     orphaned: bool,
-    /// Only declared keys with no stored row.
-    #[arg(long)]
+    #[arg(long, help = "Only declared keys with no stored row")]
     declared_only: bool,
 }
 
@@ -89,26 +93,29 @@ pub(crate) enum KillState {
     Release,
 }
 
-/// What every write requires: an actor, a reason, and exactly one of
-/// `--if-revision GUARD` or `--yes`, which [`Guard::change`] checks.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Guard {
     #[arg(long)]
     actor: String,
     #[arg(long)]
     reason: String,
-    /// Use the revision_guard from show: 0 for an absent key or VERSION/UUID.
-    #[arg(long, value_name = "GUARD")]
+    #[arg(
+        long,
+        value_name = "GUARD",
+        help = "Use the revision_guard from show: 0 for an absent key or VERSION/UUID"
+    )]
     if_revision: Option<String>,
-    /// Write whatever the key's revision is.
-    #[arg(long)]
+    #[arg(long, help = "Write whatever the key's revision is")]
     yes: bool,
-    /// Accept a poll-by-poll rollout of a flip the catalog marks coordinated.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Accept a poll-by-poll rollout of a flip the catalog marks coordinated"
+    )]
     accept_rolling_flip: bool,
-    /// Accept a write that leaves a cross-flag invariant unmet: processes
-    /// hold a flag of the pair at its declared base until it is met.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Accept a write that leaves a cross-flag invariant unmet: processes hold a flag of the pair at its declared base until it is met"
+    )]
     accept_invariant_hold: bool,
 }
 
@@ -127,10 +134,6 @@ impl Command {
     }
 }
 
-/// Refuses a standby or an older schema, then runs `plan` against `store`
-/// within `deadline`. `interrupt` ends the preflight or a read at once and
-/// stops a write before its COMMIT; once COMMIT is sent the write reports
-/// its real outcome.
 pub(crate) async fn run(
     plan: Plan,
     store: &PooledStore,
@@ -156,16 +159,11 @@ pub(crate) async fn run(
     }
 }
 
-/// Why a command ended without its report.
 pub(crate) enum Failure {
-    /// The store refused or failed an operation.
     Store(StoreError),
-    /// SIGINT or SIGTERM arrived during the preflight or a read.
     Interrupted,
 }
 
-/// Runs `work` until it ends or `interrupt` fires, whichever is first. A
-/// closed sender never counts as an interrupt.
 async fn interruptible<T>(
     interrupt: &mut WriteInterrupt,
     work: impl Future<Output = Result<T, Failure>>,
@@ -251,9 +249,6 @@ async fn list(
     )
 }
 
-/// One bounded read: the newest page by default, so the event an uncertain
-/// write points the operator to is shown however long the history is, or the
-/// page after a version, to walk older events forward.
 async fn history(
     store: &PooledStore,
     deadline: Instant,

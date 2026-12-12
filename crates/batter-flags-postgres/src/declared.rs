@@ -1,24 +1,11 @@
-//! A key's retained declarations, the processes that declare it and the
-//! catalogs those processes run, read by one statement.
-//!
-//! Heartbeats do not take the counter lock, so under READ COMMITTED each
-//! statement of a write sees its own snapshot: a build that publishes between
-//! two reads could be judged by one and missed by the other. One statement
-//! sees one snapshot and one `statement_timestamp()`, so the version the write
-//! is numbered with, the flip policy, the decoding and archive gates, the
-//! invariant judgement and the declarer count all judge the same fleet.
-
 use crate::{BlockingBuild, ErrorClass, Presence, StoreError, state::Shape};
 use batter_sqlx::PgScopedSql;
 use sqlx::Row;
 
-/// One retained catalog's entry for the key.
 pub(crate) struct Declaration {
     kind: String,
     value_type: String,
-    /// The entry names the environments it is restricted to.
     pub(crate) restricted: bool,
-    /// The entry's flip discipline is coordinated.
     pub(crate) coordinated: bool,
 }
 impl Declaration {
@@ -27,7 +14,6 @@ impl Declaration {
     }
 }
 
-/// A Live or Silent process, with what its catalog declares for the key.
 pub(crate) struct Declarer {
     build: String,
     pub(crate) presence: Presence,
@@ -49,22 +35,15 @@ impl Declarer {
     }
 }
 
-/// A process whose catalog declares the key.
 pub(crate) enum Process {
     Active(Declarer),
     Stopped,
 }
 
 pub(crate) struct Declared {
-    /// The highest version a Live control-plane process reports above the
-    /// head and inside the jump window, fleet-wide.
     pub(crate) ahead: Option<i64>,
-    /// One per catalog, the most recently referenced first.
     pub(crate) declarations: Vec<Declaration>,
-    /// Every declaring process row, by build, then process.
     pub(crate) processes: Vec<Process>,
-    /// The manifest of each declaring catalog a Live or Silent process runs,
-    /// by digest.
     pub(crate) manifests: Vec<String>,
 }
 impl Declared {
@@ -75,25 +54,19 @@ impl Declared {
         })
     }
 
-    /// The running declarers' shape for the key, a Live one's first; `None`
-    /// when no process that has not stopped declares it.
     pub(crate) fn running_shape(&self) -> Option<Result<Shape, StoreError>> {
         self.active()
             .min_by_key(|declarer| declarer.presence != Presence::Live)
             .map(Declarer::shape)
     }
 
-    /// Reads the key's declarations, with the fleet's highest report above
-    /// `head` inside the jump window.
     pub(crate) async fn read(
         sql: &mut PgScopedSql<'_>,
         key: &str,
         head: i64,
     ) -> Result<Self, StoreError> {
-        // The fleet row always exists; beside it, one row per catalog entry
-        // and declaring process, or one with no process. The manifest rides on
-        // the first row of a catalog only when a process that has not stopped
-        // runs it.
+        // Heartbeats bypass the counter lock. One statement keeps declarations, process rows
+        // and the version bound on the same snapshot.
         let rows = sqlx::query(
             "WITH fleet AS ( \
                 SELECT max(snapshot_version) AS ahead FROM flags.flag_processes \

@@ -1,5 +1,3 @@
-//! One declaration in a manifest, and the records it carries.
-
 use serde::Serialize;
 
 use super::{kind_names, sorted};
@@ -13,12 +11,8 @@ use crate::{
     value::ValueType,
 };
 
-/// One declaration in a [`Manifest`](super::Manifest).
-///
-/// It has no decoder of its own: only decoding a whole manifest constructs
-/// it, after validating it against the rest of that manifest. The same holds
-/// for [`ManifestOwners`], [`ManifestRequiredSettings`], [`ManifestInvariant`]
-/// and [`ManifestRetired`].
+/// A declaration validated against its entire [`Manifest`](super::Manifest). Entries cannot be
+/// decoded independently.
 ///
 /// ```compile_fail,E0277
 /// let _entry: batter_flags_core::ManifestEntry = serde_json::from_str("{}").unwrap();

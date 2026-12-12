@@ -1,12 +1,7 @@
-//! The one read of the process environment: the database URL, captured once
-//! and redacted everywhere it travels.
-
 use std::{ffi::OsString, fmt};
 
-/// The variable the operator command reads its endpoint from.
 pub(crate) const DATABASE_URL: &str = "BATTER_FLAGS_DATABASE_URL";
 
-/// The captured configuration. Its formatting never shows the URL.
 pub(crate) struct Captured {
     url: String,
 }
@@ -23,15 +18,10 @@ impl fmt::Debug for Captured {
     }
 }
 
-/// Why the environment was refused. It names keys, never values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CaptureError {
-    /// The database URL is not set.
     Missing,
-    /// The database URL is not valid Unicode.
     NotUnicode,
-    /// A `PG*` variable is set; libpq-style ambient settings are refused, so
-    /// only the captured URL decides where the command connects.
     Ambient { key: String },
 }
 
@@ -45,8 +35,6 @@ impl fmt::Display for CaptureError {
     }
 }
 
-/// Captures the configuration from `pairs`, the whole environment, without
-/// reading anything else.
 pub(crate) fn capture(
     pairs: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<Captured, CaptureError> {

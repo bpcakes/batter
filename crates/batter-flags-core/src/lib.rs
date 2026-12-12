@@ -1,19 +1,5 @@
-//! The typed flag and kill-switch catalog of `batter-flags`.
-//!
-//! This crate owns the flag key and catalog grammar, declaration kinds,
-//! validated snapshots and their views, evaluation that reads no clock,
-//! pinned decisions and the disclosed `low_level` publication path. It
-//! deliberately depends on no other Batter crate and contains no async
-//! runtime, transport framework or persistence integration: the `PostgreSQL`
-//! store lives in `batter-flags-postgres`, and lifecycle ownership stays with
-//! `batter-flags`, which registers the loader. Applications reach it as
-//! `batter_flags::core` or `batter::flags::core`.
-//!
-//! An application declares every flag and kill switch once, in code, with a
-//! [`CatalogBuilder`]. Each declaration mints a typed, catalog-branded handle
-//! ([`ReleaseFlag`], [`ModeFlag`] or [`KillSwitch`]); the built [`Catalog`]
-//! carries the [`CatalogDigest`] and, with the `serde` feature, the manifest
-//! deployment tooling reads.
+//! Typed flags and kill switches with clock-free snapshot evaluation and pin replay. The
+//! `serde` feature adds manifest and snapshot serialization. Every public enum is exhaustive.
 //!
 //! ```
 //! use batter_flags_core::{
@@ -35,38 +21,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The crate is implemented through evaluation: keys and setting names, value
-//! types, the three declaration kinds with their per-declaration policy,
-//! vocabularies, branded handles, the catalog, declaration, revision and
-//! snapshot digests, expiry, validated [`Snapshot`](low_level::Snapshot)s whose
-//! rows are published or held one by one, [`SnapshotView`] evaluation that
-//! returns a layered [`Decision`], [`Pinned`] decisions with the
-//! [`PinRefusal`] a rejected one must be answered through, the three-way
-//! [`GateReading`](low_level::GateReading) a gate acts on, the
-//! [`Standing`](low_level::Standing) and the one immutable
-//! [`Published`](low_level::Published) record a loader follows, the
-//! `feature_flag.evaluation` event and, with the `serde` feature, the manifest
-//! and its digest. Relationships between flags are stated on the
-//! builder, with [`CatalogBuilder::requires`].
-//!
-//! Views are built through the disclosed [`low_level`] path, which asserts a
-//! source and a freshness and is weaker than the protected one. A built surface
-//! can refuse a handle once, at construction, instead of answering an error at
-//! every evaluation: [`Base::check_flag`](low_level::Base::check_flag) and
-//! [`Base::check_switch`](low_level::Base::check_switch) apply the rule
-//! evaluation applies. Declared-mode resolution, the reader that publishes
-//! snapshots, the control-plane loader and the test flags are in
-//! `batter-flags`. A snapshot holds a published flag that would leave a
-//! cross-flag invariant unmet; with `serde`, `Manifest::invariant_holds` replays that
-//! judgement for a writer.
-//!
-//! The `serde` feature derives serialization for the manifest and snapshot
-//! types that the store and the operator command exchange; without it the
-//! normal dependency closure holds no serialization library.
-//!
-//! Every public enum is exhaustive, errors included, so a new variant is a
-//! recorded breaking change.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

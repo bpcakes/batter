@@ -1,13 +1,5 @@
-//! The exact privileges each flags operation needs, as a grant fragment.
-//!
-//! The flags tables live in the fixed `flags` schema, so the object policy a
-//! caller passes, which carries its row-type and PUBLIC choices like every
-//! other fragment's, must name that schema. Every inventory entry is read off
-//! the store's statements for this source version; a store query change is
-//! expected to change the inventory.
-//!
-//! A login is granted a [`FlagsRole`], the exact operations one kind of login
-//! runs, or a [`FlagsGrant`] of at least one operation.
+//! Exact grants for the fixed `flags` schema. Select a [`FlagsRole`] for a login or a nonempty
+//! [`FlagsGrant`] for individual operations. The caller supplies row-type and PUBLIC policy.
 //!
 //! ```
 //! use batter_flags::grants::{FlagsGrant, FlagsOperation, FlagsRole, SCHEMA, grant_fragment};
@@ -36,10 +28,8 @@ pub const SCHEMA: &str = "flags";
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum FlagsRole {
-    /// A process with a registered control plane: the refresh's read, the
-    /// heartbeat and stop marker, and the prune, which
-    /// `control_plane::register_in` always registers. A login missing one of
-    /// them heartbeats or prunes with recoverable failures forever.
+    /// Registered control-plane login. Refresh, heartbeat, stop and pruning all need access
+    /// even when the application only reads flags.
     ServingProcess,
     /// The `batter-flags` operator command: every write and read it runs.
     OperatorCli,
@@ -113,13 +103,11 @@ pub enum FlagsGrantError {
     Declaration(#[from] ManifestError),
 }
 
-/// The privileges `grant` needs, and no others. None grants INSERT, UPDATE or
-/// DELETE on `flag_audit`: its trigger writes it as the table owner.
+/// Builds a grant fragment for the requested operations. The table owner’s trigger writes
+/// `flag_audit`, so callers receive no direct mutation rights on it.
 ///
 /// # Errors
-///
-/// [`FlagsGrantError::WrongSchema`] when `policy` names another schema, and
-/// [`FlagsGrantError::Declaration`] when the manifest cannot express it.
+/// Rejects a schema other than `flags` or an invalid grant declaration.
 pub fn grant_fragment(
     policy: &FragmentObjectPolicy,
     grant: &FlagsGrant,

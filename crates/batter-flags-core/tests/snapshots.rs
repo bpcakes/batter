@@ -1,5 +1,4 @@
-//! Snapshots: a candidate is rejected only for structural corruption, and every
-//! other row is published, counted or held on its own.
+//! Whole-candidate rejection and per-row holds.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -34,7 +33,6 @@ fn held(snapshot: &Snapshot) -> Vec<(String, HoldCause)> {
         .collect()
 }
 
-/// The causes `rows` are held for, with the world's `serving` base.
 fn causes(rows: impl IntoIterator<Item = CandidateRow>) -> Vec<(String, HoldCause)> {
     let (catalog, h) = world();
     let base = base(catalog, &h.serving, &[]);
@@ -57,7 +55,6 @@ fn a_candidate_is_rejected_only_for_structural_corruption() {
         SnapshotRejection::DuplicateKey { row: 2 },
         "the later row is the one that repeats"
     );
-    // A repeated key is corrupt whether or not any declaration has it.
     let unknown_twice = Candidate::new(&scope, version(4)).rows([
         row("retired_flag", "mode", "toggle", CANONICAL_ON),
         row("retired_flag", "mode", "toggle", CANONICAL_ON),
@@ -70,8 +67,6 @@ fn a_candidate_is_rejected_only_for_structural_corruption() {
     let (other_catalog, other) = world();
     let other_base = self::base(other_catalog, &other.serving, &[]);
     let other_scope = other_base.validation_scope();
-    // A candidate keeps its own scope, so only a publisher of another scope
-    // can be offered it, and that publisher refuses it.
     let foreign = Candidate::new(&other_scope, version(4));
     assert_eq!(
         batter_flags_core::low_level::Publisher::new(&scope, 0_u64)
@@ -132,7 +127,6 @@ fn unknown_and_not_owned_rows_are_counted_never_held_and_emit_nothing() {
     let (catalog, h) = world();
     let base = base(catalog, &h.serving, &[]);
     let scope = base.validation_scope();
-    // `worker_mode` and `export_halt` belong to `worker` alone.
     let candidate = Candidate::new(&scope, version(6)).rows([
         row("retired_flag", "mode", "toggle", CANONICAL_ON),
         row("another_retired_flag", "release", "toggle", "not even json"),
@@ -167,7 +161,6 @@ fn the_hold_vocabulary_is_closed() {
     for (cause, name) in all {
         assert_eq!(cause.as_str(), name);
     }
-    // An exhaustive match fails to compile when a cause is added without a test.
     for (cause, _) in all {
         match cause {
             HoldCause::EntryTypeMismatch
@@ -283,11 +276,9 @@ fn each_hold_cause_is_reported_for_its_own_row() {
     }
 }
 
-/// When several causes apply, the first in the documented order is reported.
 #[test]
 fn when_several_causes_apply_the_first_in_the_documented_order_is_reported() {
     use HoldCause::{EntryTypeMismatch, EnvironmentRestricted, UnknownRowEncoding};
-    // restricted > type mismatch > unknown encoding
     let all_three = row("debug_panel", "release", "enum", r#"{"encoding":2}"#);
     assert_eq!(
         causes([all_three]),
@@ -298,7 +289,6 @@ fn when_several_causes_apply_the_first_in_the_documented_order_is_reported() {
         causes([mismatch_and_encoding]),
         [("fast_path".to_owned(), EntryTypeMismatch)]
     );
-    // An unknown encoding is decided before the variant is looked up.
     let encoding_and_variant = row(
         "checkout_style",
         "mode",
@@ -333,7 +323,6 @@ fn a_variant_whose_required_settings_were_absent_is_held_wherever_it_is_selected
         (Toggle::Off, Reason::Default, &Layer::Base),
         "the held entry serves the declared base"
     );
-    // The variant that needs nothing is published as usual.
     let off = self::snapshot(&absent, 4, [flag_row(&h.new_checkout, Toggle::Off, 2)]);
     assert_eq!(held(&off), []);
     assert_eq!(
@@ -345,7 +334,6 @@ fn a_variant_whose_required_settings_were_absent_is_held_wherever_it_is_selected
         &Layer::Entry
     );
 
-    // The same row is published where the settings were present.
     let (catalog, h) = world();
     let present = base(catalog, &h.serving, &[]);
     let served = self::snapshot(&present, 3, [flag_row(&h.new_checkout, Toggle::On, 2)]);

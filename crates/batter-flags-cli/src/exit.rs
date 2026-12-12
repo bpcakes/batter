@@ -1,18 +1,9 @@
-//! Exit codes, the scripting contract's first field.
-
-/// What the command's exit status says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Exit {
-    /// Done, or nothing to do.
     Ok,
-    /// Failed with nothing written, including a database rejection of COMMIT
-    /// and an interrupt before it.
     Failed,
-    /// The command line or environment is unusable.
     Usage,
-    /// A precondition was not met: nothing was written.
     Precondition,
-    /// COMMIT was sent and its outcome is unknown.
     Uncertain,
 }
 

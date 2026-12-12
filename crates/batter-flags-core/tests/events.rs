@@ -1,6 +1,4 @@
-//! The evaluation event: its attributes against semantic conventions v1.45.0,
-//! what each says about its decision and where it is emitted. Levels and the
-//! first-WARN rule are in `event_levels.rs`.
+//! Evaluation events and semantic convention attributes.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -118,7 +116,6 @@ fn the_reason_and_error_spellings_are_semantic_convention_values() {
     }
 }
 
-/// What a decision told its caller, for comparing with what its event said.
 struct Seen {
     key: &'static str,
     what: &'static str,
@@ -139,7 +136,6 @@ fn seen<T>(key: &'static str, what: &'static str, decision: &Decision<T>) -> See
     }
 }
 
-/// Every event says what its decision says, whichever view served it.
 #[test]
 fn an_event_reports_its_decision_whichever_view_served_it() {
     let capture = Capture::new();
@@ -202,7 +198,6 @@ fn an_event_reports_its_decision_whichever_view_served_it() {
                 Some(version_text(decision.source).as_str()),
                 "{context}"
             );
-            // `error.type` is set on every error evaluation and on no other.
             assert_eq!(
                 event.field("error.type"),
                 decision.error.map(ErrorCause::error_type),
@@ -256,7 +251,6 @@ fn an_event_goes_to_the_dispatcher_and_span_captured_with_the_view() {
     let base = base(catalog, &h.serving, &[]);
     let view = first.within(|| tracing::info_span!("request").in_scope(|| base.declared_view()));
 
-    // Evaluated elsewhere, under another dispatcher and no span.
     second.within(|| {
         view.evaluate(&h.fast_path);
     });
@@ -272,14 +266,11 @@ fn an_event_goes_to_the_dispatcher_and_span_captured_with_the_view() {
         second.events()
     );
 
-    // Captured outside any span, evaluated inside one on the same dispatcher:
-    // the absent parent is kept, so the event is a root event.
     first.clear();
     let view = first.within(|| base.declared_view());
     first.within(|| tracing::info_span!("unrelated").in_scope(|| view.evaluate(&h.fast_path)));
     assert_eq!(only(&first).parent, None, "never the evaluation-time span");
 
-    // A view captured with no dispatcher current emits to nobody.
     let (catalog, h) = world();
     let bare = self::base(catalog, &h.serving, &[]);
     let view = bare.declared_view();
@@ -289,8 +280,6 @@ fn an_event_goes_to_the_dispatcher_and_span_captured_with_the_view() {
     assert!(second.events().is_empty());
 }
 
-/// Each library evaluation emits one event: a pin and a replay included, the
-/// arms the library can reach without a stored envelope.
 #[test]
 fn a_pin_and_each_replay_emit_one_event() {
     let capture = Capture::new();

@@ -33,9 +33,7 @@ impl Publication {
 /// ```
 #[derive(Debug)]
 pub struct Loaded {
-    /// Counter read in the same repeatable-read transaction as the rows.
     publication: Publication,
-    /// Installed schema revision.
     pub(crate) schema_revision: i32,
     rows: Vec<CandidateRow>,
 }
@@ -63,10 +61,8 @@ impl Loaded {
     }
 }
 impl ServingStore {
-    /// Load one REPEATABLE READ READ ONLY primary snapshot. A standby returns
-    /// `ErrorClass::Standby` and no candidate, so it cannot renew freshness.
-    /// The whole inspection is additionally capped by the acquisition budget,
-    /// because the native snapshot owner does not expose a separate acquire phase.
+    /// Loads one read-only, repeatable-read snapshot from the primary. A standby cannot renew
+    /// freshness. The acquisition budget caps the entire inspection.
     pub async fn load(&self, deadline: Instant) -> Result<Loaded, StoreError> {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         self.inspect(deadline, async |sql| {

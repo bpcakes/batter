@@ -1,4 +1,3 @@
-//! Inner contracts; typed decoding belongs after the gate.
 use super::JobFlags;
 use runledger_core::{
     jobs::{

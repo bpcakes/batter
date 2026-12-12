@@ -1,11 +1,5 @@
-//! Ungated jobs before the first publication.
-
 use super::*;
 
-/// An ungated job before the first publication under `unready_until_loaded`
-/// has no state to run on: it is deferred by its recheck, as a gated job is,
-/// and used to run on the declared defaults the process was not ready to
-/// serve. Once a snapshot is published it runs.
 #[tokio::test]
 async fn an_ungated_job_defers_before_publication_when_the_policy_withholds_readiness() {
     let (catalog, worker, _halt) = world();

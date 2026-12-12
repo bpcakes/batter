@@ -1,4 +1,3 @@
-//! The checked gate: what it refuses when it is built, and what it reads.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -14,8 +13,6 @@ use tokio::time::Instant;
 use super::{Flags, SwitchGate};
 use crate::{GateError, reader::Reader, test::TestFlags};
 
-/// Every kind owns `halt` and `other_halt`; only `worker` owns `export_halt`,
-/// whose safe state is engaged.
 struct World {
     catalog: Catalog,
     serving: ProcessKind,
@@ -52,7 +49,6 @@ fn world() -> World {
     }
 }
 
-/// Flags that serve `engaged` published states for the given switches.
 fn flags_with(
     world: World,
     kind: &str,
@@ -74,7 +70,6 @@ fn flags_with(
     builder.build().unwrap().flags().clone()
 }
 
-/// Flags of a control plane that has published nothing, with the given floors.
 fn unpublished(world: World, floors: &[&KillSwitch]) -> (Flags, crate::reader::Writer, Candidate) {
     let mut base = BaseBuilder::new(world.catalog, world.serving).unwrap();
     for floor in floors {
@@ -160,7 +155,6 @@ fn the_first_switch_that_fails_is_the_one_reported() {
     assert!(matches!(error, GateError::ForeignHandle { .. }));
     let error = flags.gate_any(&halt, &[&export, &foreign]).err().unwrap();
     assert!(matches!(error, GateError::NotOwned { .. }));
-    // A duplicate is only reported for a switch that passed its own check.
     let error = flags.gate_any(&halt, &[&halt, &export]).err().unwrap();
     assert!(matches!(error, GateError::DuplicateSwitch { .. }));
 }
@@ -180,8 +174,6 @@ fn the_reading_comes_from_the_view_the_work_is_gated_under() {
     let halt = w.halt.clone();
     let flags = flags_with(w, "serving", &[&halt], &[]);
     let entered = flags.gate(&halt).unwrap().enter();
-    // One capture: the reading's own source is the returned view's source, and
-    // evaluating the switch again on that view agrees with the reading.
     assert_eq!(entered.reading.decision().source(), entered.view.source());
     assert_eq!(
         entered.view.switch(&halt).value(),
@@ -201,7 +193,6 @@ fn any_tripped_switch_decides_whichever_position_it_is_in() {
         assert_eq!(entered.reading.decision().value(), SwitchState::Engaged);
     }
 
-    // With none tripped, the gate is open, whichever switch is listed first.
     let w = world();
     let (halt, other) = (w.halt.clone(), w.other_halt.clone());
     let flags = flags_with(w, "serving", &[], &[&halt, &other]);
@@ -219,8 +210,6 @@ fn before_any_publication_the_gate_waits_and_a_floor_still_trips() {
     let waiting = flags.gate_any(&halt, &[&other]).unwrap().enter();
     assert_eq!(name(&waiting.reading), "awaiting publication");
 
-    // A settings floor is the operator's explicit setting, so it trips even
-    // before anything is published, and it decides over a switch still waiting.
     let w = world();
     let (halt, other) = (w.halt.clone(), w.other_halt.clone());
     let (flags, _writer, _snapshot) = unpublished(w, &[&other]);
@@ -244,7 +233,6 @@ fn each_entry_is_one_capture_and_a_later_publication_reaches_the_next_entry_only
     writer.read_at(candidate, Instant::now());
     let after = gate.enter();
     assert_eq!(name(&after.reading), "tripped");
-    // The earlier entry's view is frozen: it still says nothing was published.
     assert_eq!(before.view.switch(&halt).layer(), &Layer::Base);
     assert!(matches!(
         before.view.source(),

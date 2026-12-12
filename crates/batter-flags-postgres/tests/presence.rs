@@ -1,5 +1,4 @@
-//! PostgreSQL 18 presence and prune contracts, over rows written by real
-//! heartbeats.
+//! Presence and pruning with real heartbeats on PostgreSQL 18.
 #![allow(
     clippy::unwrap_used,
     clippy::missing_assert_message,
@@ -20,8 +19,6 @@ async fn count(f: &Fixture, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(&f.pool).await.unwrap()
 }
 
-/// Waits, for at most five seconds, until another session is blocked by the
-/// transaction `holder` runs.
 async fn blocked_by(f: &Fixture, holder: &mut sqlx::Transaction<'_, sqlx::Postgres>) {
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut **holder)
@@ -81,8 +78,6 @@ async fn a_first_heartbeat_publishes_the_catalog_and_later_ones_only_refresh() {
     assert_eq!(row.get::<i16, _>("row_encoding"), 1);
     assert!(row.get::<bool, _>("live"));
 
-    // A later heartbeat of the same build, and another process of it, send
-    // no catalog: the stored one is found and only referenced.
     let seen: String = sqlx::query_scalar("SELECT first_seen::text FROM flags.flag_catalogs")
         .fetch_one(&f.pool)
         .await
@@ -152,8 +147,6 @@ async fn a_stop_consumes_the_presence_keeps_the_expiry_and_survives_heartbeats()
     );
     assert_eq!(expiry().await, before, "a stop leaves the expiry alone");
 
-    // A stop recorded some other way is reported, and a heartbeat never
-    // clears it.
     let mut marked = process(&f.store, Build::Base, "marked", 60, 600);
     marked
         .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
@@ -194,7 +187,6 @@ async fn a_heartbeat_stamps_its_expiry_after_waiting_for_its_row() {
     slow.heartbeat(&report(SnapshotReport::NotLoaded), deadline())
         .await
         .unwrap();
-    // Hold the row past its one-second liveness while the next heartbeat waits.
     let mut holder = f.pool.begin().await.unwrap();
     sqlx::query("SELECT process_id FROM flags.flag_processes FOR UPDATE")
         .fetch_one(&mut *holder)
@@ -233,7 +225,6 @@ async fn a_heartbeat_outlasts_a_prune_that_deletes_its_catalog() {
         .await
         .unwrap();
 
-    // A prune holds the catalog row for update and deletes it.
     let mut prune = f.pool.begin().await.unwrap();
     sqlx::query("SELECT manifest_digest FROM flags.flag_catalogs FOR UPDATE")
         .fetch_one(&mut *prune)
@@ -244,7 +235,6 @@ async fn a_heartbeat_outlasts_a_prune_that_deletes_its_catalog() {
         .await
         .unwrap();
 
-    // A heartbeat of the same build waits on that lock...
     let mut next = process(&f.store, Build::Base, "build-1", 60, 600);
     let beat = tokio::spawn(async move {
         next.heartbeat(&report(SnapshotReport::NotLoaded), deadline())
@@ -253,7 +243,6 @@ async fn a_heartbeat_outlasts_a_prune_that_deletes_its_catalog() {
     blocked_by(&f, &mut prune).await;
     assert!(!beat.is_finished(), "the heartbeat waits for the prune");
 
-    // ...and once the delete commits it publishes the catalog again.
     prune.commit().await.unwrap();
     beat.await.unwrap().unwrap();
     assert_eq!(
@@ -271,14 +260,12 @@ async fn a_heartbeat_outlasts_a_prune_that_deletes_its_catalog() {
     f.close().await;
 }
 
-/// A first heartbeat whose COMMIT is in flight when its future is dropped
-/// settles before a stop reads the row, so the stop marks the row that
-/// commits instead of reporting it never registered.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_stop_waits_for_a_first_heartbeat_still_committing() {
     let f = Fixture::migrated().await;
-    // A deferred trigger holds the heartbeat's COMMIT on a row the test locks.
+    // The deferred trigger blocks inside COMMIT, after client-side cancellation can no longer
+    // prove rollback.
     sqlx::raw_sql(
         "CREATE SCHEMA gate; CREATE TABLE gate.commit_gate(id int PRIMARY KEY); \
          INSERT INTO gate.commit_gate VALUES (1); \
@@ -304,7 +291,6 @@ async fn a_stop_waits_for_a_first_heartbeat_still_committing() {
         }
         () = blocked_by(&f, &mut holder) => {}
     }
-    // The heartbeat's future is gone; its COMMIT is still waiting.
     let stop = tokio::spawn(first.stop(deadline()));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!stop.is_finished(), "the stop waits for the heartbeat");

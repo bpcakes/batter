@@ -1,6 +1,3 @@
-//! What every protected surface and the directory check see of the
-//! last-good file before the first control-plane attempt.
-
 use batter_flags_core::{Source, SwitchState, Version};
 
 use super::super::{
@@ -77,7 +74,6 @@ fn an_unusable_directory_fails_startup_and_names_are_reserved() {
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();
-    // A FIFO in the file's place is not read, so it never blocks startup.
     let status = std::process::Command::new("mkfifo")
         .arg(directory.0.join("last-good.bfsn"))
         .status()
@@ -94,7 +90,6 @@ fn an_unusable_directory_fails_startup_and_names_are_reserved() {
 #[test]
 fn a_leftover_probe_never_blocks_a_later_open_and_concurrent_opens_succeed() {
     let directory = Directory::new();
-    // What a process that died between creating and removing its probe left.
     let leftovers = [
         "last-good.bfsn.probe".to_owned(),
         format!("last-good.bfsn.probe-{}-0-0", std::process::id()),
@@ -147,7 +142,6 @@ async fn a_gated_periodic_run_before_the_first_attempt_sees_the_file() {
     directory.write(&file_of(&handles, 100, "engaged", "released"));
     let mut supervisor = supervisor();
     let policy = LoadPolicy::start_on_defaults(file_timing()).with_last_good(directory.open());
-    // The first control-plane read never returns within its run.
     let (flags, _) = register(&mut supervisor, input, policy, Script::Hang).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
@@ -228,7 +222,6 @@ async fn a_job_invocation_before_the_first_attempt_sees_the_file() {
         Probe(seen.clone(), handles.halt.clone()),
         crate::jobs::Recheck::after(Duration::from_secs(30)).unwrap(),
     );
-    // No driver has started, so no control-plane read has been attempted.
     let result = HandlerInvocation::new(Duration::from_secs(5))
         .unwrap()
         .execute(&handler, serde_json::Value::Null)

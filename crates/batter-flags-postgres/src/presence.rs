@@ -1,9 +1,3 @@
-//! Process presence: the heartbeat that publishes a catalog and refreshes a
-//! process row, and the marker that records a process stopping.
-//!
-//! Process states are judged on the server's clock. A process is Live while
-//! it has not stopped and its row has not expired, Silent once its row has
-//! expired without a stop, and Stopped once it recorded its stop.
 use crate::{ErrorClass, PooledStore, StoreError, ValidationError, catalogs::CatalogPublication};
 use batter_flags_core::{FlagKey, Version, low_level::Base};
 use batter_sqlx::PgScopedSql;
@@ -14,9 +8,7 @@ use uuid::Uuid;
 mod stop;
 pub use stop::{StopFailure, StopOutcome};
 
-/// The highest state encoding this build decodes, reported on every heartbeat.
 const ROW_ENCODING: i16 = 1;
-/// The most keys a heartbeat lists in one sample; the rest are counted.
 const SAMPLE_LIMIT: usize = 64;
 
 /// A process's identity in the store, a UUID v7 minted once per process.
@@ -55,10 +47,8 @@ impl ProcessLabel {
     }
 }
 
-/// What a process has published, as its heartbeat reports it.
-///
-/// The source and counter describe what the process serves. Rollout confirmation
-/// additionally requires the identity from an accepted primary read.
+/// Publication reported by a heartbeat. Confirming rollout also requires the event identity
+/// from an accepted primary read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotReport {
     /// Nothing is published yet; the process serves its declared base.
@@ -148,10 +138,8 @@ impl KeySample {
     }
 }
 
-/// How long a process row stays Live after a heartbeat, and how long it is
-/// kept after expiring. Both are whole seconds from 1 s to 24 h, and each row
-/// carries its own, so processes with different cadences never prune each
-/// other early.
+/// Per-process heartbeat lifetime and post-expiry retention, each from one second to 24 hours
+/// in whole seconds. Pruning uses the stored cadence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cadence {
     liveness: i32,
@@ -175,16 +163,8 @@ impl Cadence {
     }
 }
 
-/// Everything about a process that does not change between heartbeats, and
-/// the capability to send them to the store that issued it.
-///
-/// Its process id is minted here, and its catalog and both revisions come
-/// from one [`Base`], so a process cannot share another's row or report a
-/// catalog it did not resolve. It keeps the store it was made for, so its
-/// heartbeats and its stop reach that store and no other. It is not `Clone`:
-/// [`heartbeat`](Self::heartbeat) takes it by `&mut`, so one process sends one
-/// heartbeat at a time, and [`stop`](Self::stop) consumes it, so nothing can
-/// heartbeat a stopped process back to life.
+/// Store-bound process identity with a catalog and revisions from one [`Base`]. Heartbeats
+/// require exclusive access. Stopping consumes the identity and prevents further heartbeats.
 ///
 /// ```compile_fail,E0382
 /// # async fn example(mut presence: batter_flags_postgres::ProcessPresence,
@@ -194,8 +174,6 @@ impl Cadence {
 /// let _ = presence.heartbeat(&report, deadline).await;
 /// # }
 /// ```
-///
-/// A store cannot be handed a presence another store issued:
 ///
 /// ```compile_fail,E0599
 /// # async fn example(other: batter_flags_postgres::PooledStore,
@@ -295,15 +273,9 @@ pub enum HeartbeatSnapshot {
 }
 
 impl ProcessPresence {
-    /// Sends one heartbeat to the store that issued this presence: publishes
-    /// the catalog if the store does not keep it, refreshes its reference at
-    /// most once a day, and upserts the process row. Its expiry is stamped
-    /// from the server clock when the row is written, after any wait for the
-    /// row's lock, so a slow heartbeat never commits an already expired row.
-    /// A heartbeat never clears a recorded stop, and a stop that starts while
-    /// one is still committing waits for it. It is not audited and not
-    /// retried; the next heartbeat restates presence, so
-    /// [`ErrorClass::CommitUnknown`] needs no repair.
+    /// Publishes the catalog and renews presence using server time after locking the row. A
+    /// heartbeat cannot clear a stop. A later heartbeat restates presence after an uncertain
+    /// commit.
     pub async fn heartbeat(
         &mut self,
         report: &PresenceReport,
@@ -387,14 +359,10 @@ impl ProcessPresence {
     }
 }
 
-/// The advisory-lock class of process identities: `bflp` in ASCII.
 const IDENTITY_CLASS: i32 = 0x6266_6c70;
 
-/// Serializes a heartbeat with a stop of the same process, on an identity
-/// that exists before the first heartbeat inserts its row: a stop that finds
-/// a heartbeat's COMMIT in flight waits for it, then reads the row it left.
-/// The lock is the transaction's and ends with it. Two processes whose ids
-/// fold to the same key only wait for each other.
+// The advisory lock exists before the first heartbeat inserts a row, so a concurrent stop
+// cannot miss an in-flight insert.
 pub(crate) async fn identity_lock(
     sql: &mut PgScopedSql<'_>,
     process: ProcessId,
@@ -409,9 +377,8 @@ pub(crate) async fn identity_lock(
     Ok(())
 }
 
-/// Takes a key-share lock on the stored catalog. It conflicts neither with
-/// itself nor with the process upsert, so a build's heartbeats never queue on
-/// their catalog, and prune's `FOR UPDATE SKIP LOCKED` passes it by.
+// Key-share locks coexist across heartbeats but make a pruning FOR UPDATE SKIP LOCKED skip this
+// catalog.
 async fn referenced(sql: &mut PgScopedSql<'_>, digest: &[u8]) -> Result<bool, StoreError> {
     Ok(sqlx::query(
         "SELECT manifest_digest FROM flags.flag_catalogs WHERE manifest_digest = $1 FOR KEY SHARE",

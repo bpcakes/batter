@@ -1,5 +1,4 @@
-//! The operator command's commit, signal and archive contracts against a
-//! disposable PostgreSQL 18 database.
+//! Write outcomes, signals and archival through the flags command.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #![allow(clippy::expect_used, reason = "a panic fails the test")]
@@ -13,7 +12,6 @@ use support::*;
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn an_interrupt_before_commit_rolls_back_and_one_during_commit_is_deferred() {
     let db = Database::seeded().await;
-    // Hold the counter so the write waits before COMMIT, then interrupt it.
     let mut holder = db.pool.begin().await.unwrap();
     sqlx::query("SELECT version FROM flags.flag_control FOR UPDATE")
         .fetch_one(&mut *holder)
@@ -41,7 +39,6 @@ async fn an_interrupt_before_commit_rolls_back_and_one_during_commit_is_deferred
     assert_eq!(run.json()["outcome"], "interrupted", "{run:?}");
     assert_eq!(db.audits().await, 0);
 
-    // A COMMIT that a deferred trigger holds: the signal waits for it.
     db.slow_commit(2).await;
     let child = db.spawn(&[
         "--output",
@@ -167,8 +164,7 @@ async fn a_lost_commit_acknowledgement_exits_4_with_re_run_guidance() {
             .unwrap()
             .contains(&proposed.to_string())
     );
-    // The session ended inside COMMIT, so here the transaction rolled back;
-    // the command could not know that, and `history` is how to find out.
+    // Only the test peer knows COMMIT rolled back. The client must reconcile through history.
     assert_eq!(db.audits().await, 0);
     sqlx::query("DROP TRIGGER lose_commit ON flags.flag_audit")
         .execute(&db.pool)
@@ -226,15 +222,11 @@ async fn archive_and_restore_follow_the_declaration_gate_and_silent_blocks_name_
     assert_eq!(restored.code, 0);
     assert_eq!(restored.json()["outcome"], "unchanged");
 
-    // A build that only a Silent row keeps declared blocks an undecodable
-    // write until prune deletes it.
     sqlx::query("UPDATE flags.flag_processes SET stopped_at = clock_timestamp()")
         .execute(&db.pool)
         .await
         .unwrap();
     db.silent("build-silent").await;
-    // The Silent build declares fast_path as a mode flag, so it cannot decode
-    // the stored release row.
     sqlx::query("UPDATE flags.flag_catalog_entries SET kind = 'mode' WHERE key = 'fast_path'")
         .execute(&db.pool)
         .await
@@ -318,7 +310,6 @@ async fn a_write_leaving_an_invariant_unmet_is_refused_until_the_hold_is_accepte
         "{report}"
     );
 
-    // Writing the requirement meets the invariant, so nothing is deferred.
     let met = set("ledger_audit", &[]);
     assert_eq!(met.code, 0, "{met:?}");
     assert_eq!(
@@ -328,8 +319,6 @@ async fn a_write_leaving_an_invariant_unmet_is_refused_until_the_hold_is_accepte
     db.close().await;
 }
 
-/// A toggle takes only on or off: the store refuses another variant from the
-/// stored row's shape alone, and the command reports it with exit 3.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_toggle_variant_other_than_on_or_off_is_refused() {
@@ -350,7 +339,6 @@ async fn a_toggle_variant_other_than_on_or_off_is_refused() {
     db.close().await;
 }
 
-/// Two stores have the same numeric head but different audit events for the key.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn guard_from_another_history_at_the_same_version_refuses_the_write() {

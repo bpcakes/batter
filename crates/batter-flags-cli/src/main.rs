@@ -1,16 +1,4 @@
-//! `batter-flags`, the operator command for the flags control plane.
-//!
-//! It lists, inspects, sets, kills, archives, restores and audits flags and
-//! reads the fleet, over one connection with one end-to-end timeout and one
-//! attempt. Its endpoint is `BATTER_FLAGS_DATABASE_URL`, captured once;
-//! ambient `PG*` settings are refused. Exit codes: 0 ok, 1 failed with
-//! nothing written, 2 usage, 3 precondition not met, 4 commit outcome
-//! unknown, 101 panic. Under `--output json` every exit writes exactly one
-//! JSON document, except the argument parser's own exits (a usage error,
-//! `--help` and `--version`) and a panic.
-//!
-//! As a root that consumes Batter, the first statement of `main` installs
-//! Batter's payload-free `redacting_panic_hook`.
+//! Operator command for the flags control plane.
 #![forbid(unsafe_code)]
 #![deny(
     clippy::expect_used,
@@ -50,15 +38,16 @@ use crate::{
     output::{Output, Report},
 };
 
-/// Operator command for the batter-flags control plane.
 #[derive(Debug, Parser)]
-#[command(name = "batter-flags", version)]
+#[command(
+    name = "batter-flags",
+    version,
+    about = "Operator command for the batter-flags control plane"
+)]
 struct Cli {
-    /// The end-to-end timeout in seconds, 1 to 60.
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60), help = "The end-to-end timeout in seconds, 1 to 60")]
     timeout: u64,
-    /// How the report is written.
-    #[arg(long, value_enum, default_value_t = Output::Text)]
+    #[arg(long, value_enum, default_value_t = Output::Text, help = "How the report is written")]
     output: Output,
     #[command(subcommand)]
     command: Command,
@@ -70,7 +59,6 @@ fn main() -> ExitCode {
     let output = cli.output;
     let report = run(cli);
     let rendered = report.render(output);
-    // Ignored: nothing further can be reported when the stream is closed.
     let _ = match Exit::from_code(report.exit) {
         Exit::Ok => writeln!(io::stdout(), "{rendered}"),
         _ => match output {
@@ -105,7 +93,6 @@ fn run(cli: Cli) -> Report {
     run_prepared(runtime, plan, endpoint, Duration::from_secs(cli.timeout))
 }
 
-/// Own command execution through runtime shutdown, before the report escapes.
 fn run_prepared(
     runtime: tokio::runtime::Runtime,
     plan: plan::Plan,
@@ -148,13 +135,8 @@ fn run_prepared(
     })
 }
 
-/// Own execution and give the runtime up without waiting for blocking threads,
-/// on either a returned report or an unwind. Resume the original panic after
-/// releasing the runtime; it never becomes an ordinary command failure.
-///
-/// The normal report is already decided and the pool closed. On unwind no
-/// settlement is claimed. In either case Runtime::drop must not wait for a
-/// resolver thread before the executable can exit.
+// Dropping the runtime can block on DNS even during unwind. Release it before returning or
+// resuming the panic.
 fn on_runtime(runtime: tokio::runtime::Runtime, work: impl Future<Output = Report>) -> Report {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(work)));
     runtime.shutdown_background();

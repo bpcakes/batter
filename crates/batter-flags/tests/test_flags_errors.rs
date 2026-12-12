@@ -1,5 +1,4 @@
-//! A mistake in a fixture is refused when the fixture is built, and the
-//! refusal names only declared keys.
+//! Rejection of invalid flag fixtures.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -58,7 +57,6 @@ fn a_value_for_a_flag_the_kind_does_not_own_is_refused() {
             .unwrap_err(),
         FixtureError::NotOwned { .. }
     ));
-    // The same injection is fine as the kind that owns it.
     let (catalog, h) = world();
     assert!(
         TestFlags::builder(catalog, h.worker.clone())

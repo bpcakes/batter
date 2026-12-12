@@ -84,7 +84,6 @@ async fn moving_the_owner_preserves_registration_identity() {
         presence(),
     );
     assert!(flags.is_ok());
-    // Pool closure and stop marker are both owned by this exact stack.
     assert_eq!(moved.take_cleanup().len(), 2);
     pool.pool().close().await;
 }

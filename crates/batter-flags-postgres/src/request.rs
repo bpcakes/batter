@@ -85,10 +85,9 @@ impl std::str::FromStr for RevisionGuard {
 pub enum Precondition {
     /// Explicitly authorize replacement regardless of the last version.
     Unconditional,
-    /// Reject a changed row, an event missing from this history, or a revision
-    /// above the store head. An already satisfied request stays unchanged.
-    /// Migration: pass `KeyListing::revision` to `Precondition::UnchangedSince`;
-    /// replace `UnchangedSince(Version::new(0))` with `UnchangedSince(RevisionGuard::Initial)`.
+    /// Checks history and revision unless the requested state already holds.
+    /// Migration: pass `KeyListing::revision` to `UnchangedSince`. Replace
+    /// `UnchangedSince(Version::new(0))` with `UnchangedSince(RevisionGuard::Initial)`.
     UnchangedSince(RevisionGuard),
 }
 impl Precondition {

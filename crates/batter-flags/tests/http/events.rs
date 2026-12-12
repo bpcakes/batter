@@ -1,4 +1,3 @@
-//! Gate events are per switch, not per extraction or HTTP completion.
 use axum::{http::StatusCode, routing::get};
 use batter_axum::GuardedRouter;
 use batter_core::telemetry::with_current_dispatch;

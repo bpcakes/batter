@@ -1,4 +1,4 @@
-//! What a base resolved to, declaration by declaration.
+//! Per-declaration resolution in the settings base.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,7 +18,6 @@ fn each_resolution_carries_the_declaration_it_resolved() {
     assert_eq!(resolutions.len(), resolved.catalog().declarations().count());
 
     for resolution in &resolutions {
-        // The declaration is the one the key names, with no lookup in between.
         let declared = resolution.declared();
         assert_eq!(declared.key(), resolution.key());
         let looked_up = resolved.catalog().declaration(resolution.key().as_str());

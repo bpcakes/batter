@@ -9,7 +9,6 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn renderer_metadata_strips_every_value_type_and_preserves_public_extensions() {
-    // Neither type implements Clone, and the removal path knows neither type.
     struct First;
     struct Second;
     for record in [GateRecord(Arc::new(First)), GateRecord(Arc::new(Second))] {
@@ -40,7 +39,7 @@ async fn a_new_gate_replaces_an_inbound_record_instead_of_reusing_it() {
         control.operation_admission(),
         ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
     );
-    // Exercise group entry directly: client entry refuses private records first.
+    // The in-process client would reject the copied record before the gate could replace it.
     let app = GroupPolicy::gated(policy, GroupGate::new(|| Gated::Serve(23_u64)))
         .apply(Router::new().route(
             "/work",
@@ -68,7 +67,7 @@ async fn an_ungated_group_discards_inbound_gate_and_credential_records() {
         control.operation_admission(),
         ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
     );
-    // Exercise group entry directly: client entry must not clear these first.
+    // Both records must reach the group intact to test its own cleanup.
     let app = GroupPolicy::new(policy)
         .apply(
             Router::new()
@@ -76,7 +75,6 @@ async fn an_ungated_group_discards_inbound_gate_and_credential_records() {
                 .route("/cookies", get(|_: BrowserCredentials| async {})),
         )
         .layer(middleware::from_fn(crate::low_level::operational_http));
-    // The records another group's request would carry in cloned extensions.
     for path in ["/view", "/cookies"] {
         let mut request = Request::builder().uri(path).body(Body::empty()).unwrap();
         request.extensions_mut().insert(GateRecord(Arc::new(7_u64)));

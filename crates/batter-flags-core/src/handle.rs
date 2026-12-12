@@ -1,5 +1,3 @@
-//! Branded handles: the only way to name a declaration at evaluation.
-
 use std::{fmt, hash::Hash};
 
 use crate::{
@@ -12,11 +10,6 @@ mod sealed {
         vocabulary::CatalogId,
     };
 
-    /// What every handle carries: its catalog, its entry, its fingerprint and
-    /// the kind and value-type tags of its declaration, so that a view from
-    /// another catalog can still describe the handle it refuses.
-    ///
-    /// Public only inside this private module, so no other crate can name it.
     #[derive(Clone)]
     pub struct Handle {
         catalog: CatalogId,
@@ -85,7 +78,6 @@ mod sealed {
         }
     }
 
-    /// Seals [`Flag`](super::Flag): only this crate's handles implement it.
     pub trait Sealed {
         fn handle(&self) -> &Handle;
     }
@@ -93,14 +85,8 @@ mod sealed {
 
 pub(crate) use sealed::{Handle, Sealed};
 
-/// A release or mode flag handle: the declarations that carry a
-/// [`FlagValue`] and can be evaluated and pinned.
-///
-/// Implemented only by [`ReleaseFlag`] and [`ModeFlag`]; a kill switch is not
-/// a `Flag`, because switches act through gates and are never pinned.
-///
-/// Every evaluation names a handle the builder minted; a key string is not a
-/// handle:
+/// A typed release or mode flag that can be evaluated and pinned. Only [`ReleaseFlag`] and
+/// [`ModeFlag`] implement this trait. Switches act through gates.
 ///
 /// ```compile_fail,E0277
 /// use batter_flags_core::{ReleaseFlag, Toggle};
@@ -125,12 +111,7 @@ pub trait Flag: Sealed + Clone + fmt::Debug + Send + Sync + 'static {
 macro_rules! flag_handle {
     ($name:ident, $description:literal) => {
         #[doc = $description]
-        ///
-        /// Minted only by the catalog builder when the declaration is made.
-        /// The handle carries its catalog's process-local identity and its
-        /// declaration's fingerprint, so a view from another catalog recognises
-        /// it as foreign. Two handles are equal when they name the same
-        /// declaration of the same catalog.
+        /// Handles compare equal only for the same declaration in the same catalog.
         pub struct $name<T: FlagValue> {
             handle: Handle,
             default: T,
@@ -209,10 +190,8 @@ flag_handle!(
     "A permanent mode flag, such as a permission gate or an operating mode, with a code default and no expiry."
 );
 
-/// A permanent kill switch handle, never per-subject and never pinned.
-///
-/// Minted only by the catalog builder. A switch is read through gates and
-/// `view.switch`, never evaluated to a [`FlagValue`].
+/// Permanent switch handle for gates and `view.switch`. Switches cannot be pinned or targeted
+/// by subject.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct KillSwitch {
     handle: Handle,

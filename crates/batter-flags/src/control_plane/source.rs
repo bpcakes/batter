@@ -1,9 +1,3 @@
-//! The loader's one seam: where a refresh reads its candidate from.
-//!
-//! Production reads the `PostgreSQL` store. Tests drive versions, rows,
-//! failures and schema revisions through a fake. The seam is crate-private and
-//! not an extension point.
-
 use batter_flags_core::{
     Version,
     low_level::{Candidate, CandidateRow, ValidationScope},
@@ -13,18 +7,12 @@ use tokio::time::Instant;
 
 use super::LoadCause;
 
-/// Where a refresh reads from.
 pub(crate) enum LoadSource {
-    /// The audited store.
     Store(ServingStore),
-    /// A scripted source for paused-time tests.
     #[cfg(test)]
     Fake(std::sync::Arc<fake::Fake>),
 }
 
-/// One read: the store's version and its rows, before validation. The
-/// store's read is kept whole and consumed by candidate conversion, so a poll
-/// copies its rows only when persistence asks for them.
 pub(crate) struct Fetched(Read);
 
 enum Read {
@@ -84,17 +72,12 @@ impl Fetched {
     }
 }
 
-/// Why a read returned no candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FetchFailure {
-    /// The installed schema is older than this build requires.
     SchemaBehind { found: i32 },
-    /// Any other failure, by cause.
     Failed(LoadCause),
 }
 
-/// An operation failure retains its native cause. Status and telemetry use
-/// the bounded classification independently of the retained error chain.
 #[derive(thiserror::Error)]
 #[error("flags load failed ({})", self.classification().cause().as_str())]
 pub(crate) enum LoadFailed {
@@ -127,7 +110,6 @@ impl FetchFailure {
 }
 
 impl LoadSource {
-    /// Reads once, within `deadline`. Nothing here retries.
     pub(crate) async fn fetch(&self, deadline: Instant) -> Result<Fetched, LoadFailed> {
         match self {
             Self::Store(store) => match store.load(deadline).await {
@@ -151,7 +133,6 @@ fn classify(error: &StoreError) -> FetchFailure {
         ErrorClass::Standby => FetchFailure::Failed(LoadCause::Standby),
         ErrorClass::Deadline => FetchFailure::Failed(LoadCause::Deadline),
         ErrorClass::InvalidData => FetchFailure::Failed(LoadCause::InvalidData),
-        // Only a migration refuses for its search path; a load never does.
         ErrorClass::UnsupportedServer
         | ErrorClass::Database
         | ErrorClass::CommitUnknown
@@ -162,7 +143,6 @@ fn classify(error: &StoreError) -> FetchFailure {
 
 #[cfg(test)]
 pub(crate) mod fake {
-    //! A scripted store: what the next reads return, and how many there were.
 
     use std::sync::{
         Mutex,
@@ -174,7 +154,6 @@ pub(crate) mod fake {
 
     use super::{FetchFailure, Fetched};
 
-    /// What every read returns until the script changes.
     #[derive(Clone)]
     pub(crate) enum Script {
         Serve {
@@ -182,7 +161,6 @@ pub(crate) mod fake {
             rows: Vec<CandidateRow>,
         },
         Fail(FetchFailure),
-        /// The read never returns; its deadline ends it.
         Hang,
     }
 

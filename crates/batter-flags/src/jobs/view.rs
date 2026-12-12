@@ -1,4 +1,3 @@
-//! Restricted evaluation capability for one invocation.
 use batter_flags_core::{
     Decision, KillSwitch, Pinnable, Pinned, PinnedResolution, SnapshotView, SwitchState,
 };
@@ -33,7 +32,7 @@ impl JobFlags {
     ///     match flags.resolve_pinned(flag, pin) {
     ///         PinnedResolution::Honoured(decision) => decision.value(),
     ///         PinnedResolution::Overridden { decision, .. } => decision.value(),
-    ///         // Only if the application's policy permits a fresh decision:
+    ///         // A live fallback requires explicit application policy.
     ///         PinnedResolution::Incompatible(refusal) => refusal.fall_back_to_live().value(),
     ///     }
     /// }
