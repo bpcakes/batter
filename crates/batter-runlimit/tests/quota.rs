@@ -521,6 +521,10 @@ fn native_postgres_certainty_bridge_is_lossless() {
     use runlimit_postgres::{BatchCheckError, CheckError, CheckPhase};
     let cases = [
         (
+            CheckError::Overloaded.into(),
+            ConsumptionStatus::NotConsumed,
+        ),
+        (
             BatchCheckError::InvalidBatch(runlimit_core::BatchError::BatchTooLarge {
                 actual: 2,
                 maximum: 1,

@@ -51,6 +51,10 @@
 //!
 //! # Failure semantics
 //!
+//! After validation, a full [`PostgresAdmissionLimit`] returns [`CheckError::Overloaded`]
+//! before pool acquisition. It consumes no quota and creates no reservation.
+//! Batches wrap this error in [`BatchCheckError::Check`].
+//!
 //! Pre-commit database failures and pre-commit timeouts mean the transaction
 //! did not commit. A
 //! [`CheckError::CommitOutcomeUnknown`] or [`CheckError::CommitTimedOut`] error
@@ -95,6 +99,7 @@ use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, 
 use sqlx::{PgPool, migrate::Migrator};
 
 mod admission;
+mod admission_limit;
 pub mod attempts;
 mod base;
 mod gcra;
@@ -111,6 +116,7 @@ mod schema;
 mod statements;
 mod transaction;
 
+pub use admission_limit::{InvalidAdmissionLimit, PostgresAdmissionLimit};
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
@@ -234,6 +240,13 @@ impl PostgresLimiter {
         self
     }
 
+    /// Caps concurrent checks before pool acquisition. Saturation returns [`CheckError::Overloaded`].
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.base.set_admission_limit(limit);
+        self
+    }
+
     /// Returns this limiter with an operational observer.
     ///
     /// Observer callbacks run only after a database operation has released its
@@ -283,19 +296,17 @@ impl PostgresLimiter {
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
-    ///
-    /// A denied decision does not change the stored counter. A single check
-    /// has no batch structure to validate, so it goes straight to the
-    /// database and its error type carries no batch-only variants.
+    /// A denied decision leaves the stored counter unchanged.
     ///
     /// # Errors
     ///
-    /// Pool acquisition, a `57014` statement timeout, or the client operation
-    /// deadline before commit is [`CheckError::TimedOutBeforeCommit`]. A
-    /// pre-commit `55P03` lock timeout and other database failures before
-    /// commit are [`CheckError::DefinitelyNotConsumed`] with their native
-    /// cause. Any commit error is conservatively classified as
-    /// [`CheckError::CommitOutcomeUnknown`].
+    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// Before commit, pool acquisition and operation deadlines or a `57014` statement
+    /// timeout yield [`CheckError::TimedOutBeforeCommit`]. A `55P03` lock timeout retains
+    /// its native cause in [`CheckError::DefinitelyNotConsumed`].
+    /// [`CheckError::CommitOutcomeUnknown`] and [`CheckError::CommitTimedOut`] mean
+    /// quota may have been consumed. See [`CheckError::consumption`].
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -326,9 +337,9 @@ impl PostgresLimiter {
     ///
     /// # Errors
     ///
-    /// Structural batch failures are [`BatchCheckError::InvalidBatch`] and
-    /// consume nothing. Database failures are [`BatchCheckError::Check`] with
-    /// the same classification as [`Self::check`].
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, BatchCheckError> {
         self.base
             .observed_batch(checks, || {

@@ -10,7 +10,7 @@ use sqlx::{
 
 use crate::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
-    PostgresConfig, PostgresSchema,
+    PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
@@ -103,6 +103,13 @@ impl PostgresGcraLimiter {
         self
     }
 
+    /// Caps concurrent checks before pool acquisition. Saturation returns [`CheckError::Overloaded`].
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.base.set_admission_limit(limit);
+        self
+    }
+
     /// Installs a low-cardinality observer; callback panics are isolated.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
@@ -140,7 +147,9 @@ impl PostgresGcraLimiter {
     /// Checks and consumes one GCRA quota. Denials consume nothing.
     ///
     /// # Errors
-    /// Returns classified pre-commit or uncertain-commit failures.
+    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
     pub async fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -154,7 +163,9 @@ impl PostgresGcraLimiter {
     /// are rejected before acquiring a connection.
     ///
     /// # Errors
-    /// Returns structural batch failures or classified database failures.
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(
         &self,
         checks: &[Check<'_, GcraPolicy>],

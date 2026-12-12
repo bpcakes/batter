@@ -2355,15 +2355,12 @@ async fn concurrent_pools_never_over_admit() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
     let pool = test_pool(6).await;
-    let limiter =
-        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
-    let policy = Arc::new(unique_policy(
-        "concurrent-fresh-single",
-        1,
-        Duration::from_secs(10),
-    ));
+    let limiter = PostgresLimiter::new(pool.clone(), support::default_schema())
+        .with_config(test_config())
+        .with_admission_limit(runlimit_postgres::PostgresAdmissionLimit::new(2).unwrap());
+    let policy = unique_policy("concurrent-fresh-single", 1, Duration::from_secs(10));
     let subject = key(156);
-    let check = Check::new(subject.bind(policy.as_ref()));
+    let check = Check::new(subject.bind(&policy));
     let logical_lock_id = advisory_lock_id(&check);
 
     let mut blocker = pool.begin().await.expect("begin logical-lock blocker");
@@ -2373,32 +2370,21 @@ async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
         .await
         .expect("hold the fresh key's logical lock");
 
-    let barrier = Arc::new(Barrier::new(3));
-    let mut tasks = Vec::with_capacity(2);
-    for _ in 0..2 {
-        let task_limiter = limiter.clone();
-        let task_policy = Arc::clone(&policy);
-        let task_barrier = Arc::clone(&barrier);
-        tasks.push(tokio::spawn(async move {
-            task_barrier.wait().await;
-            task_limiter
-                .check(&Check::new(subject.bind(task_policy.as_ref())))
-                .await
-        }));
-    }
-    barrier.wait().await;
-
-    wait_for_advisory_waiters(&pool, "WITH RECURSIVE acquired(position, locked)", 2).await;
-
-    blocker.commit().await.expect("release fresh-key lock");
+    let (first, second, ()) = tokio::join!(
+        biased;
+        limiter.check(&check),
+        limiter.check(&check),
+        async {
+            wait_for_advisory_waiters(&pool, "WITH RECURSIVE acquired(position, locked)", 2).await;
+            assert!(matches!(limiter.check(&check).await, Err(CheckError::Overloaded)));
+            blocker.commit().await.expect("release fresh-key lock");
+        }
+    );
 
     let mut allowed = 0;
     let mut denied = 0;
-    for task in tasks {
-        let decision = task
-            .await
-            .expect("fresh-key check task does not panic")
-            .expect("snapshot fallback returns a decision");
+    for result in [first, second] {
+        let decision = result.expect("snapshot fallback returns a decision");
         allowed += usize::from(decision.permits_request());
         denied += usize::from(!decision.permits_request());
     }

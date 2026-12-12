@@ -12,7 +12,8 @@ use runlimit_core::{
 use sqlx::{PgPool, migrate::Migrator};
 
 use crate::{
-    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresSchema,
+    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresAdmissionLimit,
+    PostgresConfig, PostgresSchema,
     transaction::{
         self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, Maintenance,
         SchemaCheck,
@@ -23,6 +24,7 @@ pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
     schema: PostgresSchema,
     config: PostgresConfig,
+    admission_limit: Option<PostgresAdmissionLimit>,
     observer: Option<Arc<O>>,
 }
 
@@ -32,6 +34,7 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
             pool: self.pool.clone(),
             schema: self.schema.clone(),
             config: self.config,
+            admission_limit: self.admission_limit.clone(),
             observer: self.observer.clone(),
         }
     }
@@ -43,12 +46,29 @@ impl<O: ?Sized> PgLimiterBase<O> {
             pool,
             schema,
             config: PostgresConfig::new(),
+            admission_limit: None,
             observer: None,
         }
     }
 
     pub(crate) const fn set_config(&mut self, config: PostgresConfig) {
         self.config = config;
+    }
+
+    pub(crate) fn set_admission_limit(&mut self, limit: PostgresAdmissionLimit) {
+        self.admission_limit = Some(limit);
+    }
+
+    pub(crate) async fn run_admission<T, F: Future<Output = Result<T, CheckError>>>(
+        &self,
+        admission: impl FnOnce() -> F,
+    ) -> Result<T, CheckError> {
+        let _permit = self
+            .admission_limit
+            .as_ref()
+            .map(PostgresAdmissionLimit::try_acquire)
+            .transpose()?;
+        admission().await
     }
 
     pub(crate) fn set_observer(&mut self, observer: Arc<O>) {
@@ -152,7 +172,7 @@ impl PgLimiterBase<dyn Observer> {
         F: Future<Output = Result<Decision, CheckError>>,
     {
         let started = Instant::now();
-        let result = admission().await;
+        let result = self.run_admission(admission).await;
         self.observe_check(check, &result, started.elapsed());
         result
     }
@@ -167,7 +187,10 @@ impl PgLimiterBase<dyn Observer> {
     {
         let started = Instant::now();
         let result = match validate_batch(checks, self.config.max_batch_size()) {
-            Ok(()) => admission().await.map_err(BatchCheckError::from),
+            Ok(()) => self
+                .run_admission(admission)
+                .await
+                .map_err(BatchCheckError::from),
             Err(error) => Err(error.into()),
         };
         self.observe_batch(checks, &result, started.elapsed());
