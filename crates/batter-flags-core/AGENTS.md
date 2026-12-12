@@ -6,7 +6,7 @@ Own the flag and kill-switch catalog grammar, the three declaration kinds and
 their relationships, validated snapshots, clock-free evaluation, pins, the
 evaluation event and, with `serde`, the manifest. Depend on no Batter crate and
 no async runtime: loading, persistence and lifecycle belong to `batter-flags`
-and `batter-flags-postgres` ([ADR-016](../../docs/adr/016-typed-flags-control-plane.md)).
+and `batter-flags-postgres` ([ADR-017](../../docs/adr/017-typed-flags-control-plane.md)).
 
 ## Key entrypoints
 

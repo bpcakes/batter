@@ -240,7 +240,6 @@ async fn a_stalled_owner_expires_at_the_boundary_and_never_catches_up() {
         first.last_probe().unwrap().completed_at()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // One late observation of the elapsed delay permits exactly one new probe.
     assert!(poll_once(run.as_mut()).await.is_pending());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(reader.is_healthy());
@@ -288,9 +287,9 @@ async fn timeout_covers_acquisition_plus_query_and_probes_never_overlap() {
             let queries = queries.clone();
             async move {
                 let _guard = guard;
-                tokio::time::sleep(Duration::from_millis(1500)).await; // acquisition
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 queries.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(1500)).await; // query
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 Ok::<_, Infallible>(())
             }
         }

@@ -63,6 +63,7 @@ fn connection_plans_can_be_held_across_owned_fixture_awaits() {
     fn key<T: Copy + Send + Sync + Eq + std::hash::Hash + 'static>() {}
     key::<batter_sqlx::test_support::PoolKey>();
     fn cause<T: std::error::Error + Send + Sync + Copy + 'static>() {}
+    cause::<batter_sqlx::test_support::AmbientHostAddress>();
     cause::<batter_sqlx::test_support::LeaseDatabaseMismatch>();
 }
 
@@ -171,8 +172,6 @@ fn synthetic_report_preserves_every_failure_branch_and_redacts_contents() {
         }],
         drain: Err(FixtureError::ObservationTimeout),
     };
-    // Synthetic boundary errors verify aggregation only; live tests supply the
-    // actual independent body/lease-cleanup failures.
     let formatted = format!("{report}: {report:?}");
     assert!(!formatted.contains("secret"));
     let report = report

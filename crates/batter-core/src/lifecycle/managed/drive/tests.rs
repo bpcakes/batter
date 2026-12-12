@@ -8,7 +8,9 @@ use tokio::time::Instant;
 async fn settlement_propagates_each_earlier_clock_even_during_a_stop_callback() {
     use std::task::{Context, Waker};
     let mut cx = Context::from_waker(Waker::noop());
-    let shared = Arc::new(crate::lifecycle::state::Shared::new(Supervision::Driven));
+    let shared = Arc::new(crate::lifecycle::state::Shared::new(Supervision::Driven(
+        Duration::from_secs(1),
+    )));
     let coordinator = crate::lifecycle::LifecycleCoordinator {
         shared: shared.clone(),
     };
@@ -20,8 +22,6 @@ async fn settlement_propagates_each_earlier_clock_even_during_a_stop_callback() 
     let observed = calls.clone();
     let mut stop = move |started| {
         observed.lock().unwrap().push(started);
-        // Another native owner reveals an even earlier clock before this callback
-        // returns. The acknowledgement must not swallow that unsent update.
         shared.request_since(first);
         started
     };
@@ -117,7 +117,6 @@ async fn repeated_stop_panic_is_retained_before_pending_settlement_finishes() {
     tokio::time::advance(second).await;
     handle.request();
     first_called.await.unwrap();
-    // Model another native component revealing its earlier stop timestamp.
     coordinator.shared.request_since(native_started);
     repeated_called.await.unwrap();
     let report = running.wait().await.unwrap();

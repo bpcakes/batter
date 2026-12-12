@@ -1,14 +1,32 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use batter_core::telemetry::with_current_dispatch;
-use postgres_test_harness::{DatabaseLease, DatabaseTemplate, PostgresHarness, TemplateSpec};
+use postgres_test_harness::{
+    BoxError, DatabaseLease, DatabaseTemplate, PostgresHarness, TemplateSpec,
+};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
-use super::acquisition::{Registered, Resources, join_producers, produce};
+use super::acquisition::{
+    Registered, Resources, join_producers, produce, record_configuration_failure,
+};
 use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
+use super::template::{FixtureTemplate, TemplateTarget, initialize};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
+
+// Run in its own task so an initializer panic becomes a returned error and upstream awaits abort cleanly.
+async fn in_task<F>(url: String, initializer: F) -> Result<(), BoxError>
+where
+    F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
+{
+    tokio::spawn(with_current_dispatch(initialize(
+        url,
+        async move |target: &TemplateTarget| initializer(target).await,
+    )))
+    .await
+    .map_err(|error| Box::new(error) as BoxError)?
+}
 
 #[cfg(test)]
 mod tests;
@@ -79,41 +97,71 @@ pub struct FixtureScope {
 }
 
 impl FixtureScope {
-    /// Retain a stable upstream template. Initializer policy remains caller-owned.
-    /// Initializers must explicitly close any pools they create before returning.
-    /// Preparation is an owned producer, so its initializer must be Send and static.
-    /// Cancelling this waiter does not cancel preparation or discard its failure.
-    pub async fn template<F, Fut>(
+    /// Retain a suite-owned template prepared via a borrowed [`TemplateTarget`].
+    /// Preparation runs in an owned `Send + 'static` producer whose pool closes
+    /// before the harness sees the result; cancelling this waiter does not cancel preparation.
+    pub async fn template<F>(
         &mut self,
         spec: TemplateSpec,
         initializer: F,
-    ) -> Result<DatabaseTemplate, FixtureError>
+    ) -> Result<FixtureTemplate, FixtureError>
     where
-        F: FnOnce(String) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
+        F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
     {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let harness = self.harness.clone();
+        self.retain(async move {
+            harness
+                .template(spec, move |url| in_task(url, initializer))
+                .await
+        })
+        .await
+    }
+
+    /// Derive a child template from a template retained by this scope's suite,
+    /// under the same owned-producer and target-borrowing rules as [`Self::template`].
+    pub async fn derive<F>(
+        &mut self,
+        parent: &FixtureTemplate,
+        spec: TemplateSpec,
+        initializer: F,
+    ) -> Result<FixtureTemplate, FixtureError>
+    where
+        F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
+    {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
+        let parent = self
+            .resources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .templates
+            .get(parent)?
+            .clone();
+        self.retain(async move {
+            parent
+                .derive(spec, move |url| in_task(url, initializer))
+                .await
+        })
+        .await
+    }
+
+    async fn retain<F>(&self, work: F) -> Result<FixtureTemplate, FixtureError>
+    where
+        F: Future<Output = Result<DatabaseTemplate, postgres_test_harness::Error>> + Send + 'static,
+    {
         let resources = self.resources.clone();
         produce(&self.resources, async move {
-            let template = harness
-                .template(spec, move |url| async move {
-                    // Native template Drop can retain an initializing database. Turn
-                    // initializer panic into its returned-error path so upstream
-                    // awaits abort and preserves any independent abort failure.
-                    tokio::spawn(with_current_dispatch(async move { initializer(url).await }))
-                        .await
-                        .map_err(|error| Box::new(error) as postgres_test_harness::BoxError)?
-                })
-                .await?;
-            let mut registered = resources.lock().unwrap_or_else(|error| error.into_inner());
-            if !registered
+            let template = work.await?;
+            let handle = resources
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
                 .templates
-                .iter()
-                .any(|retained| retained.database_name() == template.database_name())
-            {
-                registered.templates.push(template.clone());
-            }
-            Ok(template)
+                .retain(template);
+            Ok(handle)
         })
         .await
     }
@@ -128,10 +176,10 @@ impl FixtureScope {
             .await
     }
 
-    /// Clone only a template retained by this scope's suite, with checked capacity.
+    /// Clone a [`FixtureTemplate`] retained by this scope's suite, with checked capacity.
     pub async fn from_template(
         &self,
-        template: &DatabaseTemplate,
+        template: &FixtureTemplate,
         plan: &ConnectionPlan,
     ) -> Result<FixtureDatabase, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
@@ -140,9 +188,7 @@ impl FixtureScope {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .templates
-            .iter()
-            .find(|retained| retained.database_name() == template.database_name())
-            .ok_or(FixtureError::UnknownTemplate)?
+            .get(template)?
             .clone();
         self.acquire(plan, async move { template.database().await })
             .await
@@ -157,6 +203,9 @@ impl FixtureScope {
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let capacity = self
             .capacity
             .clone()
@@ -174,7 +223,7 @@ impl FixtureScope {
                 pool_failures: Vec::new(),
                 plan: plan_id,
             });
-            capacity.forget(); // Held until the driver cleans this registered lease.
+            capacity.forget();
             Ok(index)
         })
         .await?;
@@ -208,14 +257,9 @@ impl FixtureScope {
                 lease.database_url().to_owned(),
             )
         };
-        // Resolution runs no caller code. A refusal registers its cause with no
-        // pool constructed; the lease is already registered for cleanup.
         let resolved = plan
             .resolve(&url, &name)
             .map_err(|error| self.pool_failed(index, error))?;
-        // No await separates delivery from this registration: a waiter cancelled
-        // later leaves every declared pool registered. Unlike connect().await,
-        // each pool is retained before this run's checks poll after_connect.
         let pools = construct(
             resolved,
             &mut self

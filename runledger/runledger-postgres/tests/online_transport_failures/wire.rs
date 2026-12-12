@@ -3,9 +3,6 @@
     reason = "shared relay targets select different fault scenarios"
 )]
 
-//! Narrow PostgreSQL relay for online-migration fault tests. All SQL executes
-//! on the real fixture server; only response delivery or socket lifetime changes.
-
 use std::io;
 use std::sync::{
     Arc,
@@ -13,6 +10,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -32,12 +30,9 @@ pub enum Fault {
 }
 
 impl Fault {
-    /// Whether this request is withheld from the server.
     fn withholds(self, sql: &[u8], repair_open: bool, request_held: bool) -> bool {
         match self {
             Self::HoldRepairTableLock => sql.starts_with(b"LOCK TABLE ONLY "),
-            // The first request after BEGIN leaves the server idle inside the
-            // metadata transaction.
             Self::HoldAfterRepairBegin => repair_open && !request_held,
             _ => false,
         }
@@ -52,13 +47,29 @@ pub struct Relay {
     task: JoinHandle<io::Result<()>>,
 }
 
+fn upstream_target(options: &PgConnectOptions) -> (String, u16) {
+    assert!(
+        options.get_socket().is_none() && !options.get_host().starts_with('/'),
+        "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+    );
+    let host = options
+        .to_url_lossy()
+        .query_pairs()
+        .find(|(key, _)| key == "hostaddr")
+        .map_or_else(
+            || options.get_host().to_owned(),
+            |(_, value)| value.into_owned(),
+        );
+    (host, options.get_port())
+}
+
 impl Relay {
     pub async fn start(options: &PgConnectOptions, fault: Fault) -> Self {
+        let upstream = upstream_target(options);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("relay listener");
         let address = listener.local_addr().expect("relay address");
-        let upstream = (options.get_host().to_owned(), options.get_port());
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let delivered = Arc::new(Notify::new());
@@ -66,7 +77,6 @@ impl Relay {
         let task = tokio::spawn(async move {
             let (mut client, _) = listener.accept().await?;
             let mut server = TcpStream::connect(upstream).await?;
-            // SSL is disabled for this loopback-only fixture. Startup has no tag.
             let startup = body(&mut client).await?;
             write_body(&mut server, &startup).await?;
             let (mut from_client, mut to_client) = client.split();
@@ -97,8 +107,6 @@ impl Relay {
                     {
                         poll_started.store(true, Ordering::SeqCst);
                     }
-                    // The metadata transaction's BEGIN carries its bounds;
-                    // the previous value says whether it is already open.
                     let begin = sql.starts_with(b"BEGIN; SET LOCAL lock_timeout = '100ms'");
                     let repair_open = repair_started.fetch_or(begin, Ordering::SeqCst);
                     if repair_started.load(Ordering::SeqCst) && sql.starts_with(b"COMMIT") {
@@ -110,9 +118,6 @@ impl Relay {
                             request_held = true;
                             rest = rest_of_request(&mut from_client, tag).await?;
                             reached.notify_one();
-                            // A client that writes or closes while its request
-                            // is withheld ends the relay, so the server sees
-                            // that disconnection instead of an idle client.
                             tokio::select! {
                                 () = release.notified() => {}
                                 _ = from_client.read_u8() => return Ok::<(), io::Error>(()),
@@ -180,8 +185,6 @@ impl Relay {
                     }
                 }
             };
-            // EOF or injected disconnection drops both directions, even while
-            // a response or request is held. No backend is retained by the relay.
             let result = tokio::select! {
                 result = requests => result,
                 result = responses => result,
@@ -204,6 +207,7 @@ impl Relay {
             options: options
                 .clone()
                 .host("127.0.0.1")
+                .hostaddr(address.ip())
                 .port(address.port())
                 .ssl_mode(PgSslMode::Disable),
             reached,
@@ -241,8 +245,6 @@ impl Drop for Relay {
     }
 }
 
-/// An extended-protocol request continues through Sync. Withhold all of it: a
-/// later frame read while waiting for release would end the relay instead.
 async fn rest_of_request(
     input: &mut (impl AsyncRead + Unpin),
     tag: u8,

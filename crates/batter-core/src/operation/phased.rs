@@ -1,5 +1,3 @@
-//! Owned work followed by outcome-aware finalization.
-
 mod action;
 mod outcome;
 mod owner;

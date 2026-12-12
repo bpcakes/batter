@@ -1,15 +1,13 @@
-//! Direct-job worker execution, promotion, catalog sync and scheduled dispatch.
-
 use super::policy::{Composition, PublicPolicy};
 use super::schema;
 use super::support::{Fixture, Result, quote, require, require_denied, require_within_policy};
 use batter::runledger::RunledgerDatabase;
 use batter::runledger::grants::RunledgerOperation;
-use batter::runledger::native::core::jobs::{JobFailureKind, JobType, JobTypeName};
+use batter::runledger::native::core::jobs::{JobType, JobTypeName};
 use batter::runledger::native::postgres::jobs::{
     self, JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue,
-    JobFailureUpdate, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobQueueRecord,
-    JobRunningUpdate,
+    JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity,
+    JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -19,19 +17,12 @@ const RESOURCE_JOB_TYPE: &str = "batter.grants.resource";
 const SCHEDULE: &str = "grants-schedule";
 const RETIRED_SCHEDULE: &str = "grants-retired";
 
-/// Which native claim path a case exercises.
 #[derive(Clone, Copy)]
 enum ClaimKind {
     Direct,
     Prestart,
 }
 
-/// Claim one exact job, waiting for the scheduled eligibility the previous
-/// transition set rather than assuming the job is claimable the instant its
-/// status becomes `PENDING`. A retry's `next_run_at` is its completion time plus
-/// the policy delay, and the native claim excludes future-dated jobs, so only a
-/// bounded wait makes this independent of how fast the connection answers.
-/// Privilege failures still surface immediately, because the claim itself errors.
 async fn claim_job(
     pool: &sqlx::PgPool,
     kind: ClaimKind,
@@ -81,7 +72,6 @@ fn submission<'a>(job_type: &'a str, payload: &'a Value) -> JobEnqueue<'a> {
     }
 }
 
-/// Register the two job definitions as the schema owner.
 async fn register_definitions(owner: &RunledgerDatabase) -> Result {
     let mut transaction = owner.pool().begin().await?;
     for job_type in [JOB_TYPE, RESOURCE_JOB_TYPE] {
@@ -115,7 +105,6 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         let worker = worker_database.pool();
         let payload = serde_json::json!({"direct": true});
 
-        // Success: claim, start, heartbeat, progress, checkpoint, finish.
         let success_id = jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload))
             .await?;
         let claim = claim_job(worker, ClaimKind::Direct, success_id, 60, "grants-worker").await?;
@@ -163,8 +152,6 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         .await?;
         require_status(&probe, &jobs_schema, success_id, "SUCCEEDED").await?;
 
-        // A handler continuation is an ordinary completion: it closes the live
-        // lease and advances the job to a further run that the same login claims.
         let continued_id =
             jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload)).await?;
         let claim =
@@ -201,24 +188,15 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         .await?;
         require_status(&probe, &jobs_schema, continued_id, "SUCCEEDED").await?;
 
-        // Retry then terminal failure with its dead-letter write.
         let failing_id = jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload))
             .await?;
         for expected in ["PENDING", "DEAD_LETTERED"] {
             let claim =
                 claim_job(worker, ClaimKind::Direct, failing_id, 60, "grants-worker").await?;
-            jobs::complete_job_failure(
+            jobs::complete_job_failure_with_outcome_for_lease(
                 worker,
-                claim.id,
-                claim.run_number,
-                claim.attempt,
-                "grants-worker",
-                &JobFailureUpdate::new(
-                    JobFailureKind::Retryable,
-                    "grants.failed",
-                    "retained failure",
-                    Some(1),
-                ),
+                JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt, "grants-worker"),
+                &JobFailureUpdate { kind: JobFailureUpdateKind::Retryable(JobFailureRetry::new(1, None).expect("valid policy delay")), code: "grants.failed", message: "retained failure" },
             )
             .await?;
             require_status(&probe, &jobs_schema, failing_id, expected).await?;
@@ -233,11 +211,8 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         .await?;
         require!(dead_lettered == 1, "no dead-letter row was written")?;
 
-        // Releasing an unstarted claim deletes its attempt row.
         let released_id = jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload))
             .await?;
-        // Only a worker prestart claim can be released as unstarted, which is the
-        // path that follows a failed RUNNING persistence.
         let claim =
             claim_job(worker, ClaimKind::Prestart, released_id, 60, "grants-worker").await?;
         jobs::release_unstarted_job_claim(
@@ -257,7 +232,6 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         .await?;
         require!(attempts == 0, "the unstarted claim's attempt row survived")?;
 
-        // Execution resource claims are acquired and released by the trigger.
         let resource_id = jobs::enqueue_job_with_execution_resource(
             owner_database.pool(),
             &submission(RESOURCE_JOB_TYPE, &payload),
@@ -298,14 +272,11 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             "the installed release trigger could not delete the resource claim",
         )?;
 
-        // Reaping an expired lease is the worker's own authority.
         let reaped_id = jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload))
             .await?;
         let _reaping_claim =
             claim_job(worker, ClaimKind::Direct, reaped_id, 1, "grants-reaper").await?;
         tokio::time::sleep(Duration::from_millis(1_300)).await;
-        // Reaping always runs its bounded coordination cleanup, whose failures are
-        // diagnostics rather than errors, so assert on the detailed result.
         let reaped = jobs::reap_expired_leases_with_diagnostics(worker, 10, 1).await?;
         require!(
             reaped.summary.processed >= 1,
@@ -320,7 +291,6 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             &format!("the reaper deferred rows: {:?}", reaped.deferred_row_errors),
         )?;
 
-        // Authority the reviewed worker inventory excludes.
         for forbidden in [
             format!("DELETE FROM {}.job_events", quote(&jobs_schema)),
             format!("DELETE FROM {}.job_queue", quote(&jobs_schema)),
@@ -389,9 +359,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
         let owner_database = schema::runledger_database(fixture, &owner, &jobs_schema, 2)?;
         register_definitions(&owner_database).await?;
 
-        // Each group gets its own login. A combined role would let one
-        // selection's grants satisfy another's statements, so a missing
-        // requirement in the narrower selection would not surface here.
         let group = |operation| {
             Composition::new(PublicPolicy::Deny)
                 .with_jobs(&jobs_schema, std::slice::from_ref(&operation))
@@ -416,8 +383,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
             schema::runledger_database(fixture, &dispatch_login, &jobs_schema, 2)?;
         let payload = serde_json::json!({"orchestrated": true});
 
-        // Catalog synchronization registers the catalog and disables exactly the
-        // definitions absent from it.
         let mut transaction = database.pool().begin().await?;
         let report = jobs::sync_catalog_job_definitions_exact_tx(
             &mut transaction,
@@ -443,8 +408,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
         .await?;
         require!(!enabled, "the absent definition was not disabled")?;
 
-        // The single-definition catalog upsert is the same selection's work, so
-        // its conflict-update path runs under the restricted login too.
         let mut transaction = database.pool().begin().await?;
         let mut revised = definition(JOB_TYPE);
         revised.version = 2;
@@ -463,7 +426,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
             &format!("the definition version is {version}"),
         )?;
 
-        // Durable promotion of an intent recorded by another login.
         let mut owner_transaction = owner_database.pool().begin().await?;
         let intent = batter::runledger::native::postgres::jobs::JobEnqueueIntent::new(
             JobType::new(JOB_TYPE),
@@ -483,9 +445,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
             &format!("promotion did not enqueue the intent: {promotion:?}"),
         )?;
 
-        // Schedule catalog synchronization under the same restricted login:
-        // creation, the conflict-update path and the exact deactivation of a
-        // schedule absent from the catalog.
         let now = chrono_now(&probe).await?;
         let upsert = |name, cron| jobs::JobScheduleUpsert {
             name,
@@ -507,8 +466,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
         let synced = jobs::sync_catalog_job_schedules_tx(
             &mut transaction,
             &[jobs::JobScheduleCatalogSyncEntry {
-                // A different cron expression exercises the upsert's conflict
-                // update rather than only its insert.
                 upsert: upsert(SCHEDULE, "30 * * * * *"),
             }],
         )
@@ -543,8 +500,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
             &format!("schedule active state is {active:?}"),
         )?;
 
-        // The synchronized schedule is still due, so the dispatch login claims
-        // it, materializes its job and records the fire.
         let mut transaction = dispatch_database.pool().begin().await?;
         let due = jobs::claim_due_schedules_tx(&mut transaction, now, 10).await?;
         require!(
@@ -562,8 +517,6 @@ async fn promotion_catalog_disable_and_due_scheduled_dispatch_run_under_their_se
         transaction.commit().await?;
         require!(marked, "the fired schedule was not recorded")?;
 
-        // Each selection is refused the others' authority, so the three logins
-        // are genuinely narrower than their union.
         for (pool, forbidden) in [
             (
                 &probe,

@@ -52,7 +52,6 @@
 //! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, retry timing, coordination, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! # Prelude
 //!
@@ -86,6 +85,9 @@
 //! #     ) -> std::result::Result<JobCompletion, JobFailure> { Ok(JobCompletion::success()) }
 //! # }
 //!
+//! let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
+//! let config = JobsConfig::from_env()?;
+//! let promoter = IntentPromoterConfig::from_env_with_jobs_config_defaults(&config)?;
 //! let catalog = JobCatalog::new().handler(MyHandler);
 //! catalog.sync_definitions(&pool).await?;
 //! async fn close_accounted_pool(
@@ -95,13 +97,14 @@
 //!     pool.close().await;
 //! }
 //!
-//! let supervisor = Supervisor::builder_from_env(&pool)?
+//! let signal = RuntimeShutdownSignal::unix_termination()?;
+//! let supervisor = Supervisor::builder(&pool, config)?
+//!     .with_intent_promoter_config(promoter)
 //!     .with_catalog(&catalog)
 //!     .build()?;
 //!
-//! let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
 //! let report = supervisor
-//!     .run_until_shutdown_report(RuntimeShutdownSignal::ctrl_c(), budget)
+//!     .run_until_shutdown_report(signal, budget)
 //!     .await;
 //!
 //! match report.classify() {
@@ -130,6 +133,7 @@ mod callback;
 pub mod catalog;
 pub mod config;
 mod dead_letter_hook;
+mod diagnostic;
 pub mod error;
 pub mod intent_promoter;
 pub mod observer;
@@ -202,13 +206,10 @@ pub mod prelude {
     };
 }
 
-/// Reason a low-level runtime loop exited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeLoopExit {
-    /// The loop observed a shutdown request or a closed shutdown channel.
     Shutdown,
-    /// The loop rejected invalid runtime-loop configuration before polling.
     InvalidConfig(config::JobsConfigValidationError),
     /// The loop completed without observing shutdown. Supervisors treat this as
     /// an unexpected task exit.

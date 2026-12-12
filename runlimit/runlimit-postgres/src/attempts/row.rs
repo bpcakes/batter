@@ -1,5 +1,3 @@
-//! The only decode of a persisted attempt row, and the only conversions
-//! between the table's millisecond columns and the shared lease state's time.
 use runlimit_core::{
     QuotaPeriod,
     attempts::{AttemptLease, AttemptPolicy, AttemptState, FailedAttempts, StorageFenced},
@@ -7,7 +5,6 @@ use runlimit_core::{
 use sqlx::{Row, postgres::PgRow};
 use std::{num::NonZeroU32, time::Duration};
 
-/// The lease columns of one `runlimit_attempts` row, exactly as stored.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StoredAttempt {
     pub(super) failures: i64,
@@ -26,15 +23,6 @@ impl StoredAttempt {
         })
     }
 
-    /// Decodes the row into the one state it can mean, or names the reason no
-    /// state fits. Lease tokens are compared by the database, so the state
-    /// carries none and cannot evaluate a completion.
-    ///
-    /// While a lease is held the failure timestamps are unread: every exit
-    /// from the lease overwrites both. Without a lease, zero failures mean
-    /// [`AttemptState::Clear`], which has no delay to honor, so such a row with
-    /// a retry time after its last activity is rejected instead of silently
-    /// dropping or enforcing the delay.
     pub(super) fn state(self) -> Result<AttemptState<StorageFenced>, &'static str> {
         let failures = u32::try_from(self.failures).map_err(|_| "invalid attempt failure count")?;
         if let Some(until) = self.lease_until_ms {
@@ -58,24 +46,19 @@ impl StoredAttempt {
     }
 }
 
-/// The shared state's time is unsigned and the table's instants are signed
-/// `BIGINT` milliseconds, so the state's epoch is the earliest `BIGINT`. The
-/// shift keeps every stored instant and the sampled clock in their stored
-/// order with their exact differences, including instants before 1970.
+// Shift epoch by `1 << 63` so signed BIGINT ms (including pre-1970) preserve
+// exact ordering and deltas in unsigned Duration.
 const EPOCH_SHIFT: u64 = 1 << 63;
 
-/// A stored or sampled millisecond instant in the shared state's time.
 pub(super) fn instant(millis: i64) -> Duration {
     Duration::from_millis(millis.cast_unsigned() ^ EPOCH_SHIFT)
 }
 
-/// The inverse of [`instant`], or `None` for an instant after the last `BIGINT`.
 pub(super) fn stored_instant(instant: Duration) -> Option<i64> {
     let millis = u64::try_from(instant.as_millis()).ok()?;
     Some((millis ^ EPOCH_SHIFT).cast_signed())
 }
 
-/// [`AttemptPolicy::delay_schedule`] in the completion statement's unit.
 pub(super) fn delay_schedule(policy: &AttemptPolicy) -> Vec<i64> {
     policy
         .delay_schedule()
@@ -104,8 +87,6 @@ mod tests {
             lease_until_ms: lease,
         }
     }
-    /// The mapping stated independently of `instant`: milliseconds since the
-    /// earliest `BIGINT`.
     fn at(millis: i64) -> Duration {
         let since_earliest = i128::from(millis) - i128::from(i64::MIN);
         Duration::from_millis(u64::try_from(since_earliest).unwrap())
@@ -123,19 +104,15 @@ mod tests {
 
     #[test]
     fn every_written_row_shape_decodes_to_exactly_one_state() {
-        // Success completion and a never-failed row.
         assert_eq!(row(0, 500, 500, None).state(), Ok(AttemptState::Clear));
-        // Failure completion, and an operator release that keeps the failures.
         assert_eq!(row(3, 500, 540, None).state(), Ok(failed(3, 500, 540)));
         assert_eq!(row(3, 500, 0, None).state(), Ok(failed(3, 500, 0)));
         assert_eq!(
             row(i64::from(u32::MAX), 0, 0, None).state(),
             Ok(failed(u32::MAX, 0, 0))
         );
-        // A lease ignores the failure timestamps, whatever they hold.
         assert_eq!(row(0, 500, 500, Some(900)).state(), Ok(leased(0, 900)));
         assert_eq!(row(2, -1, i64::MAX, Some(0)).state(), Ok(leased(2, 0)));
-        // Instants before 1970 keep their exact value.
         assert_eq!(row(1, 500, 500, Some(-1)).state(), Ok(leased(1, -1)));
         assert_eq!(row(1, -7, -3, None).state(), Ok(failed(1, -7, -3)));
         assert_eq!(
@@ -166,8 +143,6 @@ mod tests {
         );
     }
 
-    /// A lease that ended before 1970 is settled from its real deadline, as the
-    /// signed arithmetic it replaces did, not from the epoch.
     #[test]
     fn a_lease_that_ended_before_the_epoch_backs_off_from_its_own_deadline() {
         let period = |millis| QuotaPeriod::new(Duration::from_millis(millis)).unwrap();
@@ -180,8 +155,6 @@ mod tests {
             period(20),
         )
         .unwrap();
-        // Expired at -20, so the first failure delays until -10 and stays
-        // retained until 80.
         let state = row(0, 0, 0, Some(-20)).state().unwrap();
         let AdmitEvaluation::Denied(denied) = state.admit(&policy, instant(-15)) else {
             panic!("admitted inside the delay");
@@ -220,8 +193,6 @@ mod tests {
         assert_eq!(row(0, -1, -2, None).state(), Ok(AttemptState::Clear));
     }
 
-    /// The completion statement reads `schedule[LEAST(failures + 1, cardinality)]`
-    /// with one-based subscripts. This models that lookup and nothing else.
     fn statement_delay(schedule: &[i64], stored_failures: u32) -> i64 {
         let subscript = (u64::from(stored_failures) + 1).min(schedule.len() as u64);
         schedule[usize::try_from(subscript).unwrap() - 1]

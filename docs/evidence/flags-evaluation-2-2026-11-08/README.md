@@ -76,7 +76,7 @@ independently established API limits. Design signals for the canonical path
    path postdates this run and is unevaluated here.
 4. Before the first publication the job gate always consumes an attempt, so a
    long first-boot outage of the flags store can dead-letter jobs whatever the
-   tripped policy says (disclosed in ADR-016).
+   tripped policy says (disclosed in ADR-017).
 5. The operator command's JSON payloads are undocumented, "re-run with
    `--if-revision`" does not say which revision (the safe one is the original,
    which relies on the store answering an already-satisfied write `unchanged`

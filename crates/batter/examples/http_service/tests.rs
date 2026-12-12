@@ -66,7 +66,6 @@ async fn readiness_responses() -> [String; 4] {
             Ok(shutdown.stopped())
         })
         .unwrap();
-    // The direct-supervisor phase fixture lends the same registration-only view.
     let health = register_dependency_health(
         batter::registration::RegistrationTarget::registration(&mut supervisor),
     )
@@ -82,11 +81,6 @@ async fn readiness_responses() -> [String; 4] {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    // The actual example router is served through its own protected
-    // registration, inside a separately owned harness lifecycle. That keeps
-    // the socket answering through every phase of the probed process,
-    // including Stopped, which registering into the probed supervisor could
-    // not do. It does not model the binary's connection shutdown.
     let mut harness = Supervisor::new(support::shutdown_budget());
     assembled
         .register_in(&mut harness, "http", listener)
@@ -115,7 +109,6 @@ async fn readiness_responses() -> [String; 4] {
     }
     .await;
 
-    // Teardown precedes assertions, including on a failed client request.
     handle.request();
     if let Some(release) = release.take() {
         let _ = release.send(());
@@ -233,6 +226,57 @@ async fn guarded_handlers_extract_the_admitted_request_with_its_generated_identi
 }
 
 #[tokio::test(start_paused = true)]
+async fn event_stream_outlives_its_handler_and_ends_at_drain() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use batter::{
+        health::{HealthMonitor, HealthPolicy},
+        lifecycle::ShutdownHandle,
+    };
+    use futures_util::StreamExt;
+
+    let second = Duration::from_secs(1);
+    let policy = HealthPolicy::new(second, second * 2, second * 4, second).unwrap();
+    let monitor = HealthMonitor::new(policy, || async { Ok::<_, io::Error>(()) });
+    let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+    approval.approve();
+    let app = router(
+        handle.status(),
+        handle.operation_admission(),
+        ResponseConstructionBudget::new(second).unwrap(),
+        monitor.reader(),
+        BulkheadCapacity::new(32).unwrap(),
+    )
+    .await
+    .unwrap()
+    .in_process();
+    let response = app
+        .request(
+            Request::builder()
+                .uri("/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let mut frames = response.into_body().into_data_stream();
+    assert_eq!(frames.next().await.unwrap().unwrap(), "data: 0\n\n");
+    assert_eq!(frames.next().await.unwrap().unwrap(), "data: 1\n\n");
+    handle.request();
+    assert_eq!(
+        frames.next().await.unwrap().unwrap(),
+        "event: closing\ndata: draining\n\n"
+    );
+    assert!(frames.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn readiness_reads_cached_health_and_rejects_failed_stale_and_stopped_observations() {
     use axum::{
         body::Body,
@@ -294,24 +338,24 @@ async fn readiness_reads_cached_health_and_rejects_failed_stale_and_stopped_obse
         .status()
     };
     let mut run = Box::pin(monitor.run(handle.signal()));
-    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE); // unknown
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
             .await
             .is_pending()
     );
-    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE); // failed
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(
         poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
             .await
             .is_pending()
     );
-    assert_eq!(status().await, StatusCode::OK); // recovered
+    assert_eq!(status().await, StatusCode::OK);
     tokio::time::advance(Duration::from_secs(4)).await;
-    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE); // stalled writer, stale
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
     drop(run);
-    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE); // stopped writer
-    assert_eq!(handle.status().readiness(), Readiness::Ready); // health did not drain the process
-    assert_eq!(calls.load(Ordering::SeqCst), 2); // reads did no dependency work
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(handle.status().readiness(), Readiness::Ready);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

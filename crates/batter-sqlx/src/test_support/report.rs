@@ -2,12 +2,20 @@ use std::{error::Error, fmt, ops::Deref, sync::Arc};
 
 use super::FixtureError;
 
-/// A retained native acquisition producer's failure, even if its waiter was lost.
+/// A retained acquisition producer or pre-allocation configuration failure,
+/// even if its waiter was lost or the body handled the delivered error.
+///
+/// Migration: exhaustive matches on `AcquisitionFailure` must handle
+/// [`Self::Configuration`].
 pub enum AcquisitionFailure {
     /// The native cause is shared with the body when it also observed the failure.
     Native(Arc<postgres_test_harness::Error>),
     /// The producer task panicked or was cancelled; no native error is fabricated.
     Task(tokio::task::JoinError),
+    /// A SQLx-typed pre-allocation refusal (such as [`super::AmbientHostAddress`])
+    /// stopped acquisition before any template or lease was allocated. Shared
+    /// with the body's [`FixtureError::PoolAcquire`].
+    Configuration(Arc<sqlx::Error>),
 }
 
 impl fmt::Display for AcquisitionFailure {
@@ -15,6 +23,7 @@ impl fmt::Display for AcquisitionFailure {
         f.write_str(match self {
             Self::Native(_) => "fixture acquisition failed",
             Self::Task(_) => "fixture acquisition task failed",
+            Self::Configuration(_) => "fixture configuration failed",
         })
     }
 }
@@ -28,6 +37,7 @@ impl Error for AcquisitionFailure {
         Some(match self {
             Self::Native(error) => error.as_ref(),
             Self::Task(error) => error,
+            Self::Configuration(error) => error.as_ref(),
         })
     }
 }

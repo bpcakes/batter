@@ -35,6 +35,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(case: &str, lease_ms: u64) -> Self {
+        assert!(
+            std::env::var_os("PGHOSTADDR").is_none(),
+            "unset PGHOSTADDR before running batter-runlimit live tests"
+        );
         let url = std::env::var("DATABASE_URL").expect("explicit live suite requires DATABASE_URL");
         let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
         let login = options.get_username();
@@ -276,7 +280,6 @@ async fn final_replay_rejection_after_password_verification_counts_as_failure() 
             |_| async { Ok::<_, Infallible>(true) },
             async |sql, verified_password| {
                 assert!(verified_password);
-                // The application's replay/account-state decision belongs inside this transaction.
                 sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'replay-rejected')")
                     .bind(&f.subject)
                     .execute(sql.executor())

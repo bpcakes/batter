@@ -1,5 +1,3 @@
-//! Guarded route groups with their own request and browser policy.
-
 use super::{GroupGate, GuardedRouter, gate};
 use crate::{
     RequestPolicy,
@@ -20,7 +18,6 @@ use axum::{
 };
 use std::{error::Error, fmt, sync::Arc};
 
-/// Name reserved for the routes passed to [`super::HttpBoundary::assemble`].
 pub(super) const DEFAULT_GROUP: &str = "default";
 const NAME_MAX_LEN: usize = 96;
 
@@ -97,7 +94,6 @@ pub struct BrowserPolicy {
     mutation: MutationGate,
 }
 
-/// What a browser group does with a request whose method is not safe.
 #[derive(Clone)]
 enum MutationGate {
     Checked(Arc<MutationGuard>),
@@ -255,12 +251,6 @@ impl GroupPolicy {
         }
     }
 
-    /// Install this policy around every route and fallback in `router`.
-    ///
-    /// Layers added later run outside earlier ones, so the order is: private
-    /// response headers, then admission, then the group gate, then the browser
-    /// gate, which checks mutations and records credential access, then
-    /// the application's own layers and handler.
     pub(super) fn apply(self, mut router: Router) -> Router {
         let Self {
             request,
@@ -293,11 +283,7 @@ impl From<RequestPolicy> for GroupPolicy {
     }
 }
 
-/// Admit the request into this group, first discarding the gate and browser
-/// credential records it arrived with. A request built from another request's
-/// cloned extensions carries that request's records; the group gate and the
-/// browser gate run inside admission and record this group's own, and a group
-/// without one must leave none for `GateView` or `BrowserCredentials` to accept.
+// Cloned extension maps must not grant access under a different group's policy.
 async fn group_admission(
     policy: State<RequestPolicy>,
     mut request: Request,
@@ -308,15 +294,11 @@ async fn group_admission(
     request_admission(policy, request, next).await
 }
 
-// The boundary's outermost `operational_http` already scopes the dispatch for
-// polling and destruction of this nested future.
 async fn browser_gate(
     State(gate): State<MutationGate>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Decided from the method the request arrived with, before any application
-    // layer can rewrite it.
     let access = if is_safe(request.method()) {
         CredentialAccess::Accepted
     } else {
@@ -342,7 +324,6 @@ async fn browser_gate(
     next.run(request).await
 }
 
-/// RFC 9110 safe methods; every other method, including extensions, is checked.
 fn is_safe(method: &Method) -> bool {
     matches!(
         *method,

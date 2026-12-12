@@ -1,4 +1,7 @@
-use crate::{PgAtomicError, PgAtomicScope, PgProfiledPool, atomic_runner::atomic};
+use crate::{
+    PgAtomicError, PgAtomicScope, PgProfiledPool,
+    atomic_runner::{atomic, atomic_profiled_pool},
+};
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::PgPool;
 use std::{convert::Infallible, future::Future, sync::Mutex};
@@ -40,10 +43,9 @@ pub async fn run_atomic_in<T, E>(
 }
 
 /// Execute atomic work under a pool owner's declared profile and operation budget.
-/// Admission through [`PgProfiledPool::pool`] and this completion path use the
-/// same policy, even though atomic acquisition discards inherited session state.
-/// Profile setup/validation and disposition belong to [`crate::run_atomic_profiled`];
-/// outcome retention and interruption semantics are identical to [`run_atomic_in`].
+/// Acquisition uses [`PgProfiledPool`]'s mandatory reset and verification hooks
+/// before BEGIN without repeating session reset. Outcome retention and
+/// interruption semantics are identical to [`run_atomic_in`].
 ///
 /// ```no_run
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -63,7 +65,7 @@ pub async fn run_atomic_profiled_in<T, E>(
     work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
 ) -> Result<T, OperationError<PgAtomicError<T, E>>> {
     Box::pin(retain(context, operation, || {
-        atomic(database.pool(), Some(database.profile()), work)
+        atomic_profiled_pool(database, work)
     }))
     .await
 }
@@ -172,10 +174,6 @@ mod tests {
                 .into_context();
             let result = retain(&context, "test.atomic", || {
                 std::future::poll_fn(|cx| {
-                    // Advance the paused clock within this poll, without yielding
-                    // between the simulated acknowledgement and its return value.
-                    // Polling advance applies its clock change before its yield;
-                    // the assertion verifies that prerequisite directly.
                     let before = tokio::time::Instant::now();
                     let mut advance =
                         std::pin::pin!(tokio::time::advance(Duration::from_millis(11)));

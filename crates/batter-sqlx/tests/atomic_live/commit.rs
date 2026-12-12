@@ -122,7 +122,8 @@ async fn commit_in_flight_cancellation_and_disconnect_are_uncertain() -> Result 
         )))
         .execute(&mut fixture.observer)
         .await?;
-        let mut blocker = sqlx::PgConnection::connect(&std::env::var("DATABASE_URL")?).await?;
+        let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
+        let mut blocker = sqlx::PgConnection::connect(&url).await?;
         let mut blocking = blocker.begin().await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} VALUES (1)"
@@ -170,8 +171,6 @@ async fn commit_in_flight_cancellation_and_disconnect_are_uncertain() -> Result 
         .await;
         blocking.rollback().await?;
         blocker.close().await?;
-        // Cleanup may wait for the retired COMMIT to settle after releasing its
-        // blocker. It does not infer rollback from client cancellation.
         support::bounded(
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(&mut fixture.observer),

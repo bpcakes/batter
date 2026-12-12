@@ -90,11 +90,10 @@ async fn drain_during_delay_stops_before_another_probe_and_overrides_cached_succ
     assert!(poll_once(run.as_mut()).await.is_pending());
     assert!(reader.is_healthy());
     handle.request();
-    // Even before the monitor is rescheduled, lifecycle state forbids readiness.
     assert_ne!(handle.status().readiness(), Readiness::Ready);
     let saved = reader.snapshot();
     run.await;
-    assert!(saved.is_healthy()); // explicitly historical, never self-updating
+    assert!(saved.is_healthy());
     assert_eq!(reader.snapshot().status(), HealthStatus::Stopped);
     assert!(matches!(
         reader.snapshot().last_probe().unwrap().outcome(),
@@ -147,8 +146,6 @@ async fn forced_cancellation_destroys_the_direct_probe_before_completion() {
     let reader = monitor.reader();
     let mut run = Box::pin(monitor.run(signal.clone()));
     assert!(poll_once(run.as_mut()).await.is_pending());
-    // Abandoning the unstarted supervisor synchronously signals forced
-    // cancellation as well as drain, before the parked monitor is polled again.
     drop(base);
     assert!(signal.is_cancelled());
     run.await;

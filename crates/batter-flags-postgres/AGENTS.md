@@ -3,7 +3,7 @@
 ## Purpose
 
 Own the dedicated `flags` schema, immutable migration ledger, coherent loads,
-audited CAS writes, history, archive and restore. Follow the root Unix policy.
+audited CAS writes, history, archive and restore. Follow [the Unix platform policy](../../docs/adr/007-unix-platform-scope.md).
 Native SQLx ownership stays in `batter-sqlx`; evaluation and the invariant
 judgement stay in flags core. This crate also owns catalog publication,
 presence, pruning, the fleet view and the operator listings.

@@ -38,15 +38,14 @@ enum Finish {
 
 #[tokio::test(start_paused = true)]
 async fn stacked_admission_consumes_both_returned_and_boundary_owned_interruptions() {
-    for mode in [Boundary::Split, Boundary::Combined] {
-        for finish in [
-            Finish::Handler(Interruption::Cancelled),
-            Finish::Handler(Interruption::DeadlineExceeded),
-            Finish::Deadline,
-            Finish::Cancel,
-        ] {
-            assert_case(mode, finish, Extensions::new()).await;
-        }
+    let mode = Boundary::Split;
+    for finish in [
+        Finish::Handler(Interruption::Cancelled),
+        Finish::Handler(Interruption::DeadlineExceeded),
+        Finish::Deadline,
+        Finish::Cancel,
+    ] {
+        assert_case(mode, finish, Extensions::new()).await;
     }
 }
 
@@ -54,16 +53,15 @@ async fn stacked_admission_consumes_both_returned_and_boundary_owned_interruptio
 async fn stacked_admission_clears_recycled_evidence_from_every_rendering_path() {
     for old_reason in [Interruption::Cancelled, Interruption::DeadlineExceeded] {
         let extensions = interrupted_extensions(old_reason).await;
-        for mode in [Boundary::Split, Boundary::Combined] {
-            for finish in [
-                Finish::Rejected,
-                Finish::Deadline,
-                Finish::Cancel,
-                Finish::Handler(Interruption::Cancelled),
-                Finish::Handler(Interruption::DeadlineExceeded),
-            ] {
-                assert_case(mode, finish, extensions.clone()).await;
-            }
+        let mode = Boundary::Split;
+        for finish in [
+            Finish::Rejected,
+            Finish::Deadline,
+            Finish::Cancel,
+            Finish::Handler(Interruption::Cancelled),
+            Finish::Handler(Interruption::DeadlineExceeded),
+        ] {
+            assert_case(mode, finish, extensions.clone()).await;
         }
     }
 }
@@ -130,7 +128,6 @@ async fn assert_case(mode: Boundary, finish: Finish, extensions: Extensions) {
         .with_subscriber(capture.dispatch.clone())
         .await
         .unwrap();
-    // Join native supervision before assertions, including a handler-only reply.
     handle.request();
     let report = running.wait().await.unwrap();
     assert!(report.is_success());

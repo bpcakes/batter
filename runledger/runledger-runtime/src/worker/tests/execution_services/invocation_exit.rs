@@ -1,7 +1,3 @@
-//! Every way a handler invocation exits ends its worker-owned exit signal, and
-//! it does so before the worker persists the outcome. Graceful drain keeps an
-//! active invocation running; forced abandonment ends it.
-
 use runledger_core::jobs::{JobInvocation, JobStage};
 use tokio::sync::mpsc;
 
@@ -24,7 +20,6 @@ enum Exit {
     SwallowLeaseLoss,
 }
 
-/// What one invocation exposed before choosing its exit.
 struct Started {
     invocation: JobInvocation,
     ended_at_start: bool,
@@ -33,7 +28,6 @@ struct Started {
     ended_at_handler_drop: Arc<Mutex<Option<bool>>>,
 }
 
-/// Records whether the invocation had ended when the handler future was destroyed.
 struct HandlerDropProbe {
     invocation: JobInvocation,
     ended: Arc<Mutex<Option<bool>>>,
@@ -90,7 +84,6 @@ impl JobExecutionHandler for ExitHandler {
             acknowledgements.recv().await.expect("observer is waiting");
         }
         let hooks = Arc::new(AtomicUsize::new(0));
-        // A copied handle reaches the same invocation.
         let copied = execution;
         for registered in [invocation.clone(), copied.invocation().expect("copy")] {
             let hooks = Arc::clone(&hooks);
@@ -156,7 +149,6 @@ async fn next_started(received: &mut mpsc::UnboundedReceiver<Started>) -> Starte
     started
 }
 
-/// Every acknowledged observer and hook saw the end; late observation is immediate.
 async fn assert_ended(started: &mut Started) {
     let mut seen = Vec::new();
     for _ in 0..OBSERVERS {
@@ -204,7 +196,6 @@ async fn status(pool: &PgPool, job_id: uuid::Uuid) -> JobStatus {
         .status
 }
 
-/// Blocks every transition out of LEASED while the test holds the advisory gate.
 async fn install_outcome_gate(pool: &PgPool) {
     sqlx::raw_sql(
         "CREATE FUNCTION invocation_exit_gate() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -228,7 +219,6 @@ async fn hold_gate(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> 
     held
 }
 
-/// While the outcome write is held, every observer has already seen the end.
 async fn finish_through_gate(
     pool: &PgPool,
     job_id: uuid::Uuid,
@@ -341,7 +331,6 @@ async fn continuations_and_retries_receive_fresh_invocations() {
 #[tokio::test]
 async fn lease_loss_and_lease_maintenance_failure_end_the_invocation() {
     let (pool, database) = setup_ephemeral_pool("invocation_exit_lease", 6).await;
-    // A progress write discovers a replaced lease and the handler swallows it.
     let (job_id, job) = enqueue_and_claim_job(&pool, EXIT_TYPE, 3, json!({}), "exit-worker").await;
     let (registry, mut received, proceed) = exit_registry(Exit::SwallowLeaseLoss);
     let mut task = tokio::spawn(process_claimed_job(
@@ -357,7 +346,6 @@ async fn lease_loss_and_lease_maintenance_failure_end_the_invocation() {
     assert_ended(&mut started).await;
     assert_eq!(status(&pool, job_id).await, JobStatus::Leased);
 
-    // A heartbeat finds a replaced lease, or cannot finish within its budget.
     for blocked in [false, true] {
         let (job_id, job) =
             enqueue_and_claim_job_with_lease_ttl(&pool, EXIT_TYPE, 3, json!({}), "exit-worker", 3)
@@ -408,7 +396,6 @@ async fn replace_lease_owner(pool: &PgPool, job_id: uuid::Uuid) {
 #[tokio::test]
 async fn graceful_drain_keeps_the_invocation_and_forced_abandonment_ends_it() {
     let (pool, database) = setup_ephemeral_pool("invocation_exit_drain", 4).await;
-    // Aborting the task that drives a pending invocation destroys it.
     let (_, job) = enqueue_and_claim_job(&pool, EXIT_TYPE, 3, json!({}), "exit-worker").await;
     let (registry, mut received, _) = exit_registry(Exit::Pending);
     let task = tokio::spawn(process_claimed_job(
@@ -438,7 +425,6 @@ async fn graceful_drain_keeps_the_invocation_and_forced_abandonment_ends_it() {
         assert_running(&mut started);
         assert!(!worker.is_finished(), "drain awaits the active invocation");
         if forced {
-            // Native escalation destroys the loop, whose task set aborts its jobs.
             worker.abort();
             assert!(worker.await.expect_err("loop aborted").is_cancelled());
             assert_ended(&mut started).await;

@@ -205,7 +205,6 @@ where
         .register_periodic(Registration::new(name, policy, work))
 }
 
-/// A validated periodic component awaiting its first live poll.
 pub(crate) struct Registration<F> {
     pub(crate) name: &'static str,
     policy: PeriodicPolicy,
@@ -223,22 +222,18 @@ impl<F> Registration<F> {
         }
     }
 
-    /// Project read-only access for the registering application.
     pub(crate) fn reader(&self) -> PeriodicReader {
         self.history.reader(self.name)
     }
 
-    /// Hand the supervisor its own retention of this component's evidence.
     pub(crate) fn retained(&self) -> RetainedHistory {
         RetainedHistory::new(self.name, self.history.clone())
     }
 
-    /// Whether this component keeps running while other work drains.
     pub(crate) fn supports_through_drain(&self) -> bool {
         self.policy.shutdown() == PeriodicShutdown::SupportThroughDrain
     }
 
-    /// Drive the component's one serial loop.
     pub(crate) fn run<Fut, S, E>(
         self,
         startup: ComponentStartup,

@@ -7,28 +7,19 @@ use uuid::Uuid;
 
 use super::JobFailureKind;
 
-/// What Runledger should do after a handler successfully finishes its bounded
-/// unit of work.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobCompletionDisposition {
-    /// Finish the logical job successfully.
     #[default]
     Succeed,
-    /// Close the current attempt successfully and schedule the same logical
-    /// job for another run.
     ContinueAfter(Duration),
 }
 
-/// Invalid progress supplied by a job handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobProgressValidationError {
-    /// Completed work cannot be negative.
     NegativeDone { actual: i64 },
-    /// Total work cannot be negative.
     NegativeTotal { actual: i64 },
-    /// Completed work cannot exceed total work.
     DoneExceedsTotal { done: i64, total: i64 },
 }
 
@@ -77,7 +68,6 @@ pub const fn validate_job_progress(
     Ok(())
 }
 
-/// Validated progress reported by a job handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct JobProgress {
     done: i64,
@@ -85,7 +75,6 @@ struct JobProgress {
 }
 
 impl JobProgress {
-    /// Creates progress after validating its durable invariants.
     const fn new(done: i64, total: i64) -> Result<Self, JobProgressValidationError> {
         match validate_job_progress(Some(done), Some(total)) {
             Ok(()) => {}
@@ -94,13 +83,11 @@ impl JobProgress {
         Ok(Self { done, total })
     }
 
-    /// Returns the completed work count.
     #[must_use]
     const fn done(self) -> i64 {
         self.done
     }
 
-    /// Returns the total work count.
     #[must_use]
     const fn total(self) -> i64 {
         self.total
@@ -294,11 +281,6 @@ impl JobCompletion {
         }
     }
 
-    /// Sets the final JSON output for this job.
-    ///
-    /// Workflow result steps persist this value on the job, step, and workflow
-    /// run rows, so keep it to compact metadata and store large artifacts
-    /// externally.
     #[must_use]
     pub fn with_output(output: serde_json::Value) -> Self {
         Self {
@@ -307,23 +289,16 @@ impl JobCompletion {
         }
     }
 
-    /// Returns the terminal-success or continuation disposition.
     #[must_use]
     pub const fn disposition(&self) -> JobCompletionDisposition {
         self.disposition
     }
 
-    /// Returns final output for terminal success, if provided.
     #[must_use]
     pub const fn output(&self) -> Option<&serde_json::Value> {
         self.output.as_ref()
     }
 
-    /// Sets validated progress for this completion.
-    ///
-    /// # Errors
-    /// Returns [`JobProgressValidationError`] when either value is negative or
-    /// `progress_done` exceeds `progress_total`.
     pub fn progress(
         mut self,
         progress_done: i64,
@@ -333,7 +308,6 @@ impl JobCompletion {
         Ok(self)
     }
 
-    /// Returns the completion's validated completed work count, if present.
     #[must_use]
     pub const fn progress_done(&self) -> Option<i64> {
         match self.progress {
@@ -342,7 +316,6 @@ impl JobCompletion {
         }
     }
 
-    /// Returns the completion's validated total work count, if present.
     #[must_use]
     pub const fn progress_total(&self) -> Option<i64> {
         match self.progress {
@@ -351,7 +324,6 @@ impl JobCompletion {
         }
     }
 
-    /// Returns the checkpoint to persist, if present.
     #[must_use]
     pub const fn checkpoint_value(&self) -> Option<&serde_json::Value> {
         self.checkpoint.as_ref()
@@ -608,11 +580,6 @@ mod tests {
     }
 }
 
-/// A handler-selected lower bound for another attempt after a retryable failure.
-///
-/// This timing is consulted only when the failed attempt remains retryable.
-/// Terminal failures and failures that exhaust `max_attempts` are dead-lettered
-/// without validating or applying the requested timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -620,8 +587,6 @@ pub enum JobRetryTiming {
     /// Do not schedule another attempt before this duration has elapsed from
     /// the persistence database's completion clock.
     After(Duration),
-    /// Do not schedule another attempt before this absolute UTC provider reset
-    /// time.
     At(DateTime<Utc>),
 }
 
@@ -665,40 +630,31 @@ impl JobFailure {
         }
     }
 
-    /// Constructs a retryable failure; the [message policy](Self::new) applies.
     #[must_use]
     pub fn retryable(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(JobFailureKind::Retryable, code, message)
     }
 
-    /// Constructs a terminal failure; the [message policy](Self::new) applies.
     #[must_use]
     pub fn terminal(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(JobFailureKind::Terminal, code, message)
     }
 
-    /// Constructs a timeout failure; the [message policy](Self::new) applies.
     #[must_use]
     pub fn timeout(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(JobFailureKind::Timeout, code, message)
     }
 
-    /// Constructs a lease-expired failure; the [message policy](Self::new) applies.
     #[must_use]
     pub fn lease_expired(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(JobFailureKind::LeaseExpired, code, message)
     }
 
-    /// Constructs a panic failure; the [message policy](Self::new) applies.
     #[must_use]
     pub fn panicked(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(JobFailureKind::Panicked, code, message)
     }
 
-    /// Deprecated name for [`Self::retry_not_before_delay`].
-    ///
-    /// This method does not override policy backoff: the duration is a lower
-    /// bound, despite the older `retry_after` name.
     #[deprecated(
         since = "0.8.0",
         note = "use retry_not_before_delay; relative retry timing is a lower bound, not an exact override"
@@ -724,10 +680,6 @@ impl JobFailure {
         self
     }
 
-    /// Deprecated name for [`Self::retry_not_before`].
-    ///
-    /// This method does not override policy backoff: the timestamp is a lower
-    /// bound, despite the older `retry_at` name.
     #[deprecated(
         since = "0.8.0",
         note = "use retry_not_before; absolute retry timing is a lower bound, not an exact override"
@@ -749,7 +701,6 @@ impl JobFailure {
         self
     }
 
-    /// Returns the handler-selected retry lower bound, if one was supplied.
     #[must_use]
     pub const fn retry_timing(&self) -> Option<JobRetryTiming> {
         self.retry_timing

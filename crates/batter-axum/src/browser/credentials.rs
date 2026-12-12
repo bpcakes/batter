@@ -1,5 +1,3 @@
-//! The cookies a route group's browser policy lets one request present.
-
 use super::{
     CookieHeaderError, CookieHeaderPolicy, CookieName, CookieValue, cookie_transport::read_fields,
 };
@@ -11,22 +9,12 @@ use axum::{
 };
 use std::{error::Error, fmt};
 
-/// What a browser group's policy decided for one request.
-///
-/// Only this crate can name the type, so no application layer can insert,
-/// replace or remove the record by type. The group's gate decides from the
-/// method the request arrived with, before any application layer runs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CredentialAccess {
-    /// A safe method, a request that passed the group's mutation checks, or a
-    /// mutation the application declared it verifies itself.
     Accepted,
-    /// A mutation on a group that waived its checks because its mutating
-    /// routes accept no ambient credentials.
     Refused,
 }
 
-/// Record the group's decision, replacing any record the request carries.
 pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
     extensions.insert(access);
 }
@@ -145,14 +133,9 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 /// ```
 ///
 /// Copying a whole extension map from one request into another carries the
-/// group's record too, like every other value in the map. Entry into another
-/// boundary group clears it before that group's browser policy decides anew.
-/// Application layers that replace extensions after admission remain
-/// application-controlled. A handler can still
-/// parse the raw `Cookie` field itself, and
-/// [`crate::low_level::read_unchecked_cookie`]
-/// reads one without the group's decision; both leave the mutation check with
-/// the caller.
+/// group's record too. Each boundary group clears it before applying its
+/// own policy. Application layers can still replace extensions after admission
+/// or parse the raw `Cookie` header and take responsibility for mutation checks.
 pub struct BrowserCredentials {
     cookies: Box<[HeaderValue]>,
 }
@@ -172,6 +155,10 @@ impl BrowserCredentials {
     /// policy, results and errors; put the route in a group whose
     /// [`BrowserPolicy`](crate::BrowserPolicy) accepts credentials for its
     /// methods.
+    ///
+    /// Migration: `batter_axum::low_level::read_unchecked_cookie`, which read
+    /// any header map without the group's decision, is removed. Use this
+    /// method the same way; its policy, results and errors are the same.
     pub fn cookie(
         &self,
         name: &CookieName,

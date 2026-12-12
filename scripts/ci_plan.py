@@ -51,6 +51,14 @@ PATH_REFERENCE = re.compile(
     r'#\[path\s*=\s*"([^"]+)"\s*\]|\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"\s*\)')
 # An include whose argument is not a plain string literal, such as `concat!`.
 COMPUTED_INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\(\s*[^"\s]')
+# These exported macros load the caller's file relative to its Cargo manifest.
+# Recognize only the exact expansion. Other computed includes still fail closed.
+DECISION_EXPANSION = "crates/batter-sqlx/src/decision_read/macros/expand.rs"
+DECISION_INCLUDE = re.compile(
+    r'::core::include_str!\(\s*::core::concat!\(\s*::core::env!\("CARGO_MANIFEST_DIR"\),'
+    r'\s*"/",\s*\$path\s*\)\)')
+QUERY_FILE = re.compile(r'!\s*[(\[{]\s*file\s*=\s*')
+FILE_LITERAL = re.compile(r'"([^"\\]+)"\s*[,)\]}]')
 
 
 def local_closure(metadata, package):
@@ -78,12 +86,30 @@ def local_closure(metadata, package):
     return sorted(directory.relative_to(root).as_posix() + "/" for directory in seen)
 
 
+def source_references(root, directories, source):
+    relative = source.relative_to(root).as_posix()
+    text = source.read_text(encoding="utf-8")
+    if relative == DECISION_EXPANSION:
+        text = DECISION_INCLUDE.sub("", text)
+    if COMPUTED_INCLUDE.search(text):
+        raise ValueError(f"{relative} includes a computed path")
+    for match in PATH_REFERENCE.finditer(text):
+        yield source.parent / (match.group(1) or match.group(2))
+    for match in QUERY_FILE.finditer(text):
+        literal = FILE_LITERAL.match(text, match.end())
+        package = next((d for d in directories if relative.startswith(d)), None)
+        if not literal or not package:
+            raise ValueError(f"{relative} has an unresolved query file")
+        yield root / package / literal.group(1)
+
+
 def referenced_sources(root, directories):
     """Return repository-relative files outside `directories` that their Rust sources load.
 
     Every `.rs` file below `directories`, and every Rust file it loads in turn,
     is scanned for `#[path]` modules and literal `include!`-family macros, which
-    resolve against the holding file's directory. A computed include, a
+    resolve against the holding file's directory. Decision-query files
+    resolve against the invoking package. An unknown computed include, a
     reference that leaves the repository or one that names no existing file
     raises, which makes the caller select the full work.
     """
@@ -99,11 +125,8 @@ def referenced_sources(root, directories):
         if source in seen:
             continue
         seen.add(source)
-        text = source.read_text(encoding="utf-8")
-        if COMPUTED_INCLUDE.search(text):
-            raise ValueError(f"{source.relative_to(root)} includes a computed path")
-        for match in PATH_REFERENCE.finditer(text):
-            target = (source.parent / (match.group(1) or match.group(2))).resolve()
+        for reference in source_references(root, directories, source):
+            target = reference.resolve()
             relative = target.relative_to(root).as_posix()
             if not target.is_file():
                 raise FileNotFoundError(f"{source.relative_to(root)} loads missing {relative}")

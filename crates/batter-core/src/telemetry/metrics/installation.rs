@@ -1,5 +1,3 @@
-//! Retain access to the accepted recorder without requiring it to be `Send`.
-
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use std::sync::{Arc, OnceLock};
 

@@ -3,8 +3,20 @@
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "atomic_live/cancellation.rs"]
 mod cancellation;
+#[path = "atomic_live/checked_types.rs"]
+mod checked_types;
 #[path = "atomic_live/commit.rs"]
 mod commit;
+#[path = "atomic_live/decision_backend.rs"]
+mod decision_backend;
+#[path = "atomic_live/decision_read.rs"]
+mod decision_read;
+#[path = "atomic_live/decision_schema.rs"]
+mod decision_schema;
+#[path = "atomic_live/decision_table.rs"]
+mod decision_table;
+#[path = "atomic_live/decision_types.rs"]
+mod decision_types;
 #[path = "atomic_live/fail_fast.rs"]
 mod fail_fast;
 #[path = "atomic_live/fail_fast_context.rs"]
@@ -35,10 +47,16 @@ mod profile_timeout_drift;
 mod profile_timeout_expiry;
 #[path = "atomic_live/profile_timeouts.rs"]
 mod profile_timeouts;
+#[path = "atomic_live/profiled_atomic.rs"]
+mod profiled_atomic;
+#[path = "atomic_live/profiled_atomic_guards.rs"]
+mod profiled_atomic_guards;
 #[path = "atomic_live/profiled_pool.rs"]
 mod profiled_pool;
 #[path = "atomic_live/profiled_pool_drift.rs"]
 mod profiled_pool_drift;
+#[path = "atomic_live/profiled_pool_runners.rs"]
+mod profiled_pool_runners;
 #[path = "atomic_live/query_helpers.rs"]
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
@@ -61,6 +79,10 @@ use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
 use support::{Fixture, Result};
 
 async fn fixture() -> Result<Fixture> {
+    versioned_fixture().await
+}
+
+async fn versioned_fixture<T>() -> Result<Fixture<T>> {
     let mut fixture = Fixture::new().await?;
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&mut fixture.observer)

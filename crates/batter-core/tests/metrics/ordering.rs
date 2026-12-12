@@ -1,5 +1,3 @@
-//! Recorder faults must not strand accepted work; cleanup warnings precede metrics.
-
 use super::capture::Capture;
 use batter_core::{
     cleanup::{CleanupBudget, CleanupStack, SkipReason},
@@ -65,8 +63,6 @@ fn diagnostics(events: Events) -> tracing::dispatcher::DefaultGuard {
 }
 
 fn unscoped_first_hit(action: impl FnOnce() + Send + 'static) {
-    // In the isolated cases this thread reaches the library callsite first,
-    // while the capture subscriber is already registered on the test thread.
     std::thread::spawn(move || {
         assert!(tracing::dispatcher::get_default(|dispatch| {
             dispatch.is::<tracing::subscriber::NoSubscriber>()

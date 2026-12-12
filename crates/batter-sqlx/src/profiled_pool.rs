@@ -1,4 +1,3 @@
-//! Shared pool/profile ownership for native adapters and owned atomic work.
 use crate::PgSessionProfile;
 use sqlx::{
     ConnectOptions, PgPool,
@@ -8,6 +7,12 @@ use std::sync::Arc;
 
 /// A pool with one immutable declared session profile and mandatory reset hooks.
 /// No arbitrary-pool constructor or replaceable setup callback is supported.
+///
+/// The endpoint must keep each SQLx connection on one PostgreSQL backend
+/// session for its lifetime. Use a direct connection or session pooling.
+/// With transaction or statement pooling, setup, verification and subsequent
+/// work can run on different backends. Pool hooks cannot establish affinity.
+///
 /// All three hooks are owned here. A session is reset and verified when it
 /// connects and again before idle admission, which also covers native
 /// `try_acquire`/`try_begin` paths that skip acquisition hooks; acquisition
@@ -42,12 +47,6 @@ impl std::fmt::Debug for PgProfiledPool {
 }
 
 impl PgProfiledPool {
-    /// Connect under explicit policy. Roles/schemas must already exist. A direct
-    /// probe preserves configuration errors instead of a pool retry timeout;
-    /// it never returns to the pool, including on cancellation. Zero capacity
-    /// is rejected. Profile setup failures have redacted default formatting;
-    /// connection errors remain native SQLx errors. See
-    /// [`PgSessionProfile::reset_and_apply`] for logging limits.
     pub(crate) async fn connect(
         options: PgConnectOptions,
         profile: PgSessionProfile,
@@ -66,15 +65,6 @@ impl PgProfiledPool {
         Ok(database)
     }
 
-    /// Construct a lazy pool, preserving native capacity/lifetime configuration
-    /// but replacing all session hooks with the declared policy. SQLx may start
-    /// minimum-connection maintenance: reserve cleanup before construction and
-    /// register pool close before yielding. This does not verify connectivity.
-    ///
-    /// Returned sessions are reset and verified before becoming idle. Failed
-    /// restoration discards the connection; native `try_*` calls may return
-    /// `None` while asynchronous release cleanup is running. No session hook
-    /// may be used to add application authority outside the explicit profile.
     pub(crate) fn connect_lazy(
         options: PgConnectOptions,
         profile: PgSessionProfile,

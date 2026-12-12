@@ -1,6 +1,3 @@
-//! Exercise the production TLS assembly with encrypted HTTP bytes blocked below
-//! TLS, then trigger the read-side error flush after stopping the exchange.
-
 use super::*;
 use crate::{Exchange, ResponseLimit, send};
 use bytes::Bytes;
@@ -181,10 +178,6 @@ async fn exercise_tls_error_read(version: &'static rustls::SupportedProtocolVers
         Stop::Cancelled => cancel.store(true, Ordering::SeqCst),
     }
     writable.store(true, Ordering::SeqCst);
-    // A syntactically framed but unauthenticatable application-data
-    // record makes process_new_packets fail. tokio-rustls then calls
-    // write_io from its read path to send an alert, draining any older
-    // queued HTTP ciphertext first unless the TCP guard prevents it.
     peer.get_mut()
         .0
         .write_all(&[0x17, 0x03, 0x03, 0, 1, 0])

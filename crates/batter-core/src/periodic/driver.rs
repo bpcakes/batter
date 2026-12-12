@@ -1,8 +1,3 @@
-//! The one serial loop that owns a periodic component's schedule.
-//!
-//! There is exactly one directly owned future per registered component: no
-//! detached per-run task, no event queue and no second scheduler.
-
 use crate::lifecycle::StartupPhase;
 
 use super::{
@@ -23,7 +18,6 @@ use tokio::time::{Instant, sleep_until};
 #[cfg(test)]
 mod tests;
 
-/// The one capability owned by the loop, with an allowance only before startup.
 enum ComponentState {
     Initializing {
         startup: ComponentStartup,
@@ -65,19 +59,13 @@ impl ComponentState {
     }
 }
 
-/// Why the loop stopped admitting further runs.
 enum Ending {
-    /// Drain was observed while initialization was still pending.
     Abandoned,
-    /// The first-success allowance expired before any run succeeded.
     InitializationExpired,
-    /// The applicable stopping point was reached.
     Stopped,
-    /// A run returned an explicit fatal failure, already retained.
     Fatal(Cause),
 }
 
-/// What the schedule produced while waiting for the next invocation.
 enum Due {
     Run(PeriodicGrant),
     Rejected,
@@ -86,11 +74,6 @@ enum Due {
     Stopped,
 }
 
-/// One classified run outcome. Exactly one of these is recorded per run.
-///
-/// Outcomes the run itself produced are already retained, because they are
-/// classified while its future is still alive. The boundary's own outcomes are
-/// recorded by the loop, which is the only place that observes them.
 enum Run {
     Succeeded,
     Skipped,
@@ -100,13 +83,11 @@ enum Run {
     Fatal(Cause),
 }
 
-/// What a run that returned `Ok` did, already retained in bounded history.
 enum Ran {
     Worked,
     Skipped,
 }
 
-/// A run's own outcome, already retained in bounded history.
 enum Classified {
     Recoverable,
     Fatal(Cause),
@@ -130,15 +111,10 @@ where
         mut work,
         history,
     } = registration;
-    // Nothing has run yet, so an abandoned or never-polled registration
-    // performs no application work at all.
     if startup.shutdown().is_draining() {
         history.finished(PeriodicCompletion::AbandonedDuringStartup);
         return Ok(startup.abandon());
     }
-    // The allowance is measured from this first live execution onward and
-    // covers failed runs and the interval waits between them. Registration
-    // already rejected an unrepresentable allowance.
     let mut component = match policy.startup().initialization_allowance() {
         Some(allowance) => ComponentState::Initializing {
             startup,
@@ -146,8 +122,6 @@ where
                 .checked_add(allowance)
                 .unwrap_or_else(Instant::now),
         },
-        // Immediate acknowledgement states that the loop is initialized, not
-        // that any maintenance has succeeded.
         None => ComponentState::running(startup, &history, &obligation),
     };
     let mut ticker = Schedule::new(policy.interval());
@@ -179,8 +153,6 @@ where
             grant.forced_at,
             component.initialization_deadline(),
         );
-        // `execute` destroys its owned work future before returning, so no
-        // application code is live while the evidence below is published.
         let retention = Retention {
             history: &history,
             invocation,
@@ -203,14 +175,9 @@ where
                     if Instant::now() >= *deadline {
                         break Ending::InitializationExpired;
                     }
-                    // A qualifying success acknowledges exactly once. Later
-                    // run failures never revoke it, and it establishes no
-                    // continuing lease, renewal or dependency health.
                     component = component.acknowledge(&history, &obligation);
                 }
             }
-            // Already retained while its run future was alive. A skipped run
-            // did no work, so it never acknowledges startup.
             Run::Skipped | Run::Recoverable => {}
             Run::DeadlineExceeded => history.deadline_exceeded(),
             Run::Interrupted => {
@@ -224,24 +191,11 @@ where
             Run::Fatal(error) => break Ending::Fatal(error),
         }
     };
-    // The factory and its application captures are destroyed when this future
-    // returns, so the ending's concrete cause is retained before that.
     finish(name, &history, invocation, ending, component)
 }
 
-/// Await one run without consuming its future, retaining everything that run
-/// produced while that future is still alive.
-///
-/// Do not await the run by value: it would be destroyed at the end of that
-/// statement, and a run future whose own destructor panics would then leave
-/// only the panic in the report, with no retained cause, sample or count for
-/// the invocation. The enclosing execution boundary destroys this future only
-/// after this body has returned, so its evidence is already published by then
-/// and the loop must not count it again.
-///
-/// The boundary's own outcomes, an expired run deadline and a stop
-/// interruption, are not visible here and carry no application cause; the loop
-/// counts those instead.
+// Do not await by value: a panicking run-future destructor would overwrite
+// retained evidence before publication; the outer boundary drops it afterward.
 async fn retained<Fut, S, E>(work: Fut, retention: Retention<'_>) -> Result<Ran, Classified>
 where
     Fut: Future<Output = Result<S, PeriodicFailure<E>>>,
@@ -276,16 +230,12 @@ where
     }
 }
 
-/// Where one run's classified outcome is retained.
 #[derive(Clone, Copy)]
 struct Retention<'a> {
     history: &'a History,
     invocation: u64,
 }
 
-/// A terminal cause shared with the component's independently retained
-/// history. `Error::source` exposes the original error, exactly as a finite
-/// process task's shared failure does, so concrete downcasts survive.
 struct SharedTerminal(Arc<dyn Error + Send + Sync>);
 
 impl fmt::Debug for SharedTerminal {
@@ -306,10 +256,6 @@ impl Error for SharedTerminal {
     }
 }
 
-/// Publish the loop's own final marker and return its exit proof or failure.
-///
-/// The marker is the runner's claim about itself; the coordinator reconciles it
-/// with its own join evidence when it freezes the report.
 fn finish(
     name: &'static str,
     history: &History,
@@ -319,14 +265,11 @@ fn finish(
 ) -> Result<ComponentExit, BoxError> {
     match ending {
         Ending::InitializationExpired => {
-            // This library error is reconstructible, so the report keeps a
-            // directly downcastable copy alongside the retained one.
             history.terminal(invocation, Arc::new(PeriodicInitializationExpired { name }));
             history.finished(PeriodicCompletion::InitializationExpired);
             Err(Box::new(PeriodicInitializationExpired { name }) as BoxError)
         }
         Ending::Fatal(error) => {
-            // The cause was already retained while its run future was alive.
             history.finished(PeriodicCompletion::Fatal);
             Err(Box::new(SharedTerminal(error)) as BoxError)
         }
@@ -358,7 +301,6 @@ async fn next_due(
     };
     tokio::select! {
         biased;
-        // Pending initialization abandons on global drain, including support.
         _ = admission.draining(), if initializing => Due::Abandon,
         _ = admission.stopping(), if !initializing => Due::Stopped,
         () = expiry => Due::Expired,
@@ -369,9 +311,6 @@ async fn next_due(
     }
 }
 
-/// Each run gets a fresh deadline, capped by whichever recorded clock is
-/// earlier. A budget longer than the interval is valid and is not shortened
-/// while the process is running normally.
 fn run_deadline(
     budget: Duration,
     forced_at: Option<Instant>,
@@ -401,9 +340,6 @@ where
     E: Error + Send + Sync + 'static,
 {
     let initializing = initializing == StartupPhase::Initializing;
-    // The run's cancellation lineage descends from process forced cancellation,
-    // so children cannot outlive it and cannot exceed its deadline. Ending one
-    // run cancels only its own child scope, never a sibling or a future run.
     let parent = admission.operation_token();
     let owner = OperationOwner::under(RootDeadline::at(deadline), &parent);
     let attempt = owner

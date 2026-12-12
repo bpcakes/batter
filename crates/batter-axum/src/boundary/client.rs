@@ -1,5 +1,3 @@
-//! The opaque in-process request client that sealed assembly consumes into.
-
 use crate::low_level::RouterClient;
 use axum::{body::Body, extract::Request, response::Response};
 #[cfg(doc)]
@@ -26,10 +24,11 @@ use {
 /// [`OriginalUri`], from an inherited one, and refuses both.
 ///
 /// The client accepts only an arrival-shaped request: one whose extensions
-/// carry no Axum routing record and none of Batter's own private request
-/// records. A request built from a whole extension map that a router already
-/// dispatched, and a live request that another Axum router forwards into the
-/// client, are refused before the boundary runs, with a response carrying
+/// carry no Axum routing record, none of Batter's own private request
+/// records and no interruption responder of request admission. A request
+/// built from a whole extension map that a router already dispatched, and a
+/// live request that another Axum router forwards into the client, are
+/// refused before the boundary runs, with a response carrying
 /// [`InProcessRefusal`]; see [`InProcessClient::request`] for the records,
 /// the outcome and the migration.
 ///
@@ -127,9 +126,6 @@ pub struct InProcessClient {
 }
 
 impl InProcessClient {
-    /// Prepare the assembled router once, exactly as a served router is
-    /// prepared, through [`RouterClient::new`], which documents the pinned
-    /// Axum preparation.
     pub(super) fn new(router: axum::Router) -> Self {
         Self {
             prepared: RouterClient::new(router),
@@ -145,8 +141,9 @@ impl InProcessClient {
     ///
     /// Every call reuses the router prepared at construction. Application
     /// extensions the caller inserts are kept, while a request carrying an
-    /// Axum routing record or one of Batter's own private request records is
-    /// refused, as described below.
+    /// Axum routing record, one of Batter's own private request records or
+    /// request admission's interruption responder is refused, as described
+    /// below.
     ///
     /// # Accepted requests
     ///
@@ -181,10 +178,25 @@ impl InProcessClient {
     /// a map that no longer carries any routing record and a live request
     /// that a service behind one of the `low_level` wrappers that write one
     /// hands on whole. [`RouterClient::request`] names those wrappers;
-    /// `request_admission` alone writes none. Public
-    /// values such as a [`CorrelationId`](crate::CorrelationId) are not among
-    /// them; a copied one is not refused, and the boundary generates its own
-    /// identity.
+    /// `request_admission` alone writes none.
+    ///
+    /// One public value is detected too: the
+    /// [`RequestInterruptionResponder`](crate::RequestInterruptionResponder)
+    /// that request admission installs. It has no public constructor, so one
+    /// is present only in a request that admission already processed, or in a
+    /// map copied from one, and admission always inserts it beside its
+    /// `OperationContext`. That refuses a map captured behind
+    /// `request_admission` alone, and a live request handed on whole from
+    /// behind it, before a rendered probe, the fallback renderer or one of
+    /// admission's own renderers can receive the earlier request's context.
+    ///
+    /// Other public Batter values are not refused. A copied
+    /// [`CorrelationId`](crate::CorrelationId) is accepted, and the boundary
+    /// generates its own identity in its place. An `OperationContext` inserted
+    /// on its own is accepted too, because a caller can build one: an admitted
+    /// route gets a fresh context in its place, while a rendered probe, the
+    /// fallback renderer and admission's own renderers see the one the caller
+    /// chose.
     ///
     /// Application extensions, such as a chosen
     /// [`ConnectInfo`](axum::extract::ConnectInfo) or an application's own
@@ -283,6 +295,24 @@ impl InProcessClient {
     /// copied, since Axum keeps its record private: set the limit with a
     /// `DefaultBodyLimit` layer on the boundary's own routes instead.
     ///
+    /// Never copy an arrival's `RequestInterruptionResponder`, whether with a
+    /// whole map, from a live request handed on from behind
+    /// `request_admission`, or by type: a request carrying one is refused. A
+    /// handler that renders an interruption reads its own destination's
+    /// responder instead:
+    /// [`AdmittedRequest::interruption_responder`](crate::AdmittedRequest::interruption_responder)
+    /// under this boundary, or under `request_admission` inside
+    /// `operational_http`; `Extension<RequestInterruptionResponder>` behind
+    /// `request_admission` alone, where no admission record exists for
+    /// `AdmittedRequest`. A destination with no admission has none.
+    ///
+    /// An arrival's `OperationContext` is not needed by an admitted route of
+    /// [`HttpBoundary`](crate::HttpBoundary), which installs a fresh one. A
+    /// [`ProbeBoundary`](crate::ProbeBoundary) client, rendered probes, the
+    /// rendered fallback, and a router without admission do not run admission,
+    /// so they receive no context from a rebuilt request unless the caller
+    /// passes a live one by type (which is accepted).
+    ///
     /// The detection is a run-time check because the records cannot be reset
     /// individually: Axum keeps its path-parameter record and its nested
     /// matched-path record private, and `http` 1.5.0 `Extensions` cannot be
@@ -308,7 +338,8 @@ impl InProcessClient {
 ///
 /// The name states the outcome, not a cause. Today the client refuses a
 /// request that is not arrival-shaped: one whose extensions carry an Axum
-/// routing record or one of Batter's own private request records. That is
+/// routing record, one of Batter's own private request records or request
+/// admission's interruption responder. That is
 /// usually state copied from an earlier dispatch, but the client cannot tell
 /// a hand-inserted routing record from an inherited one, and a live request
 /// another router forwards carries the same records, so both are marked the
@@ -394,7 +425,6 @@ pub struct InProcessRefusal {
 }
 
 impl InProcessRefusal {
-    /// The marker of a refusal by [`RouterClient::request`], its only caller.
     pub(crate) const fn new() -> Self {
         Self { _private: () }
     }

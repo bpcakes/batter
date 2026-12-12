@@ -182,8 +182,6 @@ async fn lifted_profile_timeouts_are_restored_on_the_session() {
     let (pool, ephemeral) = setup_unmigrated_ephemeral_pool("online_timeouts_restore", 1).await;
     let options = pool.connect_options();
     let login = options.get_username();
-    // All three lifted settings nonzero, so a regression in any lift or
-    // restore branch, including the transaction_timeout one, is visible.
     let profile_timeouts = crate::PgSessionTimeouts::new(
         Duration::from_secs(2),
         Duration::from_millis(250),

@@ -1,5 +1,3 @@
-//! Owner, waiter and observer semantics of the serving orchestration.
-
 use super::ServiceOwner;
 use crate::diagnostics::MetricsExport;
 #[cfg(feature = "metrics-export")]
@@ -36,7 +34,6 @@ fn report(final_export: ExportOutcome) -> MetricsExport {
     })
 }
 
-/// A started service whose cleanup waits for `release`, and an owner for it.
 fn owned(release: oneshot::Receiver<()>) -> (ServiceOwner, batter::lifecycle::LifecycleStatus) {
     let mut supervisor = supervisor();
     supervisor
@@ -91,7 +88,6 @@ fn waiter_cancellation_requests_nothing_and_later_observers_receive_the_completi
             assert!(cancelled.is_err());
             assert_eq!(status.readiness(), Readiness::Ready);
             let observer = owner.observer();
-            // Owner loss requests ordinary drain; cleanup stays owned.
             drop(owner);
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), observer.wait())

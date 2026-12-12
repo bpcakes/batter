@@ -1,9 +1,14 @@
 use super::{RuntimeTaskRecord, UnsettledRuntimeTask};
 
 /// A handler, observer or hook interrupted by native timeout, panic or lease
-/// maintenance handling. A completed handler result rejected by deadline or
-/// lease fencing is not an interruption. Payload access is explicit; automatic
-/// formatting does not reveal panic contents. Main-handler messages are redacted.
+/// maintenance handling, or a callback interruption a job handler contained and
+/// reported through
+/// [`JobExecution::record_contained_interruption`](runledger_core::jobs::JobExecution::record_contained_interruption).
+/// A reported panic is `Panicked` and a reported deadline or cancellation is
+/// `TimedOut`, both for `job_handler`. A completed handler result rejected by
+/// deadline or lease fencing is not an interruption. Payload access is explicit;
+/// automatic formatting does not reveal panic contents. Main-handler messages are
+/// redacted.
 #[derive(Clone)]
 pub enum RuntimeCallbackFailure {
     TimedOut {
@@ -13,14 +18,12 @@ pub enum RuntimeCallbackFailure {
         callback: &'static str,
         message: String,
     },
-    /// Handler execution was interrupted after lease loss or failure to maintain it.
     LeaseMaintenance {
         callback: &'static str,
     },
 }
 
 impl RuntimeCallbackFailure {
-    /// The interrupted callback's static name, whatever the interruption cause.
     #[must_use]
     pub fn callback(&self) -> &'static str {
         match self {
@@ -92,11 +95,9 @@ impl RuntimeShutdownBudget {
     }
 }
 
-/// The first observed reason to start stopping this runtime instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeShutdownCause {
     Requested,
-    /// The external stop input returned an error and requested shutdown.
     SignalFailed,
     LoopFailure(&'static str),
     DescendantFailure {
@@ -105,7 +106,6 @@ pub enum RuntimeShutdownCause {
     },
 }
 
-/// An observed top-level native loop result, independent of other loop outcomes.
 #[derive(Clone)]
 pub struct RuntimeLoopRecord {
     pub task: &'static str,
@@ -141,8 +141,6 @@ impl RuntimeLoopRecord {
                 .is_err_and(|source| source.is_cancelled())
     }
 
-    /// This loop's outcome as a classified failure, or `None` when it exited on
-    /// shutdown as expected.
     #[must_use]
     pub fn failure(&self) -> Option<RuntimeShutdownFailure> {
         match &self.result {
@@ -202,13 +200,11 @@ impl UnjoinedRuntimeTasks {
         (!tasks.is_empty()).then_some(Self { tasks })
     }
 
-    /// Every task that was still unjoined at the report boundary.
     #[must_use]
     pub fn as_slice(&self) -> &[UnsettledRuntimeTask] {
         &self.tasks
     }
 
-    /// The nonzero number of tasks that remained unjoined.
     #[must_use]
     pub fn len(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.tasks.len()).expect("unjoined runtime tasks are nonempty")
@@ -256,7 +252,6 @@ impl RuntimeShutdownSettlement {
 #[derive(Debug)]
 #[must_use = "match the settlement before releasing dependencies or choosing process status"]
 pub enum RuntimeSettlement {
-    /// Shutdown succeeded and dependency cleanup is permitted.
     Clean(RuntimeCleanSettlement),
     /// Shutdown failed, but dependency cleanup is permitted.
     StoppedWithFailures(RuntimeStoppedWithFailures),
@@ -266,8 +261,6 @@ pub enum RuntimeSettlement {
 }
 
 impl RuntimeSettlement {
-    /// Retained evidence for diagnostics. Borrowing cannot reclassify the report
-    /// or issue additional permits.
     pub fn report(&self) -> &RuntimeShutdownReport {
         match self {
             Self::Clean(outcome) => outcome.report(),
@@ -305,8 +298,6 @@ impl RuntimeCleanSettlement {
         &self.report
     }
 
-    /// Transfer the sole cleanup capability for this report to an application
-    /// adapter. Inspect or log the borrowed evidence before consuming this value.
     pub fn into_cleanup_permit(self) -> RuntimeShutdownCleanupPermit {
         self.cleanup
     }
@@ -333,14 +324,11 @@ impl RuntimeStoppedWithFailures {
         &self.report
     }
 
-    /// The primary process failure; inspect the report for all retained evidence.
     #[must_use]
     pub fn failure(&self) -> &RuntimeShutdownFailure {
         &self.failure
     }
 
-    /// Consume this outcome into its cleanup authority and process failure.
-    /// The required failure cannot be lost through a success-shaped return value.
     pub fn into_parts(self) -> (RuntimeShutdownCleanupPermit, RuntimeShutdownFailure) {
         (self.cleanup, self.failure)
     }
@@ -372,8 +360,6 @@ impl RuntimeUnsettled {
         &self.failure
     }
 
-    /// Consume the evidence into its primary process failure, without authorizing
-    /// dependency cleanup.
     #[must_use]
     pub fn into_failure(self) -> RuntimeShutdownFailure {
         self.failure
@@ -417,18 +403,10 @@ pub struct RuntimeShutdownReport {
     descendants: Vec<RuntimeTaskRecord>,
     settlement: RuntimeShutdownSettlement,
     observations: RuntimeShutdownObservations,
-    /// Callback interruptions observed after stopping began, with every cause retained.
     callback_failures: Vec<RuntimeCallbackFailure>,
-    /// Earlier handler/observer/hook interruption facts, not unique callbacks.
-    /// One callback can contribute several observed causes. This count bounds
-    /// retained history; it never expires and permanently disqualifies cooperative
-    /// cleanup for this runtime instance.
     prior_callback_interruptions: u64,
 }
 
-/// Owner-held observations shared by every report path. Requiring the bundle
-/// at construction prevents final/interrupted paths from silently omitting a
-/// newly retained observation.
 #[derive(Default)]
 pub(crate) struct RuntimeShutdownObservations {
     pub(crate) deadline_error: Option<RuntimeError>,
@@ -484,7 +462,6 @@ impl RuntimeShutdownReport {
         }
     }
 
-    /// The first observed reason native shutdown began.
     #[must_use]
     pub fn cause(&self) -> RuntimeShutdownCause {
         self.cause.clone()
@@ -502,7 +479,6 @@ impl RuntimeShutdownReport {
         &self.descendants
     }
 
-    /// The mutually exclusive terminal settlement state.
     #[must_use]
     pub fn settlement(&self) -> &RuntimeShutdownSettlement {
         &self.settlement
@@ -516,19 +492,16 @@ impl RuntimeShutdownReport {
         self.settlement.unjoined()
     }
 
-    /// Whether the graceful allowance elapsed before native settlement.
     #[must_use]
     pub fn graceful_timed_out(&self) -> bool {
         self.settlement.graceful_timed_out()
     }
 
-    /// Whether native tasks remained unsettled after the abort allowance.
     #[must_use]
     pub fn abort_timed_out(&self) -> bool {
         self.settlement.abort_timed_out()
     }
 
-    /// A shutdown-budget deadline construction error, when one occurred.
     #[must_use]
     pub fn deadline_error(&self) -> Option<&RuntimeError> {
         self.observations.deadline_error.as_ref()
@@ -561,7 +534,6 @@ impl RuntimeShutdownReport {
         &self.callback_failures
     }
 
-    /// Number of callback interruptions observed before shutdown began.
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
         self.prior_callback_interruptions
@@ -612,13 +584,6 @@ impl RuntimeShutdownReport {
         }
     }
 
-    /// Whether shutdown succeeded.
-    ///
-    /// Success implies dependency cleanup eligibility, but the typed
-    /// [`Self::classify`] remains the authority to use at that boundary.
-    /// This is not durable job health: even a historical callback interruption
-    /// disqualifies success because its detached descendants cannot be accounted for.
-    /// Conversely, a joined configuration failure can permit cleanup but fail here.
     pub(crate) fn is_success(&self) -> bool {
         self.permits_dependency_cleanup()
             && matches!(&self.settlement, RuntimeShutdownSettlement::Settled)
@@ -665,12 +630,6 @@ impl RuntimeShutdownReport {
         }
     }
 
-    /// A loop or descendant outcome that was itself a failure, independent of
-    /// whether the shutdown budget was met.
-    ///
-    /// A task we aborted ourselves reports a cancellation, which is a
-    /// consequence of stopping rather than a reason for it. Those are considered
-    /// only once no task has failed on its own.
     fn triggering_failure(&self) -> Option<RuntimeShutdownFailure> {
         let triggering = match &self.cause {
             RuntimeShutdownCause::LoopFailure(task) => self
@@ -721,7 +680,6 @@ impl RuntimeShutdownReport {
             })
     }
 
-    /// Something that went wrong while stopping, rather than a task outcome.
     fn settlement_failure(&self) -> Option<RuntimeShutdownFailure> {
         if matches!(
             self.settlement,
@@ -766,23 +724,11 @@ impl RuntimeShutdownReport {
             .map(|source| RuntimeShutdownFailure::Signal { source })
     }
 
-    /// Internal diagnostic projection; public callers consume `classify`.
     #[must_use]
     pub(crate) fn is_cooperatively_stopped(&self) -> bool {
         self.permits_dependency_cleanup()
     }
 
-    /// Conservative dependency-cleanup eligibility. A failed join does not prove
-    /// that arbitrary descendants created by application callbacks stopped.
-    /// Normal callback return relies on the application having settled its own
-    /// children; this report does not discover arbitrary detached application tasks.
-    /// An abort request that loses to successful task completion is retained as
-    /// evidence, but does not imply interruption or prevent cleanup. The tracked
-    /// runtime-authored signal's owner-requested cancellation is likewise
-    /// accounted only after its join proves guarded destruction completed. A
-    /// force-aborted custom signal retains its cancelled join and denies cleanup.
-    /// Independently retained signal panic evidence always denies cleanup, even
-    /// if its correlated join record was normalized or unavailable.
     fn permits_dependency_cleanup(&self) -> bool {
         self.prior_callback_interruptions == 0
             && self.callback_failures.is_empty()

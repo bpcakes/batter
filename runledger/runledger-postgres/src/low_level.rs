@@ -1,4 +1,3 @@
-//! Native database construction without registered lifecycle ownership.
 use crate::{PgSessionProfile, RunledgerDatabase};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 

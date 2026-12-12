@@ -16,8 +16,6 @@ struct CatalogRelations<'a> {
     kinds: HashMap<QualifiedName, PgClassKind>,
 }
 
-/// Reconcile expected relation kinds with the one kind observed in `pg_class`
-/// before expanding discovery defaults for ACL evaluation.
 pub(super) async fn reconcile_relations(
     evaluation: &mut Evaluation,
     snapshot: &CatalogSnapshot,

@@ -1,5 +1,3 @@
-//! The explicit synthetic test transport of a prepared quota boundary.
-
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request},
@@ -13,8 +11,9 @@ use std::net::SocketAddr;
 /// It dispatches through `batter_axum::low_level::RouterClient`, the transport
 /// that `batter_axum::InProcessClient` also delegates to, so it accepts only
 /// an arrival-shaped request: [`Self::request`] refuses one whose extensions
-/// carry an Axum routing record or one of the HTTP adapter's own private
-/// request records before the protected assembly runs.
+/// carry an Axum routing record, one of the HTTP adapter's own private
+/// request records or request admission's interruption responder before the
+/// protected assembly runs.
 ///
 /// ```compile_fail
 /// async fn cannot_serve(listener: tokio::net::TcpListener, client: batter_runlimit::http::TestClient) {
@@ -34,7 +33,6 @@ use std::net::SocketAddr;
 /// ```
 #[derive(Clone)]
 pub struct TestClient {
-    /// Built only by `PreparedHttp::in_process`.
     pub(super) client: RouterClient,
 }
 
@@ -45,10 +43,10 @@ impl TestClient {
     /// `batter_axum::low_level::RouterClient::request`, the one that
     /// `batter_axum::InProcessClient::request` also delegates to, which lists
     /// the detected Axum routing records and the refusal;
-    /// `InProcessClient::request` lists the adapter's private records. A
-    /// request built
-    /// from a whole extension map cloned inside an earlier dispatch is
-    /// refused whole, nothing is stripped, and the response carries the
+    /// `InProcessClient::request` lists the adapter's private records and
+    /// request admission's interruption responder. A request built from a
+    /// whole extension map cloned inside an earlier dispatch is refused whole,
+    /// nothing is stripped, and the response carries the
     /// `batter_axum::InProcessRefusal` marker; a dispatched response never
     /// does. Here that refusal happens at entry, before lifecycle admission,
     /// authentication, the native quota check, public probes or any handler
@@ -56,12 +54,12 @@ impl TestClient {
     /// `x-request-id` header. Application extensions reach the assembly
     /// untouched.
     ///
-    /// The check also covers the adapter's own private request records. A
-    /// map that carries this boundary's observation and operational records
-    /// but no Axum record, such as one captured in a protected custom
-    /// fallback for an `OPTIONS *` request after the caller removed its
-    /// `OriginalUri`, is refused the same way, before authentication and the
-    /// native quota check.
+    /// The check also covers the adapter's own private request records and
+    /// request admission's interruption responder. A map that carries this
+    /// boundary's observation and operational records but no Axum record, such
+    /// as one captured in a protected custom fallback for an `OPTIONS *`
+    /// request after the caller removed its `OriginalUri`, is refused the same
+    /// way, before authentication and the native quota check.
     ///
     /// Migration: build a fresh request and copy each application extension
     /// by type instead of the whole map:

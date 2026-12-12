@@ -1,9 +1,9 @@
 # References: Typed flags control plane
 
-[Reference index](../references.md) · [Documentation index](../README.md)
+[Architecture decisions](../adr/README.md) · [Flags adapter](../../crates/batter-flags/README.md)
 
 These source checks support the flags packages of
-[ADR-016](../adr/016-typed-flags-control-plane.md). Each record names the
+[ADR-017](../adr/017-typed-flags-control-plane.md). Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
@@ -36,7 +36,7 @@ not a supported native reset mechanism.
 ## Flags control plane, 2026-11-08
 
 `batter-jkw6.26` records the external semantics the flags packages of
-[ADR-016](../adr/016-typed-flags-control-plane.md) rely on. The pages below were
+[ADR-017](../adr/017-typed-flags-control-plane.md) rely on. The pages below were
 fetched on 2026-11-08 unless marked otherwise; package facts were read from the
 sources Cargo.lock resolves.
 
@@ -47,7 +47,7 @@ so options a root builds from a URL still carry those defaults.
 
 `rustls-native-certs` 0.8.4 reads `SSL_CERT_FILE` and `SSL_CERT_DIR`
 (`src/lib.rs:200-205`, `:363-364`). This and the SQLx defaults are the
-dependency environment reads ADR-016 lists; no other dependency was audited.
+dependency environment reads ADR-017 lists; no other dependency was audited.
 
 File replacement: POSIX.1-2017
 [`rename`](https://pubs.opengroup.org/onlinepubs/9699919799/functions/rename.html)

@@ -1,14 +1,4 @@
 //! Per-request cost of admitted-router dispatch as admitted routers are added.
-//!
-//! Each case assembles a boundary whose default group holds one native route
-//! and `count` admitted routers, router `i` declaring only `/r{i}/items/{id}`,
-//! and sends requests through the resulting `InProcessClient`: the native
-//! route, the first and last admitted routers, and a path no route declares,
-//! which the default group's fallback answers.
-//!
-//! `cargo bench -p batter-axum --bench declared_dispatch --locked` prints the
-//! median nanoseconds per request. Without `--bench`, as under `cargo test`, it
-//! sends each request once and checks only its status.
 #![allow(clippy::unwrap_used, reason = "setup panics before measuring")]
 #![allow(
     clippy::missing_assert_message,
@@ -62,7 +52,6 @@ fn request(path: &str) -> Request<Body> {
     Request::builder().uri(path).body(Body::empty()).unwrap()
 }
 
-/// Median nanoseconds per request over the samples.
 async fn measure(client: &InProcessClient, path: &str) -> u128 {
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..REQUESTS_PER_SAMPLE {

@@ -46,15 +46,11 @@ fn fixture_watchdog(schedule: &str) -> Option<std::time::Duration> {
     let observation = std::time::Duration::from_secs(FIXTURE_WATCHDOG_SECONDS);
     match schedule {
         "stuck" => Some(observation),
-        "unjoined" | "unjoined-delayed-start" => {
-            // This fixture must finish its entire bounded case before runtime
-            // destruction becomes the hang that the external owner observes.
-            Some(
-                std::time::Duration::from_secs(PROCESS_STARTUP_SLACK_SECONDS)
-                    + support::CASE_LIMIT
-                    + observation,
-            )
-        }
+        "unjoined" | "unjoined-delayed-start" => Some(
+            std::time::Duration::from_secs(PROCESS_STARTUP_SLACK_SECONDS)
+                + support::CASE_LIMIT
+                + observation,
+        ),
         _ => None,
     }
 }
@@ -157,8 +153,6 @@ async fn cooperative_escalation_after_deadline_retains_abort_evidence() {
         let case = escalation_case(mode);
         let report = case
             .bounded(escalation::outcomes(case, mode, async {
-                // Advancing Tokio time past both allowances is a legitimate
-                // unfinished-task abort, even for otherwise cooperative work.
                 tokio::time::sleep(escalation::PHASE_ALLOWANCE * 4).await;
             }))
             .await;
@@ -287,8 +281,6 @@ fn assert_unjoined_watchdog(output: &Output) {
     assert!(text.contains("\"status\": -9"), "{text}");
     assert!(text.contains("\"watchdog\": true"), "{text}");
     assert!(!text.contains("PROFILE_OK"), "{text}");
-    // Independent of fixture_watchdog(): omitting its override must not let
-    // the 140-second default satisfy this fixture's 12-second contract.
     assert_watchdog_elapsed(reported_watchdog_elapsed(&text), 12, &text);
 }
 

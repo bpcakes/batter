@@ -141,6 +141,11 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
                         self.assertRaisesRegex(RuntimeError, "must (not depend|use)"):
                     facade.check_shipped_outbound_selection(["cargo"])
 
+    def test_standalone_outbound_default_cannot_activate_the_operation_bridge(self):
+        with patch.object(facade, "execute", return_value="batter-core v0.0.1|"), \
+                self.assertRaisesRegex(RuntimeError, "must not depend on batter-core by default"):
+            facade.check_shipped_outbound_selection(["cargo"])
+
     def test_the_real_example_build_matches_and_the_package_test_build_does_not(self):
         toolchain = os.environ.get("RUSTUP_TOOLCHAIN") or facade.execute(
             ["rustup", "show", "active-toolchain"], facade.ROOT).split()[0]
@@ -178,6 +183,189 @@ class CaseLabelTests(unittest.TestCase):
         self.assertEqual(facade.case_label(()), "default")
         self.assertEqual(facade.case_label(("axum", "sqlx")), "axum-sqlx")
         self.assertEqual(facade.case_label(("runlimit-native-axum",)), "runlimit-native-axum")
+
+
+class SqlxOfflineTests(unittest.TestCase):
+    @staticmethod
+    def metadata(*dependencies, features=None):
+        return {"workspace_members": ["adapter"],
+                "packages": [{"id": "adapter", "name": "batter-sqlx",
+                              "dependencies": list(dependencies),
+                              "features": features or {}}]}
+
+    SQLX = {"name": "sqlx", "kind": None, "req": "=0.9.1",
+            "features": ["runtime-tokio", "postgres", "migrate", "uuid"],
+            "uses_default_features": False}
+
+    @staticmethod
+    def internal(name, kind=None):
+        return {"name": name, "kind": kind, "req": "=0.9.1", "features": [], "uses_default_features": False}
+
+    def test_exact_pinned_minimal_sqlx_passes_and_ignores_dev_edges(self):
+        facade.declared_sqlx_offline(self.metadata(self.SQLX, self.internal("sqlx-core", kind="dev")))
+
+    def test_any_direct_normal_internal_sqlx_dependency_is_rejected(self):
+        for name in ("sqlx-core", "sqlx-postgres", "sqlx-sqlite", "sqlx-mysql", "sqlx-macros-core"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, self.internal(name)))
+
+    def test_default_macros_derive_or_offline_features_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "must not enable"):
+            facade.declared_sqlx_offline(self.metadata(dict(self.SQLX, uses_default_features=True)))
+        for feature in ("macros", "derive", "offline", "json"):
+            bad = dict(self.SQLX, features=["runtime-tokio", "postgres", feature])
+            with self.subTest(feature=feature), self.assertRaisesRegex(RuntimeError, "must not enable"):
+                facade.declared_sqlx_offline(self.metadata(bad))
+        for action in ("sqlx/macros", "sqlx?/offline", "sqlx/derive", "sqlx/default", "sqlx/json"):
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "must not forward forbidden sqlx features"):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, features={"test-support": [action]}))
+
+    def test_unpinned_or_partial_sqlx_version_requirement_is_rejected(self):
+        for req in ("^0.9.1", "0.9.1", ">=0.9.1", "=0.9", "=0", "=0.9.*"):
+            with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx by exact version"):
+                facade.declared_sqlx_offline(self.metadata(dict(self.SQLX, req=req)))
+
+    def test_the_workspace_manifest_declares_minimal_exact_pinned_sqlx(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], facade.ROOT))
+        facade.declared_sqlx_offline(metadata)
+
+
+class SqlxResolvedShapeTests(unittest.TestCase):
+    @staticmethod
+    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.1", req="=0.9.1", driver_pg_req="=0.9.1"):
+        names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
+                 "core": "sqlx-core", "old-core": "sqlx-core",
+                 "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
+
+        def edge(pkg, kind=None):
+            return {"name": names[pkg].replace("-", "_"), "pkg": pkg, "dep_kinds": [{"kind": kind}]}
+
+        deps = {"adapter": [edge("driver"), edge("old-driver", "dev")],
+                "driver": [edge("pg")], "tool": [edge("old-adapter")],
+                "old-adapter": [edge("old-driver")], "old-driver": [edge("old-core"), edge("old-pg")]}
+        if direct_pg:
+            deps["adapter"].append(edge("pg"))
+        if driver_core:
+            deps["driver"].append(edge(driver_core))
+        versions = {pkg: ("0.8.0" if pkg.startswith("old-") else (pg_version if pkg == "pg" else "0.9.1"))
+                    for pkg in names}
+        pkg_deps = {
+            "adapter": [{"name": "sqlx", "kind": None, "req": req}],
+            "driver": [
+                {"name": "sqlx-core", "kind": None, "req": "=0.9.1"},
+                {"name": "sqlx-postgres", "kind": None, "req": driver_pg_req},
+            ],
+        }
+        return {"workspace_members": ["adapter", "tool"],
+                "packages": [{"id": pkg, "name": name, "version": versions[pkg],
+                              "dependencies": pkg_deps.get(pkg, [])}
+                             for pkg, name in names.items()],
+                "resolve": {"nodes": [{"id": pkg, "deps": deps.get(pkg, [])} for pkg in names]}}
+
+    def test_independent_graph_and_dev_edges_do_not_change_the_adapters_driver(self):
+        facade.resolved_sqlx_shape(self.graph())
+
+    def test_partial_or_mismatched_declared_pin_is_rejected(self):
+        for req in ("=0.9", "=0", "^0.9.1", "=0.9.2"):
+            with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx to '=' \\+ resolved version"):
+                facade.resolved_sqlx_shape(self.graph(req=req))
+        for driver_pg_req in ("^0.9.1", "=0.9", "=0.9.2"):
+            with self.subTest(driver_pg_req=driver_pg_req), self.assertRaisesRegex(
+                RuntimeError, "must pin sqlx-postgres to '=' \\+ resolved version"
+            ):
+                facade.resolved_sqlx_shape(self.graph(driver_pg_req=driver_pg_req))
+
+    def test_direct_normal_internal_edge_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "direct normal internal SQLx edges"):
+            facade.resolved_sqlx_shape(self.graph(direct_pg=True))
+
+    def test_missing_or_mismatched_driver_edges_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "sqlx-core package count mismatch"):
+            facade.resolved_sqlx_shape(self.graph(driver_core=None))
+        with self.assertRaisesRegex(RuntimeError, "sqlx-postgres version differs"):
+            facade.resolved_sqlx_shape(self.graph(pg_version="0.9.2"))
+
+    def test_consumer_driver_requirement_is_exactly_the_wire_tested_version(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        adapter = facade.workspace_sqlx_adapter(metadata)
+        declared, = (dep for dep in adapter["dependencies"]
+                     if dep["name"] == "sqlx" and dep["kind"] is None)
+        node = next(node for node in metadata["resolve"]["nodes"] if node["id"] == adapter["id"])
+        edge, = (edge for edge in node["deps"] if edge["name"] == "sqlx"
+                 and any(kind["kind"] is None for kind in edge["dep_kinds"]))
+        driver = next(pkg for pkg in metadata["packages"] if pkg["id"] == edge["pkg"])
+        self.assertEqual(declared["req"], "=" + driver["version"])
+
+    def test_the_workspace_adapter_and_driver_resolve_the_same_packages(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        facade.resolved_sqlx_shape(metadata)
+
+    def test_isolated_sqlx_consumer_graph_rejects_forwarded_macros_and_offline_features(self):
+        def consumer_graph(selected, *, sqlx_features=("runtime-tokio", "postgres", "migrate", "uuid")):
+            pkgs = ["consumer", "batter-core", "batter-sqlx", "sqlx"]
+            if "sqlx-test-support" in selected:
+                pkgs += ["batter-test-support", "postgres-test-harness"]
+            if "runlimit-postgres" in selected:
+                pkgs += ["batter-runlimit", "runlimit-core", "runlimit-postgres"]
+            packages = [{"id": p, "name": p, "version": "0.9.1", "source": None} for p in pkgs]
+            nodes = []
+            for p in pkgs:
+                features = list(sqlx_features) if p == "sqlx" else []
+                deps = ([{"pkg": child, "dep_kinds": [{"kind": None}]} for child in pkgs if child != "consumer"]
+                        if p == "consumer" else [])
+                nodes.append({"id": p, "features": features, "deps": deps})
+            return {"packages": packages, "resolve": {"root": "consumer", "nodes": nodes}}
+
+        facade.check_graph(consumer_graph(("sqlx",)), ("sqlx",), set())
+        facade.check_graph(consumer_graph(("sqlx-test-support",)), ("sqlx-test-support",), set())
+        for selected in (("sqlx",), ("sqlx-test-support",)):
+            for feature in ("macros", "offline", "derive", "default", "json", "sqlx-macros"):
+                with self.subTest(selected=selected, feature=feature), self.assertRaisesRegex(
+                    RuntimeError, "SQLx-only consumer graph enabled forbidden SQLx features"
+                ):
+                    facade.check_graph(
+                        consumer_graph(selected, sqlx_features=("postgres", feature)), selected, set()
+                    )
+        # Bridges whose native crates use SQLx macros continue to pass.
+        facade.check_graph(
+            consumer_graph(("sqlx", "runlimit-postgres"), sqlx_features=("postgres", "macros")),
+            ("sqlx", "runlimit-postgres"), set(),
+        )
+
+        def build_tree(sqlx_f="migrate,postgres,runtime-tokio,sqlx-postgres,uuid",
+                       core_f="_rt-tokio,crc,default,migrate,sha2,tokio,tokio-stream,uuid",
+                       pg_f="migrate,uuid", serde_f="alloc,default,std", extra=""):
+            lines = [f"sqlx v0.9.1|{sqlx_f}", f"sqlx-core v0.9.1|{core_f}",
+                     f"sqlx-postgres v0.9.1|{pg_f}", f"serde_json v1.0.154|{serde_f}"]
+            if extra:
+                lines.append(extra)
+            return "\n".join(lines)
+
+        facade.check_sqlx_consumer_tree(build_tree(), ("sqlx-test-support",))
+        axum_tree = build_tree(serde_f="alloc,default,raw_value,std")
+        for bridge in ("axum", "flags-axum"):
+            selected = (bridge, "sqlx")
+            self.assertTrue(facade.is_sqlx_only_consumer(selected))
+            facade.check_sqlx_consumer_tree(axum_tree, selected)
+        with self.assertRaisesRegex(RuntimeError, "serde_json/raw_value"):
+            facade.check_sqlx_consumer_tree(axum_tree, ("flags", "sqlx"))
+        for bridge in ("flags-postgres", "flags-runledger"):
+            self.assertFalse(facade.is_sqlx_only_consumer((bridge, "sqlx")))
+        for bad_tree, pattern in (
+            (build_tree(extra="sqlx-macros v0.9.1|macros,postgres"), "compiled sqlx-macros"),
+            (build_tree(sqlx_f="macros,postgres"), "forbidden sqlx features"),
+            (build_tree(sqlx_f="json,postgres"), "forbidden sqlx features"),
+            (build_tree(core_f="migrate,offline"), "sqlx-core/offline"),
+            (build_tree(core_f="json,migrate"), "sqlx-core/json"),
+            (build_tree(pg_f="migrate,offline"), "sqlx-postgres/offline"),
+            (build_tree(pg_f="json,migrate"), "sqlx-postgres/json"),
+            (build_tree(serde_f="alloc,default,raw_value,std"), "serde_json/raw_value"),
+        ):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(RuntimeError, pattern):
+                facade.check_sqlx_consumer_tree(bad_tree, ("sqlx-test-support",))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,3 @@
-//! Hold the fourth one-row pass until a test has requested shutdown.
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::time::{Duration, sleep, timeout};
 

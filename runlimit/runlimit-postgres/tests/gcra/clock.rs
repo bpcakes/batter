@@ -25,8 +25,6 @@ async fn database_time_replenishes_continuously_without_window_boundary_burst() 
             .unwrap()
             .permits_request()
     );
-    // Two units per 400 ms replenish one unit at each 200 ms boundary.
-    // Denials must not consume quota, and crossing 400 ms must not reset a burst.
     for (elapsed, allowed, retry_ms) in [
         (0, false, 200),
         (199, false, 1),
@@ -83,8 +81,6 @@ async fn database_wall_time(db: &Database) -> i64 {
     .unwrap()
 }
 
-// Bound the subtraction using the same database clock around the entire call.
-// The future shard watermark freezes evaluation, not clock_timestamp().
 pub(super) async fn check_with_elapsed_bound(
     db: &Database,
     check: &Check<'_, GcraPolicy>,
@@ -122,7 +118,6 @@ async fn replenishment_subtracts_time_through_the_last_watermark_update() {
             .with_cost(2)
             .unwrap(),
     ];
-    // Both rows must be updated before the response sample is evaluated.
     sqlx::raw_sql("CREATE FUNCTION slow_watermark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(0.05); RETURN NEW; END $$;
         CREATE TRIGGER slow_watermark BEFORE UPDATE OF observed_at_ms ON runlimit_gcra_shards FOR EACH ROW EXECUTE FUNCTION slow_watermark()")
         .execute(&db.pool).await.unwrap();

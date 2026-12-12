@@ -256,8 +256,6 @@ impl<'a> RoleGraph<'a> {
         graph
     }
 
-    /// Only ACL grantees, the owner and active superusers can contribute ordinary
-    /// object authority. Keep role-attribute and parameter-context checks separate.
     fn acl_sources(
         &self,
         grantees: impl Iterator<Item = i64>,
@@ -510,7 +508,6 @@ pub(crate) async fn inspect_with_evaluation(
     .await
 }
 
-/// The same production evaluator is used by loaded-snapshot runtime oracles.
 #[cfg(test)]
 async fn evaluate_snapshot(
     snapshot: CatalogSnapshot,

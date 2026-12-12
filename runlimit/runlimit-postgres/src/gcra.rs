@@ -1,5 +1,3 @@
-//! Opt-in durable GCRA storage; independent from the fixed-window protocol.
-
 use std::{fmt, future::Future, sync::Arc};
 
 use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra};
@@ -302,8 +300,6 @@ async fn run_transaction<D>(
         config.maximum_rows_per_shard(),
         now_u128,
     )?;
-    // Elapsed time runs through the path's last statement: the preflight for a
-    // denial, the watermark update for an allowance.
     let response_now = match &pending {
         Pending::Denied { .. } => field(
             rows.last()

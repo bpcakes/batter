@@ -4,6 +4,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+mod stop_clock;
+
 /// Process admission state, not an automatic dependency-health assessment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
@@ -123,9 +125,7 @@ impl ShutdownHandle {
     /// component must obtain its running observer by consuming the
     /// [`ComponentStartup`] supplied to its factory.
     pub fn signal(&self) -> ShutdownSignal {
-        ShutdownSignal {
-            shared: self.shared.clone(),
-        }
+        ShutdownSignal::observing(self.shared.clone())
     }
 }
 
@@ -257,6 +257,20 @@ impl OperationAdmission {
         &self,
         deadline: crate::operation::RootDeadline,
     ) -> Result<crate::operation::OperationOwner, Readiness> {
+        self.admit(deadline)
+    }
+
+    pub(super) fn admit_with_state(
+        &self,
+        deadline: crate::operation::RootDeadline,
+    ) -> Result<(crate::operation::OperationOwner, Arc<Shared>), Readiness> {
+        Ok((self.admit(deadline)?, self.shared.clone()))
+    }
+
+    fn admit(
+        &self,
+        deadline: crate::operation::RootDeadline,
+    ) -> Result<crate::operation::OperationOwner, Readiness> {
         let readiness = self.shared.readiness();
         let admitted = if readiness == Readiness::Ready {
             let parent = self.shared.operation_token();
@@ -264,7 +278,6 @@ impl OperationAdmission {
         } else {
             Err(readiness)
         };
-        // Recorder code runs only after the admission decision is complete.
         crate::telemetry::record::root(readiness);
         admitted
     }
@@ -309,6 +322,10 @@ pub struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
+    pub(super) fn observing(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+
     /// Wait until admission closes and draining begins.
     pub async fn draining(&self) {
         self.shared.draining().await;
@@ -333,7 +350,6 @@ impl ShutdownSignal {
     }
 }
 
-/// Private ownership of coordinator-only transitions and clocks.
 #[derive(Clone)]
 pub(super) struct LifecycleCoordinator {
     pub(super) shared: Arc<Shared>,
@@ -357,9 +373,7 @@ impl LifecycleCoordinator {
     }
 
     pub(super) fn signal(&self) -> ShutdownSignal {
-        ShutdownSignal {
-            shared: self.shared.clone(),
-        }
+        ShutdownSignal::observing(self.shared.clone())
     }
 
     pub(super) fn is_draining(&self) -> bool {
@@ -369,7 +383,6 @@ impl LifecycleCoordinator {
         )
     }
 
-    /// Project the narrow capability one periodic runner needs.
     pub(super) fn periodic_admission(
         &self,
         support: PeriodicRole,
@@ -383,19 +396,10 @@ impl LifecycleCoordinator {
     }
 }
 
-/// One admitted periodic invocation, with the clock that also bounds it.
 pub(crate) struct PeriodicGrant {
-    /// The already recorded global forced-cancellation instant when this run
-    /// was admitted during drain. A later tightened stop clock still governs
-    /// the run through its cancellation lineage.
     pub(crate) forced_at: Option<Instant>,
 }
 
-/// Library-owned periodic admission and stopping observation.
-///
-/// This capability cannot approve readiness, request shutdown, close support,
-/// admit public operations or submit process work. It is created only by the
-/// coordinator, for a registered periodic component, inside the started driver.
 pub(crate) struct PeriodicAdmission {
     shared: Arc<Shared>,
     support: PeriodicRole,
@@ -403,17 +407,6 @@ pub(crate) struct PeriodicAdmission {
 }
 
 impl PeriodicAdmission {
-    /// Grant one invocation, or reject it because a stopping point has passed.
-    ///
-    /// The decision is taken under the single transition mutex and returned as
-    /// a plain value; no application factory, destructor, span, subscriber or
-    /// recorder code runs under that guard.
-    ///
-    /// A component with pending initialization is admitted as ordinary work,
-    /// whatever its stopping class: it has taken on no support obligation yet,
-    /// and pending initialization abandons on global drain. Treating it as
-    /// support would grant a run after that applicable stopping point and
-    /// leave only the cancellation preflight to stop it.
     pub(crate) fn admit(&self, phase: StartupPhase) -> Option<PeriodicGrant> {
         let role = match phase {
             StartupPhase::Initializing => PeriodicRole::Ordinary,
@@ -425,7 +418,6 @@ impl PeriodicAdmission {
         }
     }
 
-    /// Wait until this component's own stopping point.
     pub(crate) async fn stopping(&self) {
         if self.support == PeriodicRole::Support {
             self.shared.support_stopping().await;
@@ -434,12 +426,10 @@ impl PeriodicAdmission {
         }
     }
 
-    /// Wait for global drain, which also abandons pending initialization.
     pub(crate) async fn draining(&self) {
         self.shared.draining().await;
     }
 
-    /// Whether drain or stop has already been observed.
     pub(crate) fn is_draining(&self) -> bool {
         matches!(
             self.shared.readiness(),
@@ -447,7 +437,6 @@ impl PeriodicAdmission {
         )
     }
 
-    /// Derive one run's cancellation parent from process forced cancellation.
     pub(crate) fn operation_token(&self) -> CancellationToken {
         self.shared.operation_token()
     }
@@ -505,7 +494,6 @@ impl ReadinessApproval {
 pub struct ComponentExit(());
 
 impl ComponentExit {
-    /// Exit proof for library-owned managed components.
     pub(super) fn managed() -> Self {
         Self(())
     }
@@ -562,6 +550,34 @@ impl RunningComponent {
     /// Whether forced cooperative cancellation has already been requested.
     pub fn is_cancelled(&self) -> bool {
         self.shutdown.is_cancelled()
+    }
+
+    /// When the owning supervisor requests abort of unfinished direct tasks;
+    /// see [`ShutdownSignal::abort_deadline`] for its limits.
+    ///
+    /// ```
+    /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), batter_core::BoxError> {
+    /// let second = std::time::Duration::from_secs(1);
+    /// let cleanup = CleanupBudget::new(second, second, second)?;
+    /// let mut supervisor = Supervisor::new(ShutdownBudget::new(second, second, second, cleanup)?);
+    /// supervisor.register("worker", |startup| async move {
+    ///     let running = startup.acknowledge_started();
+    ///     assert!(running.abort_deadline().is_none());
+    ///     running.draining().await;
+    ///     // Descendants ended before this instant leave the component joined.
+    ///     assert!(running.abort_deadline().expect("drained") > tokio::time::Instant::now());
+    ///     Ok(running.stopped())
+    /// })?;
+    /// let (handle, process) = (supervisor.handle(), supervisor.start());
+    /// handle.status().wait_ready().await.expect("the worker acknowledged");
+    /// handle.request();
+    /// assert!(process.wait().await.expect("the report is published").is_success());
+    /// # Ok(()) }
+    /// ```
+    pub fn abort_deadline(&self) -> Option<tokio::time::Instant> {
+        self.shutdown.abort_deadline()
     }
 
     /// Produce the exit proof once the component's running work has finished.

@@ -112,3 +112,5 @@ The ignored live suite runs against a disposable PostgreSQL 18 server:
 BATTER_FLAGS_POSTGRES_TEST_DATABASE_URL=postgres://... \
   cargo test -p batter-flags-cli --test live -- --include-ignored --test-threads=1
 ```
+
+See [flags operations](../batter-flags-postgres/docs/operations.md) for deployment order, guarded changes and recovery after a restore.

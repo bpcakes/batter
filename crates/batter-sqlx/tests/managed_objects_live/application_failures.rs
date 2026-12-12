@@ -1,5 +1,3 @@
-//! Mutation, transaction escape and interruption cannot become apply success.
-
 use super::*;
 use batter_core::operation::{OperationError, OperationOwner};
 use batter_sqlx::managed::Retirement;
@@ -36,8 +34,6 @@ async fn managed_application_cannot_change_definitions_ledger_or_public_policy()
             require!(catalog_state(&pool,&schema).await? == before, "definition or ACL mutation escaped")?;
             require!(ledger(&pool,&schema).await? == before_ledger, "ledger mutation escaped")?;
         }
-        // Work deferred by callback SQL must run before the final verification.
-        // Otherwise a COMMIT-time trigger could change a certified definition.
         fixture.admin(&format!(
             "CREATE FUNCTION {schema}.deferred_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN EXECUTE 'CREATE OR REPLACE FUNCTION {schema}.record_total(extra bigint) RETURNS bigint LANGUAGE sql RETURN 99'; RETURN NULL; END $$;
@@ -148,7 +144,6 @@ async fn managed_application_cancellation_retires_and_preserves_old_state() -> R
             pid(&pool).await? != previous,
             "cancelled lease returned to pool",
         )?;
-        // Actual server settlement, not an inference from local retirement.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let exists: bool = sqlx::query_scalar(

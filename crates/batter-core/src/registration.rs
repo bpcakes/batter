@@ -67,9 +67,6 @@ impl<'a> Registration<'a> {
         self.supervisor.register_managed(name, context, factory)
     }
 
-    /// Register one library-owned serial periodic component through the
-    /// supervisor's validated and inert registration path. See
-    /// [`crate::periodic::register_periodic_in`] for the public entry point.
     pub(crate) fn register_periodic<F, Fut, S, E>(
         &mut self,
         registration: crate::periodic::Registration<F>,

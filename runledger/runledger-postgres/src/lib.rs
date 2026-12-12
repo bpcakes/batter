@@ -73,7 +73,6 @@
 //! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, coordination, replay, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! Import `runledger_runtime::prelude::*` and use
 //! [the worker binary example](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
@@ -287,7 +286,7 @@
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! use runledger_postgres::prelude::*;
 //!
-//! let scope = WorkflowRunReadScope::Admin;
+//! let scope = WorkflowRunReadScope::Global;
 //! let _run = get_workflow_run_by_id_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _steps = list_workflow_steps_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _dependencies =
@@ -311,9 +310,8 @@
 //!   new lineage-linked run rather than rewriting source history.
 //!
 //! The caller-transaction variants of recovery and replay require PostgreSQL
-//! `READ COMMITTED`. See the
-//! [downstream guide](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
-//! for rollout fences, request idempotency, and retention behavior.
+//! `READ COMMITTED`; see each function's rustdoc for request idempotency and
+//! retention rules.
 //!
 //! # Handle Errors Safely
 //!
@@ -340,6 +338,7 @@
 
 use std::fmt;
 
+mod diagnostic;
 mod error;
 pub mod grants;
 pub mod jobs;
@@ -373,10 +372,6 @@ pub use migrations::{ensure_schema_compatible, migrate};
 /// `runledger-core` contracts, so it can be glob-imported alongside
 /// `runledger_core::prelude::*` and `runledger_runtime::prelude::*`.
 pub mod prelude {
-    #[allow(
-        deprecated,
-        reason = "the prelude retains deprecated exports for semver compatibility"
-    )]
     pub use crate::jobs::{
         AppendWorkflowStepsInput, AppendWorkflowStepsOutcome, AppendWorkflowStepsResult,
         CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome, CompareAndRequeueJob,
@@ -392,14 +387,14 @@ pub mod prelude {
         JobEnqueueIntentPromotionReport, JobEnqueueIntentReadListFilter,
         JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord, JobEnqueueIntentState,
         JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord, JobFailureCompletionDisposition,
-        JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobListFilter,
-        JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate,
-        JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate,
-        JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
-        JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
-        JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
-        JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
-        NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError,
+        JobFailureCompletionOutcome, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+        JobLeaseIdentity, JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
+        JobOrdinaryProgressUpdate, JobPayloadUuidArrayFieldUpdate,
+        JobPayloadUuidArrayFieldUpdateRejection, JobQueueRecord, JobReadListFilter, JobReadScope,
+        JobRequeueStatePolicy, JobRunningUpdate, JobRuntimeConfigListFilter,
+        JobRuntimeConfigRecord, JobRuntimeConfigUpsert, JobScheduleRecord, JobScheduleUpsert,
+        JobScope, JobStatusRecord, JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor,
+        JobSummaryFilter, NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError,
         ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
         ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
         ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
@@ -434,15 +429,14 @@ pub mod prelude {
         get_job_schedule_by_name, get_job_statuses_with_scope, get_latest_job_payload_for_run,
         get_latest_job_payload_for_run_with_scope, get_latest_workflow_run_by_type,
         get_latest_workflow_run_by_type_with_scope, get_required_job_runtime_config_by_type,
-        get_workflow_run_by_id, get_workflow_run_by_id_with_scope,
-        get_workflow_run_by_type_and_idempotency_key, get_workflow_run_id_for_job,
-        heartbeat_job_for_lease, insert_job_definition_if_missing_tx, insert_job_log,
-        insert_job_runtime_config_if_missing, list_job_definitions, list_job_enqueue_intents,
-        list_job_enqueue_intents_with_scope, list_job_events, list_job_events_with_scope,
-        list_job_logs, list_job_logs_with_scope, list_job_runtime_configs, list_job_summaries,
-        list_jobs, list_jobs_with_scope, list_workflow_runs, list_workflow_runs_with_scope,
-        list_workflow_step_dependencies, list_workflow_step_dependencies_page,
-        list_workflow_step_dependencies_page_with_scope,
+        get_workflow_run_by_id_with_scope, get_workflow_run_by_type_and_idempotency_key,
+        get_workflow_run_id_for_job, heartbeat_job_for_lease, insert_job_definition_if_missing_tx,
+        insert_job_log, insert_job_runtime_config_if_missing, list_job_definitions,
+        list_job_enqueue_intents, list_job_enqueue_intents_with_scope, list_job_events,
+        list_job_events_with_scope, list_job_logs, list_job_logs_with_scope,
+        list_job_runtime_configs, list_job_summaries, list_jobs, list_jobs_with_scope,
+        list_workflow_runs, list_workflow_runs_with_scope, list_workflow_step_dependencies,
+        list_workflow_step_dependencies_page, list_workflow_step_dependencies_page_with_scope,
         list_workflow_step_dependencies_with_scope, list_workflow_steps, list_workflow_steps_page,
         list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
         mark_job_running_for_lease, prepare_schedule_exact_sync_critical_section_tx,
@@ -452,9 +446,9 @@ pub mod prelude {
         set_job_schedule_next_fire_at, set_job_schedule_next_fire_at_tx,
         sync_catalog_job_schedules_tx, update_job_definition,
         update_job_ordinary_progress_for_lease, update_job_payload_uuid_array_field,
-        update_job_progress_for_lease, update_workflow_step_and_pending_job_payload_tx,
-        upsert_job_definition_tx, upsert_job_runtime_config, upsert_job_runtime_config_tx,
-        upsert_job_schedule, upsert_job_schedule_tx, workflow_run_handle,
+        update_workflow_step_and_pending_job_payload_tx, upsert_job_definition_tx,
+        upsert_job_runtime_config, upsert_job_runtime_config_tx, upsert_job_schedule,
+        upsert_job_schedule_tx, workflow_run_handle,
     };
     pub use crate::jobs::{
         JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport,
@@ -504,7 +498,6 @@ pub enum Error {
     /// An owned transaction's `COMMIT` did not confirm success. The outcome is
     /// unknown rather than failed; see [`CommitUnconfirmed`] before retrying.
     CommitUnconfirmed(CommitUnconfirmed),
-    /// Failed cancellation and its separately observed rollback failure.
     RollbackFailure(Box<RollbackFailure>),
 }
 

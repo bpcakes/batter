@@ -1,8 +1,3 @@
-//! The cases that must fail closed, committing nothing: a missing schema, a
-//! role without `USAGE`, a schema `PUBLIC` may create in, and a table missing
-//! from the limiter's schema while another schema on the caller's path holds
-//! one.
-
 use super::*;
 
 #[tokio::test]
@@ -76,9 +71,6 @@ async fn a_schema_public_may_create_in_fails_closed() {
     administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
 }
 
-// A superuser holds every privilege, so this case needs a role without USAGE
-// and a login that may create it; it says so instead of failing in setup,
-// and drops the role before asserting anything.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL with a login that may create roles"]
 async fn a_role_without_usage_fails_closed() {
@@ -104,7 +96,7 @@ async fn a_role_without_usage_fails_closed() {
         ),
     )
     .await;
-    let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
+    let url = support::database_url();
     let set_role = format!("SET ROLE {role}");
     let pool = PgPoolOptions::new()
         .max_connections(1)
@@ -152,9 +144,6 @@ async fn a_role_without_usage_fails_closed() {
     ));
 }
 
-// A table missing from the limiter's schema fails as PostgreSQL reports it and
-// consumes nothing, even though another ordinary schema on the session's own
-// path holds a complete fixed-window history the check could have used.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn a_missing_table_fails_closed_despite_a_decoy_on_the_path() {

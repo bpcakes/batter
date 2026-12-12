@@ -1,11 +1,3 @@
-//! Disposable PostgreSQL 18 provisioning for the grant-composition suite.
-//!
-//! Every object this module creates is named with a per-process suffix and
-//! dropped during cleanup. It provisions non-owner, non-superuser logins with
-//! `NOINHERIT` and no role memberships, so a login reaches exactly the
-//! privileges the rendered grant plan provisions plus PostgreSQL's PUBLIC
-//! defaults, which the application policy declares explicitly.
-
 macro_rules! require {
     ($condition:expr, $message:expr $(,)?) => {{
         let condition: bool = $condition;
@@ -35,13 +27,6 @@ pub(crate) fn fail(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(std::io::Error::other(message.to_owned()))
 }
 
-/// Report the failure that started the teardown, keeping any cleanup failure as
-/// trailing diagnostics.
-///
-/// A cleanup failure must never replace the error that caused the cleanup: that
-/// first error is the one explaining the run, and a dropped schema that will not
-/// drop is a second symptom rather than the cause. Both are retained because a
-/// leaked role or schema changes how the next run behaves.
 fn with_cleanup_diagnostics(
     error: Box<dyn std::error::Error + Send + Sync>,
     cleanup: Result,
@@ -56,12 +41,6 @@ fn with_cleanup_diagnostics(
 
 pub(crate) use require;
 
-/// Report both failures when one run fails twice, so neither hides the other.
-///
-/// A supervisor case can fail its observations and then fail to settle, and the
-/// two explain different things: the observation says what the run was doing,
-/// while the settlement carries the native tasks' own diagnostics. Returning
-/// only the first discards the second.
 pub(crate) fn both(first: Result, second: Result) -> Result {
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
@@ -70,7 +49,6 @@ pub(crate) fn both(first: Result, second: Result) -> Result {
     }
 }
 
-/// The quota schema `name` as the native limiters' schema.
 pub(crate) fn limiter_schema(name: &str) -> batter::runlimit::postgres::PostgresSchema {
     batter::runlimit::postgres::PostgresSchema::new(name).expect("fixture schema names are valid")
 }
@@ -87,7 +65,6 @@ pub(crate) async fn exec(connection: &mut PgConnection, statement: String) -> Re
         .map_err(Into::into)
 }
 
-/// Every schema and role this suite owns.
 #[derive(Clone)]
 pub(crate) struct Names {
     pub(crate) jobs: String,
@@ -109,8 +86,6 @@ impl Names {
                 % 1_000_000_000,
         );
         Self {
-            // Deliberately mixed case and never `public`, so quoting and the
-            // session profile are exercised by every case.
             jobs: format!("BatterJobs_{suffix}"),
             quotas: format!("BatterQuotas_{suffix}"),
             application: format!("BatterApp_{suffix}"),
@@ -131,6 +106,10 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn create() -> Result<Self> {
+        require!(
+            std::env::var_os("PGHOSTADDR").is_none(),
+            "unset PGHOSTADDR before running live PostgreSQL suites",
+        )?;
         let url = std::env::var("BATTER_SQLX_ADMIN_URL").map_err(|_| {
             fail("the grant-composition suite requires BATTER_SQLX_ADMIN_URL, a PostgreSQL superuser connection to a dedicated disposable PostgreSQL 18 cluster")
         })?;
@@ -193,9 +172,6 @@ impl Fixture {
         Ok(())
     }
 
-    /// Provision one restricted login and apply exactly one compiled role's
-    /// rendered grant plan, plus the explicit PUBLIC revocations this suite
-    /// declares.
     pub(crate) async fn login(&mut self, label: &str, role: &CompiledExactRole) -> Result<String> {
         let name = format!("{}_{label}", self.names.owner);
         exec(
@@ -220,7 +196,6 @@ impl Fixture {
         Ok(name)
     }
 
-    /// A superuser connection to `database` on the fixture's cluster.
     pub(crate) async fn admin_on(&self, database: &str) -> Result<PgConnection> {
         Ok(
             PgConnection::connect_with(&PgConnectOptions::from_str(&self.url)?.database(database))
@@ -228,8 +203,6 @@ impl Fixture {
         )
     }
 
-    /// A login like [`login`](Self::login) whose grant plan is applied in
-    /// `database` through `admin`, a superuser connection to it.
     pub(crate) async fn login_on(
         &mut self,
         label: &str,
@@ -257,7 +230,6 @@ impl Fixture {
         Ok(name)
     }
 
-    /// A pooled connection for `role` to `database`.
     pub(crate) async fn pool_on(&mut self, role: &str, database: &str) -> Result<PgPool> {
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -269,7 +241,6 @@ impl Fixture {
         Ok(pool)
     }
 
-    /// An ordinary pooled connection for `role` with an exact trusted search path.
     pub(crate) async fn pool(&mut self, role: &str, schemas: &[&str]) -> Result<PgPool> {
         let search_path = schemas
             .iter()
@@ -290,7 +261,6 @@ impl Fixture {
         Ok(pool)
     }
 
-    /// Connection options for `role`, for pools this suite does not own.
     pub(crate) fn options(&self, role: &str) -> Result<PgConnectOptions> {
         Ok(PgConnectOptions::from_str(&self.url)?
             .username(role)
@@ -337,7 +307,6 @@ impl Fixture {
         first.map_or(Ok(()), Err)
     }
 
-    /// Run `body` and always attempt cleanup, retaining the first failure.
     pub(crate) async fn run<F>(body: F) -> Result
     where
         F: for<'a> AsyncFnOnce(&'a mut Self) -> Result,
@@ -362,10 +331,8 @@ fn random_password() -> Result<String> {
     Ok(password)
 }
 
-/// PostgreSQL's insufficient-privilege class.
 pub(crate) const DENIED: &str = "42501";
 
-/// Require that one statement is refused for want of privilege.
 pub(crate) async fn require_denied(pool: &PgPool, statement: &str) -> Result {
     let error = sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
         .execute(pool)
@@ -382,7 +349,6 @@ pub(crate) async fn require_denied(pool: &PgPool, statement: &str) -> Result {
     )
 }
 
-/// Require that one statement succeeds under the restricted login.
 pub(crate) async fn require_permitted(pool: &PgPool, statement: &str) -> Result {
     sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
         .execute(pool)
@@ -395,7 +361,6 @@ pub(crate) async fn require_permitted(pool: &PgPool, statement: &str) -> Result 
         })
 }
 
-/// Verify one compiled role under a restricted login and return its report.
 pub(crate) async fn verification(
     pool: &PgPool,
     role: &CompiledExactRole,
@@ -409,7 +374,6 @@ pub(crate) async fn verification(
     .await?)
 }
 
-/// Require that a compiled role is satisfied exactly by the provisioned login.
 pub(crate) async fn require_within_policy(pool: &PgPool, role: &CompiledExactRole) -> Result {
     let report = verification(pool, role).await?;
     require!(
@@ -421,7 +385,6 @@ pub(crate) async fn require_within_policy(pool: &PgPool, role: &CompiledExactRol
     )
 }
 
-/// Require that verification reports a policy violation rather than passing.
 pub(crate) async fn require_violation(pool: &PgPool, role: &CompiledExactRole) -> Result {
     let report = verification(pool, role).await?;
     require!(
@@ -430,16 +393,6 @@ pub(crate) async fn require_violation(pool: &PgPool, role: &CompiledExactRole) -
     )
 }
 
-/// Keep the concrete native atomic failure in the reported cause.
-///
-/// `PgAtomicError`'s own `Debug` and `Display` are deliberately redacted to a
-/// single phrase such as "PostgreSQL atomic workflow rejected and rolled back",
-/// and its real causes are reachable only through [`std::error::Error::source`].
-/// Flattening it with `{:?}` therefore reported that phrase and destroyed the
-/// storage error, its SQLSTATE and any completion cause, which is exactly what a
-/// failing grant case needs. This walks the source chain into the reported
-/// message and retains the typed error as the reported source, leaving the
-/// library's redacted default formatting untouched.
 pub(crate) trait PgAtomicFailure {
     fn into_error(self) -> Box<dyn std::error::Error + Send + Sync>;
 }
@@ -457,16 +410,9 @@ where
     }
 }
 
-/// What a grant case's atomic callback can fail with.
-///
-/// A case that stages an application rejection deliberately still has to report
-/// a native failure from the same callback with its cause intact, so the two are
-/// distinct variants rather than one flattened string.
 #[derive(Debug)]
 pub(crate) enum CaseRejection {
-    /// The case's own application-policy rejection.
     Application(&'static str),
-    /// A native failure from the operation under test.
     Native(Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -488,7 +434,6 @@ impl std::error::Error for CaseRejection {
     }
 }
 
-/// One atomic failure reported with its whole source chain.
 pub(crate) struct AtomicFailure {
     chain: String,
     source: Box<dyn std::error::Error + Send + Sync>,
@@ -500,8 +445,6 @@ impl std::fmt::Display for AtomicFailure {
     }
 }
 
-/// The test runner prints the returned error with `{:?}`, so the chain has to be
-/// what `Debug` shows rather than a struct dump.
 impl std::fmt::Debug for AtomicFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.chain)
@@ -514,10 +457,6 @@ impl std::error::Error for AtomicFailure {
     }
 }
 
-/// Render an error and every cause below it.
-///
-/// Some native errors already include their own cause in `Display`, so a cause
-/// whose text the message already ends with is skipped rather than repeated.
 fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut rendered = error.to_string();
     let mut cause = error.source();

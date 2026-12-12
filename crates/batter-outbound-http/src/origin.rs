@@ -1,5 +1,3 @@
-//! Validated provider origins.
-
 use std::{fmt, net::SocketAddr};
 use url::Url;
 
@@ -142,7 +140,6 @@ fn validate_components(url: &Url) -> Result<(), OriginError> {
     if url.fragment().is_some() {
         return Err(OriginError::Fragment);
     }
-    // Refuse hosts that cannot form an HTTP request authority.
     if http::Uri::try_from(url.as_str()).is_err() {
         return Err(OriginError::Unparseable);
     }

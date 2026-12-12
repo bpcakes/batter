@@ -1,8 +1,8 @@
-//! Drop an actual COMMIT acknowledgement after PostgreSQL reports success.
 use super::fixture::*;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs::{JobEnqueueIntent, JobEnqueueIntentDisposition, JobScope};
 use runledger_postgres::{PgAtomicError, PgAtomicUncertainty, run_atomic};
+use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use std::{
     sync::{
@@ -20,17 +20,25 @@ use tokio::{
 async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submission() {
     let f = Fixture::new("reconcile_commit").await;
     let source = f.service.pool().connect_options();
+    assert!(
+        source.get_socket().is_none() && !source.get_host().starts_with('/'),
+        "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+    );
+    let upstream_host = source
+        .to_url_lossy()
+        .query_pairs()
+        .find(|(key, _)| key == "hostaddr")
+        .map_or_else(
+            || source.get_host().to_owned(),
+            |(_, value)| value.into_owned(),
+        );
+    let upstream = (upstream_host, source.get_port());
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("complete fixture database operation");
-    let port = listener
-        .local_addr()
-        .expect("proxy listener address")
-        .port();
-    let upstream = (source.get_host().to_owned(), source.get_port());
+    let address = listener.local_addr().expect("proxy listener address");
     let armed = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&armed);
-    // One lazy pool connection; no preflight connection or detached proxy tasks.
     let proxy = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (client, _) = listener.accept().await?;
@@ -60,7 +68,8 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
         (*source)
             .clone()
             .host("127.0.0.1")
-            .port(port)
+            .hostaddr(address.ip())
+            .port(address.port())
             .ssl_mode(PgSslMode::Disable),
         f.service.profile().clone(),
         PgPoolOptions::new().max_connections(1).min_connections(0),

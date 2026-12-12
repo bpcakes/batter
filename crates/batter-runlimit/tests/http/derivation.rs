@@ -1,11 +1,6 @@
-//! The boundary derives each protected subject key itself: the stored
-//! identity matches the native derivation the old selector returned, and the
-//! selector's material may borrow from the principal.
-
 use super::*;
 use runlimit_core::Check;
 
-/// A principal that owns its id, so the selector's material is a borrow.
 #[derive(Clone, Debug)]
 struct OwnedPrincipal(String);
 
@@ -28,15 +23,12 @@ fn owned_routes() -> Router {
     )
 }
 
-// A migrated selector derives exactly the keys the old one returned through
-// `hash_for(..).into_unbound_subject_key()`, so stored counters carry over.
 #[tokio::test]
 async fn boundary_keys_match_the_native_derivation_the_old_selector_returned() {
     let running = running().await;
     let hasher = KeyHasher::new([9; 32]).unwrap();
     let owner = policy("owner", 1);
     let store = memory();
-    // Spend owner-a's only request under the native derivation.
     let native = Check::new(hasher.hash_for(&owner, "owner-a"));
     assert!(store.check(&native).unwrap().permits_request());
 

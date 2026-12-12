@@ -1,4 +1,3 @@
-//! Reaper cadence: whole batches with progress drain at once, others wait.
 use std::future::Future;
 use std::time::Duration;
 
@@ -41,7 +40,6 @@ fn config(claim_batch_size: i64, reaper_retry_delay_ms: i32) -> JobsConfig {
     }
 }
 
-/// Enqueues, claims and expires `count` unstarted leases.
 async fn expired_leases(pool: &PgPool, count: i64) {
     let job_type = JobType::new(JOB_TYPE);
     register_job_definition(pool, job_type).await;
@@ -91,9 +89,6 @@ async fn leased_jobs(pool: &PgPool) -> i64 {
     .expect("count leased jobs")
 }
 
-/// Makes every lease transition fail, counting attempts with a sequence that
-/// survives the reaper's row savepoint rollback. Deferral keeps the lease and
-/// therefore still succeeds.
 async fn poison_lease_transitions(pool: &PgPool) {
     sqlx::query("CREATE SEQUENCE test_lease_transitions")
         .execute(pool)
@@ -189,8 +184,6 @@ async fn reaper_loop_waits_after_a_full_batch_of_only_deferred_rows() {
     expired_leases(&pool, BATCH).await;
     poison_lease_transitions(&pool).await;
 
-    // A one-millisecond retry delay makes every deferred row expire again
-    // before the next pass could start.
     let (shutdown_tx, task) = start(&pool, config(BATCH, 1));
     wait_until(
         "each poisoned lease is attempted",

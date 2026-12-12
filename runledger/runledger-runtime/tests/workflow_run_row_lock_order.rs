@@ -1,10 +1,3 @@
-//! Run-row lock order between workflow cancellation and external completion.
-//!
-//! Every multi-step workflow mutation takes the workflow-run row before any
-//! workflow-step row, so cancellation waits on the run row while an external
-//! completion holds it. The waits are observed through SQL markers in
-//! `pg_stat_activity`; update the marker here if the production comment moves.
-
 use std::time::Duration;
 
 use runledger_core::jobs::{
@@ -78,8 +71,6 @@ async fn external_completion_conflicts_when_cancel_waits_on_the_run_row() {
         .expect("enqueue workflow run")
         .id;
 
-    // Hold what external completion holds before its release try-lock: the run
-    // row, then every step row of the run.
     let mut external_tx = pool.begin().await.expect("begin external tx");
     sqlx::query("SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE")
         .bind(run_id)
@@ -105,8 +96,6 @@ async fn external_completion_conflicts_when_cancel_waits_on_the_run_row() {
         result.map(|_| ())
     });
 
-    // Cancellation takes the exclusive release lock before the run row, so it
-    // now owns that lock while it waits.
     wait_for_cancel_to_block_on_workflow_run_row(&pool).await;
 
     let error = complete_external_workflow_step_tx(

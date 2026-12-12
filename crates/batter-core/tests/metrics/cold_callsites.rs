@@ -1,4 +1,3 @@
-//! Fresh processes keep sibling tests from pre-registering cleanup callsites.
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../../test-support/process/capture.rs"]
 mod capture;
@@ -40,8 +39,6 @@ fn unscoped_first_close_preserves_info_before_metric() {
 pub(super) fn child_fixture() {
     if let Some(scenario) = launch::scenario() {
         match scenario.as_str() {
-            // The ordinary test additionally covers a panicking destructor;
-            // the process watchdog deliberately rejects any panic output.
             "skip" => {
                 super::ordering::assert_skip_ordering(super::ordering::CaptureDestruction::Normal)
             }

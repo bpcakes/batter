@@ -47,7 +47,7 @@ fn lease_login_resolves_to_the_parsed_lease_url() {
         PlannedPool::lease_login(one()),
         PlannedPool::lease_login(one()),
     ])
-    .resolve(LEASE, "pgh_probe_1")
+    .resolve_with(LEASE, "pgh_probe_1", HostAddressEnv::Absent)
     .unwrap();
     assert_eq!(resolved.len(), 2);
     for (_, options) in &resolved {
@@ -68,14 +68,13 @@ fn password_login_replaces_only_credentials() {
             secret("loginsecret"),
         ),
     ])
-    .resolve(LEASE, "pgh_probe_1")
+    .resolve_with(LEASE, "pgh_probe_1", HostAddressEnv::Absent)
     .unwrap();
     let (pool, restricted) = &resolved[1];
     assert_eq!(pool.get_max_connections(), 3);
     assert_eq!(identity(restricted), identity(&expected));
     assert_eq!(restricted.get_username(), "restricted");
     assert_eq!(password(restricted).as_deref(), Some("loginsecret"));
-    // The owner pool keeps its own credentials.
     assert_eq!(resolved[0].1.get_username(), "owner");
 }
 
@@ -92,7 +91,7 @@ fn socket_hosts_survive_a_password_login() {
             "restricted",
             secret("x1"),
         )])
-        .resolve(url, "pgh_probe_2")
+        .resolve_with(url, "pgh_probe_2", HostAddressEnv::Absent)
         .unwrap();
         assert_eq!(identity(&resolved[0].1), identity(&expected));
     }
@@ -106,7 +105,7 @@ fn a_lease_url_selecting_another_database_is_refused_before_construction() {
         PlannedPool::password_login(one(), "restricted", secret("loginsecret")),
     ] {
         let error = plan(vec![pool])
-            .resolve(url, "pgh_probe_3")
+            .resolve_with(url, "pgh_probe_3", HostAddressEnv::Absent)
             .expect_err("query parameter retargets the database");
         let sqlx::Error::Configuration(source) = &error else {
             panic!("configuration error required");
@@ -120,9 +119,36 @@ fn a_lease_url_selecting_another_database_is_refused_before_construction() {
 }
 
 #[test]
+fn ambient_pghostaddr_is_refused_before_construction() {
+    assert!(reject_ambient_hostaddr_with(HostAddressEnv::Absent).is_ok());
+    let direct = reject_ambient_hostaddr_with(HostAddressEnv::Present)
+        .expect_err("ambient PGHOSTADDR must be refused before template or lease creation");
+    assert!(matches!(
+        direct,
+        sqlx::Error::Configuration(source) if source.is::<AmbientHostAddress>()
+    ));
+    for pool in [
+        PlannedPool::lease_login(one()),
+        PlannedPool::password_login(one(), "restricted", secret("loginsecret")),
+    ] {
+        let error = plan(vec![pool])
+            .resolve_with(LEASE, "pgh_probe_1", HostAddressEnv::Present)
+            .expect_err("ambient PGHOSTADDR must be refused");
+        let sqlx::Error::Configuration(source) = &error else {
+            panic!("configuration error required");
+        };
+        assert!(source.is::<AmbientHostAddress>());
+        let formatted = format!("{error} {error:?} {source} {source:?}");
+        for value in ["pgh_probe_1", "owner", "ownersecret", "127.0.0.1"] {
+            assert!(!formatted.contains(value), "formatting exposed {value}");
+        }
+    }
+}
+
+#[test]
 fn an_unparseable_lease_url_keeps_its_native_parse_error() {
     let error = plan(vec![PlannedPool::lease_login(one())])
-        .resolve("not a lease url", "pgh_probe_4")
+        .resolve_with("not a lease url", "pgh_probe_4", HostAddressEnv::Absent)
         .expect_err("unparseable URL");
     assert!(
         matches!(error, sqlx::Error::Configuration(source) if !source.is::<LeaseDatabaseMismatch>())
@@ -131,11 +157,11 @@ fn an_unparseable_lease_url_keeps_its_native_parse_error() {
 
 #[tokio::test]
 async fn every_pool_registers_before_the_first_connectivity_check() {
-    // A closed loopback port: construction opens nothing, the check then fails.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let url = format!("postgres://owner:ownersecret@127.0.0.1:{port}/pgh_probe_5");
+    let url =
+        format!("postgres://owner:ownersecret@127.0.0.1:{port}/pgh_probe_5?hostaddr=127.0.0.1");
     let quick = || {
         PgPoolOptions::new()
             .max_connections(1)
@@ -145,7 +171,7 @@ async fn every_pool_registers_before_the_first_connectivity_check() {
         PlannedPool::lease_login(quick()),
         PlannedPool::password_login(quick(), "restricted", secret("loginsecret")),
     ])
-    .resolve(&url, "pgh_probe_5")
+    .resolve_with(&url, "pgh_probe_5", HostAddressEnv::Absent)
     .unwrap();
     let mut registry = Vec::new();
     let pools = construct(resolved, &mut registry);
@@ -155,7 +181,6 @@ async fn every_pool_registers_before_the_first_connectivity_check() {
         check(&pools).await,
         Err(sqlx::Error::PoolTimedOut)
     ));
-    // Clones share the native owner, so closing the registry closes delivered pools.
     futures_util::future::join_all(registry.iter().map(PgPool::close)).await;
     assert!(pools.iter().all(PgPool::is_closed));
 }
@@ -174,7 +199,6 @@ async fn keys_select_their_own_pool_and_never_another_plans() {
     let foreign = second.pool(PlannedPool::lease_login(one()));
     let second = second.finish().unwrap();
     assert_ne!(first.id(), second.id());
-    // A clone is the same declaration, so its keys stay valid.
     assert_eq!(first.clone().id(), first.id());
     let options: PgConnectOptions = LEASE.parse().unwrap();
     let pools: Vec<PgPool> = (0..2)
@@ -182,7 +206,6 @@ async fn keys_select_their_own_pool_and_never_another_plans() {
         .collect();
     assert!(lookup(&pools, first.id(), owner).is_some_and(|pool| std::ptr::eq(pool, &pools[0])));
     assert!(lookup(&pools, first.id(), login).is_some_and(|pool| std::ptr::eq(pool, &pools[1])));
-    // `foreign` has index 0 in its own plan; it must not select `owner`.
     assert!(lookup(&pools, first.id(), foreign).is_none());
     assert!(lookup(&pools[..1], second.id(), foreign).is_some());
 }

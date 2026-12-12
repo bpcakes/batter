@@ -11,12 +11,7 @@ use axum::{
     routing::get,
 };
 use batter_axum::{
-    RequestInterruptionResponder,
-    RequestPolicy,
-    // This adapter's protected assembly is the one production composition that
-    // deliberately orders Batter's HTTP middleware itself: authenticated quota
-    // checking has to sit between admission and body extraction, which
-    // `HttpBoundary` does not express. See ADR-012 and the crate guide.
+    RequestInterruptionResponder, RequestPolicy,
     low_level::{RouterClient, operational_http_with_quota, request_admission},
     quota_observation::QuotaRecorder,
 };
@@ -32,10 +27,9 @@ use std::{
     sync::Arc,
 };
 
-mod test_client;
-// Compile-fail doctests that a selector cannot replace a deriver's fields.
 #[cfg(doctest)]
 mod derivation_contract;
+mod test_client;
 
 pub use test_client::TestClient;
 
@@ -437,8 +431,9 @@ where
     ///
     /// These handlers bypass lifecycle/deadline request admission,
     /// authentication, and quota. They receive no protected `OperationContext`
-    /// from this assembly, though a [`TestClient`] request can carry an
-    /// inherited one in (`batter-nff2.1`, tested in `batter-axum` only).
+    /// from this assembly. A [`TestClient`] request built from a map captured
+    /// behind request admission is refused before a probe runs (tested in
+    /// `batter-axum` only); a context the caller inserts on its own is not.
     /// Registered probe paths and their default method responses still receive
     /// the root HTTP observation and correlation ID. The default is no public
     /// probes; the builder accepts only literal paths and cannot install public

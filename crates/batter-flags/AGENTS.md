@@ -41,7 +41,7 @@ those privileges.
 
 ## Invariants
 
-Follow the root guide's Explicit state machines rule, including internal code.
+Use explicit states and transitions throughout, including internal code.
 Validate handles before registration. Capture once and exhaustively match
 `GateReading`. Periodic work runs only on `Open` with that same view; awaiting
 publication and tripped readings skip. HTTP may admit released default decisions
@@ -85,5 +85,4 @@ BATTER_FLAGS_POSTGRES_TEST_DATABASE_URL=postgres://... cargo test -p batter-flag
   -- --ignored
 ```
 
-Full backend verification follows the root guide and the active delivery
-assignment's verification ownership.
+Run `bash scripts/verify.sh` from the workspace root for full verification.

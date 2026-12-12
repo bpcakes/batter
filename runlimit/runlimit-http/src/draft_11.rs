@@ -73,8 +73,6 @@ pub fn service_limit(
     name: &str,
     state: impl Into<QuotaState>,
 ) -> Result<HeaderField, EncodingError> {
-    // The name is validated before the caller's conversion runs, so an
-    // unsafe name fails without converting a state whose field is never sent.
     let member = Member::policy(name)?;
     let limit = state.into().service_limit();
     Ok(member

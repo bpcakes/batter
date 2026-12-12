@@ -1,6 +1,5 @@
-//! Scoped application work inside the existing managed transaction.
-
 use crate::managed::ConnectionDisposition;
+use crate::migration::NoTxMigrationPolicy;
 
 use super::{
     AppliedManagedObjects, ManagedApplyError, ManagedObjectManifest, PublicExecute, apply, catalog,
@@ -75,6 +74,7 @@ pub(crate) async fn migrate_and_apply_with<E>(
     migrator: &sqlx::migrate::Migrator,
     manifest: &ManagedObjectManifest,
     work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
+    no_tx: NoTxMigrationPolicy,
 ) -> Result<AppliedManagedObjects, ManagedApplyWithError<E>> {
     apply::migrate_and_apply(
         lease,
@@ -82,6 +82,7 @@ pub(crate) async fn migrate_and_apply_with<E>(
         manifest,
         async |connection, manifest| protected_work(connection, manifest, work).await,
         ConnectionDisposition::Close,
+        no_tx,
     )
     .await
 }
@@ -148,9 +149,6 @@ fn native(error: sqlx::Error) -> ManagedApplyError {
     ManagedApplyError::Statement(error.into())
 }
 
-/// Catalog evidence excludes routine ownership/ACLs, which are the intended
-/// application changes, but includes definitions, retired identities and the
-/// ledger's physical identity, shape, every evidence column and timestamp.
 #[derive(PartialEq, Eq)]
 struct State {
     ledger: i64,
@@ -314,7 +312,6 @@ mod tests {
         )
         .unwrap();
         let migrator = sqlx::migrate::Migrator::with_migrations(Vec::new());
-        // No connection is needed until poll; no callback may run at creation.
         let lease = PgLease { connection: None };
         let called = AtomicBool::new(false);
         let future = lease.migrate_and_apply_with(&migrator, &manifest, async |_| {

@@ -1,6 +1,5 @@
 use std::{future::Future, pin::Pin};
 
-/// Library-boxed future borrowing the current phase only.
 type ActionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 /// An owned async closure executed with the library's current phase scope.

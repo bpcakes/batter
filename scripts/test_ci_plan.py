@@ -114,9 +114,25 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(referenced_sources(self.root, ["pkg/"]),
                          ["shared/a.rs", "shared/b.rs", "shared/data.bin"])
 
+    def test_decision_query_files_resolve_against_the_callers_manifest(self):
+        self.write("pkg/src/lib.rs", 'decision_query_scalar!(file = "../queries/read.sql", 1);\n'
+                   'execute_alias! {\n file = "queries/local.sql" }\n')
+        self.write("queries/read.sql")
+        self.write("pkg/queries/local.sql")
+        self.assertEqual(referenced_sources(self.root, ["pkg/"]), ["queries/read.sql"])
+
+    def test_other_computed_includes_in_the_query_expansion_still_raise(self):
+        self.write("crates/batter-sqlx/src/decision_read/macros/expand.rs",
+                   '::core::include_str!(::core::concat!(::core::env!("OUT_DIR"), "/", $path));')
+        with self.assertRaises(ValueError):
+            referenced_sources(self.root, ["crates/batter-sqlx/"])
+
     def test_unprovable_references_raise(self):
         for text, error in (('#[path = "missing.rs"]\nmod m;\n', FileNotFoundError),
                             ('#[path = "../../../outside.rs"]\nmod m;\n', ValueError),
+                            ('decision_query_execute!(file = "missing.sql");', FileNotFoundError),
+                            ('decision_query_scalar!(file = "../../outside.sql");', ValueError),
+                            ('decision_query_scalar!(file = $path);', ValueError),
                             ('include!(concat!(env!("OUT_DIR"), "/x.rs"));\n', ValueError)):
             self.write("pkg/src/lib.rs", text)
             with self.assertRaises(error, msg=text):
@@ -213,13 +229,13 @@ class PlanTests(unittest.TestCase):
 
     def test_events_without_a_diff_run_everything_without_lookup(self):
         for event in ("schedule", "workflow_dispatch"):
-            outputs, _ = self.plan(event, ["docs/testing.md"], find_run=fail, closure=fail,
+            outputs, _ = self.plan(event, ["docs/architecture.md"], find_run=fail, closure=fail,
                                    flags_closure=fail)
             self.assertEqual(outputs, dict(tree=TREE, tree_verified="false", verified_run="",
                                            runlimit_postgres="true", flags_postgres="true"))
 
     def test_runlimit_runs_only_for_its_inputs(self):
-        cases = [(["docs/testing.md", "crates/batter/src/lib.rs"], "false"),
+        cases = [(["docs/architecture.md", "crates/batter/src/lib.rs"], "false"),
                  (["runlimit/runlimit-core/src/lib.rs"], "true"),
                  (["Cargo.lock"], "true"), (["scripts/ci_plan.py"], "true"),
                  (None, "true")]
@@ -229,7 +245,7 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(outputs["runlimit_postgres"], expected, (event, paths))
 
     def test_flags_runs_only_for_its_inputs(self):
-        cases = [(["docs/testing.md", "runlimit/runlimit-core/src/lib.rs"], "false"),
+        cases = [(["docs/architecture.md", "runlimit/runlimit-core/src/lib.rs"], "false"),
                  (["crates/batter-flags-core/src/snapshot.rs"], "true"),
                  (["crates/batter-sqlx/src/lib.rs"], "true"),
                  (["Cargo.lock"], "true"), (None, "true")]
@@ -245,18 +261,18 @@ class PlanTests(unittest.TestCase):
         for event in ("pull_request", "merge_group", "push"):
             for label, closures in (("flags PostgreSQL", dict(flags_closure=fail)),
                                     ("Runlimit PostgreSQL", dict(closure=fail))):
-                outputs, notes = self.plan(event, ["docs/testing.md"], find_run=found, **closures)
+                outputs, notes = self.plan(event, ["docs/architecture.md"], find_run=found, **closures)
                 self.assertEqual(outputs, full, (event, label))
                 self.assertIn(f"{label} inputs are unknown", " ".join(notes))
                 self.assertIn("unavailable", " ".join(notes))
 
     def test_only_pushes_reuse_a_recorded_tree(self):
         found = lambda tree: f"https://example.invalid/{tree}"
-        outputs, _ = self.plan("push", ["docs/testing.md"], find_run=found)
+        outputs, _ = self.plan("push", ["docs/architecture.md"], find_run=found)
         self.assertEqual((outputs["tree_verified"], outputs["verified_run"]),
                          ("true", f"https://example.invalid/{TREE}"))
         for event in ("pull_request", "merge_group"):
-            outputs, _ = self.plan(event, ["docs/testing.md"], find_run=found)
+            outputs, _ = self.plan(event, ["docs/architecture.md"], find_run=found)
             self.assertEqual(outputs["tree_verified"], "false", event)
 
     def test_missing_or_failed_lookup_runs_everything(self):

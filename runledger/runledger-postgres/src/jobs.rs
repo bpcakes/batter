@@ -42,10 +42,6 @@ pub use admin::{
     list_job_summaries, list_jobs, list_jobs_with_scope, update_job_payload_uuid_array_field,
 };
 pub use logs::{insert_job_log, list_job_logs, list_job_logs_with_scope};
-#[allow(
-    deprecated,
-    reason = "deprecated stage-bearing progress APIs remain re-exported for semver compatibility"
-)]
 pub use queue::{
     JobDefinitionCatalogSyncError, JobDefinitionCatalogSyncMode, JobDefinitionCatalogSyncReport,
     claim_jobs, claim_jobs_for_types, claim_prestart_jobs, claim_prestart_jobs_for_types,
@@ -65,8 +61,7 @@ pub use queue::{
     reap_expired_leases_with_diagnostics, reap_expired_leases_with_terminal_records,
     record_job_enqueue_intent, record_job_enqueue_intent_tx, release_unstarted_job_claim,
     sync_catalog_job_definitions_exact_tx, sync_catalog_job_definitions_tx, update_job_definition,
-    update_job_ordinary_progress, update_job_ordinary_progress_for_lease, update_job_progress,
-    update_job_progress_for_lease, upsert_job_definition_tx,
+    update_job_ordinary_progress, update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
 pub use replay::{
     CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome,
@@ -84,10 +79,6 @@ pub use schedules::{
     set_job_schedule_active_tx, set_job_schedule_next_fire_at, set_job_schedule_next_fire_at_tx,
     sync_catalog_job_schedules_tx, upsert_job_schedule, upsert_job_schedule_tx,
 };
-#[allow(
-    deprecated,
-    reason = "the deprecated stage-bearing progress input remains re-exported during migration"
-)]
 pub use types::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
     DecodedRequeuedEventPayload, JOB_LIST_PAGE_LIMIT_MAX, JOB_SCHEDULE_MAX_JITTER_SECONDS,
@@ -99,16 +90,17 @@ pub use types::{
     JobEnqueueIntentPromotionError, JobEnqueueIntentPromotionReport,
     JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
     JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord,
-    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
-    JobOrdinaryProgressUpdate, JobProgressUpdate, JobQueueRecord, JobReadListFilter, JobReadScope,
-    JobRequeueStatePolicy, JobRunningUpdate, JobRuntimeConfigListFilter, JobRuntimeConfigRecord,
-    JobRuntimeConfigUpsert, JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport,
-    JobScheduleJobTypeReference, JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
-    JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
-    NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation,
-    ReapExpiredLeaseDeferredError, ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult,
-    ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
+    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureRetry,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobListFilter, JobLogRecord,
+    JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate, JobQueueRecord,
+    JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
+    JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
+    JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport, JobScheduleJobTypeReference,
+    JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord, JobSuccessCompletionOutcome,
+    JobSummary, JobSummaryCursor, JobSummaryFilter, NonRequeueableJobStatusError,
+    ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
+    ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
+    ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
     SuccessfulReplayEnqueuedEventPayload,
 };
 pub use workflow_types::{
@@ -129,16 +121,15 @@ pub use workflows::{
     count_workflow_steps_with_scope, enqueue_or_get_active_workflow,
     enqueue_or_get_active_workflow_tx, enqueue_workflow_run, enqueue_workflow_run_handle,
     enqueue_workflow_run_tx, get_latest_workflow_run_by_type,
-    get_latest_workflow_run_by_type_with_scope, get_workflow_run_by_id,
-    get_workflow_run_by_id_with_scope, get_workflow_run_by_type_and_idempotency_key,
-    get_workflow_run_by_type_and_idempotency_key_tx, get_workflow_run_id_for_job,
-    list_workflow_runs, list_workflow_runs_with_scope, list_workflow_step_dependencies,
-    list_workflow_step_dependencies_page, list_workflow_step_dependencies_page_with_scope,
-    list_workflow_step_dependencies_with_scope, list_workflow_step_keys_for_update_tx,
-    list_workflow_steps, list_workflow_steps_page, list_workflow_steps_page_with_scope,
-    list_workflow_steps_with_scope, recover_workflow_run, recover_workflow_run_tx,
-    retrieve_workflow_run_handle, update_workflow_step_and_pending_job_payload_tx,
-    workflow_run_handle,
+    get_latest_workflow_run_by_type_with_scope, get_workflow_run_by_id_with_scope,
+    get_workflow_run_by_type_and_idempotency_key, get_workflow_run_by_type_and_idempotency_key_tx,
+    get_workflow_run_id_for_job, list_workflow_runs, list_workflow_runs_with_scope,
+    list_workflow_step_dependencies, list_workflow_step_dependencies_page,
+    list_workflow_step_dependencies_page_with_scope, list_workflow_step_dependencies_with_scope,
+    list_workflow_step_keys_for_update_tx, list_workflow_steps, list_workflow_steps_page,
+    list_workflow_steps_page_with_scope, list_workflow_steps_with_scope, recover_workflow_run,
+    recover_workflow_run_tx, retrieve_workflow_run_handle,
+    update_workflow_step_and_pending_job_payload_tx, workflow_run_handle,
 };
 #[cfg(feature = "test-support")]
 pub mod test_support {

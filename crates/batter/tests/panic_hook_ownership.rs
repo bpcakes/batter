@@ -2,21 +2,6 @@
 //! process-global: no Batter library installs, takes or replaces it, and every
 //! checked-in executable root that consumes Batter installs the redacting hook
 //! as its first statement, except three named tooling roots.
-//!
-//! The library scan covers every production code path of every workspace
-//! library, including paths no test exercises, but not dependencies; the
-//! `panic_hook` target in `batter-core` checks the exercised entrypoints at run
-//! time. A library file is exempt only when it is a binary root that the
-//! inventory below classifies, or when a module under `#[cfg(test)]` loads it
-//! and no production module does, as `modules` derives from module declarations
-//! rather than file names or directories. Every checked-in executable root is
-//! classified, meaning each workspace member's binaries, examples and
-//! benchmarks and the consumer sources that scripts build outside the
-//! workspace: a root that consumes Batter installs the hook, three named
-//! tooling roots keep the default hook, and native Runledger and Runlimit
-//! roots, which name no Batter crate, keep their own panic policy. Programs
-//! that scripts generate as compile and identity probes are not checked-in
-//! roots and are not classified.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -35,7 +20,6 @@ use inventory::{
     rust_sources, workspace_root,
 };
 
-/// The `std::panic` functions that install, take or replace the process hook.
 const HOOK_FUNCTIONS: [&str; 3] = ["set_hook", "take_hook", "update_hook"];
 const INSTALL_FIRST: &str = "std::panic::set_hook(batter::redacting_panic_hook());";
 
@@ -55,8 +39,6 @@ fn only_binary_roots_and_cfg_test_modules_are_exempt() {
         file("/src/x/main.rs", ""),
         file("/src/x/bin/y.rs", ""),
     ];
-    // The roots the inventory classified: it recognized no `main` in
-    // `/src/bin/unrecognized.rs`, so that file is not one.
     let roots = [
         "/src/main.rs",
         "/src/bin/tool.rs",
@@ -67,8 +49,6 @@ fn only_binary_roots_and_cfg_test_modules_are_exempt() {
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    // A binary's helper module and an unclassified file under `src/bin/` are
-    // neither roots nor test-only, so they are scanned.
     let expected = [
         "/src/lib.rs",
         "/src/helpers.rs",
@@ -85,7 +65,6 @@ fn is_identifier(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Whether `line` names a hook function as a whole identifier.
 fn names_hook_function(line: &str) -> bool {
     HOOK_FUNCTIONS.iter().any(|function| {
         line.match_indices(function).any(|(start, _)| {
@@ -97,8 +76,6 @@ fn names_hook_function(line: &str) -> bool {
     })
 }
 
-/// A line that names a hook function is allowed only as a `//` comment,
-/// including rustdoc. Code, attributes and strings that name one are not.
 fn violates(line: &str) -> bool {
     names_hook_function(line) && !line.trim_start().starts_with("//")
 }
@@ -166,31 +143,18 @@ fn no_batter_library_installs_takes_or_replaces_the_panic_hook() {
         "library code names a panic-hook installer; keep test hooks in modules \
          declared under `#[cfg(test)]`: {violations:?}"
     );
-    // The redacting hook's own rustdoc names `set_hook`, so the comment
-    // allowance is exercised rather than vacuous.
     assert!(comment_mentions > 0);
-    // A `#[cfg(test)]` module in a native library installs a hook, so the
-    // exemption is exercised on real declarations rather than vacuous. If that
-    // test moves, the self-tests still cover the exemption rule.
     assert!(exempt_installers > 0);
 }
 
-/// Tooling that keeps Rust's default hook, so that its failures print the
-/// diagnostic payloads they exist to show. None is an application root.
 const TOOLING_ROOTS: [&str; 3] = [
-    // The live-suite preflight that `scripts/reference_live.py` runs first.
     "examples/reference-service/examples/reference_preflight.rs",
-    // The provisioning harness that runs the single-facade consumer.
     "consumers/single_facade_harness.rs",
-    // The HTTP adapter's dispatch benchmark.
     "crates/batter-axum/benches/declared_dispatch.rs",
 ];
 
-/// Native packages stay independent of the facade; a root there that names no
-/// Batter crate keeps its own panic policy.
 const NATIVE_PREFIXES: [&str; 2] = ["runledger/", "runlimit/"];
 
-/// The two accepted spellings, through the facade or the core crate.
 const INSTALL_STATEMENTS: [&str; 2] = [
     INSTALL_FIRST,
     "std::panic::set_hook(batter_core::redacting_panic_hook());",
@@ -204,7 +168,6 @@ fn the_first_statement_rule_reads_main_bodies() {
     let wrapped = "pub async fn main(\n) -> Result<\n    (),\n    Error,\n> {\n    \
                    std::panic::set_hook(batter::redacting_panic_hook());\n}\n";
     assert_eq!(first_statement_of_main(wrapped), Ok(INSTALL_FIRST));
-    // Configuration loaded before the hook is installed is rejected.
     let late = "fn main() {\n    let settings = load();\n    \
                 std::panic::set_hook(batter::redacting_panic_hook());\n}\n";
     assert_eq!(first_statement_of_main(late), Ok("let settings = load();"));
@@ -215,7 +178,6 @@ fn the_first_statement_rule_reads_main_bodies() {
     assert!(!has_main("fn helper() {}\n    fn main() {}\n"));
 }
 
-/// A native root lives in a native package and names no Batter crate.
 fn is_native(root: &Path, path: &Path) -> bool {
     let relative = path.strip_prefix(root).unwrap().to_string_lossy();
     NATIVE_PREFIXES
@@ -224,11 +186,6 @@ fn is_native(root: &Path, path: &Path) -> bool {
         && !fs::read_to_string(path).unwrap().contains("batter")
 }
 
-/// Every executable root is classified: a root that consumes Batter installs
-/// the hook first, a named tooling root keeps the default hook, and a native
-/// root keeps its package's own policy. This checks this repository's roots,
-/// not that an application installs the hook: no local check can see another
-/// binary's `main`.
 #[test]
 fn every_batter_consuming_root_installs_the_redacting_hook_first() {
     let root = workspace_root();
@@ -276,7 +233,6 @@ fn every_batter_consuming_root_installs_the_redacting_hook_first() {
             "{required} is not checked"
         );
     }
-    // The exact inventory: adding or removing a root updates these counts.
     assert_eq!(checked.len(), 18, "Batter-consuming roots: {checked:#?}");
     assert_eq!(native.len(), 12, "native roots: {native:#?}");
     for path in checked {

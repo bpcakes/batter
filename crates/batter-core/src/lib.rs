@@ -10,7 +10,7 @@
 //! cooperative, not preemption. Supervision owns directly registered tasks,
 //! not tasks secretly spawned by a component. Owned startup, command and service
 //! drivers retain registered cleanup independently of borrowed waiters. Direct
-//! `CleanupStack::close` driving remains caller-owned. See `docs/guarantees.md`.
+//! `CleanupStack::close` driving remains caller-owned.
 //!
 //! ```
 //! use batter_core::operation::OperationContext;
@@ -44,11 +44,13 @@ pub mod startup;
 pub mod telemetry;
 
 mod completion;
+mod diagnostic;
 mod panic_hook;
 mod panic_payload;
 mod scoped_dispatch;
 mod validation;
 
+pub use diagnostic::{DiagnosticCause, RedactedDiagnostic, SqlState};
 pub use panic_hook::redacting_panic_hook;
 pub use panic_payload::{PanicPayload, PanicPayloadBusy};
 pub use validation::{ConfigurationError, RegistrationError};
@@ -57,7 +59,6 @@ pub use validation::{ConfigurationError, RegistrationError};
 /// Domain and operation APIs retain their concrete error types.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-// Private shared test machinery; excluded from the library API and production build.
 #[cfg(test)]
 #[path = "../../../test-support/dispatch.rs"]
 mod test_dispatch;

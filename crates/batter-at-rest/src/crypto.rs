@@ -151,14 +151,7 @@ impl Keyring {
             &payload_aad(context, &descriptor),
             plaintext,
         )?;
-        let wrapped_key = self.wrap_data_key(
-            context,
-            &descriptor,
-            &self.current_id,
-            self.current_key()?,
-            wrapping_nonce,
-            &data_key,
-        )?;
+        let wrapped_key = self.wrap_data_key(context, &descriptor, wrapping_nonce, &data_key)?;
         SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key), body)
     }
 
@@ -177,8 +170,6 @@ impl Keyring {
         self.wrap_data_key(
             context,
             envelope.content_descriptor(),
-            &self.current_id,
-            self.current_key()?,
             wrapping_nonce,
             &data_key,
         )
@@ -188,16 +179,14 @@ impl Keyring {
         &self,
         context: &Context,
         descriptor: &ContentDescriptor,
-        key_id: &KeyId,
-        master_key: &SecretKey,
         wrapping_nonce: [u8; NONCE_BYTES],
         data_key: &[u8; SECRET_KEY_BYTES],
     ) -> Result<WrappedKey, Error> {
-        let wrapping_key = derive_wrapping_key(master_key, context)?;
-        let aad = wrapping_aad(context, descriptor, key_id);
+        let wrapping_key = derive_wrapping_key(self.current_key()?, context)?;
+        let aad = wrapping_aad(context, descriptor, &self.current_id);
         let encrypted_data_key = encrypt_data_key(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
         Ok(WrappedKey::new(
-            key_id.clone(),
+            self.current_id.clone(),
             wrapping_nonce,
             encrypted_data_key,
         ))
@@ -298,8 +287,6 @@ fn cipher(key: &[u8; SECRET_KEY_BYTES]) -> Result<Aes256Gcm, Error> {
     Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)
 }
 
-/// Variable-size payload encryption: the ciphertext body and its appended tag
-/// are returned in one heap buffer that the caller owns.
 fn encrypt_bytes(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],
@@ -344,12 +331,6 @@ fn decrypt_bytes(
     Ok(plaintext)
 }
 
-/// Fixed-size data-key wrapping: encrypts the 32 key bytes in place within a
-/// zeroizing stack scratch buffer and appends the detached tag, producing the
-/// same version-1 ciphertext-then-tag bytes as [`encrypt_bytes`] without a
-/// heap buffer. The scratch holds the plaintext key until encryption completes,
-/// so it is zeroized on return whether or not encryption succeeds; the returned
-/// array is ciphertext only.
 fn encrypt_data_key(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],
@@ -367,11 +348,6 @@ fn encrypt_data_key(
     Ok(*wrapped)
 }
 
-/// Fixed-size data-key unwrapping: authenticates and decrypts the 32 wrapped
-/// key bytes in place within the zeroizing buffer that is returned, reading the
-/// detached tag from the trailing 16 bytes. No heap buffer is used and no key
-/// bytes are returned before the tag authenticates; on failure the scratch is
-/// zeroized before the error returns.
 fn decrypt_data_key(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],

@@ -1,4 +1,3 @@
-//! Acknowledged atomic workflows with a one-way intent-to-queue phase.
 mod intent;
 mod policy;
 mod reconciliation;
@@ -42,7 +41,7 @@ pub async fn run_atomic<T, E>(
     database: &RunledgerDatabase,
     work: impl AsyncFnOnce(PgIntentScope<'_>) -> Result<T, E>,
 ) -> Result<T, PgAtomicError<T, E>> {
-    batter_sqlx::run_atomic_profiled(database.pool(), database.profile(), async |inner| {
+    batter_sqlx::run_atomic_profiled_pool(database.profiled(), async |inner| {
         work(PgIntentScope { inner }).await
     })
     .await
@@ -121,8 +120,6 @@ impl<'a> PgIntentScope<'a> {
         self.inner.application(work).await
     }
 
-    /// Require an accepted handoff before any named queue-row operation.
-    /// A known conflict is a rejection, never an ordinary successful observation.
     #[allow(
         clippy::result_large_err,
         reason = "retain the existing concrete operation and cleanup errors at this API boundary"
@@ -141,9 +138,6 @@ impl<'a> PgIntentScope<'a> {
             .await
     }
 
-    /// Low-level observation that deliberately permits a conflicted outcome.
-    /// Use only when committing despite that observation is application policy;
-    /// required durable handoffs must use record_required_job_enqueue_intent.
     #[allow(
         clippy::result_large_err,
         reason = "retain the existing concrete operation and cleanup errors at this API boundary"
@@ -188,7 +182,6 @@ pub struct PgQueueScope<'a> {
 }
 
 impl PgQueueScope<'_> {
-    /// Read retained lineage after entering the queue phase. See [`PgIntentScope::reconcile_job_enqueue_intent`].
     #[allow(
         clippy::result_large_err,
         reason = "retain concrete query and cleanup errors like the other scoped operations"
@@ -211,7 +204,6 @@ impl PgQueueScope<'_> {
         self.inner.application(work).await
     }
 
-    /// Enqueue after leaving the intent phase. Output is provisional in the body.
     #[allow(
         clippy::result_large_err,
         reason = "retain the existing concrete operation and cleanup errors at this API boundary"
@@ -227,7 +219,6 @@ impl PgQueueScope<'_> {
             .await
     }
 
-    /// Enqueue with a resource after leaving the intent phase.
     #[allow(
         clippy::result_large_err,
         reason = "retain the existing concrete operation and cleanup errors at this API boundary"

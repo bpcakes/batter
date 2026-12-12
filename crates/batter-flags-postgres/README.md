@@ -126,7 +126,7 @@ No write is refused for a store behind its fleet, and state lost between the
 restored head and the fleet's version is not recovered.
 
 Recovering a fleet ahead of a restored store, in short (the
-[operations runbook](../../docs/operations.md#restore-or-fail-over-the-flags-database)
+[operations runbook](docs/operations.md#restore-or-fail-over-the-flags-database)
 has the full procedure):
 
 1. Wait at least one heartbeat interval, then confirm with `batter-flags fleet`

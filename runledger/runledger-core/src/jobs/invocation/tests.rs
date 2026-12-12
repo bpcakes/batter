@@ -106,7 +106,7 @@ fn assert_reentrant_waker_drop_completes(replace: bool) {
         }));
         let mut waiting = invocation.ended();
         assert_eq!(poll(&mut waiting, &waker), Poll::Pending);
-        drop(waker); // Only the registered waiter now retains this waker.
+        drop(waker);
         let (next_count, next) = counting_waker();
         if replace {
             assert_eq!(poll(&mut waiting, &next), Poll::Pending);

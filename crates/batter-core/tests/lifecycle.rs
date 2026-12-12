@@ -157,7 +157,6 @@ async fn early_exit_remains_a_failure_when_drain_precedes_join_observation() {
             .outcome,
         TaskOutcome::UnexpectedExit
     );
-    // A failed ordering assertion inside the requestor would surface as a panic.
     assert_eq!(
         report
             .tasks
@@ -175,7 +174,6 @@ async fn component_panic_conservatively_skips_resource_finalizers() {
     let mut supervisor = Supervisor::new(budget());
     supervisor
         .register("panic", |startup| async move {
-            // Typed exit on a branch that is never taken; the poll then panics.
             if startup.shutdown().is_draining() {
                 return Ok(startup.abandon());
             }
@@ -437,7 +435,6 @@ async fn aborting_driver_before_first_poll_notifies_readiness_waiters() {
     );
     let handle = supervisor.handle();
     let cancellation = handle.signal();
-    // On this current-thread runtime, abort runs before the coordinator polls.
     let task = tokio::spawn(supervisor.run_until(pending()));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -510,4 +507,37 @@ async fn component_failure_retains_shutdown_future_until_cleanup_finishes() {
 pub(crate) enum ReadinessDecision {
     Unapproved,
     Approved,
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_cancellation_begins_when_the_drain_phase_ends() {
+    let drain = Duration::from_millis(10);
+    for outlasts_drain in [true, false] {
+        let mut supervisor = Supervisor::new(budget());
+        let handle = supervisor.handle();
+        let signal = handle.signal();
+        supervisor
+            .register("worker", move |startup| async move {
+                let running = startup.acknowledge_started();
+                if outlasts_drain {
+                    running.cancelled().await;
+                } else {
+                    running.draining().await;
+                }
+                Ok(running.stopped())
+            })
+            .unwrap();
+        let process = supervisor.start();
+        handle.status().wait_ready().await.unwrap();
+        assert_eq!(signal.forced_cancellation_at(), None);
+        let stop = tokio::time::Instant::now();
+        handle.request();
+        assert!(process.wait().await.unwrap().is_success());
+        let forced = signal.forced_cancellation_at().unwrap();
+        if outlasts_drain {
+            assert_eq!(forced, stop + drain);
+        } else {
+            assert_eq!(forced, stop);
+        }
+    }
 }

@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::models::{
+    ContainerCreateBody, HostConfig, Mount, MountTmpfsOptions, MountType, PortBinding,
+};
 use bollard::query_parameters::{CreateImageOptions, RemoveContainerOptions};
 use bollard::{API_DEFAULT_VERSION, Docker};
 use futures_util::TryStreamExt;
@@ -16,8 +18,6 @@ use crate::postgres_container::{POSTGRES_DB, POSTGRES_PASSWORD, POSTGRES_USER};
 pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn docker_client_instance() -> Result<Docker, Error> {
-    // Preserve the Unix socket discovery used by the former Testcontainers
-    // fixture, including Docker Desktop. An explicit DOCKER_HOST wins.
     let host = std::env::var("DOCKER_HOST").unwrap_or_else(|_| {
         let mut candidates = vec![PathBuf::from("/var/run/docker.sock")];
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -52,10 +52,13 @@ fn connect_client(host: &str, tls_verify: Option<&str>) -> Result<Docker, Error>
     }
 }
 
+const POSTGRES_DATA_MOUNT_TARGET: &str = "/var/lib/postgresql";
+
 pub(crate) struct PostgresImage {
     reference: String,
     pub(crate) command: Option<Vec<String>>,
     pub(crate) entrypoint: Option<Vec<String>>,
+    pub(crate) data_tmpfs_bytes: Option<i64>,
 }
 
 impl PostgresImage {
@@ -64,6 +67,7 @@ impl PostgresImage {
             reference: format!("{repository}:{tag}"),
             command: None,
             entrypoint: None,
+            data_tmpfs_bytes: None,
         }
     }
 
@@ -93,6 +97,17 @@ impl PostgresImage {
     }
 
     pub(crate) fn configuration(&self) -> ContainerCreateBody {
+        let mounts = self.data_tmpfs_bytes.map(|size_bytes| {
+            vec![Mount {
+                target: Some(POSTGRES_DATA_MOUNT_TARGET.to_owned()),
+                typ: Some(MountType::TMPFS),
+                tmpfs_options: Some(MountTmpfsOptions {
+                    size_bytes: Some(size_bytes),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+        });
         ContainerCreateBody {
             image: Some(self.reference.clone()),
             env: Some(vec![
@@ -116,6 +131,7 @@ impl PostgresImage {
                         host_port: Some(String::new()),
                     }]),
                 )])),
+                mounts,
                 ..Default::default()
             }),
             ..Default::default()
@@ -168,9 +184,6 @@ async fn image_credentials(reference: &str) -> Option<DockerCredentials> {
     .flatten()
 }
 
-// A dropped handle releases the cleanup owner, including when delivery to a
-// cancelled startup waiter fails. Cleanup requires the runtime to remain alive;
-// the separate process reaper covers process exit when its CLI is available.
 #[derive(Debug)]
 pub(crate) struct DockerContainer {
     docker: Docker,
@@ -273,6 +286,41 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn postgres_image_adds_bounded_tmpfs_only_when_configured() {
+        let mut image = PostgresImage::new("postgres".to_owned(), "18".to_owned());
+        assert!(
+            image
+                .configuration()
+                .host_config
+                .expect("host config")
+                .mounts
+                .is_none()
+        );
+
+        let limit = 2 * 1024 * 1024 * 1024;
+        image.data_tmpfs_bytes = Some(limit);
+        let mounts = image
+            .configuration()
+            .host_config
+            .expect("host config")
+            .mounts
+            .expect("tmpfs mount");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(
+            mounts[0].target.as_deref(),
+            Some(POSTGRES_DATA_MOUNT_TARGET)
+        );
+        assert_eq!(mounts[0].typ, Some(MountType::TMPFS));
+        assert_eq!(
+            mounts[0]
+                .tmpfs_options
+                .as_ref()
+                .and_then(|options| options.size_bytes),
+            Some(limit)
+        );
+    }
 
     #[test]
     fn disabled_tls_settings_negotiate_over_plain_http() {

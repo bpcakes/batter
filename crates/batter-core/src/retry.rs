@@ -73,8 +73,6 @@ impl RetryPolicy {
 
     fn delay(&self, failed_attempt: u32) -> Duration {
         let mut delay = self.initial;
-        // Duration has a finite representation; saturation ends this loop
-        // quickly even with a large, externally configured attempt limit.
         for _ in 1..failed_attempt {
             delay = delay.saturating_mul(2).min(self.maximum);
             if delay == self.maximum {

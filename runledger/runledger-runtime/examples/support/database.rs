@@ -2,7 +2,6 @@ use runledger_postgres::{PgSessionProfile, PgSessionTimeouts, RunledgerDatabase}
 use sqlx::postgres::PgConnectOptions;
 use std::time::Duration;
 
-/// Example policy: direct authentication unless an explicit serving role is set.
 pub async fn connect(url: &str) -> Result<RunledgerDatabase, Box<dyn std::error::Error>> {
     let options: PgConnectOptions = url.parse()?;
     let login = options.get_username().to_owned();

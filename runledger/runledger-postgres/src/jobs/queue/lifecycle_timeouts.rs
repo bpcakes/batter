@@ -7,13 +7,6 @@ use super::super::transaction_settings::{
     cap_local_lock_timeout_duration_tx, set_local_lock_timeout_tx,
 };
 
-// Heartbeat and progress mutations are bounded lifecycle operations. Their lock
-// cap prevents a worker connection from waiting indefinitely behind an
-// abandoned job-row transaction, while the transaction cap also covers a
-// connection left idle after acquiring that row lock. Completion transactions
-// can include unbounded workflow propagation and therefore apply only the lock
-// cap, scoped to their initial job-row acquisition. Stricter consumer settings
-// remain in force in both cases.
 const JOB_LIFECYCLE_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::new(Duration::from_secs(5));
 const JOB_LIFECYCLE_TRANSACTION_TIMEOUT: PostgresTimeout =
     PostgresTimeout::new(Duration::from_secs(30));
@@ -25,8 +18,6 @@ pub(super) async fn cap_bounded_job_lifecycle_timeouts_tx(
     tx: &mut DbTx<'_>,
     context: &'static str,
 ) -> Result<()> {
-    // These are owned transactions, so both transaction-local values
-    // intentionally remain active until the operation commits or rolls back.
     cap_local_lock_and_transaction_timeouts_duration_tx(
         tx,
         JOB_LIFECYCLE_LOCK_TIMEOUT,

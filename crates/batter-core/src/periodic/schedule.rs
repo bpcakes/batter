@@ -1,5 +1,3 @@
-//! One immediate-first cadence, with no lateness tolerance or catch-up queue.
-
 use crate::lifecycle::{PeriodicAdmission, PeriodicGrant, StartupPhase};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
@@ -7,9 +5,7 @@ use tokio::time::{Instant, sleep_until};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CadencePoint {
     At(Instant),
-    /// The monotonic clock cannot represent another cadence point. The
-    /// component stays alive and interruptible by its startup and shutdown
-    /// boundaries without overflowing or spinning.
+    // No future tick fits on the clock. Shutdown must still interrupt the wait.
     Exhausted,
 }
 
@@ -26,8 +22,6 @@ impl Schedule {
         }
     }
 
-    /// Waiting and admission are one operation: a tick is never delivered
-    /// without asking the lifecycle for its grant.
     pub(super) async fn admit(
         &mut self,
         admission: &PeriodicAdmission,
@@ -55,7 +49,6 @@ impl Schedule {
 
 fn following(due: Instant, now: Instant, period: Duration) -> Option<Instant> {
     let remainder = now.saturating_duration_since(due).as_nanos() % period.as_nanos();
-    // The remainder is smaller than a Duration, so both parts fit exactly.
     let remainder = Duration::new(
         (remainder / 1_000_000_000) as u64,
         (remainder % 1_000_000_000) as u32,

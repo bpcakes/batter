@@ -42,8 +42,6 @@ impl OperationTimeoutSetting {
     }
 }
 
-/// Caps the transaction-local PostgreSQL `lock_timeout` while preserving any
-/// stricter caller setting and returns the exact prior value for restoration.
 pub(in crate::jobs) async fn cap_local_lock_timeout_tx(
     tx: &mut DbTx<'_>,
     lock_timeout: &str,
@@ -69,8 +67,6 @@ pub(in crate::jobs) async fn cap_local_lock_timeout_duration_tx(
     cap_local_lock_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
 }
 
-/// Caps the transaction-local PostgreSQL `statement_timeout` while preserving
-/// any stricter caller setting and returns the exact prior value for restoration.
 pub(in crate::jobs) async fn cap_local_statement_timeout_tx(
     tx: &mut DbTx<'_>,
     statement_timeout: &str,
@@ -96,8 +92,6 @@ pub(in crate::jobs) async fn cap_local_statement_timeout_duration_tx(
     cap_local_statement_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
 }
 
-/// Caps the transaction-local PostgreSQL `transaction_timeout` while preserving
-/// any stricter caller setting and returns the exact prior value for restoration.
 pub(in crate::jobs) async fn cap_local_transaction_timeout_tx(
     tx: &mut DbTx<'_>,
     transaction_timeout: &str,
@@ -161,8 +155,6 @@ pub(in crate::jobs) async fn cap_local_transaction_timeout_duration_tx(
     cap_local_transaction_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
 }
 
-/// Caps transaction-local `lock_timeout` and `transaction_timeout` in one
-/// database round trip while preserving stricter caller settings.
 pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_duration_tx(
     tx: &mut DbTx<'_>,
     lock_timeout: PostgresTimeout,
@@ -238,9 +230,8 @@ pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_duration_tx
     .map_err(|error| Error::from_query_sqlx_with_context(context, error))
 }
 
-/// Caps timeouts whose effective deadline is evaluated when a statement or
-/// lock wait starts. Transaction-lifecycle timeouts must use their dedicated
-/// helper above so their already-armed timer is handled correctly.
+// Only for statement/lock timeouts; `transaction_timeout` uses an already-armed
+// timer and must use its dedicated helper above.
 async fn cap_local_operation_timeout_tx(
     tx: &mut DbTx<'_>,
     setting: OperationTimeoutSetting,
@@ -284,8 +275,6 @@ async fn cap_local_operation_timeout_tx(
     .map_err(|error| Error::from_query_sqlx_with_context(context, error))
 }
 
-/// Restores a transaction-local PostgreSQL `lock_timeout` value returned by
-/// [`cap_local_lock_timeout_tx`].
 pub(in crate::jobs) async fn set_local_lock_timeout_tx(
     tx: &mut DbTx<'_>,
     lock_timeout: &str,
@@ -294,8 +283,6 @@ pub(in crate::jobs) async fn set_local_lock_timeout_tx(
     set_local_operation_timeout_tx(tx, OperationTimeoutSetting::Lock, lock_timeout, context).await
 }
 
-/// Restores a transaction-local PostgreSQL `statement_timeout` value returned
-/// by [`cap_local_statement_timeout_tx`].
 pub(in crate::jobs) async fn set_local_statement_timeout_tx(
     tx: &mut DbTx<'_>,
     statement_timeout: &str,

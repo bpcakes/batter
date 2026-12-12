@@ -77,7 +77,7 @@ impl PgAtomicTransaction {
                 .map_err(|_| PgCommitError::DeadlineBeforeCommit)?
                 .map_err(PgCommitError::Validation)?,
         }
-        submit(deadline, self.send_commit()).await
+        submit(deadline, self.commit()).await
     }
 }
 

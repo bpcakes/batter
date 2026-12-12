@@ -53,11 +53,15 @@ pub async fn run_atomic_profiled<T, E>(
     Box::pin(atomic(pool, Some(profile), work)).await
 }
 
-// The one unboxed workflow behind every atomic runner. Each public runner
-// heap-allocates its complete workflow exactly once, on first poll, so the
-// consumer's future holds a pointer rather than this state and its type depth.
-// Stable Rust cannot bound an `AsyncFnOnce` future by `Send`, so that erasure
-// keeps the concrete type; `Send` is still inferred from the callback.
+/// Execute against a [`crate::PgProfiledPool`] without repeating the pool's
+/// fresh-connection reset; session verification still runs before BEGIN.
+pub async fn run_atomic_profiled_pool<T, E>(
+    database: &crate::PgProfiledPool,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
+    Box::pin(atomic_profiled_pool(database, work)).await
+}
+
 pub(crate) async fn atomic<T, E>(
     pool: &PgPool,
     profile: Option<&crate::PgSessionProfile>,
@@ -66,6 +70,23 @@ pub(crate) async fn atomic<T, E>(
     let owner = PgAtomicTransaction::begin_with_profile(pool, profile)
         .await
         .map_err(PgAtomicError::Begin)?;
+    run_scope(owner, work).await
+}
+
+pub(crate) async fn atomic_profiled_pool<T, E>(
+    database: &crate::PgProfiledPool,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
+    let owner = PgAtomicTransaction::begin_profiled_pool(database)
+        .await
+        .map_err(PgAtomicError::Begin)?;
+    run_scope(owner, work).await
+}
+
+async fn run_scope<T, E>(
+    owner: PgAtomicTransaction,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
     let mut scope = PgAtomicScope::new(owner);
     let result = work(&mut scope).await;
     scope.finish(result).await

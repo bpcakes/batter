@@ -1,14 +1,9 @@
-//! Access-path evidence for the executed cleanup statement, including plan reuse.
-
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use super::CLEANUP_SQL;
 
 pub(super) async fn assert_indexed_cleanup(pool: &PgPool) {
     let mut transaction = pool.begin().await.expect("begin plan transaction");
-    // Populate enough live storage to make a full-table delete join materially
-    // different from probing the one selected victim. Roll this back before the
-    // caller's row-lock and deletion assertions.
     sqlx::query(
         r"
 INSERT INTO runlimit_fixed_windows (
@@ -69,8 +64,6 @@ FROM generate_series(1, 20000) AS i
 }
 
 async fn assert_scan_controls(connection: &mut PgConnection) {
-    // A forced generic plan can estimate far more victims than LIMIT 1. Inspect
-    // that real plan too; bounded deletions do not promise bounded planner cost.
     sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
         .execute(&mut *connection)
         .await
@@ -90,8 +83,6 @@ async fn assert_scan_controls(connection: &mut PgConnection) {
         );
     }
 
-    // Independently force a scan as a negative control, even if a future server
-    // improves generic planning. Re-prepare after changing planner settings.
     sqlx::raw_sql(
         "DEALLOCATE cleanup_plan;
          SET LOCAL enable_indexscan = off;

@@ -3,11 +3,6 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, QueryError, Result};
 
-#[allow(
-    deprecated,
-    reason = "the legacy stage-bearing API delegates through the shared transaction"
-)]
-use super::super::super::types::JobProgressUpdate;
 use super::super::super::types::{JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate};
 use super::common::{
     UPDATE_PROGRESS_LEASE_MISMATCH_CONTEXT, cap_bounded_job_lifecycle_timeouts_tx,
@@ -15,8 +10,23 @@ use super::common::{
 };
 
 #[derive(Clone, Copy)]
+enum ProgressStage {
+    Preserve,
+    Running,
+}
+
+impl ProgressStage {
+    const fn value(self) -> Option<JobStage> {
+        match self {
+            Self::Preserve => None,
+            Self::Running => Some(JobStage::Running),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ProgressMutation<'a> {
-    stage: Option<JobStage>,
+    stage: ProgressStage,
     progress_done: Option<i64>,
     progress_total: Option<i64>,
     checkpoint: Option<&'a serde_json::Value>,
@@ -25,7 +35,7 @@ struct ProgressMutation<'a> {
 impl<'a> ProgressMutation<'a> {
     const fn running(update: &JobRunningUpdate<'a>) -> Self {
         Self {
-            stage: Some(JobStage::Running),
+            stage: ProgressStage::Running,
             progress_done: update.progress_done,
             progress_total: update.progress_total,
             checkpoint: update.checkpoint,
@@ -34,20 +44,7 @@ impl<'a> ProgressMutation<'a> {
 
     const fn ordinary(update: &JobOrdinaryProgressUpdate<'a>) -> Self {
         Self {
-            stage: None,
-            progress_done: update.progress_done,
-            progress_total: update.progress_total,
-            checkpoint: update.checkpoint,
-        }
-    }
-
-    #[allow(
-        deprecated,
-        reason = "the legacy stage-bearing API delegates through the shared transaction"
-    )]
-    const fn with_stage(update: &JobProgressUpdate<'a>) -> Self {
-        Self {
-            stage: update.stage,
+            stage: ProgressStage::Preserve,
             progress_done: update.progress_done,
             progress_total: update.progress_total,
             checkpoint: update.checkpoint,
@@ -60,9 +57,6 @@ async fn update_job_progress_row_tx(
     identity: JobLeaseIdentity<'_>,
     progress: ProgressMutation<'_>,
 ) -> Result<u64> {
-    // The caller holds the live lease row through validation and this write.
-    // Recheck wall-clock expiry immediately before mutation, without acquiring
-    // the same lock in a second CTE.
     let rows_affected = sqlx::query!(
         "UPDATE job_queue
          SET stage = COALESCE($5, stage),
@@ -80,7 +74,7 @@ async fn update_job_progress_row_tx(
         identity.run_number,
         identity.attempt,
         identity.worker_id,
-        progress.stage.map(|s| s.as_db_value()),
+        progress.stage.value().map(|s| s.as_db_value()),
         progress.progress_done,
         progress.progress_total,
         progress.checkpoint,
@@ -185,10 +179,6 @@ async fn persist_progress_mutation_for_lease(
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
     cap_bounded_job_lifecycle_timeouts_tx(&mut tx, "cap progress lifecycle timeouts").await?;
 
-    // Partial updates can only be validated against the current locked values,
-    // never the handler's invocation snapshot. This owned transaction already
-    // has lifecycle timeout caps, which stay active through its audit writes.
-    // Keep the original partial values for persistence and audit events.
     let Some(existing) =
         lock_live_job_lease_with_current_timeouts_tx(&mut tx, identity, "lock job progress lease")
             .await?
@@ -211,11 +201,11 @@ async fn persist_progress_mutation_for_lease(
             .await;
     }
 
-    if progress.stage == Some(JobStage::Running) {
+    if matches!(progress.stage, ProgressStage::Running) {
         mark_execution_started_persisted_tx(&mut tx, identity).await?;
     }
 
-    if let Some(stage) = progress.stage {
+    if let Some(stage) = progress.stage.value() {
         insert_stage_changed_event_tx(&mut tx, identity, stage.as_db_value()).await?;
     }
 
@@ -236,11 +226,8 @@ async fn persist_progress_mutation_for_lease(
     Ok(())
 }
 
-/// Marks a positional live lease as running and atomically persists its
-/// checkpoint and progress.
-///
-/// Prefer [`mark_job_running_for_lease`] in custom runtimes that already hold
-/// a [`JobLeaseIdentity`].
+/// Marks a positional live lease as `RUNNING` and atomically persists its checkpoint and progress.
+/// Migration: replace `update_job_progress` (`stage: Some(JobStage::Running)`) with `mark_job_running` and `JobRunningUpdate`.
 pub async fn mark_job_running(
     pool: &DbPool,
     job_id: Uuid,
@@ -257,12 +244,8 @@ pub async fn mark_job_running(
     .await
 }
 
-/// Marks an exact live lease as running and atomically persists its checkpoint
-/// and progress.
-///
-/// This is intentionally an update-taking transition rather than a zero-input
-/// `mark_running` operation: a caller must commit the initial durable resume
-/// state in the same transaction as `RUNNING`.
+/// Marks an exact live lease as `RUNNING` and atomically persists its checkpoint and progress.
+/// Migration: replace `update_job_progress_for_lease` (`stage: Some(JobStage::Running)`) with `mark_job_running_for_lease`.
 pub async fn mark_job_running_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -271,11 +254,12 @@ pub async fn mark_job_running_for_lease(
     persist_progress_mutation_for_lease(pool, identity, ProgressMutation::running(update)).await
 }
 
-/// Updates ordinary progress for a positional live lease without changing its
-/// stage.
+/// Updates ordinary progress for a positional live lease without changing its stage.
+/// Migration: replace `update_job_progress` (`stage: None`) with `update_job_ordinary_progress` and `JobOrdinaryProgressUpdate`.
 ///
-/// Prefer [`update_job_ordinary_progress_for_lease`] in custom runtimes that
-/// already hold a [`JobLeaseIdentity`].
+/// ```compile_fail,E0432
+/// use runledger_postgres::jobs::update_job_progress;
+/// ```
 pub async fn update_job_ordinary_progress(
     pool: &DbPool,
     job_id: Uuid,
@@ -292,61 +276,20 @@ pub async fn update_job_ordinary_progress(
     .await
 }
 
-/// Updates ordinary progress for an exact live job lease without changing its
-/// stage.
+/// Updates ordinary progress for an exact live lease without changing its stage.
+/// Migration: replace `update_job_progress_for_lease` (`stage: None`) with `update_job_ordinary_progress_for_lease`.
+///
+/// ```compile_fail,E0432
+/// use runledger_postgres::jobs::update_job_progress_for_lease;
+/// ```
+///
+/// ```compile_fail,E0432
+/// use runledger_postgres::prelude::update_job_progress_for_lease;
+/// ```
 pub async fn update_job_ordinary_progress_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
     update: &JobOrdinaryProgressUpdate<'_>,
 ) -> Result<()> {
     persist_progress_mutation_for_lease(pool, identity, ProgressMutation::ordinary(update)).await
-}
-
-/// Deprecated compatibility entrypoint for callers whose progress input still
-/// carries a stage.
-///
-/// New callers must use [`mark_job_running`] for a `RUNNING` transition and
-/// [`update_job_ordinary_progress`] for ordinary progress. This entrypoint
-/// preserves the historical arbitrary-stage behavior until downstream callers
-/// have migrated.
-#[deprecated(
-    since = "0.11.0",
-    note = "use mark_job_running for RUNNING, or update_job_ordinary_progress for ordinary progress"
-)]
-#[allow(
-    deprecated,
-    reason = "the compatibility function accepts the deprecated input intentionally"
-)]
-pub async fn update_job_progress(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    update: &JobProgressUpdate<'_>,
-) -> Result<()> {
-    update_job_progress_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        update,
-    )
-    .await
-}
-
-/// Deprecated compatibility entrypoint for an exact live lease whose progress
-/// input still carries a stage.
-#[deprecated(
-    since = "0.11.0",
-    note = "use mark_job_running_for_lease for RUNNING, or update_job_ordinary_progress_for_lease for ordinary progress"
-)]
-#[allow(
-    deprecated,
-    reason = "the compatibility function accepts the deprecated input intentionally"
-)]
-pub async fn update_job_progress_for_lease(
-    pool: &DbPool,
-    identity: JobLeaseIdentity<'_>,
-    update: &JobProgressUpdate<'_>,
-) -> Result<()> {
-    persist_progress_mutation_for_lease(pool, identity, ProgressMutation::with_stage(update)).await
 }

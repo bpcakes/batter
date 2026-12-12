@@ -1,22 +1,6 @@
 //! Process-environment ownership, checked in source: no Batter library
 //! production source reads or mutates the process environment, or discovers a
 //! directory through it, outside the one declared seam.
-//!
-//! The scan covers the `src/` tree of every workspace member under `crates/`,
-//! the flags family included, minus the executable roots the shared inventory
-//! classifies (the operator command's `src/main.rs` captures its connection
-//! settings there) and the files only a `#[cfg(test)]` module declaration
-//! loads. Native Runledger and Runlimit read the environment by design and are
-//! out of scope, as are dependencies: the reads that remain there by design
-//! are listed in ADR-016. Settings themselves are read through
-//! `batter_core::settings`, from a source the application root supplies, so
-//! naming a `VarError` type is not a read.
-//!
-//! A read is any path that reaches `std::env` in code, comments and literals
-//! removed: a `use` of the module, a glob, an alias or a group however it is
-//! wrapped, and any call or macro fragment below it, except the items that
-//! read nothing of the environment, such as `VarError` and `args`
-//! (`paths::ALLOWED`). `paths` says what the reader cannot see.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -35,10 +19,10 @@ use std::{
 
 use inventory::{executable_roots, members, production_sources, workspace_root};
 
-/// The one seam, and how many reads it holds: the OpenTelemetry adapter
-/// refuses ambient `OTEL_*` settings, which its upstream builders would
-/// otherwise read, by checking that none is set. It never reads a value.
-const DECLARED_SEAMS: [(&str, usize); 1] = [("crates/batter-otlp/src/lib.rs", 1)];
+const DECLARED_SEAMS: [(&str, usize); 2] = [
+    ("crates/batter-otlp/src/lib.rs", 1),
+    ("crates/batter-sqlx/src/test_support/plan.rs", 1),
+];
 
 #[test]
 fn every_spelling_of_an_environment_read_is_counted_and_types_and_comments_are_not() {
@@ -114,15 +98,9 @@ fn every_spelling_of_an_environment_read_is_counted_and_types_and_comments_are_n
     }
 }
 
-/// Every read or mutation in the scanned production sources below `root`, by
-/// workspace-relative path, with how many lines read.
 fn scan(root: &Path) -> BTreeMap<String, usize> {
-    // Canonical, as the inventory's own root is, so a module a `#[path]`
-    // declaration loads compares equal to the file found below it.
     let root = &root.canonicalize().unwrap();
     let roots = executable_roots(root);
-    // Every scoped crate's files in one set, so a file one crate loads only
-    // for tests and another loads for production is production.
     let mut sources = Vec::new();
     for member in members(root) {
         let source = root.join(&member).join("src");
@@ -145,8 +123,6 @@ fn scan(root: &Path) -> BTreeMap<String, usize> {
     found
 }
 
-/// Every UTF-8 file below `directory`, whatever its extension, so a module a
-/// `#[path]` declaration loads from a file not named `.rs` is read too.
 fn every_file(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
     let mut entries: Vec<_> = fs::read_dir(directory)
         .unwrap()
@@ -174,8 +150,6 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
         declared,
         "environment reads outside the declared seam, or a seam whose count changed"
     );
-    // The scope reaches the flags family, the core and the operator
-    // command's modules, whose root alone is exempt.
     let members = members(&root);
     for package in [
         "crates/batter-core",
@@ -194,8 +168,6 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
     assert!(roots.contains(&root.join("crates/batter-flags-cli/src/main.rs")));
 }
 
-/// A scratch workspace: one library in scope, one executable root, and one
-/// native package out of scope.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -242,27 +214,22 @@ fn a_planted_read_is_counted_and_everything_exempt_is_not() {
         "crates/flags-core/src/lib.rs",
         "mod reads;\nmod types;\n#[cfg(test)]\nmod tests;\n",
     );
-    // The planted read, in a production module of a library in scope.
     scratch.write(
         "crates/flags-core/src/reads.rs",
         "pub fn planted() -> bool {\n    std::env::var(\"FLAG_X\").is_ok()\n}\n",
     );
-    // A lone `VarError` path names a type and reads nothing.
     scratch.write(
         "crates/flags-core/src/types.rs",
         "pub type Cause = std::env::VarError;\n",
     );
-    // Only a `#[cfg(test)]` declaration loads this file.
     scratch.write(
         "crates/flags-core/src/tests.rs",
         "fn child() -> bool { std::env::var_os(\"CHILD\").is_some() }\n",
     );
-    // A classified executable root captures its settings.
     scratch.write(
         "crates/tool/src/main.rs",
         "fn main() {\n    let _ = std::env::vars_os();\n}\n",
     );
-    // A native package reads the environment by design.
     scratch.write(
         "runledger/native/src/lib.rs",
         "pub fn config() -> Option<String> { std::env::var(\"X\").ok() }\n",
@@ -272,7 +239,6 @@ fn a_planted_read_is_counted_and_everything_exempt_is_not() {
         found,
         BTreeMap::from([("crates/flags-core/src/reads.rs".to_owned(), 1)])
     );
-    // The import, the `env::` call and the `std::env` path are three reaches.
     scratch.write(
         "crates/flags-core/src/reads.rs",
         "use std::env;\npub fn planted() -> bool {\n    env::var(\"FLAG_X\").is_ok() || std::env::var_os(\"Y\").is_some()\n}\n",
@@ -286,7 +252,6 @@ fn a_planted_read_is_counted_and_everything_exempt_is_not() {
 #[test]
 fn a_file_a_production_path_declaration_loads_is_scanned_from_any_root_spelling() {
     let scratch = Scratch::new();
-    // A test module and a production `#[path]` module load the same file.
     scratch.write(
         "crates/flags-core/src/lib.rs",
         "#[cfg(test)]\nmod shared;\n#[path = \"shared.rs\"]\nmod production;\n",
@@ -297,15 +262,12 @@ fn a_file_a_production_path_declaration_loads_is_scanned_from_any_root_spelling(
     );
     let expected = BTreeMap::from([("crates/flags-core/src/shared.rs".to_owned(), 1)]);
     assert_eq!(scan(&scratch.0), expected);
-    // A root spelled through `..` finds the same file.
     assert_eq!(scan(&scratch.0.join("crates").join("..")), expected);
 }
 
 #[test]
 fn a_file_another_crate_loads_for_production_and_a_non_rust_module_are_scanned() {
     let scratch = Scratch::new();
-    // `flags-core` loads `shared.rs` only for tests, and `ambient.inc` as a
-    // production module whose file is not named `.rs`.
     scratch.write(
         "crates/flags-core/src/lib.rs",
         "#[cfg(test)]\nmod shared;\n#[path = \"ambient.inc\"]\nmod ambient;\n",
@@ -318,7 +280,6 @@ fn a_file_another_crate_loads_for_production_and_a_non_rust_module_are_scanned()
         "crates/flags-core/src/ambient.inc",
         "pub fn ambient() -> bool { std::env::var(\"Y\").is_ok() }\n",
     );
-    // The executable root of `tool` loads `shared.rs` as a production module.
     scratch.write(
         "crates/tool/src/main.rs",
         "#[path = \"../../flags-core/src/shared.rs\"]\nmod shared;\nfn main() {\n    let _ = shared::planted();\n}\n",

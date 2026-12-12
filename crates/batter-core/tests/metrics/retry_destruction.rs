@@ -1,5 +1,3 @@
-//! Execution completion includes destruction of retained state and callbacks.
-
 use super::{capture::Capture, owner};
 use batter_core::{
     retry::{self, ReplaySafety, RetryDecision, RetryOptions, RetryPolicy},

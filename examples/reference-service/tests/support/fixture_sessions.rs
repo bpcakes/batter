@@ -72,7 +72,6 @@ async fn observe_detached(
     let _ = cleanup.send(());
     operation.abort();
     let joined = operation.await;
-    // Positive local-close witness, even though retired backend is still blocked.
     close_pair(&pools).await?;
     phase(&run, CleanupPhase::AwaitingRetry).await;
     let pending = run
@@ -87,13 +86,10 @@ async fn observe_detached(
             .fetch_all(&admin)
             .await?;
     let independent = fixture_run::wait_absent(&admin, &sibling).await;
-    // Release and close before interpreting assertions; cleanup retries the same lease.
     let released = sqlx::query("SELECT pg_advisory_unlock_all()")
         .execute(&mut blocker)
         .await;
     let closed = sqlx::Connection::close(blocker).await;
-    // Backend exit is separately acknowledged before starting the bounded retry.
-    // The retry continues on its dedicated pool, never the diagnostic pool.
     let sessions_absent = wait_sessions_absent(&admin, &name).await;
     control.retry_with(session_pool.clone());
     let report =
@@ -194,9 +190,6 @@ pub async fn observer_failure() -> ProbeResult {
         .0
         .downcast::<super::fixture_completion::ObservedRun<(), FixtureError>>()
         .unwrap();
-    // A replacement does not close a pool's real backend. Repair that resource
-    // explicitly through the pending owner's retained pool; no external clone
-    // survives the replacement call. Then resume the same owner.
     tokio::time::timeout(BOUND, completion.observer_pools()[1].close()).await?;
     wait_sessions_absent(&admin, &snapshot[0].database_name).await?;
     completion.retry_with(super::fixture_observation::admin().await?);
@@ -226,8 +219,6 @@ async fn detached_body(
     send: oneshot::Sender<DetachedResources>,
 ) -> Result<(), FixtureError> {
     let native = native == SessionKind::Native;
-    // Two separately accounted application connections. The independent admin
-    // observer has its own one-slot suite budget, outside the closing pools.
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1); 2], 0)?;
     let db = scope.empty(&plan).await?;
     let sibling = scope.empty(&plan).await?;

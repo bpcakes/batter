@@ -1,7 +1,6 @@
 use super::{Readiness, Shared};
 use tokio::time::Instant;
 
-/// First-readiness evidence, retained independently of later drain/stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadinessProgress {
     Pending(Option<Instant>),
@@ -65,7 +64,6 @@ impl Shared {
             if !matches!(progress, ReadinessProgress::Pending(_)) {
                 return progress;
             }
-            // An abandoned supervisor publishes Draining before notification.
             if matches!(self.readiness(), Readiness::Draining | Readiness::Stopped) {
                 return ReadinessProgress::Stopped;
             }
@@ -82,7 +80,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn transition_refuses_late_readiness_before_timer_poll() {
-        let shared = Shared::new(Supervision::Driven);
+        let shared = Shared::new(Supervision::Driven(Duration::from_secs(1)));
         shared.set_readiness_deadline(Instant::now() + Duration::from_secs(1));
         shared.start_driver();
         tokio::time::advance(Duration::from_secs(1)).await;

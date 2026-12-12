@@ -1,7 +1,3 @@
-//! Application-rendered probes: renderers receive every readiness decision and
-//! choose only the body, never the status, decision, severity or quota writer,
-//! and both probes stay outside admission.
-
 use crate::capture::Capture;
 use axum::{
     Extension,
@@ -39,10 +35,8 @@ use tracing::{Level, instrument::WithSubscriber};
 const SECOND: Duration = Duration::from_secs(1);
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// Every decision a readiness renderer received, in request order.
 type Rendered = Arc<Mutex<Vec<ReadinessDecision>>>;
 
-/// An application condition and how often readiness asked it.
 #[derive(Clone, Default)]
 struct Leases {
     valid: Arc<AtomicBool>,
@@ -72,7 +66,6 @@ impl Leases {
     }
 }
 
-/// What the request metadata handed to a renderer contains.
 fn metadata(parts: &Parts) -> String {
     format!(
         "correlated={};admitted={};responder={}",
@@ -85,8 +78,6 @@ fn metadata(parts: &Parts) -> String {
     )
 }
 
-/// A renderer that tries to alter the decision: it always answers 200 with a
-/// forged Ready decision and TRACE severity.
 fn contradicting(
     rendered: &Rendered,
 ) -> impl Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static {
@@ -135,8 +126,6 @@ async fn text(response: Response) -> String {
     String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec()).unwrap()
 }
 
-/// Probe readiness and check that the renderer received `expected` and chose
-/// the body, while the boundary chose the status, decision and severity.
 async fn assert_rendered(
     app: &InProcessClient,
     policy: &ReadinessPolicy<io::Error>,
@@ -167,8 +156,6 @@ async fn assert_rendered(
     );
 }
 
-/// Neither answer of the application condition changes an unready lifecycle
-/// or dependency decision.
 async fn assert_unready_either_way(
     app: &InProcessClient,
     policy: &ReadinessPolicy<io::Error>,
@@ -187,7 +174,6 @@ async fn assert_unready_either_way(
     leases.set(Validation::Valid);
 }
 
-/// The HTTP completion events in a capture, in emission order.
 fn completions(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|line| line.contains("HTTP response boundary finished"))
@@ -210,8 +196,6 @@ const fn dependency(reason: DependencyUnreadyReason) -> ReadinessDecision {
     unready(ReadinessUnreadyReason::Dependency(reason))
 }
 
-/// Every decision the renderer must receive. The exhaustive match fails to
-/// compile when a variant is added without extending this list.
 fn every_decision() -> Vec<ReadinessDecision> {
     let decisions = vec![
         ReadinessDecision::Ready,
@@ -285,13 +269,11 @@ async fn renderer_receives_every_decision_without_choosing_status_decision_or_se
         tokio::time::advance(SECOND).await;
         sample(&mut run).await;
         probe(dependency(DependencyUnreadyReason::ProbeTimedOut)).await;
-        // The condition is never asked while the dependency is unready.
         assert_eq!(leases.asked(), 0);
 
         tokio::time::advance(2 * SECOND).await;
         sample(&mut run).await;
         assert_rendered(&app, &policy, &rendered, ReadinessDecision::Ready).await;
-        // The application condition turns the ready decision unready, then back.
         leases.set(Validation::Invalid);
         let narrowed = unready(ReadinessUnreadyReason::Condition(Leases::condition()));
         assert_rendered(&app, &policy, &rendered, narrowed).await;
@@ -317,7 +299,7 @@ async fn renderer_receives_every_decision_without_choosing_status_decision_or_se
         let stopped = leases.attach(ReadinessPolicy::new(supervisor.status(), healthy.reader()));
         let stopped_app = rendered_app(&handle, stopped.clone(), &rendered).await;
         let report = supervisor.start().wait().await.unwrap();
-        assert!(!report.is_success()); // Empty supervisor, used only to observe terminal state.
+        assert!(!report.is_success());
         let stopped_decision = unready(ReadinessUnreadyReason::Stopped);
         assert_unready_either_way(&stopped_app, &stopped, &rendered, &leases, stopped_decision)
             .await;
@@ -332,8 +314,6 @@ async fn renderer_receives_every_decision_without_choosing_status_decision_or_se
             "{decision:?} was not rendered"
         );
     }
-    // One completion event per probe, at the policy's severity rather than the
-    // renderer's forged TRACE.
     let text = capture.text();
     let events = completions(&text);
     assert_eq!(events.len(), rendered.len(), "{text}");
@@ -358,7 +338,6 @@ async fn rendered_probes_answer_outside_admission_with_application_bodies() {
     let budget = ResponseConstructionBudget::new(SECOND).unwrap();
     let app = HttpBoundary::new(RequestPolicy::new(handle.operation_admission(), budget))
         .with_rendered_liveness(ProbePath::new("/live").unwrap(), |parts| {
-            // Liveness status is not the renderer's to choose either.
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::CONTENT_TYPE, TEXT)],
@@ -393,8 +372,6 @@ async fn rendered_probes_answer_outside_admission_with_application_bodies() {
             (response.status(), text(response).await)
         }
     };
-    // Admission rejects guarded work before its handler; both probes answer
-    // with their application bodies and are never admitted.
     let assert_unadmitted_probes = || async {
         let (status, body) = call("/work").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -423,7 +400,6 @@ async fn rendered_probes_answer_outside_admission_with_application_bodies() {
 
 #[test]
 fn rendered_liveness_completion_keeps_the_default_severity_under_info_filtering() {
-    // INFO filtering, as in production: a TRACE completion would be dropped.
     let capture = Capture::new();
     let answer = capture.block_on(async {
         let handle = ShutdownHandle::new_unapproved();
@@ -450,8 +426,6 @@ fn rendered_liveness_completion_keeps_the_default_severity_under_info_filtering(
     assert!(events[0].contains("status=200"), "{text}");
 }
 
-/// Try to claim a quota observer's private writer from cloned request
-/// metadata, forging a denial with it when that succeeds.
 fn claims_quota_writer(parts: &Parts) -> String {
     let mut request = Request::from_parts(parts.clone(), Body::empty());
     let claimed = QuotaRecorder::take(&mut request)
@@ -460,12 +434,6 @@ fn claims_quota_writer(parts: &Parts) -> String {
     format!("claimed={claimed}")
 }
 
-/// A boundary probe request carries no quota writer at all: the sealed
-/// assembly installs the plain observer outermost and nothing can wrap it with
-/// a quota observer, so a probe renderer has nothing to claim and the
-/// completion records no quota outcome. The reachable case, where an
-/// explicitly low-level outer quota wrapper does hold the writer while a
-/// renderer runs, is covered in `renderer_isolation`.
 #[test]
 fn rendered_probe_renderers_cannot_claim_a_quota_writer() {
     let capture = Capture::new();

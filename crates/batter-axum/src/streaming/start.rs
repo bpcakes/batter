@@ -1,0 +1,115 @@
+use crate::lock;
+use axum::{
+    extract::Request,
+    http::{
+        HeaderMap, Method, StatusCode,
+        header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+        response::Parts,
+    },
+};
+use batter_core::lifecycle::low_level::OperationContinuation;
+use http_body::SizeHint;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub(crate) struct BodyStart(Arc<Shared>);
+
+struct Shared {
+    method: Method,
+    continuation: Mutex<Option<OperationContinuation>>,
+}
+
+impl BodyStart {
+    pub(crate) fn new(request: &Request, continuation: OperationContinuation) -> Self {
+        Self(Arc::new(Shared {
+            method: request.method().clone(),
+            continuation: Mutex::new(Some(continuation)),
+        }))
+    }
+
+    pub(crate) fn take_continuation(&self) -> Option<OperationContinuation> {
+        lock(&self.0.continuation).take()
+    }
+
+    pub(super) fn hand_over_size(
+        &self,
+        parts: &Parts,
+        size: impl FnOnce() -> SizeHint,
+    ) -> HandOverSize {
+        hand_over_size(&self.0.method, parts, size)
+    }
+}
+
+pub(super) struct HandOverSize {
+    pub(super) declared: Option<u64>,
+    pub(super) transport_hint: SizeHint,
+}
+
+fn hand_over_size(method: &Method, parts: &Parts, size: impl FnOnce() -> SizeHint) -> HandOverSize {
+    let (header_length, needs_exact_length) = if carries_no_content(method, parts.status) {
+        (None, false)
+    } else {
+        let length = content_length(&parts.headers);
+        (length, length.is_none())
+    };
+    // Let explicit framing reach the encoder as supplied. Axum can add a
+    // Content-Length for an exact hint, even beside Transfer-Encoding.
+    let forward_hint = !parts.headers.contains_key(CONTENT_LENGTH)
+        && !parts.headers.contains_key(TRANSFER_ENCODING)
+        && (needs_exact_length || transport_needs_size_hint(method, parts));
+    let hint = if needs_exact_length || forward_hint {
+        size()
+    } else {
+        SizeHint::default()
+    };
+    HandOverSize {
+        declared: if needs_exact_length {
+            hint.exact()
+        } else {
+            header_length
+        },
+        transport_hint: if forward_hint {
+            hint
+        } else {
+            SizeHint::default()
+        },
+    }
+}
+
+fn transport_needs_size_hint(method: &Method, parts: &Parts) -> bool {
+    (method == Method::CONNECT && parts.status.is_success())
+        || (method == Method::HEAD
+            && !parts.status.is_informational()
+            && parts.status != StatusCode::NO_CONTENT)
+        || (method == Method::GET && parts.status == StatusCode::NOT_MODIFIED)
+}
+
+fn carries_no_content(method: &Method, status: StatusCode) -> bool {
+    method == Method::HEAD
+        || method == Method::CONNECT && status.is_success()
+        || status.is_informational()
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .map(|value| digits(value.as_bytes()));
+    let first = values.next()??;
+    values.all(|value| value == Some(first)).then_some(first)
+}
+
+fn digits(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.iter().try_fold(0_u64, |length, &byte| {
+        byte.is_ascii_digit().then_some(())?;
+        length.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
+    })
+}
+
+#[cfg(test)]
+#[path = "start_tests.rs"]
+mod tests;

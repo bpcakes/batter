@@ -1,5 +1,3 @@
-//! Closed label vocabularies, each defined once with `closed_domain!`.
-
 use super::{AdmissionKind, CleanupHook, Coalesce, End, NameDomain};
 use crate::{
     admission::AdmissionError,
@@ -10,7 +8,6 @@ use crate::{
     telemetry::{OUTCOME_LABELS, Outcome, outcome_label},
 };
 
-/// Metric-only outcome for an operation destroyed while its thread unwinds.
 const PANICKED: &str = "panicked";
 
 const OUTCOME_VALUES: usize = OUTCOME_LABELS.len() + 1;

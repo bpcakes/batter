@@ -2,7 +2,7 @@
 
 Owning task: `batter-jkw6.28`. This record checks the flags epic's changes to
 existing packages, and its new packages, against a public-API surface diff,
-with the method of [the 0.0.1 diff](../public-api-diff-2026-10-09/README.md).
+using the 0.0.1 comparison method from `1053293d:docs/evidence/public-api-diff-2026-10-09/`.
 It was regenerated on 2026-11-11, after the branch merged master and after
 the LISTEN wake, the notification channel, `manifest_diff` and the public
 `Authority` transitions were withdrawn; the first version of this record

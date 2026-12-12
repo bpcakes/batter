@@ -1,4 +1,3 @@
-//! Declarative session policy, not evidence about an arbitrary borrowed resource.
 mod validation;
 
 use sqlx::{Connection, PgConnection};
@@ -179,6 +178,12 @@ pub struct PgSessionProfile {
 /// Redacted invalid declaration or effective-session mismatch.
 #[derive(Debug)]
 pub struct PgProfileError(&'static str);
+
+impl PgProfileError {
+    pub(crate) fn message(&self) -> &'static str {
+        self.0
+    }
+}
 
 impl fmt::Display for PgProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -389,8 +394,6 @@ impl PgSessionProfile {
         .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 
-    /// Verify an idle session against the declared policy without resetting
-    /// it, with the same redacted failure shape as [`Self::reset_and_apply`].
     pub(crate) async fn verify_idle(
         &self,
         connection: &mut PgConnection,
@@ -422,8 +425,6 @@ impl PgSessionProfile {
         sqlx::raw_sql(sqlx::AssertSqlSafe(role))
             .execute(&mut *connection)
             .await?;
-        // The remaining policy uses one fixed-width, array-bound statement.
-        // Verification checks the complete session, login included, before work.
         let mut assignments: Vec<(&str, String)> = Vec::with_capacity(9 + self.settings.len());
         assignments.push(("search_path", self.search_path.clone()));
         for (key, value) in self.timeouts.as_pairs() {

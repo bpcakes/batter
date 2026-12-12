@@ -1,11 +1,11 @@
 # API assessments: Typed flags control plane
 
-[ADR-010 policy](../../adr/010-agent-only-consumption.md) · [Assessment index](README.md)
+[ADR-010 policy](../../adr/010-agent-only-consumption.md)
 
 These records apply ADR-010 to the flags packages of
-[ADR-016](../../adr/016-typed-flags-control-plane.md). They retain the evidence
+[ADR-017](../../adr/017-typed-flags-control-plane.md). They retain the evidence
 and limitations recorded at delivery; current contracts remain in rustdoc
-and [guarantees](../../guarantees.md#typed-flags-experimental-adr-016).
+and the [flags adapter guide](../../../crates/batter-flags/README.md).
 The wakeable periodic seam (T-18) and the LISTEN wake (T-19) were withdrawn
 before merge, and their assessments with them. The flags packages are
 unreleased, so the `Breaking:` changelog entries the records below cite for
@@ -73,7 +73,7 @@ repeated `only_in` or `governed_by` call cannot compile: trailing policy
 types preserve assignment through every other builder operation. Invalid drafts
 retain their first rejection in an absorbing enum state (`batter-jkw6.36`).
 `Catalog::owned_by` refuses a foreign kind instead of answering it. Residual
-(ADR-016): a process kind can still name a handle it does not own; handles are
+(ADR-017): a process kind can still name a handle it does not own; handles are
 catalog-wide, so the protected outcomes are refusal at gate and wrapper
 construction and `Reason::Error` at evaluation.
 

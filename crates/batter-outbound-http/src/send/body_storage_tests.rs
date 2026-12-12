@@ -1,6 +1,3 @@
-//! Response-body storage through the production send path: real hyper HTTP/1
-//! over controlled I/O with a paused clock. Each allocation's destructor records
-//! what it held and whether it read as zero while still live.
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 use super::buffer::probe;
@@ -18,17 +15,12 @@ const BUDGET: Duration = Duration::from_secs(10);
 const PART: &[u8] = b"sensitive-part";
 const CHUNKED_HEAD: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
 
-/// What the peer does after its last write.
 #[derive(Clone, Copy)]
 enum Then {
-    /// Close its sending side, so the client reads the end of the stream.
     Close,
-    /// Keep the connection open until the client drops it.
     Hold,
 }
 
-/// Answer the one request with `writes`, letting the client read each one
-/// before the next, and return every byte the client ever sent.
 fn serve(mut io: DuplexStream, writes: Vec<Vec<u8>>, then: Then) -> JoinHandle<Vec<u8>> {
     tokio::spawn(async move {
         let mut received = Vec::new();
@@ -40,7 +32,6 @@ fn serve(mut io: DuplexStream, writes: Vec<Vec<u8>>, then: Then) -> JoinHandle<V
         }
         for bytes in writes {
             io.write_all(&bytes).await.unwrap();
-            // The paused clock advances only after the exchange has gone idle.
             sleep(Duration::from_millis(1)).await;
         }
         if matches!(then, Then::Close) {
@@ -51,7 +42,6 @@ fn serve(mut io: DuplexStream, writes: Vec<Vec<u8>>, then: Then) -> JoinHandle<V
     })
 }
 
-/// One exchange through the production `send_on`, under a `BUDGET` deadline.
 async fn exchange<C>(io: DuplexStream, limit: usize, cancelled: C) -> Exchange
 where
     C: Future<Output = ()>,
@@ -72,7 +62,6 @@ where
     send_on(connected, request, &gate, limit, timer, cancelled).await
 }
 
-/// Serve `writes` to one exchange. Returns its outcome and what the peer read.
 async fn outcome<C>(
     writes: Vec<Vec<u8>>,
     then: Then,
@@ -97,7 +86,6 @@ fn assert_one_request(received: &[u8]) {
     );
 }
 
-/// The status survives the body result, and exactly one request was sent.
 fn assert_responded(outcome: &Exchange, label: &str, status: StatusCode, received: &[u8]) {
     assert_eq!(outcome.label(), label, "{outcome:?}");
     let Exchange::Responded(response) = outcome else {
@@ -140,7 +128,6 @@ async fn a_complete_body_is_wiped_only_when_its_last_view_is_released() {
     assert!(probe::take().is_empty(), "a remaining view keeps the owner");
     assert_eq!(slice, "body");
     drop(slice);
-    // The allocation is the declared length, not the response limit.
     assert_eq!(probe::take(), [probe::wiped(body, body.len())]);
 }
 
@@ -236,8 +223,6 @@ async fn dropping_the_exchange_after_partial_accumulation_wipes_the_bytes() {
     assert_one_request(&peer.await.unwrap());
 }
 
-/// A peer's declared length alone cannot make the exchange allocate more than
-/// the cap, whatever the response limit allows.
 #[tokio::test(start_paused = true)]
 async fn a_declared_body_preallocates_no_more_than_the_cap() {
     probe::take();

@@ -36,7 +36,6 @@ impl Write for Buffer {
     }
 }
 
-/// An INFO fmt subscriber that writes to memory and logs `span_events`.
 fn capture(span_events: FmtSpan) -> (Buffer, tracing::Dispatch) {
     let output = Buffer(Arc::new(Mutex::new(Vec::new())));
     let writer = output.clone();
@@ -80,8 +79,6 @@ fn cancelled_blocking_join_maps_to_not_started() {
                 drop(marker);
             }
         });
-        // A queued task is only marked cancelled; the busy worker later
-        // destroys it unstarted instead of running it.
         queued.abort();
         drop(release);
         occupant.await.unwrap();
@@ -107,7 +104,6 @@ async fn panicked_blocking_join_maps_to_its_retained_payload() {
     );
 }
 
-/// Records how many permits were free when the closure's capture was destroyed.
 struct Probe {
     semaphore: Arc<Semaphore>,
     seen: Arc<AtomicUsize>,
@@ -146,15 +142,12 @@ fn probed_call(
 
 #[test]
 fn permit_outlives_work_and_its_captures() {
-    // Each permit is free once `run` returns, before Tokio could publish the
-    // outcome that is still held here.
     let (returned, semaphore, seen) = probed_call(|| 7);
     let delivered = returned.run();
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert_eq!(semaphore.available_permits(), 1);
     assert!(matches!(delivered.into_outcome(), Ok(7)));
 
-    // The unwind is caught as the outcome instead of escaping into Tokio.
     let (unwound, semaphore, seen) = probed_call(|| panic!("blocking defect"));
     let delivered = unwound.run();
     assert_eq!(seen.load(Ordering::SeqCst), 0);
@@ -167,7 +160,6 @@ fn permit_outlives_work_and_its_captures() {
     assert_eq!(semaphore.available_permits(), 1);
 }
 
-/// Emits an event when Tokio would destroy an unstarted closure's capture.
 struct Announce;
 
 impl Drop for Announce {
@@ -194,7 +186,6 @@ fn work_and_unrun_work_use_the_captured_dispatcher_and_span() {
         );
         (ran, unrun)
     });
-    // Neither thread has a default subscriber of its own.
     std::thread::spawn(move || ran.run()).join().unwrap();
     std::thread::spawn(move || drop(unrun)).join().unwrap();
     assert_eq!(semaphore.available_permits(), 2);
@@ -238,7 +229,6 @@ async fn recheck_refuses_a_cancelled_or_expired_context_and_releases_the_permit(
     assert_eq!(semaphore.available_permits(), 1);
 }
 
-/// Close lines of `name` itself, not of its `batter.blocking_work` child.
 fn closes_of(text: &str, name: &str) -> usize {
     let own = format!("{name}: ");
     text.lines()
@@ -251,7 +241,6 @@ fn span_destruction_releases_the_callers_span_under_the_captured_dispatcher() {
     let (output, dispatch) = capture(FmtSpan::CLOSE);
     let semaphore = Arc::new(Semaphore::new(2));
     let (ran, unrun) = tracing::dispatcher::with_default(&dispatch, || {
-        // Each caller span is dropped here, so only its child keeps it open.
         let ran = tracing::info_span!("caller.ran").in_scope(|| {
             BlockingCall::new(|| 7_u8, semaphore.clone().try_acquire_owned().unwrap())
         });
@@ -260,8 +249,6 @@ fn span_destruction_releases_the_callers_span_under_the_captured_dispatcher() {
         });
         (ran, unrun)
     });
-    // A different default registry on the destroying thread would panic, or
-    // leak the caller span, if the child closed outside the captured one.
     let fallback = crate::test_dispatch::new(tracing_subscriber::registry());
     let ran = std::thread::spawn({
         let fallback = fallback.clone();
@@ -277,7 +264,6 @@ fn span_destruction_releases_the_callers_span_under_the_captured_dispatcher() {
     assert_eq!(closes_of(&text, "caller.unrun"), 1, "{text}");
 }
 
-/// Holds a span created inside the closure and logs inside it when destroyed.
 struct Leftover(tracing::Span);
 
 impl Leftover {
@@ -299,7 +285,6 @@ fn abandoned_outcomes_are_destroyed_under_the_captured_dispatcher() {
     let semaphore = Arc::new(Semaphore::new(2));
     let permit = || semaphore.clone().try_acquire_owned().unwrap();
     let (value, panic) = tracing::dispatcher::with_default(&dispatch, || {
-        // Each caller span is dropped here, so only its child keeps it open.
         let value = tracing::info_span!("caller.value")
             .in_scope(|| BlockingCall::new(Leftover::new, permit()));
         let panic = tracing::info_span!("caller.panic").in_scope(|| {
@@ -310,14 +295,11 @@ fn abandoned_outcomes_are_destroyed_under_the_captured_dispatcher() {
         });
         (value, panic)
     });
-    // Tokio's blocking threads have no default dispatcher of their own.
     let value = std::thread::spawn(move || value.run()).join().unwrap();
     let panic = std::thread::spawn(move || panic.run()).join().unwrap();
     assert_eq!(semaphore.available_permits(), 2);
     assert!(panic.outcome.as_ref().is_some_and(Result::is_err));
     assert!(!output.text().contains("undelivered outcome dropped"));
-    // As when Tokio destroys an abandoned outcome: another default registry
-    // would swallow the events and panic on, or leak, the caller's span.
     let fallback = crate::test_dispatch::new(tracing_subscriber::registry());
     std::thread::spawn(move || {
         tracing::dispatcher::with_default(&fallback, || drop((value, panic)))
@@ -335,7 +317,6 @@ fn abandoned_outcomes_are_destroyed_under_the_captured_dispatcher() {
     assert_eq!(closes_of(&text, "batter.blocking_work"), 2, "{text}");
 }
 
-/// A capture whose destructor panics with a `Leftover` payload.
 struct Explodes;
 
 impl Drop for Explodes {
@@ -368,10 +349,8 @@ fn a_capture_panic_while_destroyed_unstarted_is_retained_under_the_captured_disp
         started_rx.recv().unwrap();
         let observed = tokio::task::spawn_blocking(move || observed.run());
         let abandoned = tokio::task::spawn_blocking(move || abandoned.run());
-        // As at runtime shutdown, the busy worker destroys both unstarted.
         observed.abort();
         abandoned.abort();
-        // Nobody takes this one's panic: Tokio destroys it on its thread.
         drop(abandoned);
         drop(release);
         occupant.await.unwrap();
@@ -380,7 +359,6 @@ fn a_capture_panic_while_destroyed_unstarted_is_retained_under_the_captured_disp
             .err()
             .expect("the unstarted closure must fail")
     });
-    // Waits for the blocking thread, which destroys the abandoned payload.
     drop(runtime);
     assert_eq!(semaphore.available_permits(), 2);
     let BlockingError::Panicked(payload) = join_failure(error) else {
@@ -439,7 +417,6 @@ async fn close_keeps_a_running_closures_permit_until_it_returns() {
             bulkhead
                 .run_blocking(&context, super::Admission::Reject, move || {
                     let _ = started.send(());
-                    // A dropped sender also ends this wait.
                     let _ = release_rx.recv();
                     7_u8
                 })
@@ -449,7 +426,6 @@ async fn close_keeps_a_running_closures_permit_until_it_returns() {
     started_rx.await.unwrap();
     bulkhead.close();
     assert!(semaphore.is_closed());
-    // The closed bit does not hide permits: the running closure holds the one.
     assert_eq!(semaphore.available_permits(), 0);
     drop(release);
     assert_eq!(caller.await.unwrap().unwrap(), 7);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce the flags packages' identities, dependency direction and crate roots.
 
-ADR-016 places four packages under `crates/`: three libraries on Batter's
+ADR-017 places four packages under `crates/`: three libraries on Batter's
 release line and the operator command, which stays unpublished until its
 release-train record. The rules, each with a negative control in
 `test_flags_workspace.py`:

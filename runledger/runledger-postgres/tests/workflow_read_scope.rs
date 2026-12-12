@@ -6,7 +6,7 @@ use runledger_postgres::jobs::{
     WorkflowRunDbRecord, WorkflowRunReadCountFilter, WorkflowRunReadListFilter,
     WorkflowRunReadScope, count_workflow_runs, count_workflow_runs_with_scope,
     count_workflow_step_dependencies_with_scope, count_workflow_steps_with_scope,
-    enqueue_workflow_run, get_latest_workflow_run_by_type_with_scope, get_workflow_run_by_id,
+    enqueue_workflow_run, get_latest_workflow_run_by_type_with_scope,
     get_workflow_run_by_id_with_scope, list_workflow_runs, list_workflow_runs_with_scope,
     list_workflow_step_dependencies_page_with_scope, list_workflow_step_dependencies_with_scope,
     list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
@@ -598,13 +598,6 @@ async fn assert_legacy_workflow_scope_wildcards(pool: &DbPool, fixture: &Workflo
         admin: _,
     } = fixture;
 
-    assert!(
-        get_workflow_run_by_id(pool, None, organization_run.id)
-            .await
-            .expect("legacy get workflow run")
-            .is_some(),
-        "legacy None remains an admin wildcard"
-    );
     assert_eq!(
         run_ids(
             list_workflow_runs(

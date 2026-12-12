@@ -221,3 +221,14 @@ The HTTP integration target builds `TestFlags` fixtures, so it requires
 counts and severity, defaults/unready/stale/floor admission, and publication
 while a request is suspended. They use the sealed in-process transport; they
 do not establish real socket or TLS serving behavior.
+
+## Live verification
+
+Use a disposable PostgreSQL 18 cluster. Set `BATTER_FLAGS_POSTGRES_TEST_DATABASE_URL` and `BATTER_SQLX_ADMIN_URL` to its administrator endpoint and `DATABASE_URL` to a separate disposable database for the job test. The tests create roles and databases.
+
+```sh
+cargo test --locked -p batter-flags-postgres -p batter-flags-cli --tests -- --ignored --test-threads=1
+cargo test --locked -p batter-flags --features postgres --test control_plane_live --test invariants_live -- --ignored --test-threads=1
+cargo test --locked -p batter --features runledger,runlimit-postgres,flags-postgres --test flags_live --test grants_live -- --ignored --test-threads=1
+cargo test --locked -p batter-flags --features runledger,postgres,test-support --test jobs_live -- --ignored --test-threads=1
+```

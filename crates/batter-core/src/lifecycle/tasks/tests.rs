@@ -63,14 +63,12 @@ async fn cancelled_join_wait_keeps_each_failure_owned_and_recorded_once() {
                 Poll::Ready(())
             })
             .await;
-            // Destroy this pending waiter without destroying the owned task.
         }
         release.send(()).unwrap();
         assert_eq!(
             tasks.next_exit(&coordinator).await,
             Some(ShutdownCause::ComponentExit("component"))
         );
-        // Failure closes finite admission before the cause reaches the caller.
         assert!(matches!(
             process.try_spawn("later", |_| async { Ok::<_, Fatal<Infallible>>(()) }),
             Err(ProcessAdmissionError::Closed)
@@ -135,7 +133,6 @@ async fn finishing_unjoined_tasks_releases_ownership_without_claiming_terminatio
     assert_eq!(summary.unjoined, ["unfinished"]);
     assert!(summary.unsafe_exit);
     assert!(summary.records.is_empty());
-    // Independently observe this yielding fixture's destruction after finish.
     tokio::time::timeout(std::time::Duration::from_secs(1), ended)
         .await
         .unwrap()
@@ -163,7 +160,6 @@ async fn unjoined_component_evidence_excludes_a_finite_task_sharing_its_name() {
             })
         }),
     });
-    // Finite labels are a separate vocabulary and may match a component name.
     tasks.spawn_process(process::QueuedProcess {
         name: "lease.renewal",
         future: Box::pin(async move {
@@ -175,7 +171,5 @@ async fn unjoined_component_evidence_excludes_a_finite_task_sharing_its_name() {
     finite_ready.await.unwrap();
     let summary = tasks.finish();
     assert_eq!(summary.unjoined, ["lease.renewal", "lease.renewal"]);
-    // Component-scoped reconciliation sees exactly one entry, so a lost finite
-    // task cannot overwrite a joined component's published completion.
     assert_eq!(summary.unjoined_components, ["lease.renewal"]);
 }

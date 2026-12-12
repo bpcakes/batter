@@ -186,8 +186,6 @@ impl<E, R, T> Drop for StartingSupervisor<E, R, T> {
         if let Some(handle) = &self.handle {
             handle.request();
         }
-        // A running owner already queued in receiver is dropped after this
-        // method and requests drain too; the native owned driver remains alive.
     }
 }
 
@@ -229,7 +227,6 @@ where
             Err(error) => StartupOutcome::Failed(error.clone()),
         };
         publication.send_replace(Some(observation));
-        // Failed delivery drops the driver owner and requests native drain.
         drop(handoff.send(result));
     };
     drop(tokio::spawn(scoped_dispatch::scope(

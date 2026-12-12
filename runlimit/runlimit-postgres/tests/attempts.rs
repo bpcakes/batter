@@ -7,6 +7,8 @@
 )]
 #[path = "attempts/cleanup.rs"]
 mod cleanup;
+#[path = "attempts/lock_timeout.rs"]
+mod lock_timeout;
 mod support;
 
 use runlimit_core::{
@@ -23,7 +25,6 @@ use runlimit_postgres::{
 use std::time::Duration;
 use support::IsolatedSchema;
 
-/// An isolated schema with the attempt migration installed.
 async fn database() -> IsolatedSchema {
     let db = IsolatedSchema::create("attempt", 20).await;
     PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
@@ -86,9 +87,6 @@ async fn failure_escalation_cap_and_success_reset() {
     db.teardown().await;
 }
 
-// The generated `capacity_shard` column and the Rust shard helper that locks
-// and counts it are one protocol: the attempt vectors in runlimit-core and the
-// `protocol.rs` shard vector give 0x38 ^ 0xc6 for this policy and subject.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn stored_capacity_shard_matches_the_protocol_vector() {
@@ -404,7 +402,7 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
             .unwrap(),
         StagedAttemptCompletion::Applied(_)
     ));
-    drop(tx); // SQLx queues rollback; no completion is published by the owner.
+    drop(tx);
     assert!(matches!(
         limiter.admit(s).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::Busy { .. })
@@ -451,8 +449,6 @@ async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval(
         .execute(&db.pool)
         .await
         .unwrap();
-    // Bounded cleanup finds slot 0, but slot 1 is still live. With a new cap of
-    // one, that retained row consumes the entire capacity even outside 0..1.
     assert!(matches!(
         narrow
             .admit(h.hash_attempt_for(&p, &others[1]))
@@ -485,7 +481,6 @@ async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval(
             .unwrap(),
         AttemptCompletionResult::Applied(_)
     ));
-    // Once all retained state is quiet-expired, the lower bound admits a row.
     sqlx::query("UPDATE runlimit_attempts SET last_failure_ms=0,lease_until_ms=CASE WHEN lease_until_ms IS NULL THEN NULL ELSE 0 END").execute(&db.pool).await.unwrap();
     drop(receipt(
         narrow
@@ -746,8 +741,6 @@ async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
         .await
         .unwrap();
     assert_eq!(xid_before, xid_after);
-    // The lease is now expired, and the savepoint has reverted the private
-    // token rotation. Reacquiring the row under the same XID cannot revive it.
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0,failures=2")
         .execute(&mut *outer)
         .await

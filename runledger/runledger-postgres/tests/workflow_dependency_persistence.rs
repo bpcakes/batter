@@ -531,14 +531,16 @@ async fn malformed_cross_run_dependencies_fail_closed_before_dependent_mutation(
     assert_cross_run_completion_rejected(&pool, &mut listener, source_run_id, dependent_step_id)
         .await;
 
-    // SQLx waits for every checked-out connection, including an idle listener, on close.
+    // Closing the pool waits for the listener's checked-out connection.
+    // Dropping the database is a separate PostgreSQL operation with its own latency.
     drop(listener);
-    timeout(
-        Duration::from_secs(5),
-        teardown_ephemeral_pool(pool, database),
-    )
-    .await
-    .expect("close the pool after releasing the listener");
+    let pool_closed = timeout(Duration::from_secs(5), pool.close()).await;
+    drop(pool);
+    let teardown = timeout(Duration::from_secs(30), database.teardown()).await;
+    pool_closed.expect("close the pool after releasing the listener");
+    teardown
+        .expect("drop the workflow database within the teardown timeout")
+        .expect("drop the workflow database");
 }
 
 #[tokio::test]

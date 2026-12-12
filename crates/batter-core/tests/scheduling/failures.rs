@@ -130,7 +130,6 @@ async fn errors_inner(case: Case, delay: u64) {
     for _ in 0..4 {
         ready.recv().await.unwrap();
     }
-    // All errors were admitted before any failure can close admission.
     case.event("four-failures-parked");
     gate.add_permits(4);
     drop(receipts.pop().unwrap());

@@ -10,14 +10,15 @@ use axum::{
     routing::get,
 };
 use batter_axum::{
-    HttpFailure, RequestPolicy, ResponseConstructionBudget,
-    low_level::{liveness, readiness, request_scope},
+    HttpFailure, ReadinessPolicy, RequestPolicy, ResponseConstructionBudget,
+    low_level::{dependency_readiness, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle,
     operation::{Interruption, OperationContext},
 };
 use std::{
+    convert::Infallible,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -50,7 +51,7 @@ fn application(handle: ShutdownHandle) -> Router {
                 handle.operation_admission(),
                 response_budget(Duration::from_secs(1)),
             ),
-            request_scope,
+            request_admission,
         ))
 }
 
@@ -131,7 +132,7 @@ async fn drain_during_handler_does_not_interrupt_admitted_request() {
                 handle.operation_admission(),
                 response_budget(Duration::from_secs(1)),
             ),
-            request_scope,
+            request_admission,
         ));
     assert_eq!(
         router.oneshot(request("/work")).await.unwrap().status(),
@@ -155,7 +156,7 @@ async fn total_handler_deadline_returns_sanitized_problem() {
                 handle.operation_admission(),
                 response_budget(Duration::from_secs(1)),
             ),
-            request_scope,
+            request_admission,
         ));
     let response = router.oneshot(request("/slow")).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -189,7 +190,7 @@ async fn request_context_is_cancelled_after_response_construction() {
                 handle.operation_admission(),
                 response_budget(Duration::from_secs(1)),
             ),
-            request_scope,
+            request_admission,
         ));
     router.oneshot(request("/work")).await.unwrap();
     assert_eq!(
@@ -203,9 +204,9 @@ async fn probes_remain_reachable_without_readiness() {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
     let router = application(handle.clone()).merge(
         Router::new()
-            .route("/live", get(liveness))
-            .route("/ready", get(readiness))
-            .with_state(handle.status()),
+            .route("/live", get(|| async { StatusCode::OK }))
+            .route("/ready", get(dependency_readiness::<Infallible>))
+            .with_state(ReadinessPolicy::lifecycle_only(handle.status())),
     );
     assert_eq!(
         router
@@ -259,7 +260,6 @@ fn application_policy(handle: ShutdownHandle) -> RequestPolicy {
         response_budget(Duration::from_secs(1)),
     )
     .with_failure_renderer(|failure, parts| {
-        // This is an application-provided extension, not a client header.
         let request_id = parts.extensions.get::<TrustedRequestId>().unwrap().0;
         (
             failure.status(),
@@ -308,7 +308,7 @@ async fn readiness_and_drain_rejections_use_application_renderer_without_respons
             handle.request();
         }
         let router = Router::new().route("/work", get(rejected_handler)).layer(
-            middleware::from_fn_with_state(application_policy(handle), request_scope),
+            middleware::from_fn_with_state(application_policy(handle), request_admission),
         );
         let response = router.oneshot(correlated_request()).await.unwrap();
         assert_application_failure(response, "service_unavailable").await;
@@ -322,7 +322,6 @@ async fn timeout_renderer_keeps_original_trusted_metadata_after_handler_takes_th
         .route(
             "/work",
             get(|mut request: Request<Body>| async move {
-                // The renderer must retain the original snapshot independently.
                 request.extensions_mut().remove::<TrustedRequestId>();
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 "late"
@@ -330,7 +329,7 @@ async fn timeout_renderer_keeps_original_trusted_metadata_after_handler_takes_th
         )
         .layer(middleware::from_fn_with_state(
             application_policy(handle),
-            request_scope,
+            request_admission,
         ));
     let response = router.oneshot(correlated_request()).await.unwrap();
     assert_application_failure(response, "deadline_exceeded").await;
@@ -353,7 +352,7 @@ async fn custom_renderer_owns_status_and_headers_as_well_as_the_error_body() {
     });
     let router = Router::new()
         .route("/work", get(|| async { "not called" }))
-        .layer(middleware::from_fn_with_state(policy, request_scope));
+        .layer(middleware::from_fn_with_state(policy, request_admission));
     let response = router.oneshot(request("/work")).await.unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
@@ -412,7 +411,7 @@ async fn forced_process_cancellation_uses_application_renderer_with_original_cor
         )
         .layer(middleware::from_fn_with_state(
             application_policy(handle),
-            request_scope,
+            request_admission,
         ));
     let response = router.oneshot(correlated_request()).await.unwrap();
     assert_application_failure(response, "operation_cancelled").await;

@@ -1,22 +1,12 @@
-//! Catalog reads shared by managed-object apply and verification.
-//!
-//! Both phases must reach the same conclusions from the same catalog state, so
-//! identity resolution, ledger shape and definition rendering live here once.
-//! Identities are resolved by catalog joins rather than `regprocedure` input,
-//! so no schema `USAGE` is needed and no search path can redirect a name.
-
 use super::{Identity, MAX_MANAGED_OBJECTS, ManagedObjectKind, ManagedObjectManifest};
 use crate::verification::{QualifiedName, RoutineSignature, RoutineType};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Rows one catalog read may return before capacity is exceeded. Routine
-/// resolution returns every overload of every declared or retired name, so this
-/// is ten times the manifest bound.
+// 10x manifest bound because routine resolution returns all overloads.
 const MAX_CATALOG_ROWS: usize = 100_000;
 
-/// A bounded catalog read failed natively or exceeded its row capacity.
 #[derive(Debug)]
 pub(crate) enum CatalogError {
     Native(sqlx::Error),
@@ -29,16 +19,8 @@ impl From<sqlx::Error> for CatalogError {
     }
 }
 
-/// Session settings that change `pg_get_functiondef`/`pg_get_triggerdef` text.
-///
-/// Type and function names are qualified relative to `search_path`; constants
-/// in defaults, bodies and `WHEN` clauses render through date, interval, time
-/// zone, float, money and string settings; `quote_all_identifiers` changes
-/// quoting. Apply and verification render under these fixed values so session
-/// or role defaults cannot turn an unchanged definition into drift. Apply also
-/// runs every library-built statement under them, so a session search path
-/// cannot redirect a catalog helper; only application sources run under the
-/// session's own values.
+// Pin GUCs that affect `pg_get_functiondef`/`pg_get_triggerdef` rendering and
+// search_path so session defaults cannot cause false drift or hijack helpers.
 const RENDER_SETTINGS: [(&str, &str); 9] = [
     ("search_path", "pg_catalog, pg_temp"),
     ("datestyle", "ISO, YMD"),
@@ -51,14 +33,12 @@ const RENDER_SETTINGS: [(&str, &str); 9] = [
     ("lc_monetary", "C"),
 ];
 
-/// Transaction-local canonical settings and the session values they replaced.
 #[must_use = "restore the saved settings before running application SQL"]
 pub(crate) struct RenderSettings {
     saved: Vec<String>,
 }
 
 impl RenderSettings {
-    /// Save the current values and switch to the canonical ones.
     pub(crate) async fn apply(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
         let names = RENDER_SETTINGS.map(|(name, _)| name);
         let saved = sqlx::query_scalar::<_, Vec<String>>(
@@ -76,12 +56,10 @@ impl RenderSettings {
         Ok(settings)
     }
 
-    /// Switch back to the canonical values after [`Self::restore`].
     pub(crate) async fn reapply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
         set_local(connection, &RENDER_SETTINGS.map(|(_, value)| value)).await
     }
 
-    /// Return to the saved session values, for example to run application SQL.
     pub(crate) async fn restore(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
         set_local(connection, &self.saved).await
     }
@@ -106,17 +84,12 @@ async fn set_local(
     .map(|_| ())
 }
 
-/// The exact ledger contract, or the first reason a relation violates it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LedgerShape {
     Exact,
-    /// The pre-release-fence, five-column ledger. Apply requires baseline adoption.
     Legacy,
-    /// Row-level security could hide or filter ledger rows.
     RowSecurity,
-    /// The relation is an inheritance parent or child.
     Inherited,
-    /// The relation kind, columns, types, nullability or primary key differ.
     Mismatch,
 }
 
@@ -142,8 +115,6 @@ pub(crate) fn create_ledger_sql(ledger: &QualifiedName) -> String {
     )
 }
 
-/// Resolve a relation's oid and `relkind` by exact schema and name in the
-/// current catalog snapshot: the managed ledger, or a managed trigger's table.
 pub(crate) async fn named_relation(
     connection: &mut PgConnection,
     ledger: &QualifiedName,
@@ -241,7 +212,6 @@ fn shape_matches_columns(
         && primary_keys == [vec!["identity".to_owned()]]
 }
 
-/// One ledger row as written by apply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LedgerRow {
     pub(crate) identity: String,
@@ -251,7 +221,6 @@ pub(crate) struct LedgerRow {
     pub(crate) release_revision: i64,
 }
 
-/// Read every ledger row, bounded by the manifest capacity plus the set row.
 pub(crate) async fn load_ledger_rows(
     connection: &mut PgConnection,
     ledger: &QualifiedName,
@@ -284,16 +253,13 @@ pub(crate) async fn load_ledger_rows(
         .collect())
 }
 
-/// One routine or trigger found in the catalog for a declared identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LiveObject {
     pub(crate) oid: i64,
     pub(crate) kind: Option<ManagedObjectKind>,
-    /// Written by the current transaction. Always false when not requested.
     pub(crate) touched: bool,
 }
 
-/// Whether resolution also reports rows the current transaction wrote.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Touched {
     Report,
@@ -311,7 +277,6 @@ type RoutineRow = (
     Vec<bool>,
 );
 
-/// Resolve every routine named by `(schema, name)` and key it by canonical identity.
 pub(crate) async fn resolve_routines(
     connection: &mut PgConnection,
     names: &[(&str, &str)],
@@ -348,8 +313,6 @@ pub(crate) async fn resolve_routines(
                 }
             })
             .collect::<Result<Vec<_>, _>>();
-        // Catalog names outside the bounded identifier model cannot equal a
-        // declared identity, so they are simply not candidates.
         let Ok(signature) = arguments.and_then(|args| RoutineSignature::new(schema, name, args))
         else {
             continue;
@@ -409,11 +372,6 @@ macro_rules! concat_routines {
 const ROUTINES: &str = concat_routines!("false");
 const ROUTINES_TOUCHED: &str = concat_routines!("p.xmin = pg_catalog.pg_current_xact_id()::xid");
 
-/// Resolve every named user trigger and key it by canonical identity.
-///
-/// A trigger with a `pg_constraint` row (`tgconstraint <> 0`) is a constraint
-/// trigger; internal triggers, such as those enforcing foreign keys, are
-/// excluded.
 pub(crate) async fn resolve_triggers(
     connection: &mut PgConnection,
     keys: &[(&str, &str, &str)],
@@ -487,23 +445,8 @@ macro_rules! concat_triggers {
 const TRIGGERS: &str = concat_triggers!("false");
 const TRIGGERS_TOUCHED: &str = concat_triggers!("t.xmin = pg_catalog.pg_current_xact_id()::xid");
 
-/// The relations apply's trigger statements lock for `requests`, which maps
-/// each table, by schema and name, to whether a trigger on it is dropped, as
-/// quoted `LOCK TABLE ONLY` targets with whether any request needs
-/// `ACCESS EXCLUSIVE` on them. The walk starts once from every request, so a
-/// map keyed by table keeps a table that several triggers share from
-/// multiplying the rows it expands.
-///
-/// A requested ordinary or partitioned table stands for itself and, when
-/// partitioned, every partition of its tree, which a row trigger's statements
-/// lock as well. The tree is walked through `pg_inherits`, because
-/// `pg_partition_tree` would take `ACCESS SHARE` on every partition and hold
-/// it until commit. The relations are ordered so that every partitioned table
-/// precedes its partitions: by how many relations `pg_partition_ancestors`
-/// lists (a partition with its ancestors, nothing for a table outside any
-/// partition tree), then by name. Views and foreign tables, including foreign
-/// partitions, are left out: `LOCK TABLE` would extend to a view's base
-/// relations and refuses a foreign table.
+// Walk partitions via `pg_inherits` (not `pg_partition_tree`, which holds
+// ACCESS SHARE until commit), parent-before-child, excluding views/foreign tables.
 pub(crate) async fn lockable_tables_in_lock_order(
     connection: &mut PgConnection,
     requests: &BTreeMap<(&str, &str), bool>,
@@ -547,11 +490,6 @@ pub(crate) async fn lockable_tables_in_lock_order(
     .await
 }
 
-/// The ordinary and partitioned tables of each partition tree among
-/// `tables`, as the 1-based position of the requested table and the member's
-/// quoted name: the requested table itself and, below a partitioned table,
-/// every partition, walked through `pg_inherits` without taking a lock, as in
-/// [`lockable_tables_in_lock_order`]. One query serves every table.
 pub(crate) async fn partition_tree_members(
     connection: &mut PgConnection,
     tables: &[(&str, &str)],
@@ -589,7 +527,6 @@ pub(crate) async fn partition_tree_members(
     .await
 }
 
-/// Resolve every declared entry and retirement of `manifest`.
 pub(crate) async fn resolve_live(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -623,7 +560,6 @@ pub(crate) async fn resolve_live(
     Ok(live)
 }
 
-/// SHA-256 of each object's rendered definition, under [`RenderSettings`].
 pub(crate) async fn render_hashes(
     connection: &mut PgConnection,
     objects: impl IntoIterator<Item = (i64, ManagedObjectKind)>,
@@ -672,7 +608,6 @@ pub(crate) async fn render_hashes(
     Ok(hashes)
 }
 
-/// Routines among `oids` on which `PUBLIC` holds `EXECUTE`, including by default.
 pub(crate) async fn public_execute_holders(
     connection: &mut PgConnection,
     oids: &[i64],
@@ -694,7 +629,6 @@ pub(crate) async fn public_execute_holders(
     Ok(rows.into_iter().collect())
 }
 
-/// Digest of every entry's rendered definition hash, in sorted identity order.
 pub(crate) fn rendered_set_digest<'a>(
     hashes: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> [u8; 32] {

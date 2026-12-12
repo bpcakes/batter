@@ -1,5 +1,3 @@
-//! Native Runledger operations under their selected grants.
-
 use super::policy::{Composition, PublicPolicy};
 use super::schema;
 use super::support::{
@@ -13,14 +11,8 @@ use batter::runledger::native::postgres::{Error as NativeError, RequiredIntentEr
 use batter::runledger::{PgAtomicError, run_atomic};
 use batter::sqlx::PgScopeError;
 
-/// The native stable code for a differing request under an existing key.
 const INTENT_CONFLICT_CODE: &str = "job.intent_idempotency_conflict";
 
-/// The classified code a rejected required-intent recording carries, if any.
-///
-/// Matching the stable code rather than the message keeps the assertion
-/// independent of wording, and distinguishes the conflict this case stages from
-/// a permission refusal that arrives through the same variant.
 fn conflict_code<T>(
     outcome: &std::result::Result<T, PgAtomicError<T, PgScopeError<RequiredIntentError>>>,
 ) -> Option<&'static str> {
@@ -68,8 +60,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
                     intent
                 }
             };
-            // A first recording, then an exact duplicate, each inside its own
-            // transaction. These transactions write no application relation.
             let first = run_atomic(&database, async |mut scope| {
                 let intent = build();
                 scope.record_required_job_enqueue_intent(&intent).await
@@ -87,7 +77,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
                 "an exact duplicate request produced a second intent",
             )?;
 
-            // A different request under the same key must conflict.
             let conflicting = serde_json::json!({"note": "Different"});
             let conflict = run_atomic(&database, async |mut scope| {
                 let intent = JobEnqueueIntent::new(
@@ -103,14 +92,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
                 scope.record_required_job_enqueue_intent(&intent).await
             })
             .await;
-            // The rejection has to be the idempotency conflict itself. A bare
-            // `Rejected` also covers a permission refusal, which would make a
-            // missing privilege read as correct conflict handling, so this
-            // asserts the native error's own stable code. The native layer
-            // reports a differing request under an existing key as a storage
-            // error carrying that classified conflict, not as
-            // `RequiredIntentError::Conflict`, which is reserved for an
-            // already-conflicted outcome the call returned successfully.
             require!(
                 conflict_code(&conflict) == Some(INTENT_CONFLICT_CODE),
                 &format!(
@@ -118,7 +99,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
                 ),
             )?;
 
-            // A rejected scope rolls back the intent it recorded.
             let rolled_back_key = format!("{key}-rolled-back");
             let rolled_back = run_atomic(&database, async |mut scope| {
                 let intent = JobEnqueueIntent::new(
@@ -138,10 +118,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
                 Err::<(), CaseRejection>(CaseRejection::Application("application rejected"))
             })
             .await;
-            // Only the case's own rejection proves the rollback path. A native
-            // failure recording the probe also arrives as `Rejected`, and the
-            // absence check below would then pass because nothing was ever
-            // inserted, reporting rollback evidence the run never reached.
             require!(
                 matches!(
                     rolled_back,
@@ -159,8 +135,6 @@ async fn intent_submission_records_duplicates_conflicts_and_rolls_back_in_both_s
             require!(!retained, "a rolled-back intent survived its transaction")?;
         }
 
-        // An intent-submission login cannot read the decoded payload, promote,
-        // claim, or synchronize the catalog.
         for forbidden in [
             format!("SELECT payload FROM {}.job_enqueue_intents", quote(&jobs)),
             format!(

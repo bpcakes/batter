@@ -29,7 +29,6 @@ pub async fn reap_expired_leases(
     limit: i64,
     default_retry_delay_ms: i32,
 ) -> Result<i64> {
-    validate_positive_retry_delay(default_retry_delay_ms)?;
     let result =
         reap_expired_leases_with_terminal_records(pool, limit, default_retry_delay_ms).await?;
     Ok(result.processed)
@@ -192,8 +191,6 @@ async fn defer_failed_row(
     error: &Error,
 ) -> Result<()> {
     log_sanitized_deferred_row_error(row, error);
-    // No workflow-step writes occur for a failed preparation. Keep the same
-    // per-row postponement and evidence as a rolled-back processing failure.
     sqlx::query!(
         "UPDATE job_queue
                      SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),

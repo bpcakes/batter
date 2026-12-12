@@ -1,6 +1,3 @@
-//! Routers built outside `GuardedRouter` serve only their declared routes,
-//! inside their group's policy.
-
 use super::{
     capture::Capture,
     support::{
@@ -39,9 +36,6 @@ fn undeclared_route(calls: &Arc<AtomicUsize>) -> MethodRouter<Catalog> {
     })
 }
 
-/// A stateful router as another router builder would produce it, with one
-/// undeclared route inside the declared paths, one outside them, and its own
-/// fallback. `undeclared` counts calls to everything the inventory omits.
 fn catalog(undeclared: &Arc<AtomicUsize>) -> Router<Catalog> {
     let fallback = undeclared.clone();
     Router::new()
@@ -112,11 +106,9 @@ async fn admitted_router_serves_declared_routes_inside_its_group_policy() {
     let (status, headers, body) = call(&app, request(Method::GET, "/items")).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "catalog"));
     assert_private(&headers, "no-referrer");
-    // Native routing runs once: one path parameter and one matched pattern.
     let (status, _, body) = call(&app, request(Method::GET, "/items/7")).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "7:/items/{id}"));
 
-    // The group's mutation checks and method handling cover the admitted routes.
     let cross_site = from_origin(Method::PUT, "/items/7", "https://attacker.example");
     let (status, headers, body) = call(&app, cross_site).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -126,7 +118,6 @@ async fn admitted_router_serves_declared_routes_inside_its_group_policy() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert_private(&headers, "no-referrer");
 
-    // Undeclared routes and the router's own fallback never serve a request.
     for path in ["/items/featured", "/hidden", "/missing"] {
         let (status, headers, body) = call(&app, request(Method::GET, path)).await;
         assert_eq!(
@@ -211,7 +202,6 @@ async fn nesting_merging_and_layers_carry_the_admitted_router() {
     }
     assert_eq!(count(&undeclared), 0);
 
-    // A route layer applied to an admitted router alone needs no native route.
     let alone = declared_catalog(&undeclared).route_layer(middleware::map_response(route_tag));
     let app = HttpBoundary::new(request_policy(&ready_handle(), SECOND))
         .assemble(alone)
@@ -283,7 +273,6 @@ async fn a_slash_named_capture_extracts_its_value() {
     assert_eq!((status, body.as_str()), (StatusCode::OK, "7"));
 }
 
-/// A layer that counts how often Axum builds the service it wraps.
 #[derive(Clone)]
 struct CountBuilds(Arc<AtomicUsize>);
 
@@ -301,7 +290,6 @@ async fn served_requests_reuse_layers_built_before_serving() {
     for admitted in [false, true] {
         let builds = Arc::new(AtomicUsize::new(0));
         let handle = ready_handle();
-        // A handler fallback, unlike Axum's default one, is layered lazily.
         let default = default_routes().layer(CountBuilds(builds.clone()));
         let mut boundary = HttpBoundary::new(request_policy(&handle, SECOND));
         if admitted {
@@ -314,7 +302,6 @@ async fn served_requests_reuse_layers_built_before_serving() {
             let group = RouteGroup::new("items", request_policy(&handle, SECOND), items);
             boundary = boundary.with_group(group).unwrap();
         }
-        // The client prepares the router once, as a served router is prepared.
         let app = boundary.assemble(default).await.unwrap().in_process();
         let built = count(&builds);
         for path in ["/work", "/items/7", "/work", "/items/8", "/missing"] {
