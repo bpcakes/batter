@@ -2,15 +2,17 @@
 
 mod git;
 mod migrations;
+mod schema;
 
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
     name = "batter",
     version,
-    about = "Manage complete SQLx migration bundles"
+    about = "Inspect SQLx migrations and current PostgreSQL schemas"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -21,12 +23,19 @@ struct Arguments {
 enum Command {
     #[command(about = "Manage one SQLx migration bundle.")]
     Migrations(migrations::Arguments),
+    #[command(about = "Inspect the current PostgreSQL schema offline")]
+    Schema(schema::Arguments),
 }
 
-/// Run the CLI with process arguments and return an exit code suitable for main.
-pub fn run() -> ExitCode {
-    let result = match Arguments::parse().command {
+/// Run with the executable's arguments and inherited variable names.
+/// The setup command filters database settings without receiving their values here.
+pub fn run(
+    args: impl IntoIterator<Item = OsString>,
+    keys: impl Iterator<Item = OsString>,
+) -> ExitCode {
+    let result = match Arguments::parse_from(args).command {
         Command::Migrations(args) => args.execute(),
+        Command::Schema(args) => args.execute(keys),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

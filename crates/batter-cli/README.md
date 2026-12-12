@@ -1,6 +1,10 @@
 # Batter CLI
 
-Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. A consumer can instead depend on `batter-cli` in a small tools package and use `fn main() -> std::process::ExitCode { batter_cli::run() }`. This keeps the tool and [build helper](../batter-migrations/README.md) on the same lockfile.
+Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. A consumer can instead depend on `batter-cli` in a small tools package and call `batter_cli::run(std::env::args_os(), std::env::vars_os().map(|(key, _)| key))` from its entrypoint. This keeps the tool and [build helper](../batter-migrations/README.md) on the same lockfile.
+
+## Look up the current schema
+
+Use `batter schema table public.accounts` for current columns and keys. Ask for `--references`, `--policies` or `--triggers` to investigate dependencies. [Configure a disposable setup](schema.md) and run `batter schema refresh` to build the local index. Lookups work offline and reject stale inputs.
 
 ## Read the complete migration history
 

@@ -138,3 +138,31 @@ fn snapshot(path: &Path, revision: &str, include: impl Fn(&str) -> bool) -> Resu
         Catalog::plain(temp.path())
     }
 }
+
+pub(crate) fn revision(
+    paths: &std::collections::BTreeSet<std::path::PathBuf>,
+    digest: &str,
+) -> Result<String> {
+    let Ok(head) = commit("HEAD") else {
+        return Ok(format!("worktree-{}", &digest[..12]));
+    };
+    let status = Command::new("git")
+        .args([
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+        ])
+        .args(paths)
+        .output()?;
+    ensure!(
+        status.status.success(),
+        "failed to determine worktree status"
+    );
+    if status.stdout.is_empty() {
+        Ok(head)
+    } else {
+        Ok(format!("{head}+dirty-{}", &digest[..12]))
+    }
+}
