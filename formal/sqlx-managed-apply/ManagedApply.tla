@@ -330,10 +330,11 @@ Lock(a) ==
   /\ Step(a, IF AuthorizeBeforeMigrate THEN "check" ELSE "setup")
   /\ UNCHANGED <<manifest, pending, database, exclusive, flight, overlapped, verifier>>
 
-\* release::refuse_before_migrations: read the committed manifest row before
-\* the migrator runs.
+\* release::refuse_before_migrations: lock ACCESS SHARE when the ledger exists
+\* and read its committed manifest row before the migrator runs.
 PreAuthorize(a) ==
   /\ pc[a] = "check"
+  /\ ledger # NoLedger => exclusive = Free
   /\ IF Refused(a, ledger) THEN Return(a, "release") ELSE Step(a, "setup")
   /\ UNCHANGED <<manifest, pending, database, locks, flight, overlapped, verifier>>
 

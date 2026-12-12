@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tomllib
 
-EXCLUDED = {"target", ".git", "__pycache__"}
+EXCLUDED = {"target", ".git", "__pycache__", ".cursor"}
 AGENT_TRANSIENT = {".cache", "runtime", "tmp"}
 AGENT_MARKDOWN_ARCHIVES = {"plans", "reviews"}
 

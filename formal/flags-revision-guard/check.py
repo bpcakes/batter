@@ -15,7 +15,7 @@ def check(jar, model, config, violation=None):
         (Path(work) / MODEL.name).write_text(model)
         (Path(work) / CONFIG.name).write_text(config)
         result = subprocess.run(
-            ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "RevisionGuard"],
+            ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "1", "RevisionGuard"],
             cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
     if violation:
         if result.returncode == 0 or f"Invariant {violation} is violated" not in result.stdout:

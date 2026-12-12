@@ -23,7 +23,8 @@ __pycache__/
 # OS metadata.
 .DS_Store
 
-# Local caches and retired Jig work state.
+# Local caches, editor settings and retired Jig work state.
+.cursor/
 .agent/.cache/*
 !.agent/.cache/.gitignore
 .agent/runtime/

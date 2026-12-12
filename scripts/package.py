@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import zipfile
 
-EXCLUDED_PARTS = {".git", "target", "__pycache__", ".venv"}
+EXCLUDED_PARTS = {".git", "target", "__pycache__", ".venv", ".cursor"}
 AGENT_TRANSIENT = {".cache", "runtime", "tmp", "state", "plans"}
 
 

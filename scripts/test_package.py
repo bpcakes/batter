@@ -27,7 +27,7 @@ class ArchiveTests(unittest.TestCase):
     def test_static_package_checks_active_docs_but_not_agent_history(self):
         with tempfile.TemporaryDirectory(prefix="batter-package-check-") as directory:
             root = Path(directory)
-            for relative in [".agent/plans/old.md", ".agent/reviews/old.md"]:
+            for relative in [".agent/plans/old.md", ".agent/reviews/old.md", ".cursor/plans/old.md"]:
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("[historical evidence](/tmp/removed-evidence.json)\n")
@@ -75,7 +75,7 @@ class ArchiveTests(unittest.TestCase):
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",
-                        ".env", "target/cache.rs", "validation/local/check.json",
+                        ".env", ".cursor/settings.json", "target/cache.rs", "validation/local/check.json",
                         "crates/batter/target/cache.rs", "examples/postgres-lifecycle/target/cache.rs",
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
                         "runledger/runledger-postgres/target/cache.rs",

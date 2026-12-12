@@ -93,7 +93,7 @@ def run(jar, model, config):
         (Path(work) / MODEL.name).write_text(model)
         (Path(work) / CONFIG.name).write_text(config)
         return subprocess.run(
-            ["java", "-cp", jar, "tlc2.TLC", "-workers", "auto", "ManagedApply"],
+            ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "auto", "ManagedApply"],
             cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
 
 
