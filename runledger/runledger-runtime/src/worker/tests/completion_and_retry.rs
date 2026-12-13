@@ -43,7 +43,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_success", 8).await;
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.handler_panic_successor"),
+        PANIC_SUCCESSOR,
         3,
         json!({"kind":"observer-success"}),
         "worker-observer-success",
@@ -51,7 +51,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     .await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(LoopSuccessHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, runs.clone()));
     let observer = RecordingObserver::default();
     let committed_status = Arc::new(Mutex::new(None));
     let commit_checked = Arc::new(Notify::new());
@@ -218,16 +218,21 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
 #[tokio::test]
 async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failure() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_continuation_lease_loss", 8).await;
+    let job_type = JobType::new("jobs.test.continuation_lease_loss");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.continuation_lease_loss"),
+        job_type,
         3,
         json!({"kind": "continuation-lease-loss"}),
         "worker-continuation-lease-loss",
     )
     .await;
     let mut registry = JobRegistry::new();
-    registry.register(ExpireLeaseThenContinueHandler { pool: pool.clone() });
+    registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Ok(JobCompletion::continue_now()),
+    });
     let observer = RecordingObserver::default();
 
     process_claimed_job_with_observer(
@@ -265,16 +270,21 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_lease_loss", 8).await;
     let observer = RecordingObserver::default();
 
+    let job_type = JobType::new("jobs.test.success_lease_loss");
     let (success_job_id, success_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.success_lease_loss"),
+        job_type,
         3,
         json!({"kind": "success-lease-loss"}),
         "worker-success-lease-loss",
     )
     .await;
     let mut success_registry = JobRegistry::new();
-    success_registry.register(ExpireLeaseThenSucceedHandler { pool: pool.clone() });
+    success_registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Ok(JobCompletion::success()),
+    });
     process_claimed_job_with_observer(
         pool.clone(),
         Arc::new(success_registry),
@@ -284,16 +294,24 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
     )
     .await;
 
+    let job_type = JobType::new("jobs.test.failure_lease_loss");
     let (failure_job_id, failure_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.failure_lease_loss"),
+        job_type,
         3,
         json!({"kind": "failure-lease-loss"}),
         "worker-failure-lease-loss",
     )
     .await;
     let mut failure_registry = JobRegistry::new();
-    failure_registry.register(ExpireLeaseThenFailHandler { pool: pool.clone() });
+    failure_registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Err(JobFailure::terminal(
+            "job.test.failure_after_lease_loss",
+            "failure completion should observe lease loss",
+        )),
+    });
     process_claimed_job_with_observer(
         pool.clone(),
         Arc::new(failure_registry),
@@ -471,13 +489,11 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FixedSuccessHandler {
-        job_type_name: JOB_TYPE,
-        completion: {
-            JobCompletion::success()
-                .progress(7, 10)
-                .expect("observer test progress is valid")
-        },
+    registry.register(FixedHandler {
+        job_type: JobType::new(JOB_TYPE),
+        outcome: Ok(JobCompletion::success()
+            .progress(7, 10)
+            .expect("observer test progress is valid")),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -662,9 +678,9 @@ async fn process_claimed_job_observer_reports_retryable_failure_after_commit() {
     .await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.retry_failure",
-        failure: JobFailure::retryable("job.test.retry", "retryable failure"),
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.retry_failure"),
+        outcome: Err(JobFailure::retryable("job.test.retry", "retryable failure")),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -714,13 +730,13 @@ async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit()
     let requested_retry_at = database_now(&pool).await + ChronoDuration::minutes(5);
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.absolute_retry_failure",
-        failure: JobFailure::retryable(
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.absolute_retry_failure"),
+        outcome: Err(JobFailure::retryable(
             "job.test.provider_rate_limited",
             "provider supplied an absolute reset time",
         )
-        .retry_not_before(requested_retry_at),
+        .retry_not_before(requested_retry_at)),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -774,13 +790,13 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.dead_letter_failure",
-        failure: JobFailure::retryable(
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.dead_letter_failure"),
+        outcome: Err(JobFailure::retryable(
             "job.test.retryable_exhausted",
             "retryable failure should exhaust attempts",
         )
-        .retry_not_before_delay(Duration::ZERO),
+        .retry_not_before_delay(Duration::ZERO)),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();

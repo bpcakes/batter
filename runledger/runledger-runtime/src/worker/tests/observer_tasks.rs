@@ -584,20 +584,22 @@ async fn run_worker_loop_exits_when_shutdown_sender_is_dropped() {
 #[tokio::test]
 async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_observer_shutdown", 8).await;
-    let job_type = JobType::new("jobs.test.handler_panic_successor");
 
-    register_jobs(&pool, &[job_type], 3, 30).await;
+    register_jobs(&pool, &[PANIC_SUCCESSOR], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &queued_job(job_type, &json!({"kind":"terminal-observer-shutdown"})),
+        &queued_job(
+            PANIC_SUCCESSOR,
+            &json!({"kind":"terminal-observer-shutdown"}),
+        ),
     )
     .await
     .expect("enqueue job");
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(LoopSuccessHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, runs.clone()));
 
     let observer_calls = Arc::new(AtomicUsize::new(0));
     let observer_started = Arc::new(Notify::new());
@@ -670,11 +672,7 @@ async fn run_worker_loop_shutdown_delivers_terminal_after_hanging_running_observ
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FixedSuccessHandler {
-        job_type_name: JOB_TYPE,
-        completion: JobCompletion::success(),
-        runs: runs.clone(),
-    });
+    registry.register(FixedHandler::success(JobType::new(JOB_TYPE), runs.clone()));
 
     let running_started = Arc::new(Notify::new());
     let succeeded_seen = Arc::new(Notify::new());

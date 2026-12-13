@@ -515,7 +515,7 @@ async fn process_claimed_job_aborts_before_handler_when_lease_owner_changes_pre_
 
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.pre_run_lease_loss"),
+        PRE_RUN_JOB,
         3,
         json!({"kind":"pre-run-mismatch"}),
         "worker-1",
@@ -534,7 +534,7 @@ async fn process_claimed_job_aborts_before_handler_when_lease_owner_changes_pre_
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(CountingHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PRE_RUN_JOB, runs.clone()));
 
     process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
 

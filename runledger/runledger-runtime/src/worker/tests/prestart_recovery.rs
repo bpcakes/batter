@@ -1,5 +1,7 @@
 use super::*;
 
+const PERSISTENCE_JOB: JobType<'static> = JobType::new("jobs.test.persistence_failure");
+
 #[tokio::test]
 async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_missing_lease_owner", 8).await;
@@ -7,7 +9,7 @@ async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
 
     let (job_id, mut claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.persistence_failure"),
+        PERSISTENCE_JOB,
         1,
         json!({"kind":"missing-lease-owner"}),
         "worker-missing-lease-owner",
@@ -22,7 +24,7 @@ async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(PersistenceFailureHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PERSISTENCE_JOB, runs.clone()));
 
     process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
 
@@ -54,7 +56,7 @@ async fn process_claimed_job_aborts_when_running_progress_cannot_be_persisted() 
 
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.persistence_failure"),
+        PERSISTENCE_JOB,
         3,
         json!({"kind":"running-progress-persistence-failure"}),
         "worker-persistence-failure",
@@ -64,7 +66,7 @@ async fn process_claimed_job_aborts_when_running_progress_cannot_be_persisted() 
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(PersistenceFailureHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PERSISTENCE_JOB, runs.clone()));
 
     process_claimed_job(worker_pool, Arc::new(registry), claimed_job, 30).await;
 
@@ -92,7 +94,7 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
 
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.persistence_failure"),
+        PERSISTENCE_JOB,
         3,
         json!({"kind":"release-not-applicable"}),
         "worker-release-not-applicable",
@@ -145,7 +147,7 @@ async fn strict_unstarted_claim_release_reports_identity_mismatch() {
 
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.persistence_failure"),
+        PERSISTENCE_JOB,
         3,
         json!({"kind":"release-owner-mismatch"}),
         "worker-release-owner-a",
@@ -271,7 +273,7 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
 
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.persistence_failure"),
+        PERSISTENCE_JOB,
         1,
         json!({"kind":"running-progress-reaper-requeue"}),
         "worker-persistence-failure",
@@ -281,7 +283,7 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(PersistenceFailureHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PERSISTENCE_JOB, runs.clone()));
 
     process_claimed_job(worker_pool, Arc::new(registry), claimed_job, 30).await;
 
@@ -308,9 +310,10 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
     let recovered_job = claim_one_job(&pool, "worker-persistence-retry").await;
     let runs_after_recovery = Arc::new(AtomicUsize::new(0));
     let mut recovery_registry = JobRegistry::new();
-    recovery_registry.register(PersistenceFailureHandler {
-        runs: runs_after_recovery.clone(),
-    });
+    recovery_registry.register(FixedHandler::success(
+        PERSISTENCE_JOB,
+        runs_after_recovery.clone(),
+    ));
 
     process_claimed_job(pool.clone(), Arc::new(recovery_registry), recovered_job, 30).await;
 

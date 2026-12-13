@@ -250,9 +250,9 @@ where
     let db_now_before = database_now(&pool).await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: handler_job_type,
-        failure: failure(db_now_before),
+    registry.register(FixedHandler {
+        job_type: JobType::new(handler_job_type),
+        outcome: Err(failure(db_now_before)),
         runs: runs.clone(),
     });
     if let Some((job_type, failure_code, retry_delay_ms)) = override_registration {

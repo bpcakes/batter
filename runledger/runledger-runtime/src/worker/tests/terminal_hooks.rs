@@ -428,10 +428,7 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
 
     register_jobs(
         &pool,
-        &[
-            JobType::new("jobs.test.handler_panic"),
-            JobType::new("jobs.test.handler_panic_successor"),
-        ],
+        &[JobType::new("jobs.test.handler_panic"), PANIC_SUCCESSOR],
         1,
         30,
     )
@@ -453,10 +450,7 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
         &pool,
         &JobEnqueue {
             priority: Some(100),
-            ..queued_job(
-                JobType::new("jobs.test.handler_panic_successor"),
-                &json!({"kind":"loop-success"}),
-            )
+            ..queued_job(PANIC_SUCCESSOR, &json!({"kind":"loop-success"}))
         },
     )
     .await
@@ -468,9 +462,7 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
     registry.register(PanickingHandler {
         runs: panic_runs.clone(),
     });
-    registry.register(LoopSuccessHandler {
-        runs: success_runs.clone(),
-    });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, success_runs.clone()));
 
     let config = worker_config("handler-panic-loop-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

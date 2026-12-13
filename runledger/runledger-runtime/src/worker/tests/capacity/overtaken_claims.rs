@@ -7,7 +7,9 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use super::super::super::{overtaken_claim_release_no_longer_applies, run_worker_loop};
-use super::super::{CountingHandler, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool};
+use super::super::{
+    FixedHandler, PRE_RUN_JOB, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use super::{capacity_config, enqueue_refill_jobs};
 use crate::RuntimeLoopExit;
 use crate::registry::JobRegistry;
@@ -45,7 +47,7 @@ async fn stop_worker_during_claim(pool: &PgPool, runs: Arc<AtomicUsize>) -> Runt
         .await
         .expect("lock job_queue");
     let mut registry = JobRegistry::new();
-    registry.register(CountingHandler { runs });
+    registry.register(FixedHandler::success(PRE_RUN_JOB, runs));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(run_worker_loop(
         pool.clone(),

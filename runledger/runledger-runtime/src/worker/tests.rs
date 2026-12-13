@@ -64,9 +64,8 @@ mod support;
 mod terminal_hooks;
 mod typed_execution;
 
-struct CountingHandler {
-    runs: Arc<AtomicUsize>,
-}
+const PRE_RUN_JOB: JobType<'static> = JobType::new("jobs.test.pre_run_lease_loss");
+const PANIC_SUCCESSOR: JobType<'static> = JobType::new("jobs.test.handler_panic_successor");
 
 async fn await_spawned_task<T>(
     handle: &mut JoinHandle<T>,
@@ -81,42 +80,6 @@ async fn await_spawned_task<T>(
             let _ = handle.await;
             panic!("{timeout_message}");
         }
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for CountingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.pre_run_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
-    }
-}
-
-struct PersistenceFailureHandler {
-    runs: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl JobHandler for PersistenceFailureHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.persistence_failure")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
     }
 }
 
@@ -135,30 +98,30 @@ struct ContinueThenSuccessHandler {
     executions: Arc<Mutex<Vec<ContinuationExecution>>>,
 }
 
-struct ExpireLeaseThenContinueHandler {
+struct ExpireLeaseHandler {
     pool: PgPool,
-}
-
-struct ExpireLeaseThenSucceedHandler {
-    pool: PgPool,
-}
-
-struct ExpireLeaseThenFailHandler {
-    pool: PgPool,
+    job_type: JobType<'static>,
+    outcome: Result<JobCompletion, JobFailure>,
 }
 
 struct PanickingHandler {
     runs: Arc<AtomicUsize>,
 }
 
-struct LoopSuccessHandler {
+struct FixedHandler {
+    job_type: JobType<'static>,
+    outcome: Result<JobCompletion, JobFailure>,
     runs: Arc<AtomicUsize>,
 }
 
-struct FixedSuccessHandler {
-    job_type_name: &'static str,
-    completion: JobCompletion,
-    runs: Arc<AtomicUsize>,
+impl FixedHandler {
+    fn success(job_type: JobType<'static>, runs: Arc<AtomicUsize>) -> Self {
+        Self {
+            job_type,
+            outcome: Ok(JobCompletion::success()),
+            runs,
+        }
+    }
 }
 
 struct CheckpointingDeadLetterHandler {
@@ -177,12 +140,6 @@ struct HangingDeadLetterFailureHandler {
     runs: Arc<AtomicUsize>,
     started: Arc<Notify>,
     drops: Arc<AtomicUsize>,
-}
-
-struct FailingHandler {
-    job_type_name: &'static str,
-    failure: JobFailure,
-    runs: Arc<AtomicUsize>,
 }
 
 struct HangingHandler {
@@ -359,9 +316,9 @@ impl JobHandler for ContinueThenSuccessHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenContinueHandler {
+impl JobHandler for ExpireLeaseHandler {
     fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.continuation_lease_loss")
+        self.job_type
     }
 
     async fn execute(
@@ -370,42 +327,7 @@ impl JobHandler for ExpireLeaseThenContinueHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         expire_job_lease(&self.pool, context.job_id).await;
-        Ok(JobCompletion::continue_now())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenSucceedHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.success_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        expire_job_lease(&self.pool, context.job_id).await;
-        Ok(JobCompletion::success())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenFailHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.failure_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        expire_job_lease(&self.pool, context.job_id).await;
-        Err(JobFailure::terminal(
-            "job.test.failure_after_lease_loss",
-            "failure completion should observe lease loss",
-        ))
+        self.outcome.clone()
     }
 }
 
@@ -426,9 +348,9 @@ impl JobHandler for PanickingHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for LoopSuccessHandler {
+impl JobHandler for FixedHandler {
     fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.handler_panic_successor")
+        self.job_type
     }
 
     async fn execute(
@@ -437,23 +359,7 @@ impl JobHandler for LoopSuccessHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for FixedSuccessHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(self.completion.clone())
+        self.outcome.clone()
     }
 }
 
@@ -560,22 +466,6 @@ impl JobHandler for HangingDeadLetterFailureHandler {
         };
         self.started.notify_one();
         pending::<()>().await;
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for FailingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(self.failure.clone())
     }
 }
 

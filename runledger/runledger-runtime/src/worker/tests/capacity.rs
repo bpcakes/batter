@@ -12,7 +12,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{WorkerLoop, WorkerLoopControl, run_worker_loop};
 use super::{
-    CountingHandler, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool, worker_config,
+    FixedHandler, PRE_RUN_JOB, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool,
+    worker_config,
 };
 use crate::config::JobsConfig;
 use crate::observer::JobLifecycleObservers;
@@ -20,14 +21,13 @@ use crate::registry::JobRegistry;
 use crate::settlement::TaskRegistry;
 use crate::shutdown::{self, ShutdownSignal};
 use crate::{RuntimeLoopExit, RuntimeShutdownCause};
-use runledger_core::jobs::{JobStatus, JobType};
+use runledger_core::jobs::JobStatus;
 use runledger_postgres::jobs::enqueue_job;
 
 mod overtaken_claims;
 
 const UNUSED_LAZY_POOL_URL: &str =
     "postgres://postgres:postgres@127.0.0.1:65535/runledger_worker_capacity_test";
-const REFILL_JOB_TYPE: JobType<'static> = JobType::new("jobs.test.pre_run_lease_loss");
 
 fn capacity_config(max_global_concurrency: usize, poll_interval: Duration) -> JobsConfig {
     JobsConfig {
@@ -67,16 +67,13 @@ fn saturated_worker(shutdown: watch::Receiver<bool>, tasks: TaskRegistry) -> Wor
 }
 
 async fn enqueue_refill_jobs(pool: &PgPool, jobs: usize) -> Vec<uuid::Uuid> {
-    register_jobs(pool, &[REFILL_JOB_TYPE], 1, 30).await;
+    register_jobs(pool, &[PRE_RUN_JOB], 1, 30).await;
     let mut job_ids = Vec::with_capacity(jobs);
     for index in 0..jobs {
         job_ids.push(
-            enqueue_job(
-                pool,
-                &queued_job(REFILL_JOB_TYPE, &json!({ "refill": index })),
-            )
-            .await
-            .expect("enqueue refill job"),
+            enqueue_job(pool, &queued_job(PRE_RUN_JOB, &json!({ "refill": index })))
+                .await
+                .expect("enqueue refill job"),
         );
     }
     job_ids
@@ -228,7 +225,7 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(CountingHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PRE_RUN_JOB, runs.clone()));
     let mut config = capacity_config(1, Duration::from_secs(30));
     config.claim_batch_size = 1;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
