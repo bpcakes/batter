@@ -1,4 +1,4 @@
-use runledger_core::jobs::{JobInvocation, JobStage};
+use runledger_core::jobs::JobInvocation;
 use tokio::sync::mpsc;
 
 use super::*;
@@ -189,11 +189,7 @@ fn assert_running(started: &mut Started) {
 }
 
 async fn status(pool: &PgPool, job_id: uuid::Uuid) -> JobStatus {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("read job")
-        .expect("job")
-        .status
+    persisted_job(pool, job_id).await.status
 }
 
 async fn install_outcome_gate(pool: &PgPool) {
@@ -277,10 +273,7 @@ async fn returned_results_panics_and_deadlines_end_the_invocation_before_the_out
         (Exit::Pending, 1, Some(1), JobStatus::DeadLettered),
     ] {
         let (job_id, _) = gated_exit(&pool, exit, max_attempts, timeout_seconds).await;
-        let saved = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("read outcome")
-            .expect("job");
+        let saved = persisted_job(&pool, job_id).await;
         assert_eq!(saved.status, expected, "{exit:?}");
         if timeout_seconds.is_some() {
             assert_eq!(
@@ -444,49 +437,15 @@ async fn graceful_drain_keeps_the_invocation_and_forced_abandonment_ends_it() {
 }
 
 async fn enqueue_exit_job(pool: &PgPool) -> uuid::Uuid {
-    let mut tx = pool.begin().await.expect("begin definition");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: EXIT_TYPE,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert definition");
-    tx.commit().await.expect("commit definition");
-    let payload = json!({});
-    enqueue_job(
-        pool,
-        &JobEnqueue {
-            job_type: EXIT_TYPE,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job")
+    register_jobs(pool, &[EXIT_TYPE], 3, 30).await;
+    enqueue_job(pool, &queued_job(EXIT_TYPE, &json!({})))
+        .await
+        .expect("enqueue job")
 }
 
 fn loop_config() -> JobsConfig {
     JobsConfig {
-        worker_id: "exit-loop-worker".to_owned(),
         poll_interval: Duration::from_millis(20),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("exit-loop-worker")
     }
 }

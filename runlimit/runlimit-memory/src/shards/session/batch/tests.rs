@@ -1,25 +1,16 @@
 use std::{cell::Cell, time::Duration};
 
-use runlimit_core::{
-    BatchDecisionView, Check, Denial, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey,
-};
+use runlimit_core::{BatchDecisionView, Check, Denial};
 
 use super::BoundedShards;
 use crate::{
-    Clock, MemoryStoreConfig,
+    MemoryStoreConfig,
     shards::{execute_batch, execute_check},
     store::FixedWindowAlgorithm,
+    test_support::{ManualClock, fixed_window, subject},
 };
 
 thread_local! { static EVALUATIONS: Cell<usize> = const { Cell::new(0) }; }
-
-struct FrozenClock;
-
-impl Clock for FrozenClock {
-    fn now(&self) -> Duration {
-        Duration::ZERO
-    }
-}
 
 pub(super) fn count_evaluation() {
     EVALUATIONS.update(|count| count + 1);
@@ -27,18 +18,12 @@ pub(super) fn count_evaluation() {
 
 #[test]
 fn fixed_window_stops_quota_lookups_on_both_quota_and_capacity_denials() {
-    let clock = FrozenClock;
+    let clock = ManualClock::default();
     let config = MemoryStoreConfig::new(3).unwrap();
     let shards = BoundedShards::new(config);
-    let policy = FixedWindowPolicy::new(
-        PolicyId::new("batch.denial").unwrap(),
-        ScopeId::new("client").unwrap(),
-        2,
-        Duration::from_secs(60),
-    )
-    .unwrap();
+    let policy = fixed_window("batch.denial", "client", 2, Duration::from_secs(60));
     let [available, exhausted, occupied, new_key] =
-        [1, 2, 3, 4].map(|n| Check::new(SubjectKey::from_digest([n; 32]).bind(&policy)));
+        [1, 2, 3, 4].map(|n| Check::new(subject(n).bind(&policy)));
     for check in [available, exhausted, exhausted, occupied] {
         assert!(
             execute_check::<FixedWindowAlgorithm, _>(&shards, &clock, None, &check)

@@ -1,5 +1,6 @@
 pub(crate) mod advance;
 mod attempts;
+pub(in crate::jobs) mod candidate;
 mod claim;
 mod definitions;
 mod enqueue;

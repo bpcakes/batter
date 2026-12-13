@@ -70,37 +70,16 @@ impl JobHandler for Handler {
 }
 
 async fn enqueue_case(pool: &sqlx::PgPool, exit: Exit) -> sqlx::types::Uuid {
-    let mut tx = pool.begin().await.expect("begin definition");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: if matches!(exit, Exit::Timeout) { 1 } else { 30 },
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert definition");
-    tx.commit().await.expect("commit definition");
-    enqueue_job(
+    register_jobs(
         pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB),
-            organization_id: None,
-            payload: &json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &[JobType::new(JOB)],
+        1,
+        if matches!(exit, Exit::Timeout) { 1 } else { 30 },
     )
-    .await
-    .expect("enqueue job")
+    .await;
+    enqueue_job(pool, &queued_job(JobType::new(JOB), &json!({})))
+        .await
+        .expect("enqueue job")
 }
 
 async fn exercise(exit: Exit, during_shutdown: bool) {

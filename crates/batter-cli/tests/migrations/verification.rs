@@ -1,0 +1,129 @@
+use super::{checked, commit, git, repo, run};
+use std::fs;
+use std::path::Path;
+
+const COMMITTED: &[&str] = &["verify", "--at", "HEAD", "--base", "HEAD^"];
+
+fn rejected(root: &Path, args: &[&str], expected: &str) {
+    let result = run(root, args);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "unexpected success for {args:?}");
+    assert!(error.contains(expected), "expected {expected:?} in {error}");
+}
+
+fn misattribute(root: &Path, revision: &str) {
+    checked(run(root, &["pack", "--revision", "published"]));
+    let path = root.join("migrations/history.json");
+    let bytes = fs::read(&path).expect("read packed inventory");
+    let mut inventory: serde_json::Value = serde_json::from_slice(&bytes).expect("parse inventory");
+    inventory["packs"][0]["revision"] = revision.trim().into();
+    fs::write(path, inventory.to_string()).expect("change only the release reference");
+    commit(root);
+    checked(run(root, &["verify", "--at", "HEAD"]));
+}
+
+#[test]
+fn release_with_identical_sql_must_be_an_ancestor() {
+    let dir = repo();
+    let root = dir.path();
+    let unrelated = git(
+        root,
+        &["commit-tree", "published^{tree}", "-m", "unrelated"],
+    );
+    misattribute(root, &unrelated);
+    rejected(root, COMMITTED, "must be an ancestor");
+}
+
+#[test]
+fn valid_ancestor_must_match_the_pack_membership() {
+    let dir = repo();
+    let root = dir.path();
+    let includes_late_sql = git(root, &["rev-parse", "HEAD"]);
+    misattribute(root, &includes_late_sql);
+    rejected(root, COMMITTED, "2_late.sql is missing from release pack");
+}
+
+#[test]
+fn deleting_reader_inventory_cannot_turn_an_adopted_bundle_into_a_legacy_one() {
+    let dir = repo();
+    let root = dir.path();
+    checked(run(root, &["list", "--at", "published"]));
+    fs::remove_file(root.join("migrations/history.json")).unwrap();
+    commit(root);
+    rejected(root, COMMITTED, "cannot remove history.json");
+}
+
+#[test]
+fn committed_comparison_uses_git_bytes_even_on_a_crlf_checkout() {
+    let dir = repo();
+    let root = dir.path();
+    let loose = root.join("migrations/2_late.sql");
+    fs::write(&loose, b"SELECT 2;\r\n").unwrap();
+    commit(root);
+    checked(run(root, &["pack", "--revision", "published"]));
+    fs::write(
+        root.join(".gitattributes"),
+        "migrations/2_late.sql text eol=crlf\n",
+    )
+    .unwrap();
+    git(root, &["add", "--renormalize", "migrations/2_late.sql"]);
+    commit(root);
+    assert_eq!(
+        fs::read(&loose).unwrap(),
+        b"SELECT 2;\r\n",
+        "checkout bytes"
+    );
+    assert_eq!(
+        git(root, &["show", "HEAD:migrations/2_late.sql"]),
+        "SELECT 2;\n",
+        "Git bytes"
+    );
+    checked(run(root, &["verify", "--base", "HEAD^"]));
+    rejected(root, COMMITTED, "2_late.sql changed");
+
+    git(root, &["commit", "--allow-empty", "-qm", "unchanged SQL"]);
+    checked(run(root, COMMITTED));
+    rejected(root, &["verify", "--base", "HEAD"], "2_late.sql changed");
+}
+
+#[test]
+fn archived_git_inspection_validates_the_reserved_root() {
+    let dir = repo();
+    let root = dir.path();
+    let history = root.join("migrations/history");
+    fs::write(&history, b"unexpected").unwrap();
+    commit(root);
+    let args = &["list", "--archived", "--at", "HEAD"];
+    rejected(root, args, "expected history directory");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&history).unwrap();
+        std::os::unix::fs::symlink("history.json", history).unwrap();
+        commit(root);
+        rejected(root, args, "regular files");
+    }
+}
+
+#[test]
+fn legacy_metadata_does_not_prevent_inspection_or_packing() {
+    let dir = repo();
+    let root = dir.path();
+    let bundle = root.join("migrations");
+    git(root, &["checkout", "-q", "--detach", "published"]);
+    fs::write(bundle.join("notes.txt"), [0xff]).unwrap();
+    fs::write(bundle.join(".gitignore"), "*.log\n").unwrap();
+    commit(root);
+    git(root, &["tag", "legacy"]);
+    fs::remove_file(bundle.join("notes.txt")).unwrap();
+    fs::remove_file(bundle.join(".gitignore")).unwrap();
+    checked(run(root, &["init"]));
+    commit(root);
+    assert_eq!(
+        checked(run(root, &["list", "--at", "legacy"])),
+        "10_a.up.sql\n10_a.down.sql\n",
+        "SQLx ignores legacy metadata"
+    );
+    checked(run(root, &["pack", "--revision", "legacy"]));
+    commit(root);
+    checked(run(root, COMMITTED));
+}

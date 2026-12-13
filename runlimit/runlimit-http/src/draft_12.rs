@@ -62,51 +62,10 @@
 //! field lines with the same name combine into one field, so names an
 //! application sends together must differ by more than ASCII case.
 
-use http::HeaderName;
-use runlimit_core::{Allowance, RateLimitPolicy};
+use runlimit_core::Allowance;
 
-use crate::{
-    EncodingError, HeaderField,
-    encoding::{self, Member},
-};
-
-/// Encodes one `-12` `RateLimit-Policy` field.
-///
-/// The result has the form `"name";q=N;w=S`, where `q` is
-/// [`RateLimitPolicy::quota`] and `w` is its exact whole-second
-/// [`RateLimitPolicy::quota_period`].
-///
-/// ```
-/// use runlimit_core::{FixedWindowPolicy, PolicyId, ScopeId};
-/// use std::time::Duration;
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let policy = FixedWindowPolicy::new(
-///     PolicyId::new("example.read")?,
-///     ScopeId::new("owner")?,
-///     100,
-///     Duration::from_secs(60),
-/// )?;
-/// let (name, value) = runlimit_http::draft_12::quota_policy("reads", &policy)?;
-/// assert_eq!(name.as_str(), "ratelimit-policy");
-/// assert_eq!(value.to_str()?, "\"reads\";q=100;w=60");
-/// # Ok(())
-/// # }
-/// # example().unwrap();
-/// ```
-///
-/// # Errors
-///
-/// Returns [`EncodingError`] when the public policy name is unsafe for an
-/// HTTP Structured Field String, a numeric value exceeds the Structured Field
-/// integer range, or the quota period is not an exact whole number of
-/// seconds.
-pub fn quota_policy<P: RateLimitPolicy + ?Sized>(
-    name: &str,
-    policy: &P,
-) -> Result<HeaderField, EncodingError> {
-    encoding::quota_policy(name, policy)
-}
+pub use crate::encoding::quota_policy;
+use crate::{EncodingError, HeaderField, encoding::Member};
 
 /// Encodes one `-12` `RateLimit` field for an allowance.
 ///
@@ -152,5 +111,5 @@ pub fn quota_policy<P: RateLimitPolicy + ?Sized>(
 pub fn service_limit(name: &str, allowance: Allowance) -> Result<HeaderField, EncodingError> {
     Ok(Member::policy(name)?
         .integer("a", allowance.available())?
-        .into_field(HeaderName::from_static("ratelimit")))
+        .into_service_limit())
 }

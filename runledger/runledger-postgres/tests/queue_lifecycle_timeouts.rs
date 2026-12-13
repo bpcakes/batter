@@ -8,7 +8,9 @@ use runledger_postgres::jobs::{
     complete_job_failure_with_outcome_for_lease, complete_job_success, release_unstarted_job_claim,
 };
 use runledger_postgres::{Error, QueryErrorCategory, QueryErrorKind};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::time::{Instant, timeout};
@@ -55,19 +57,7 @@ async fn lock_job_row<'a>(
 #[tokio::test]
 async fn unstarted_claim_release_row_lock_wait_preserves_stricter_database_timeout() {
     let (pool, database) = setup_ephemeral_pool("postgres_unstarted_release_timeout", 4).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "unstarted release timeout regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "unstarted release timeout regression").await;
     register_test_job_definition(&pool, JOB_TYPE).await;
 
     enqueue_test_job(
@@ -123,19 +113,7 @@ async fn unstarted_claim_release_row_lock_wait_preserves_stricter_database_timeo
 #[tokio::test]
 async fn completion_row_lock_wait_uses_default_five_second_cap() {
     let (pool, database) = setup_ephemeral_pool("postgres_default_completion_timeout", 4).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "default completion timeout regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "default completion timeout regression").await;
     register_test_job_definition(&pool, JOB_TYPE).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-default-completion-timeout").await;
@@ -190,19 +168,7 @@ async fn completion_row_lock_wait_uses_default_five_second_cap() {
 #[tokio::test]
 async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
     let (pool, database) = setup_ephemeral_pool("postgres_completion_timeouts", 4).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "completion timeout regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "completion timeout regression").await;
     register_test_job_definition(&pool, JOB_TYPE).await;
 
     let success = enqueue_and_claim(&pool, "worker-completion-timeout-success").await;
@@ -309,19 +275,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
 #[tokio::test]
 async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
     let (pool, database) = setup_ephemeral_pool("postgres_completion_timeout_scope", 4).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "completion timeout scope regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "completion timeout scope regression").await;
     register_test_job_definition(&pool, JOB_TYPE).await;
 
     for statement in [

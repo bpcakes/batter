@@ -1,24 +1,17 @@
 use std::time::Duration;
 
-use runlimit_core::{
-    ConsumptionStatus, KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::AttemptPolicy,
-};
-use runlimit_postgres::{CheckError, PostgresConfig, attempts::PostgresAttemptLimiter};
+use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::AttemptPolicy};
+use runlimit_postgres::{CheckPhase, attempts::PostgresAttemptLimiter};
 
-use crate::support::{IsolatedSchema, backend_pid, source_sqlstate};
+use crate::support::{IsolatedSchema, timeout::TimeoutProbe};
 
 const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
-    let mut db = IsolatedSchema::create("attempt_lock", 4).await;
-    PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
-        .migrate()
-        .await
-        .expect("migrate attempts schema");
-    let tested_pool = db.additional_pool(1).await;
-    let pid_before = backend_pid(&tested_pool).await;
+    let mut db = IsolatedSchema::with_attempts("attempt_lock", 4).await;
+    let probe = TimeoutProbe::new(&mut db).await;
 
     let period = |ms| QuotaPeriod::new(Duration::from_millis(ms)).expect("valid period");
     let attempt_policy = AttemptPolicy::new(
@@ -36,11 +29,8 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
     let key = subject.counter_key();
     let shard = i32::from(key.fingerprint().as_bytes()[0] ^ key.subject().as_bytes()[0]);
 
-    let timeout_config = PostgresConfig::new()
-        .with_operation_timeout(Duration::from_secs(1))
-        .expect("valid operation timeout");
-    let limiter = PostgresAttemptLimiter::new(tested_pool.clone(), db.limiter_schema())
-        .with_config(timeout_config);
+    let limiter = PostgresAttemptLimiter::new(probe.pool.clone(), db.limiter_schema())
+        .with_config(TimeoutProbe::config());
 
     let mut blocker = db.pool.begin().await.expect("begin shard lock blocker");
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
@@ -54,10 +44,7 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
         .admit(subject)
         .await
         .expect_err("held attempt shard lock must trigger 55P03");
-    assert!(matches!(lock_error, CheckError::DefinitelyNotConsumed(_)));
-    assert_eq!(lock_error.consumption(), ConsumptionStatus::NotConsumed);
-    assert_eq!(source_sqlstate(&lock_error).as_deref(), Some("55P03"));
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe.assert_check_lock(&lock_error).await;
 
     blocker
         .rollback()
@@ -78,15 +65,9 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
         .admit(subject)
         .await
         .expect_err("slow attempt insert must trigger 57014");
-    assert_eq!(stmt_error.consumption(), ConsumptionStatus::NotConsumed);
-    assert!(matches!(
-        stmt_error,
-        CheckError::TimedOutBeforeCommit { .. }
-    ));
-    assert_eq!(source_sqlstate(&stmt_error), None);
-    assert_ne!(source_sqlstate(&lock_error), source_sqlstate(&stmt_error));
-    // Server-side 57014 keeps the connection reusable; Tokio's client timeout closes it.
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe
+        .assert_check_statement(&stmt_error, CheckPhase::AcquiringCounterRowLocks)
+        .await;
 
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM runlimit_attempts")
         .fetch_one(&db.pool)

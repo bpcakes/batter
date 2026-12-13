@@ -6,7 +6,7 @@ Keep new SQL reviewable and move released SQL into small, immutable archives. Ea
 
 1. Add `batter-migrations` under `[build-dependencies]`, pinned to the same Batter revision as the [CLI](../batter-cli/README.md).
 2. Run `batter migrations init --dir migrations` once. Commit `migrations/history.json` even while its pack list is empty. A missing inventory fails the build.
-3. In `build.rs` call the build helper once per SQLx bundle. Paths are relative to the crate manifest. Give each bundle a distinct Rust-style name.
+3. In `build.rs` call the build helper once per SQLx bundle. Paths are relative to the crate manifest. Give each bundle a distinct name using only lowercase ASCII letters, digits and underscores so build outputs stay distinct on case-insensitive filesystems.
 
 ```rust
 fn main() {
@@ -30,8 +30,10 @@ The [lifecycle example](../../examples/postgres-lifecycle) shows the reader-only
 
 ## Bundle contract
 
-The root holds `history.json`, loose SQLx files and an optional `history/` directory. Regular Markdown files and `.gitkeep` are ignored. Migration filenames use a nonnegative decimal `i64` version, an underscore, an ASCII description made of letters, digits, dots, underscores or hyphens, and `.sql`. Reversible files end in `.up.sql` and `.down.sql`. A forward file may stand alone. A rollback must have its matching up file in the same source. Duplicate numeric versions in either direction, directories in place of files, links and invalid UTF-8 fail resolution.
+The root holds `history.json`, loose SQLx files and an optional `history/` directory. Regular Markdown files, `.gitkeep` and `.DS_Store` are ignored. Before running `init`, move other metadata outside the bundle. Reading a pre-adoption release ignores regular non-SQL files as SQLx does, except for the reserved paths `history` and `history.json`.
+
+Migration filenames use a nonnegative decimal `i64` version, an underscore, an ASCII description made of letters, digits, dots, underscores or hyphens, and `.sql`. Reversible files end in `.up.sql` and `.down.sql`. A forward file may stand alone. A rollback must have its matching up file in the same source. Duplicate numeric versions in either direction, directories in place of files, links and invalid UTF-8 SQL fail resolution.
 
 Inventory format 1 records the release commit, compressed SHA-256 and member count for each append-only pack. A pack is a sorted, canonical GNU tar of regular files with fixed headers, compressed with Zstandard. Both compressed and expanded sizes are limited to 64 MiB **per pack**. Choose smaller release steps when needed. Original paths and SQL bytes, including line endings, remain unchanged. The reader validates all members before writing any file and never extracts archive paths directly.
 
-The inventory detects an incomplete checkout. Run `batter migrations verify --base <parent>` in review to detect changes to the inventory and SQL together. Keep the existing append-only policy on ordinary SQL changes. A pack is a storage change only. It never authorizes removing a migration from a ledger or editing SQL that a shared database has applied.
+The inventory detects an incomplete checkout. In CI, run `batter migrations verify --at HEAD --base <parent>` on the committed packing change to compare the inventory and SQL with the parent. Keep the existing append-only policy on ordinary SQL changes. A pack is a storage change only. It never authorizes removing a migration from a ledger or editing SQL that a shared database has applied.

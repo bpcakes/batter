@@ -12,6 +12,11 @@ use crate::HARD_MAX_ROWS_PER_SHARD;
 /// `{ "secs": ..., "nanos": ... }` representation. Every field may be omitted
 /// when deserializing to use the constructor defaults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename = "PostgresConfigRef")
+)]
 pub struct PostgresConfig {
     maximum_rows_per_shard: u32,
     max_batch_size: usize,
@@ -174,15 +179,6 @@ impl Default for PostgresConfig {
 }
 
 #[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct PostgresConfigRef {
-    maximum_rows_per_shard: u32,
-    max_batch_size: usize,
-    pool_acquire_timeout: Duration,
-    operation_timeout: Duration,
-}
-
-#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PostgresConfigWire {
@@ -214,24 +210,6 @@ const fn default_postgres_pool_acquire_timeout() -> Duration {
 #[cfg(feature = "serde")]
 const fn default_postgres_operation_timeout() -> Duration {
     PostgresConfig::DEFAULT_OPERATION_TIMEOUT
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for PostgresConfig {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &PostgresConfigRef {
-                maximum_rows_per_shard: self.maximum_rows_per_shard(),
-                max_batch_size: self.max_batch_size(),
-                pool_acquire_timeout: self.pool_acquire_timeout(),
-                operation_timeout: self.operation_timeout(),
-            },
-            serializer,
-        )
-    }
 }
 
 #[cfg(feature = "serde")]

@@ -1,10 +1,10 @@
 use uuid::Uuid;
 
 use super::super::identifiers::{StepKey, WorkflowType};
-use super::build_validation::validate_step_enqueue;
 use super::errors::WorkflowBuildError;
 use super::run_builder::WorkflowRunEnqueueBuilder;
 use super::step_builder::WorkflowStepEnqueueBuilder;
+use super::step_validation::DagStep;
 use super::types::{
     WorkflowDependencyReleaseMode, WorkflowRunEnqueue, WorkflowStepDependencySpec,
     WorkflowStepEnqueue,
@@ -342,7 +342,7 @@ impl<'a> WorkflowDagBuilder<'a> {
     /// graph contains a cycle.
     pub fn try_build(self) -> Result<WorkflowRunEnqueue<'a>, WorkflowBuildError> {
         for step in &self.inner.steps {
-            validate_step_enqueue(step)?;
+            step.shape().build(step.dependencies())?;
         }
 
         self.inner.try_build()

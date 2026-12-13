@@ -1,8 +1,12 @@
+#[path = "support/jobs.rs"]
+mod test_jobs;
+use test_jobs::{queued_job, register_jobs};
+
 use std::future::Future;
 use std::time::Duration;
 
-use runledger_core::jobs::{JobStage, JobType};
-use runledger_postgres::jobs::{JobEnqueue, claim_jobs_for_types, enqueue_job};
+use runledger_core::jobs::JobType;
+use runledger_postgres::jobs::{claim_jobs_for_types, enqueue_job};
 use runledger_runtime::RuntimeLoopExit;
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::reaper::run_reaper_loop;
@@ -15,11 +19,6 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
-
-use job_definition::register_job_definition;
-
-#[path = "support/job_definition.rs"]
-mod job_definition;
 
 #[path = "support/pass_gate.rs"]
 mod pass_gate;
@@ -42,24 +41,11 @@ fn config(claim_batch_size: i64, reaper_retry_delay_ms: i32) -> JobsConfig {
 
 async fn expired_leases(pool: &PgPool, count: i64) {
     let job_type = JobType::new(JOB_TYPE);
-    register_job_definition(pool, job_type).await;
+    register_jobs(pool, &[job_type], 3, 60).await;
     for index in 0..count {
-        enqueue_job(
-            pool,
-            &JobEnqueue {
-                job_type,
-                organization_id: None,
-                payload: &json!({ "index": index }),
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                idempotency_key: None,
-                stage: Some(JobStage::Queued),
-            },
-        )
-        .await
-        .expect("enqueue job");
+        enqueue_job(pool, &queued_job(job_type, &json!({ "index": index })))
+            .await
+            .expect("enqueue job");
     }
     let mut claimed = 0;
     while claimed < count {

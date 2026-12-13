@@ -4,12 +4,15 @@ use std::fs;
 use std::path::Path;
 
 /// From build.rs in the manifest directory, render a named SQLx macro expression under OUT_DIR.
-/// Use a distinct identifier for each bundle, then include its `<name>.rs` from OUT_DIR.
+/// Use distinct names of lowercase ASCII letters, digits and underscores. Include `<name>.rs` from OUT_DIR.
 pub fn embed(root: impl AsRef<Path>, name: &str, out: impl AsRef<Path>) -> Result<()> {
     let root = root.as_ref();
     ensure!(
-        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-        "invalid bundle identifier"
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+        "bundle names must use lowercase ASCII letters, digits and underscores"
     );
     let out = out.as_ref();
     println!("cargo:rerun-if-changed={}", root.display());

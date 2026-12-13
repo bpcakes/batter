@@ -18,44 +18,27 @@ pub(super) async fn enqueue_and_claim_job_with_lease_ttl(
     worker_id: &str,
     lease_ttl_seconds: i32,
 ) -> (uuid::Uuid, runledger_postgres::jobs::JobQueueRecord) {
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(pool, &[job_type], max_attempts, 30).await;
 
-    let job_id = enqueue_job(
-        pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-
-    let mut claimed = claim_prestart_jobs(pool, worker_id, lease_ttl_seconds, 1)
+    let job_id = enqueue_job(pool, &queued_job(job_type, &payload))
         .await
-        .expect("claim jobs with requested lease TTL");
-    let claimed_job = claimed.pop().expect("expected one claimed job");
-    (job_id, claimed_job)
+        .expect("enqueue job");
+
+    let claimed = claim_with_lease_ttl(pool, worker_id, lease_ttl_seconds).await;
+    assert_eq!(claimed.id, job_id);
+    (job_id, claimed)
+}
+
+pub(super) async fn claim_with_lease_ttl(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_ttl_seconds: i32,
+) -> runledger_postgres::jobs::JobQueueRecord {
+    claim_prestart_jobs(pool, worker_id, lease_ttl_seconds, 1)
+        .await
+        .expect("claim jobs with requested lease TTL")
+        .pop()
+        .expect("expected one claimed job")
 }
 
 pub(super) async fn connect_closed_pool(database_url: &str) -> PgPool {
@@ -117,10 +100,7 @@ pub(super) async fn wait_for_status(
     let deadline = Instant::now() + timeout_after;
 
     loop {
-        let job = get_job_by_id(pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let job = persisted_job(pool, job_id).await;
         if job.status == expected {
             return job;
         }
@@ -182,13 +162,61 @@ pub(super) fn query_error_code(error: &runledger_postgres::Error) -> Option<&str
     }
 }
 
-pub(super) fn clone_dead_letters(
-    dead_letters: &Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-) -> Vec<JobDeadLetterInfo> {
-    dead_letters
-        .lock()
-        .expect("dead-letter list lock should not be poisoned")
-        .clone()
+struct RecordingDeadLetterHandler {
+    job_type: JobType<'static>,
+    complete: fn() -> Result<JobCompletion, JobFailure>,
+    runs: Arc<AtomicUsize>,
+    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
+}
+
+#[async_trait::async_trait]
+impl JobHandler for RecordingDeadLetterHandler {
+    fn job_type(&self) -> JobType<'static> {
+        self.job_type
+    }
+
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        (self.complete)()
+    }
+
+    async fn on_dead_letter(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+        dead_letter: JobDeadLetterInfo,
+    ) {
+        self.dead_letters
+            .lock()
+            .expect("dead-letter list lock should not be poisoned")
+            .push(dead_letter);
+    }
+}
+
+pub(super) async fn process_and_capture_dead_letter(
+    pool: &PgPool,
+    job_type: JobType<'static>,
+    claimed_job: runledger_postgres::jobs::JobQueueRecord,
+    complete: fn() -> Result<JobCompletion, JobFailure>,
+) -> JobDeadLetterInfo {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let dead_letters = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = JobRegistry::new();
+    registry.register(RecordingDeadLetterHandler {
+        job_type,
+        complete,
+        runs: runs.clone(),
+        dead_letters: dead_letters.clone(),
+    });
+    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let mut letters = dead_letters.lock().expect("dead-letter list lock");
+    assert_eq!(letters.len(), 1);
+    letters.pop().expect("one dead letter")
 }
 
 pub(super) async fn database_now(pool: &PgPool) -> DateTime<Utc> {
@@ -222,9 +250,9 @@ where
     let db_now_before = database_now(&pool).await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: handler_job_type,
-        failure: failure(db_now_before),
+    registry.register(FixedHandler {
+        job_type: JobType::new(handler_job_type),
+        outcome: Err(failure(db_now_before)),
         runs: runs.clone(),
     });
     if let Some((job_type, failure_code, retry_delay_ms)) = override_registration {
@@ -234,10 +262,7 @@ where
     process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
     let db_now_after = database_now(&pool).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     let events = list_job_events(&pool, None, job_id, 50, None)
         .await
         .expect("list job events");
@@ -289,4 +314,57 @@ where
 
     teardown_ephemeral_pool(pool, database).await;
     observation
+}
+
+pub(super) fn success_event(job: ObservedJob, duration: Duration) -> TerminalJobObserverEvent {
+    TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
+        job,
+        duration,
+        progress_done: None,
+        progress_total: None,
+    })
+}
+
+pub(super) async fn notify_success(
+    running: &mut JobRunningNotification,
+    tasks: &TerminalObserverTasks,
+    observers: JobLifecycleObservers,
+    job: ObservedJob,
+) {
+    running
+        .spawn_terminal_observer(
+            tasks,
+            observers,
+            success_event(job, Duration::from_millis(1)),
+        )
+        .await;
+}
+
+pub(super) async fn occupy_terminal_slots(
+    tasks: &TerminalObserverTasks,
+    count: usize,
+) -> watch::Sender<bool> {
+    let started = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = watch::channel(false);
+    let job = observer_task_test_job();
+    for _ in 0..count {
+        let started = started.clone();
+        let mut release_rx = release_rx.clone();
+        let admitted = tasks
+            .spawn_terminal(
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.wait_for(|released| *released).await;
+                },
+                &job,
+            )
+            .await;
+        assert!(admitted, "terminal observer should be admitted");
+    }
+    assert!(
+        wait_for_counter_at_least(&started, count, Duration::from_millis(500)).await,
+        "terminal observers should start"
+    );
+    assert_eq!(tasks.in_flight_count().await, count);
+    release_tx
 }

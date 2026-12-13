@@ -2,6 +2,8 @@
 
 mod archive;
 mod build;
+#[cfg(test)]
+mod tests;
 
 pub use archive::{Pack, PendingPack};
 pub use build::embed;
@@ -15,6 +17,7 @@ use std::path::Path;
 
 enum Layout {
     Plain,
+    Initializing,
     Adopted,
     Archived,
 }
@@ -54,7 +57,7 @@ impl File {
 /// A complete bundle in numeric version order, with up before down.
 #[derive(Debug, Default)]
 pub struct Catalog {
-    inventory: Inventory,
+    inventory: Option<Inventory>,
     files: BTreeMap<(i64, Direction), File>,
 }
 
@@ -62,7 +65,7 @@ impl Catalog {
     /// Validate a plain directory and create its required, initially empty history inventory.
     pub fn init(root: impl AsRef<Path>) -> Result<()> {
         let root = root.as_ref();
-        Self::plain(root)?;
+        Self::read(root, Layout::Initializing)?;
         use std::io::Write;
         fs::File::create_new(root.join("history.json"))?
             .write_all(&Inventory::default().bytes()?)?;
@@ -79,7 +82,7 @@ impl Catalog {
         Self::read(root.as_ref(), Layout::Archived)
     }
 
-    /// Read a pre-adoption release. Refuses any inventory or history directory.
+    /// Read a pre-adoption release, ignoring regular non-SQL metadata but refusing history paths.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Plain)
     }
@@ -90,36 +93,17 @@ impl Catalog {
             "expected a migration directory"
         );
         let mut catalog = Self::default();
-        let adopted = !matches!(layout, Layout::Plain);
-        if adopted {
-            catalog.inventory = Inventory::load(root)?;
-            for pack in &catalog.inventory.packs {
+        if matches!(layout, Layout::Adopted | Layout::Archived) {
+            let inventory = Inventory::load(root)?;
+            for pack in &inventory.packs {
                 for (name, sql) in pack.read(root)? {
                     Self::insert(&mut catalog.files, name, sql, Some(pack.sha256.clone()))?;
                 }
             }
+            catalog.inventory = Some(inventory);
         }
         if !matches!(layout, Layout::Archived) {
-            for item in fs::read_dir(root)? {
-                let item = item?;
-                let name = item
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
-                if adopted && matches!(name.as_str(), "history" | "history.json") {
-                    continue;
-                }
-                ensure!(
-                    item.file_type()?.is_file(),
-                    "expected a regular file: {name}"
-                );
-                if name == ".gitkeep" || name.ends_with(".md") {
-                    continue;
-                }
-                let sql =
-                    fs::read_to_string(item.path()).with_context(|| format!("reading {name}"))?;
-                Self::insert(&mut catalog.files, name, sql, None)?;
-            }
+            catalog.read_loose(root, layout)?;
         }
         for file in catalog
             .files
@@ -142,6 +126,43 @@ impl Catalog {
             );
         }
         Ok(catalog)
+    }
+
+    fn read_loose(&mut self, root: &Path, layout: Layout) -> Result<()> {
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
+            if matches!(name.as_str(), "history" | "history.json") {
+                ensure!(
+                    self.inventory.is_some(),
+                    "unexpected {name} in plain bundle"
+                );
+                continue;
+            }
+            ensure!(
+                item.file_type()?.is_file(),
+                "expected a regular file: {name}"
+            );
+            if matches!(name.as_str(), ".gitkeep" | ".DS_Store")
+                || name.ends_with(".md")
+                || (matches!(layout, Layout::Plain) && !name.ends_with(".sql"))
+            {
+                continue;
+            }
+            let sql = fs::read_to_string(item.path()).with_context(|| format!("reading {name}"))?;
+            Self::insert(&mut self.files, name, sql, None)?;
+        }
+        // A pack can replace the inventory and retire loose files between the two reads.
+        if let Some(before) = &self.inventory {
+            ensure!(
+                before.packs == Inventory::load(root)?.packs,
+                "migration inventory changed during resolution, retry"
+            );
+        }
+        Ok(())
     }
 
     fn insert(
@@ -182,7 +203,7 @@ impl Catalog {
 
     /// The append-only inventory in publication order.
     pub fn packs(&self) -> &[Pack] {
-        &self.inventory.packs
+        self.inventory.as_ref().map_or(&[], |i| i.packs.as_slice())
     }
 
     /// Reconstruct the flat directory in a new location. Never reuse an existing directory.
@@ -198,6 +219,10 @@ impl Catalog {
 
     /// Check a storage-only change. All logical files and prior packs must survive unchanged.
     pub fn verify_repack(&self, base: &Self) -> Result<()> {
+        ensure!(
+            base.inventory.is_none() || self.inventory.is_some(),
+            "cannot remove history.json from an adopted bundle"
+        );
         ensure!(
             self.packs().starts_with(base.packs()),
             "history inventory is not append-only"
@@ -269,7 +294,10 @@ impl Catalog {
             }
             entries.insert(file.name.as_str(), file.sql.as_bytes());
         }
-        self.inventory.append(revision, entries)
+        self.inventory
+            .as_ref()
+            .unwrap_or(&Inventory::default())
+            .append(revision, entries)
     }
 }
 

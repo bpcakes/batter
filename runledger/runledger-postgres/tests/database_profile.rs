@@ -3,7 +3,9 @@ use runledger_postgres::{
     ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
     run_atomic,
 };
-use runledger_test_support::{setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    assert_postgres_18, setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool,
+};
 use std::time::Duration;
 
 #[path = "database_profile/fast_paths.rs"]
@@ -70,17 +72,7 @@ async fn profile_setup_failure_is_redacted_but_native_cause_is_inspectable() {
 #[tokio::test]
 async fn authority_schema_and_timeouts_agree_across_all_paths() {
     let (admin, fixture) = setup_unmigrated_ephemeral_pool("database_profile", 5).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&admin)
-        .await
-        .expect("version");
-    eprintln!("database profile PostgreSQL {version}");
-    let major: i32 =
-        sqlx::query_scalar("SELECT current_setting('server_version_num')::int / 10000")
-            .fetch_one(&admin)
-            .await
-            .expect("major");
-    assert_eq!(major, 18);
+    assert_postgres_18(&admin, "database profile").await;
     let role = format!("profile_{}", sqlx::types::Uuid::new_v4().simple());
     let schema = "tenant application's \"data\"";
     let quoted_schema = "\"tenant application's \"\"data\"\"\"";

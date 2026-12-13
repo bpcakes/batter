@@ -4,16 +4,10 @@ use std::{
     time::Duration,
 };
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{CounterKey, Delay, PolicyFingerprint, PolicyId, QuotaPeriod, ScopeId, SubjectKey};
 
-// This domain string and the byte layout in `AttemptPolicy::new` are a
-// persistent cross-replica protocol: PostgreSQL stores attempt rows under the
-// fingerprint. Changing any byte strands stored attempt state during a rolling
-// deployment. A deliberate incompatible change requires a new domain version
-// and a storage migration, never an in-place rewrite of the v1 encoding.
 const ATTEMPT_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/attempt-policy/v1\0";
 
 mod evaluation;
@@ -70,15 +64,17 @@ impl AttemptPolicy {
         if quiet_period < maximum_delay {
             return Err(AttemptPolicyError::QuietBelowMaximum);
         }
-        let mut hash = Sha256::new();
-        hash.update(ATTEMPT_FINGERPRINT_DOMAIN);
-        hash.update(id.as_str().as_bytes());
-        hash.update([0]);
-        hash.update(scope.as_str().as_bytes());
-        hash.update([0]);
-        for value in [initial_delay, maximum_delay, quiet_period, lease] {
-            hash.update(value.millis().to_be_bytes());
-        }
+        let fingerprint = PolicyFingerprint::derive(
+            ATTEMPT_FINGERPRINT_DOMAIN,
+            &id,
+            &scope,
+            &[
+                initial_delay.millis(),
+                maximum_delay.millis(),
+                quiet_period.millis(),
+                lease.millis(),
+            ],
+        );
         Ok(Self {
             id,
             scope,
@@ -86,7 +82,7 @@ impl AttemptPolicy {
             maximum_delay,
             quiet_period,
             lease,
-            fingerprint: PolicyFingerprint::from_digest(hash.finalize().into()),
+            fingerprint,
         })
     }
     /// Policy namespace.

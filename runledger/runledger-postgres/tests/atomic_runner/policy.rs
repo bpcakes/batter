@@ -100,17 +100,8 @@ async fn exercise_policy(fast: bool) {
         .expect("create application audit table");
     let payload = serde_json::json!({"request": 1});
     let intent = JobEnqueueIntent::new(JobType::new("test.atomic.policy"), &payload, "policy-key");
-    let request = JobEnqueue {
-        job_type: JobType::new("test.atomic.policy"),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
-        idempotency_key: Some("policy-key"),
-        stage: None,
-    };
+    let request =
+        support::keyed_test_job(JobType::new("test.atomic.policy"), &payload, "policy-key");
     let work = async |mut scope: runledger_postgres::PgPolicyIntentScope<'_, (), Policy>| {
         check_intent_queries(&mut scope).await?;
         let accepted = scope.record_required_job_enqueue_intent(&intent).await?;
@@ -434,17 +425,11 @@ async fn observation_and_resource_enqueue_preserve_native_errors_and_recover() {
         &payload,
         "accepted-intent",
     );
-    let request = JobEnqueue {
-        job_type: JobType::new("test.atomic.policy.recovery"),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
-        idempotency_key: Some("policy-recovery"),
-        stage: None,
-    };
+    let request = support::keyed_test_job(
+        JobType::new("test.atomic.policy.recovery"),
+        &payload,
+        "policy-recovery",
+    );
 
     run_atomic_with(&profiled, &Policy, async |mut scope| {
         let error = scope

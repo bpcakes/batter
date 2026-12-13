@@ -6,7 +6,9 @@ use crate::jobs::row_decode::{
     parse_workflow_step_status,
 };
 use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
-use crate::jobs::transaction_settings::{cap_local_lock_timeout_tx, set_local_lock_timeout_tx};
+use crate::jobs::transaction_settings::{
+    PostgresTimeout, cap_local_lock_timeout_tx, set_local_lock_timeout_tx,
+};
 use crate::jobs::workflow_types::WorkflowRunDbRecord;
 use crate::{DbTx, Error, Result};
 
@@ -27,8 +29,8 @@ const WORKFLOW_RUN_RELEASE_LOCK_NAMESPACE: u64 = 0x7275_6e6c_9e37_79b9;
 // statement_timeout can also cancel this acquire; during the release-lock wait,
 // map both timeout codes to workflow.release_conflict so callers retry/rollback
 // the whole terminal transition consistently.
-const WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS: i64 = 5_000;
-const WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT: &str = "5s";
+const WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT: PostgresTimeout =
+    PostgresTimeout::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(in crate::jobs::workflows) struct LockedWorkflowStepState {
@@ -163,7 +165,6 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_release_shared_tx(
     let previous_lock_timeout = cap_local_lock_timeout_tx(
         tx,
         WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-        WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
         "set workflow release shared lock timeout",
     )
     .await?;
@@ -216,7 +217,6 @@ pub(crate) async fn lock_workflow_run_for_reaper_tx(
     let previous = cap_local_lock_timeout_tx(
         tx,
         WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-        WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
         "cap reaper workflow run acquisition timeout",
     )
     .await?;
@@ -475,7 +475,6 @@ mod tests {
         let previous = cap_local_lock_timeout_tx(
             &mut tx,
             WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-            WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
             "cap test lock_timeout",
         )
         .await
@@ -495,7 +494,6 @@ mod tests {
         let previous = cap_local_lock_timeout_tx(
             &mut tx,
             WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-            WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
             "cap test lock_timeout",
         )
         .await
@@ -523,7 +521,6 @@ mod tests {
         let previous = cap_local_lock_timeout_tx(
             &mut tx,
             WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-            WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
             "cap equal lock_timeout",
         )
         .await
@@ -537,7 +534,6 @@ mod tests {
         let previous = cap_local_lock_timeout_tx(
             &mut tx,
             WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT,
-            WORKFLOW_RUN_RELEASE_SHARED_LOCK_ACQUIRE_TIMEOUT_MS,
             "cap longer lock_timeout",
         )
         .await

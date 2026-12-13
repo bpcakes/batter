@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::jobs::JOB_LIST_PAGE_LIMIT_MAX;
 use runledger_postgres::prelude::*;
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 
@@ -18,16 +18,7 @@ struct Fixture {
 }
 
 async fn fixtures(pool: &DbPool) -> Vec<Fixture> {
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("server version");
-    let version_num: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-        .fetch_one(pool)
-        .await
-        .expect("server version number");
-    eprintln!("job read scope: PostgreSQL {version} ({version_num})");
-    assert_eq!(version_num / 10_000, 18);
+    assert_postgres_18(pool, "job read scope").await;
     support::register_test_job_definition(pool, JOB_TYPE).await;
     let mut fixtures = Vec::new();
     for organization_id in [None, Some(Uuid::now_v7()), Some(Uuid::now_v7())] {

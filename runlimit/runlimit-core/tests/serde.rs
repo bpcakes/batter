@@ -255,6 +255,34 @@ fn decision_deserialization_rejects_impossible_metadata() {
 }
 
 #[test]
+fn single_and_batch_denials_reject_unknown_nested_fields() {
+    let denial = json!({
+        "reason": "quota_exceeded",
+        "capacity": 1,
+        "retry_after": {"secs": 0, "nanos": 1},
+        "unexpected": false
+    });
+    for outcome in ["denied", "shadow_denied"] {
+        assert!(
+            serde_json::from_value::<Decision>(json!({
+                "outcome": outcome,
+                "denial": denial
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<BatchDecision>(json!({
+                "outcome": outcome,
+                "index": 0,
+                "batch_size": 1,
+                "denial": denial
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn invalid_allowances_cannot_be_constructed() {
     assert_eq!(
         Allowance::new(capacity(8), 9, Duration::from_secs(1)),

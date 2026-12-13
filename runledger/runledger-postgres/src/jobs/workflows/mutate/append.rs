@@ -6,9 +6,6 @@ use runledger_core::jobs::{
 };
 use sqlx::types::Uuid;
 
-use crate::jobs::row_decode::{
-    parse_job_stage, parse_job_type_name, parse_workflow_step_execution_kind,
-};
 use crate::jobs::rows::WorkflowStepRow;
 use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::jobs::workflow_types::{
@@ -29,9 +26,7 @@ use super::super::locking::{
     lock_workflow_steps_for_update_tx, try_lock_workflow_run_release_shared_tx,
 };
 use super::super::read::load_workflow_run_by_id_tx;
-use super::super::release::{
-    StepReleaseCandidate, StepReleaseCandidateInit, release_candidate_step_tx,
-};
+use super::super::release::{StepReleaseCandidate, release_candidate_step_tx, step_release_row};
 use super::super::runtime::{recompute_workflow_run_status_tx, resolve_terminal_step_queue_tx};
 use super::super::snapshot::{CanonicalAppendRequest, canonical_append_request};
 use super::super::steps::{
@@ -430,23 +425,8 @@ async fn load_immediately_ready_appended_step_candidates_tx(
 
     rows.into_iter()
         .map(|row| {
-            let execution_kind = parse_workflow_step_execution_kind(row.execution_kind)?;
-            let job_type = row.job_type.map(parse_job_type_name).transpose()?;
-            let stage = row.stage.map(parse_job_stage).transpose()?;
             Ok(ImmediatelyReadyAppendedStepCandidate {
-                candidate: StepReleaseCandidate::from_decoded_fields(StepReleaseCandidateInit {
-                    id: row.id,
-                    workflow_run_id: row.workflow_run_id,
-                    execution_kind,
-                    job_type,
-                    organization_id: row.organization_id,
-                    payload: row.payload,
-                    priority: row.priority,
-                    max_attempts: row.max_attempts,
-                    timeout_seconds: row.timeout_seconds,
-                    stage,
-                    execution_resource_key: row.execution_resource_key,
-                }),
+                candidate: step_release_row!(row).into_candidate()?,
                 dependency_count_unsatisfied: row.dependency_count_unsatisfied,
             })
         })
@@ -558,34 +538,15 @@ async fn load_append_result_tx(
 mod tests {
     use std::collections::BTreeMap;
 
-    use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+    use runledger_test_support::{
+        assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool,
+    };
     use serde_json::Value as JsonValue;
     use sqlx::types::Uuid;
 
     use crate::{DbPool, DbTx, jobs::workflows::locking::lock_workflow_run_row_tx};
 
     use super::{load_immediately_ready_appended_step_candidates_tx, resolve_appended_steps_tx};
-
-    async fn record_postgres_18_server_version(pool: &DbPool) {
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "append ready-candidate regression PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
-        assert_eq!(
-            server_version_num / 10_000,
-            18,
-            "append ready-candidate regression must run on PostgreSQL 18"
-        );
-    }
 
     async fn insert_running_workflow_run(pool: &DbPool, workflow_type: &str) -> Uuid {
         sqlx::query_scalar::<_, Uuid>(
@@ -731,7 +692,7 @@ mod tests {
     #[tokio::test]
     async fn ready_appended_candidates_filter_pending_preserve_input_order_and_skip_missing_rows() {
         let (pool, database) = setup_ephemeral_pool("workflow_append_ready_candidates", 4).await;
-        record_postgres_18_server_version(&pool).await;
+        assert_postgres_18(&pool, "append ready-candidate regression").await;
         seed_ready_candidate_plan_noise(&pool).await;
 
         let workflow_run_id =

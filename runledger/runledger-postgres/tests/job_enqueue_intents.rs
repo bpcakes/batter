@@ -1,6 +1,6 @@
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
-use intent_inspection::{inspect_intent, record_postgres_server_version};
+use intent_inspection::inspect_intent;
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -15,7 +15,9 @@ use runledger_postgres::jobs::{
     promote_job_enqueue_intents_for_types, record_job_enqueue_intent, record_job_enqueue_intent_tx,
     update_job_definition,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::time::{sleep, timeout};
@@ -845,17 +847,11 @@ async fn intent_metrics_bound_conflicts_to_the_recent_operational_window() {
     let direct_payload = json!({"event": "direct-conflict-version"});
     enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &direct_payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("recent-conflict-metrics"),
-            stage: None,
-        },
+        &support::keyed_test_job(
+            JobType::new(JOB_TYPE),
+            &direct_payload,
+            "recent-conflict-metrics",
+        ),
     )
     .await
     .expect("enqueue conflicting direct request");
@@ -1127,17 +1123,11 @@ async fn unavailable_definitions_stay_pending_and_direct_enqueues_converge_or_co
         .expect("record equivalent intent");
     let existing_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &equivalent_payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("equivalent-key"),
-            stage: None,
-        },
+        &support::keyed_test_job(
+            JobType::new(JOB_TYPE),
+            &equivalent_payload,
+            "equivalent-key",
+        ),
     )
     .await
     .expect("direct equivalent enqueue");
@@ -1159,17 +1149,7 @@ async fn unavailable_definitions_stay_pending_and_direct_enqueues_converge_or_co
     let direct_payload = json!({"event": "direct-version"});
     enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &direct_payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("conflicting-key"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), &direct_payload, "conflicting-key"),
     )
     .await
     .expect("direct conflicting enqueue");
@@ -1212,17 +1192,7 @@ async fn retention_cleanup_preserves_stricter_caller_lock_timeout() {
     let payload = json!({"event": "retention-lock-timeout"});
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("retention-lock-timeout"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "retention-lock-timeout"),
     )
     .await
     .expect("enqueue retention lock-timeout job");
@@ -1544,17 +1514,7 @@ async fn retention_cleanup_serializes_concurrent_promotion() {
     .expect("record intent before retention race");
     let old_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("retention-race-key"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "retention-race-key"),
     )
     .await
     .expect("enqueue existing job before retention race");
@@ -1942,17 +1902,7 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
     .expect("record intent before blocking its existing job");
     let existing_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("promotion-row-timeout"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "promotion-row-timeout"),
     )
     .await
     .expect("enqueue existing job before blocking promotion");
@@ -2036,33 +1986,13 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
 async fn prepare_inverse_retention_order(pool: &sqlx::PgPool, payload: &Value) -> (Uuid, Uuid) {
     let job_a = enqueue_job(
         pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("inverse-order-a"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), payload, "inverse-order-a"),
     )
     .await
     .expect("enqueue first inverse-order job");
     let job_b = enqueue_job(
         pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("inverse-order-b"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(JOB_TYPE), payload, "inverse-order-b"),
     )
     .await
     .expect("enqueue second inverse-order job");
@@ -2856,15 +2786,8 @@ async fn seed_metric_intent(
         let job = enqueue_job(
             pool,
             &JobEnqueue {
-                job_type: JobType::new(job_type),
                 organization_id,
-                payload: &payload,
-                idempotency_key: Some(key),
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                stage: None,
+                ..support::keyed_test_job(JobType::new(job_type), &payload, key)
             },
         )
         .await

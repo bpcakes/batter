@@ -3,7 +3,9 @@ use runledger_core::jobs::JobStatus;
 use runledger_postgres::jobs::{JobReadScope, get_job_by_id_with_scope};
 use runledger_postgres::{PgAtomicError, run_atomic};
 use runledger_runtime::config::JobsConfig;
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use shared::request;
 
 #[tokio::test]
@@ -21,11 +23,7 @@ async fn shared_contract_transaction_and_worker_round_trip() {
     let profiled = runledger_postgres::low_level::connect_database((*options).clone(), profile, 1)
         .await
         .expect("test database");
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("server version");
-    eprintln!("producer/worker example PostgreSQL {version}");
+    record_postgres_server_version(&pool, "producer/worker example").await;
     let catalog = JobCatalog::new().handler(PrintGreeting);
     catalog.sync_definitions(&pool).await.expect("definitions");
     let payload = serde_json::to_value(Greeting { name: "Ada".into() }).expect("payload");

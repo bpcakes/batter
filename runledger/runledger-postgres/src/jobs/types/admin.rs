@@ -17,23 +17,6 @@ pub enum JobReadScope {
     Admin,
 }
 
-impl JobReadScope {
-    pub(in crate::jobs) const fn from_legacy(organization_id: Option<Uuid>) -> Self {
-        match organization_id {
-            Some(organization_id) => Self::Organization(organization_id),
-            None => Self::Admin,
-        }
-    }
-
-    pub(in crate::jobs) const fn visibility_predicate(self) -> (bool, Option<Uuid>) {
-        match self {
-            Self::Global => (false, None),
-            Self::Organization(organization_id) => (false, Some(organization_id)),
-            Self::Admin => (true, None),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct JobReadListFilter<'a> {
     pub scope: JobReadScope,

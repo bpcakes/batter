@@ -3,11 +3,11 @@
     reason = "each integration-test crate uses a different subset of this shared support module"
 )]
 
-use runledger_core::jobs::JobType;
+use runledger_core::jobs::{JobEventType, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobQueueRecord, claim_jobs, enqueue_job,
-    upsert_job_definition_tx,
+    JobDefinitionUpsert, JobEnqueue, JobLeaseIdentity, JobQueueRecord, claim_jobs, enqueue_job,
+    get_job_by_id, list_job_events, upsert_job_definition_tx,
 };
 use serde_json::Value;
 use sqlx::types::Uuid;
@@ -50,22 +50,52 @@ pub async fn verify_profiled(
     result
 }
 
-pub async fn register_test_job_definition(pool: &DbPool, job_type: &str) {
+pub fn test_job_definition(job_type: &str) -> JobDefinitionUpsert<'_> {
+    JobDefinitionUpsert {
+        job_type: JobType::new(job_type),
+        version: 1,
+        max_attempts: 3,
+        default_timeout_seconds: 60,
+        default_priority: 100,
+        is_enabled: true,
+    }
+}
+
+pub async fn register_definition(pool: &DbPool, definition: &JobDefinitionUpsert<'_>) {
     let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(job_type),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert definition");
+    upsert_job_definition_tx(&mut tx, definition)
+        .await
+        .expect("upsert definition");
     tx.commit().await.expect("commit definition");
+}
+
+pub async fn register_test_job_definition(pool: &DbPool, job_type: &str) {
+    register_definition(pool, &test_job_definition(job_type)).await;
+}
+
+pub fn test_job<'a>(job_type: JobType<'a>, payload: &'a Value) -> JobEnqueue<'a> {
+    JobEnqueue {
+        job_type,
+        organization_id: None,
+        payload,
+        priority: None,
+        max_attempts: None,
+        timeout_seconds: None,
+        next_run_at: None,
+        idempotency_key: None,
+        stage: None,
+    }
+}
+
+pub fn keyed_test_job<'a>(
+    job_type: JobType<'a>,
+    payload: &'a Value,
+    idempotency_key: &'a str,
+) -> JobEnqueue<'a> {
+    JobEnqueue {
+        idempotency_key: Some(idempotency_key),
+        ..test_job(job_type, payload)
+    }
 }
 
 pub async fn enqueue_test_job(
@@ -77,15 +107,8 @@ pub async fn enqueue_test_job(
     enqueue_job(
         pool,
         &JobEnqueue {
-            job_type: JobType::new(job_type),
             organization_id,
-            payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(JobType::new(job_type), payload)
         },
     )
     .await
@@ -98,4 +121,74 @@ pub async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
         .expect("claim job")
         .pop()
         .expect("one job should be claimable")
+}
+
+pub fn claimed_lease(job: &JobQueueRecord) -> JobLeaseIdentity<'_> {
+    JobLeaseIdentity::new(
+        job.id,
+        job.run_number,
+        job.attempt,
+        job.worker_id.as_deref().expect("claimed job has worker id"),
+    )
+}
+
+pub async fn expire_lease(pool: &DbPool, job_id: Uuid) {
+    let result = sqlx::query(
+        "UPDATE job_queue
+         SET lease_expires_at = now() - interval '10 seconds'
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await
+    .expect("expire lease");
+    assert_eq!(result.rows_affected(), 1);
+}
+
+pub async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
+    get_job_by_id(pool, None, job_id)
+        .await
+        .expect("load job")
+        .expect("job exists")
+}
+
+pub async fn assert_job_unchanged(pool: &DbPool, job_id: Uuid, before: &JobQueueRecord) {
+    let after = load_job(pool, job_id).await;
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.run_number, before.run_number);
+    assert_eq!(after.stage, before.stage);
+    assert_eq!(after.attempt, before.attempt);
+    assert_eq!(after.next_run_at, before.next_run_at);
+    assert_eq!(after.worker_id, before.worker_id);
+    assert_eq!(after.lease_expires_at, before.lease_expires_at);
+    assert_eq!(after.last_heartbeat_at, before.last_heartbeat_at);
+    assert_eq!(after.started_at, before.started_at);
+    assert_eq!(after.finished_at, before.finished_at);
+    assert_progress_unchanged(before, &after);
+    assert_eq!(after.status_reason, before.status_reason);
+    assert_eq!(after.last_error_code, before.last_error_code);
+    assert_eq!(after.last_error_message, before.last_error_message);
+    assert_eq!(after.updated_at, before.updated_at);
+}
+
+fn assert_progress_unchanged(before: &JobQueueRecord, after: &JobQueueRecord) {
+    assert_eq!(after.progress_done, before.progress_done);
+    assert_eq!(after.progress_total, before.progress_total);
+    assert_eq!(after.progress_pct, before.progress_pct);
+    assert_eq!(after.checkpoint, before.checkpoint);
+    assert_eq!(after.output, before.output);
+}
+
+pub async fn event_types(pool: &DbPool, job_id: Uuid) -> Vec<JobEventType> {
+    list_job_events(pool, None, job_id, 10, None)
+        .await
+        .expect("list job events")
+        .into_iter()
+        .map(|event| event.event_type)
+        .collect()
+}
+
+pub async fn assert_event_types(pool: &DbPool, job_id: Uuid, expected: &[JobEventType]) {
+    assert_eq!(event_types(pool, job_id).await, expected);
 }

@@ -3,6 +3,11 @@
 /// With the `serde` feature, this serializes as an object containing `entries`,
 /// `capacity`, and `shard_count`. Telemetry is intentionally serialize-only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename = "MemoryStoreStatsWire")
+)]
 pub struct MemoryStoreStats {
     entries: usize,
     capacity: usize,
@@ -31,30 +36,5 @@ impl MemoryStoreStats {
     /// Returns the number of independently locked shards.
     pub const fn shard_count(self) -> usize {
         self.shard_count
-    }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct MemoryStoreStatsWire {
-    entries: usize,
-    capacity: usize,
-    shard_count: usize,
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for MemoryStoreStats {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &MemoryStoreStatsWire {
-                entries: self.entries(),
-                capacity: self.capacity(),
-                shard_count: self.shard_count(),
-            },
-            serializer,
-        )
     }
 }

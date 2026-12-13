@@ -5,6 +5,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::{TempDir, tempdir};
 
+#[path = "migrations/verification.rs"]
+mod verification;
+
 fn checked(output: Output) -> String {
     assert!(
         output.status.success(),
@@ -92,16 +95,6 @@ fn keeps_release_membership_and_nested_history() {
         checked(run(root, &["show", "10", "--down"])),
         "select 'b';",
         "verbatim down"
-    );
-    assert_eq!(
-        checked(run(root, &["search", "--", "-- no-transaction"])),
-        "10_a.up.sql:1:-- no-transaction\n",
-        "search archived lines"
-    );
-    assert_eq!(
-        checked(run(root, &["search", "--limit", "1", "select"])),
-        "2_late.sql:1:select 'late';\n",
-        "bound search"
     );
     assert!(
         !run(root, &["show", "2", "--down"]).status.success(),
@@ -200,5 +193,51 @@ fn packing_is_restricted_to_clean_and_lossless_changes() {
         fs::read_to_string(file).unwrap(),
         "select 'EDITED';",
         "preserve local edits"
+    );
+}
+
+#[test]
+fn pack_inside_the_bundle_stages_outside_it() {
+    let repo = repo();
+    let root = repo.path().join("migrations");
+    checked(run(
+        &root,
+        &["pack", "--dir", ".", "--revision", "published"],
+    ));
+    checked(run(&root, &["verify", "--dir", ".", "--base", "HEAD"]));
+    assert_eq!(
+        checked(run(&root, &["list", "--dir", "."])),
+        "2_late.sql\n10_a.up.sql\n10_a.down.sql\n",
+        "the whole catalog survives"
+    );
+    assert!(
+        fs::read_dir(repo.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".batter-")),
+        "no staging or recovery directories after success"
+    );
+}
+
+#[test]
+fn search_matches_both_archived_directions_and_respects_the_limit() {
+    let dir = repo();
+    let root = dir.path();
+    checked(run(root, &["pack", "--revision", "published"]));
+    assert_eq!(
+        checked(run(root, &["search", "--", "-- no-transaction"])),
+        "10_a.up.sql:1:-- no-transaction\n",
+        "search archived lines"
+    );
+    assert_eq!(
+        checked(run(root, &["search", "'b'"])),
+        "10_a.down.sql:1:select 'b';\n",
+        "search rollback-only SQL"
+    );
+    assert_eq!(
+        checked(run(root, &["search", "--limit", "1", "select"])),
+        "2_late.sql:1:select 'late';\n",
+        "bound search"
     );
 }

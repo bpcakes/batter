@@ -7,6 +7,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
     #[arg(help = "Directory of this SQLx bundle.")]
@@ -106,7 +109,7 @@ impl Arguments {
                 let file = catalog
                     .get(version, direction)
                     .with_context(|| format!("no {direction:?} file at version {version}"))?;
-                out.write_all(file.sql.as_bytes())?;
+                write_sql(&mut out, &file.sql)?;
             }
             Action::Search { text, limit } => {
                 ensure!(!text.is_empty(), "expected non-empty search text");
@@ -166,12 +169,15 @@ impl Arguments {
     }
 }
 
+fn write_sql(mut out: impl Write, sql: &str) -> io::Result<()> {
+    out.write_all(sql.as_bytes())?;
+    out.flush()
+}
+
 fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()> {
-    let parent = root
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let stage = tempfile::tempdir_in(parent)?;
+    let physical = root.canonicalize()?;
+    let parent = physical.parent().context("missing bundle parent")?;
+    let stage = crate::private_directory(".batter-stage-").tempdir_in(parent)?;
     let next = stage.path();
     let pack_path = Path::new("history").join(pending.pack.filename());
     fs::create_dir(next.join("history"))?;
@@ -194,21 +200,43 @@ fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()>
         live.packs() == original.packs(),
         "inventory changed during packing"
     );
+    let recovery = crate::private_directory(".batter-recovery-").tempdir_in(parent)?;
     fs::create_dir_all(root.join("history"))?;
     fs::hard_link(next.join(&pack_path), root.join(&pack_path))?;
     // Publish the verified pack before removing any loose copy. Interrupted writes fail closed.
     fs::rename(next.join("history.json"), root.join("history.json"))?;
+    retire_loose(root, recovery, original, pending)?;
+    Catalog::load(root)?.verify_repack(original)
+}
+
+fn retire_loose(
+    root: &Path,
+    recovery: tempfile::TempDir,
+    original: &Catalog,
+    pending: &PendingPack,
+) -> Result<()> {
+    // Cleanup on drop would destroy an editor's replacement on verification failure.
+    let recovery = recovery.keep();
     for file in original
         .files()
         .filter(|file| pending.names.contains(&file.name))
     {
-        let source = root.join(&file.name);
-        ensure!(
-            fs::read(&source)? == file.sql.as_bytes(),
-            "changed during packing: {}",
-            file.name
-        );
-        fs::remove_file(source)?;
+        let claimed = recovery.join(&file.name);
+        fs::rename(root.join(&file.name), &claimed)
+            .with_context(|| format!("moving {} to {}", file.name, claimed.display()))?;
+        discard_verified(&claimed, &file.sql).with_context(|| {
+            format!("packing stopped, recover the file at {}", claimed.display())
+        })?;
     }
-    Catalog::load(root)?.verify_repack(original)
+    fs::remove_dir(recovery)?;
+    Ok(())
+}
+
+fn discard_verified(claimed: &Path, sql: &str) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(claimed)?.is_file() && fs::read(claimed)? == sql.as_bytes(),
+        "file changed during packing"
+    );
+    fs::remove_file(claimed)?;
+    Ok(())
 }

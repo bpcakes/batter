@@ -1,9 +1,34 @@
 use crate::{DbPool, DbTx, Error, Result};
+use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobType;
+use serde_json::Value;
+use sqlx::types::Uuid;
 
 use super::errors::{runtime_config_not_found_error, validate_pagination};
 use super::row_decode::parse_job_type_name;
 use super::types::{JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert};
+
+struct JobRuntimeConfigRow {
+    job_type: String,
+    schema_version: i32,
+    config: Value,
+    updated_by_user_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl JobRuntimeConfigRow {
+    fn into_record(self) -> Result<JobRuntimeConfigRecord> {
+        Ok(JobRuntimeConfigRecord {
+            job_type: parse_job_type_name(self.job_type)?,
+            schema_version: self.schema_version,
+            config: self.config,
+            updated_by_user_id: self.updated_by_user_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
 
 pub async fn upsert_job_runtime_config_tx(
     tx: &mut DbTx<'_>,
@@ -97,7 +122,8 @@ pub async fn get_job_runtime_config_by_type(
     pool: &DbPool,
     job_type: JobType<'_>,
 ) -> Result<Option<JobRuntimeConfigRecord>> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobRuntimeConfigRow,
         "SELECT
             job_type,
             schema_version,
@@ -116,17 +142,7 @@ pub async fn get_job_runtime_config_by_type(
         Error::from_query_sqlx_with_context("get job runtime config by type", error)
     })?;
 
-    row.map(|row| {
-        Ok(JobRuntimeConfigRecord {
-            job_type: parse_job_type_name(row.job_type)?,
-            schema_version: row.schema_version,
-            config: row.config,
-            updated_by_user_id: row.updated_by_user_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-    })
-    .transpose()
+    row.map(JobRuntimeConfigRow::into_record).transpose()
 }
 
 pub async fn get_required_job_runtime_config_by_type(
@@ -144,7 +160,8 @@ pub async fn list_job_runtime_configs(
 ) -> Result<Vec<JobRuntimeConfigRecord>> {
     validate_pagination(filter.limit, filter.offset)?;
 
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        JobRuntimeConfigRow,
         "SELECT
             job_type,
             schema_version,
@@ -166,15 +183,6 @@ pub async fn list_job_runtime_configs(
     .map_err(|error| Error::from_query_sqlx_with_context("list job runtime configs", error))?;
 
     rows.into_iter()
-        .map(|row| {
-            Ok(JobRuntimeConfigRecord {
-                job_type: parse_job_type_name(row.job_type)?,
-                schema_version: row.schema_version,
-                config: row.config,
-                updated_by_user_id: row.updated_by_user_id,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-        })
+        .map(JobRuntimeConfigRow::into_record)
         .collect()
 }

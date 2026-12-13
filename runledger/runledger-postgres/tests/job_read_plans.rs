@@ -1,6 +1,6 @@
 use runledger_core::jobs::JobType;
 use runledger_postgres::prelude::*;
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::Value;
 use sqlx::Connection;
 use sqlx::types::Uuid;
@@ -94,12 +94,7 @@ async fn assert_prepared_plan(pool: &DbPool, table: &str, organization: Option<U
 #[tokio::test]
 async fn selective_scopes_use_indexes_with_custom_and_generic_prepared_plans() {
     let (pool, database) = setup_ephemeral_pool("job_read_plans", 1).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("version");
-    eprintln!("job list plans PostgreSQL {version}");
-    assert!(version.starts_with("18."));
+    assert_postgres_18(&pool, "job list plans").await;
     populate(&pool).await;
     let tenant: Uuid = sqlx::query_scalar("SELECT md5('999')::uuid")
         .fetch_one(&pool)
@@ -209,12 +204,7 @@ async fn assert_payload_plan(pool: &DbPool, predicate: &str, scope: JobScope, ke
 #[tokio::test]
 async fn payload_scopes_use_indexes_with_custom_and_generic_prepared_plans() {
     let (pool, database) = setup_ephemeral_pool("payload_read_plans", 1).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("version");
-    eprintln!("payload plans PostgreSQL {version}");
-    assert!(version.starts_with("18."));
+    assert_postgres_18(&pool, "payload plans").await;
     support::register_test_job_definition(&pool, JOB_TYPE).await;
     let run = Uuid::from_u128(42);
     sqlx::query(

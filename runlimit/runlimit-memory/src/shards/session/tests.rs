@@ -1,17 +1,6 @@
-use std::{
-    fmt::Debug,
-    marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
-use runlimit_core::{
-    BatchDecisionView, Check, Denial, FixedWindowPolicy, GcraPolicy, PolicyId, QuotaMode, ScopeId,
-    SubjectKey,
-};
+use runlimit_core::{BatchDecisionView, Check, Denial, QuotaMode};
 
 use super::{
     BoundedShards, LockedShard, PreflightedSingle, QuotaAlgorithm, QuotaEvaluation,
@@ -19,29 +8,12 @@ use super::{
     batch::{BatchAlgorithm, PreflightedBatch},
     execute_batch, execute_check,
 };
-use crate::{Clock, MemoryStoreConfig, gcra::GcraAlgorithm, store::FixedWindowAlgorithm};
-
-#[derive(Clone, Default)]
-struct ManualClock {
-    millis: Arc<AtomicU64>,
-}
-
-impl ManualClock {
-    fn advance(&self, duration: Duration) {
-        let millis = u64::try_from(duration.as_millis()).unwrap();
-        self.millis.fetch_add(millis, Ordering::Relaxed);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now(&self) -> Duration {
-        Duration::from_millis(self.millis.load(Ordering::Relaxed))
-    }
-}
-
-fn subject(byte: u8) -> SubjectKey {
-    SubjectKey::from_digest([byte; 32])
-}
+use crate::{
+    MemoryStoreConfig,
+    gcra::GcraAlgorithm,
+    store::FixedWindowAlgorithm,
+    test_support::{ManualClock, fixed_window, gcra, subject},
+};
 
 #[derive(Debug, Eq, PartialEq)]
 struct StoreSnapshot<E> {
@@ -185,20 +157,8 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
 
 #[test]
 fn denied_preflight_leaves_used_and_all_stored_values_unchanged_across_both_stores() {
-    let fw_multi = FixedWindowPolicy::new(
-        PolicyId::new("shared.multi").unwrap(),
-        ScopeId::new("client").unwrap(),
-        5,
-        Duration::from_secs(60),
-    )
-    .unwrap();
-    let fw_single = FixedWindowPolicy::new(
-        PolicyId::new("shared.single").unwrap(),
-        ScopeId::new("client").unwrap(),
-        1,
-        Duration::from_secs(60),
-    )
-    .unwrap();
+    let fw_multi = fixed_window("shared.multi", "client", 5, Duration::from_secs(60));
+    let fw_single = fixed_window("shared.single", "client", 1, Duration::from_secs(60));
     let fw_shadow_multi = fw_multi.clone().with_quota_mode(QuotaMode::Shadow);
     let fw_shadow_single = fw_single.clone().with_quota_mode(QuotaMode::Shadow);
     assert_denied_preflight_preserves_every_shard_and_entry::<FixedWindowAlgorithm>(
@@ -208,22 +168,8 @@ fn denied_preflight_leaves_used_and_all_stored_values_unchanged_across_both_stor
         &fw_shadow_single,
     );
 
-    let gcra_multi = GcraPolicy::new(
-        PolicyId::new("shared.multi").unwrap(),
-        ScopeId::new("client").unwrap(),
-        5,
-        Duration::from_secs(60),
-        5,
-    )
-    .unwrap();
-    let gcra_single = GcraPolicy::new(
-        PolicyId::new("shared.single").unwrap(),
-        ScopeId::new("client").unwrap(),
-        1,
-        Duration::from_secs(60),
-        1,
-    )
-    .unwrap();
+    let gcra_multi = gcra("shared.multi", 5, Duration::from_secs(60), 5);
+    let gcra_single = gcra("shared.single", 1, Duration::from_secs(60), 1);
     let gcra_shadow_multi = gcra_multi.clone().with_quota_mode(QuotaMode::Shadow);
     let gcra_shadow_single = gcra_single.clone().with_quota_mode(QuotaMode::Shadow);
     assert_denied_preflight_preserves_every_shard_and_entry::<GcraAlgorithm>(
@@ -286,13 +232,7 @@ fn commit_consumes_the_preflighted_owner_and_tokens_are_single_use() {
 
     let config = MemoryStoreConfig::new(1).unwrap();
     let fw_shards = BoundedShards::<<FixedWindowAlgorithm as QuotaAlgorithm>::Entry>::new(config);
-    let fw_policy = FixedWindowPolicy::new(
-        PolicyId::new("token.fw").unwrap(),
-        ScopeId::new("client").unwrap(),
-        1,
-        Duration::from_secs(60),
-    )
-    .unwrap();
+    let fw_policy = fixed_window("token.fw", "client", 1, Duration::from_secs(60));
     let fw_check = Check::new(subject(1).bind(&fw_policy));
     execute_check::<FixedWindowAlgorithm, _>(&fw_shards, &ManualClock::default(), None, &fw_check)
         .unwrap();

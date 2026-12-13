@@ -1,11 +1,13 @@
+#[path = "support/jobs.rs"]
+mod test_jobs;
+use test_jobs::{queued_job, register_jobs};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobStatus, JobType};
-use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, enqueue_job, get_job_by_id, upsert_job_definition_tx,
-};
+use runledger_postgres::jobs::{enqueue_job, get_job_by_id};
 use runledger_runtime::Supervisor;
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::registry::{JobHandler, JobRegistry};
@@ -55,21 +57,7 @@ fn test_config() -> JobsConfig {
 async fn supervisor_processes_job_and_shuts_down() {
     let (pool, database) = setup_ephemeral_pool("runtime_supervisor_job", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SUPERVISOR_TEST_JOB),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit job definition tx");
+    register_jobs(&pool, &[JobType::new(SUPERVISOR_TEST_JOB)], 1, 30).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -84,17 +72,7 @@ async fn supervisor_processes_job_and_shuts_down() {
         .expect("supervisor should build");
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(SUPERVISOR_TEST_JOB),
-            organization_id: None,
-            payload: &json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(JobType::new(SUPERVISOR_TEST_JOB), &json!({})),
     )
     .await
     .expect("enqueue supervisor test job");

@@ -1,3 +1,8 @@
+#[path = "../../tests/support/worker.rs"]
+mod worker_fixture;
+use self::worker_fixture::{persisted_job, worker_config};
+
+use crate::test_jobs::{queued_job, register_jobs};
 use std::future::pending;
 use std::sync::{
     Arc, Mutex,
@@ -12,15 +17,16 @@ use runledger_core::jobs::{
     WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry, JobFailureUpdate,
-    JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate,
-    claim_prestart_jobs, complete_job_failure_with_outcome_for_lease, complete_job_success,
-    enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events,
-    list_workflow_steps, mark_job_running, reap_expired_leases, release_unstarted_job_claim,
-    update_job_ordinary_progress, upsert_job_definition_tx,
+    JobCompletionUpdate, JobEnqueue, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+    JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_job,
+    enqueue_workflow_run, heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
+    reap_expired_leases, release_unstarted_job_claim, update_job_ordinary_progress,
 };
 use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
+    record_postgres_server_version,
+    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -58,9 +64,8 @@ mod support;
 mod terminal_hooks;
 mod typed_execution;
 
-struct CountingHandler {
-    runs: Arc<AtomicUsize>,
-}
+const PRE_RUN_JOB: JobType<'static> = JobType::new("jobs.test.pre_run_lease_loss");
+const PANIC_SUCCESSOR: JobType<'static> = JobType::new("jobs.test.handler_panic_successor");
 
 async fn await_spawned_task<T>(
     handle: &mut JoinHandle<T>,
@@ -75,42 +80,6 @@ async fn await_spawned_task<T>(
             let _ = handle.await;
             panic!("{timeout_message}");
         }
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for CountingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.pre_run_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
-    }
-}
-
-struct PersistenceFailureHandler {
-    runs: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl JobHandler for PersistenceFailureHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.persistence_failure")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
     }
 }
 
@@ -129,57 +98,30 @@ struct ContinueThenSuccessHandler {
     executions: Arc<Mutex<Vec<ContinuationExecution>>>,
 }
 
-struct ExpireLeaseThenContinueHandler {
+struct ExpireLeaseHandler {
     pool: PgPool,
-}
-
-struct ExpireLeaseThenSucceedHandler {
-    pool: PgPool,
-}
-
-struct ExpireLeaseThenFailHandler {
-    pool: PgPool,
-}
-
-struct InvalidContinuationDelayHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidCompletionProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidStoredTotalProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidContinuationProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
+    job_type: JobType<'static>,
+    outcome: Result<JobCompletion, JobFailure>,
 }
 
 struct PanickingHandler {
     runs: Arc<AtomicUsize>,
 }
 
-struct LoopSuccessHandler {
+struct FixedHandler {
+    job_type: JobType<'static>,
+    outcome: Result<JobCompletion, JobFailure>,
     runs: Arc<AtomicUsize>,
 }
 
-struct FixedSuccessHandler {
-    job_type_name: &'static str,
-    completion: JobCompletion,
-    runs: Arc<AtomicUsize>,
-}
-
-struct RecordingDeadLetterHandler {
-    job_type_name: &'static str,
-    failure: JobFailure,
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
+impl FixedHandler {
+    fn success(job_type: JobType<'static>, runs: Arc<AtomicUsize>) -> Self {
+        Self {
+            job_type,
+            outcome: Ok(JobCompletion::success()),
+            runs,
+        }
+    }
 }
 
 struct CheckpointingDeadLetterHandler {
@@ -200,12 +142,6 @@ struct HangingDeadLetterFailureHandler {
     drops: Arc<AtomicUsize>,
 }
 
-struct FailingHandler {
-    job_type_name: &'static str,
-    failure: JobFailure,
-    runs: Arc<AtomicUsize>,
-}
-
 struct HangingHandler {
     job_type_name: &'static str,
     runs: Arc<AtomicUsize>,
@@ -221,6 +157,7 @@ struct SlowRunningObserver {
     calls: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Default)]
 struct OrderedLifecycleObserver {
     events: Arc<Mutex<Vec<&'static str>>>,
     running_started: Arc<Notify>,
@@ -380,9 +317,9 @@ impl JobHandler for ContinueThenSuccessHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenContinueHandler {
+impl JobHandler for ExpireLeaseHandler {
     fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.continuation_lease_loss")
+        self.job_type
     }
 
     async fn execute(
@@ -391,173 +328,7 @@ impl JobHandler for ExpireLeaseThenContinueHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         expire_job_lease(&self.pool, context.job_id).await;
-        Ok(JobCompletion::continue_now())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenSucceedHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.success_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        expire_job_lease(&self.pool, context.job_id).await;
-        Ok(JobCompletion::success())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for ExpireLeaseThenFailHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.failure_lease_loss")
-    }
-
-    async fn execute(
-        &self,
-        context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        expire_job_lease(&self.pool, context.job_id).await;
-        Err(JobFailure::terminal(
-            "job.test.failure_after_lease_loss",
-            "failure completion should observe lease loss",
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidContinuationDelayHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.invalid_continuation_delay")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::continue_after(Duration::from_micros(
-            i64::MAX as u64,
-        )))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidCompletionProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.invalid_completion_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::success().progress(2, 1).map_err(|error| {
-            JobFailure::terminal(
-                "job.invalid_completion_progress",
-                format!("Handler returned invalid success progress: {error}"),
-            )
-        })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidStoredTotalProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.partial_invalid_completion_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::success().progress(20, 10).map_err(|error| {
-            JobFailure::terminal(
-                "job.invalid_completion_progress",
-                format!("Handler returned invalid success progress: {error}"),
-            )
-        })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidContinuationProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.partial_invalid_continuation_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::continue_now()
-            .progress(20, 10)
-            .map_err(|error| {
-                JobFailure::terminal(
-                    "job.invalid_completion_progress",
-                    format!("Handler returned invalid continuation progress: {error}"),
-                )
-            })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
+        self.outcome.clone()
     }
 }
 
@@ -578,9 +349,9 @@ impl JobHandler for PanickingHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for LoopSuccessHandler {
+impl JobHandler for FixedHandler {
     fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.handler_panic_successor")
+        self.job_type
     }
 
     async fn execute(
@@ -589,51 +360,7 @@ impl JobHandler for LoopSuccessHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for FixedSuccessHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(self.completion.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for RecordingDeadLetterHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(self.failure.clone())
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
+        self.outcome.clone()
     }
 }
 
@@ -744,22 +471,6 @@ impl JobHandler for HangingDeadLetterFailureHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for FailingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(self.failure.clone())
-    }
-}
-
-#[async_trait::async_trait]
 impl JobHandler for HangingHandler {
     fn job_type(&self) -> JobType<'static> {
         JobType::new(self.job_type_name)
@@ -797,6 +508,38 @@ impl JobLifecycleObserver for SlowRunningObserver {
     async fn on_job_running(&self, _event: JobRunningEvent) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         pending::<()>().await;
+    }
+}
+
+impl OrderedLifecycleObserver {
+    async fn queue_success(tasks: &TerminalObserverTasks) -> Self {
+        let observer = Self::default();
+        let observers = JobLifecycleObservers::from_observer(observer.clone());
+        let job = observer_task_observed_job();
+        let mut running = JobRunningNotification::spawn(observers.clone(), job.clone());
+        timeout(
+            Duration::from_millis(500),
+            observer.running_started.notified(),
+        )
+        .await
+        .expect("running observer should start");
+        notify_success(&mut running, tasks, observers, job).await;
+        assert!(running.handle.is_none());
+        observer
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.events
+            .lock()
+            .expect("ordered observer events lock")
+            .clone()
+    }
+
+    async fn release_and_wait(&self) {
+        self.release_running.notify_one();
+        timeout(Duration::from_millis(500), self.terminal_seen.notified())
+            .await
+            .expect("terminal observer should run after the running observer completes");
     }
 }
 
@@ -909,11 +652,7 @@ impl JobLifecycleObserver for RecordingObserver {
 #[async_trait::async_trait]
 impl JobLifecycleObserver for CommitCheckingSucceededObserver {
     async fn on_job_succeeded(&self, event: JobSucceededEvent) {
-        let status = get_job_by_id(&self.pool, None, event.job.job_id)
-            .await
-            .expect("success observer should read committed job")
-            .expect("success observer job should exist")
-            .status;
+        let status = persisted_job(&self.pool, event.job.job_id).await.status;
         *self
             .committed_status
             .lock()
@@ -1006,34 +745,11 @@ impl JobHandler for TerminalHookPanicHandler {
 }
 
 async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
-    let mut claimed = claim_prestart_jobs(pool, worker_id, 30, 1)
-        .await
-        .expect("claim jobs");
-    claimed.pop().expect("expected one claimed job")
-}
-
-async fn record_postgres_server_version(pool: &PgPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
+    claim_with_lease_ttl(pool, worker_id, 30).await
 }
 
 fn observer_task_test_job() -> JobObserverLogContext {
-    JobObserverLogContext {
-        job_id: uuid::Uuid::nil(),
-        job_type: "jobs.test.observer_task_cap".to_string(),
-        run_number: 1,
-        attempt: 1,
-    }
+    JobObserverLogContext::from_observed_job(&observer_task_observed_job())
 }
 
 fn observer_task_observed_job() -> ObservedJob {

@@ -1,8 +1,4 @@
-use std::{fmt, sync::Arc};
-
-use runlimit_core::{
-    BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra::ArithmeticOverflow,
-};
+use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, gcra::ArithmeticOverflow};
 use thiserror::Error;
 
 use crate::{
@@ -170,60 +166,13 @@ pub struct GcraStoreBuilder<C = SystemClock> {
     shell: ShellBuilder<C>,
 }
 
-impl<C> fmt::Debug for GcraStore<C> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.shell.fmt_debug("GcraStore", formatter)
-    }
-}
-
-impl GcraStore<SystemClock> {
-    /// Creates a store using the system monotonic clock.
-    pub fn new(config: MemoryStoreConfig) -> Self {
-        Self::builder(config).build()
-    }
-
-    /// Begins constructing an empty store.
-    ///
-    /// Use [`GcraStoreBuilder::with_clock`] before [`GcraStoreBuilder::build`]
-    /// when deterministic time is required. Once built, the store's clock
-    /// cannot be replaced because its counters contain timestamps in that
-    /// clock's coordinate system.
-    pub fn builder(config: MemoryStoreConfig) -> GcraStoreBuilder<SystemClock> {
-        GcraStoreBuilder {
-            shell: ShellBuilder::new(config),
-        }
-    }
-}
-
-impl<C> GcraStoreBuilder<C> {
-    /// Returns this builder with a caller-supplied monotonic clock.
-    pub fn with_clock<D: Clock>(self, clock: D) -> GcraStoreBuilder<D> {
-        GcraStoreBuilder {
-            shell: self.shell.with_clock(clock),
-        }
-    }
-}
-
-impl<C: Clock> GcraStoreBuilder<C> {
-    /// Builds an empty store whose timestamps use the selected clock.
-    pub fn build(self) -> GcraStore<C> {
-        GcraStore {
-            shell: self.shell.build(),
-        }
-    }
-}
-
-impl<C> GcraStore<C> {
-    /// Returns this store with an operational observer.
-    ///
-    /// Observer callbacks run after internal locks are released. A callback
-    /// panic is isolated and cannot change the admission result.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.shell.set_observer(observer);
-        self
-    }
-}
+crate::shell::impl_store!(
+    GcraStore,
+    GcraStoreBuilder,
+    GcraPolicy,
+    GcraCheckError,
+    GcraBatchError
+);
 
 impl<C: Clock> GcraStore<C> {
     /// Evaluates and, when allowed, consumes one GCRA check.
@@ -251,275 +200,32 @@ impl<C: Clock> GcraStore<C> {
     ) -> Result<BatchDecision, GcraBatchError> {
         self.shell.check_all(checks)
     }
-
-    /// Returns current storage usage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
-        self.shell.stats()
-    }
-
-    /// Removes every stored counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn clear(&self) -> Result<(), PoisonedShardError> {
-        self.shell.clear()
-    }
-
-    /// Rebuilds every poisoned shard and returns the number recovered.
-    ///
-    /// A poisoned shard's internal consistency is unknown, so recovery
-    /// discards all counters in that shard before clearing its mutex poison
-    /// flag. This can admit requests that the discarded counters would have
-    /// denied. Healthy shards and their active counters are left unchanged.
-    ///
-    /// Until this method is called, operations touching a poisoned shard
-    /// continue to fail closed with [`PoisonedShardError`].
-    /// Recovery is safe to invoke through an [`std::sync::Arc`]. It locks every
-    /// shard in index order before changing any of them, so concurrent checks
-    /// observe either the pre-recovery poisoned store or the complete recovered
-    /// state, never a partially reopened multi-shard store.
-    pub fn recover_poisoned(&self) -> usize {
-        self.shell.recover_poisoned()
-    }
-}
-
-impl<C: Clock> Limiter for GcraStore<C> {
-    type Policy = GcraPolicy;
-    type CheckError = GcraCheckError;
-    type CheckAllError = GcraBatchError;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check(&self, check: &Check<'_, Self::Policy>) -> Result<Decision, Self::CheckError> {
-        GcraStore::check(self, check)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check_all(
-        &self,
-        checks: &[Check<'_, Self::Policy>],
-    ) -> Result<BatchDecision, Self::CheckAllError> {
-        GcraStore::check_all(self, checks)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{
-            Arc, Barrier, Mutex, Weak,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        },
+        sync::{Arc, Barrier},
         thread,
         time::Duration,
     };
 
     use runlimit_core::{
-        AdmissionOperation, AdmissionOutcome, Allowance, BatchDecision, BatchDecisionView,
-        BatchError, Capacity, Check, CleanupOutcome, ConsumptionStatus, Decision, DecisionView,
-        Denial, GcraPolicy, MAX_LIMIT, Observation, Observer, PolicyId, QuotaDenial, QuotaMode,
-        ScopeId, SubjectKey,
+        AdmissionOutcome, BatchDecision, BatchDecisionView, BatchError, CapacityObservation, Check,
+        CleanupOutcome, ConsumptionStatus, Decision, DecisionView, Denial, GcraPolicy, MAX_LIMIT,
+        QuotaMode,
     };
 
     use super::{GcraBatchError, GcraCheckError, GcraStore};
     use crate::{Clock, MemoryBatchError, MemoryStoreConfig, PoisonedShardError};
 
-    fn capacity(value: u64) -> Capacity {
-        Capacity::new(value).unwrap()
-    }
-
-    fn quota(capacity_value: u64, retry_after: Duration) -> QuotaDenial {
-        QuotaDenial::new(capacity(capacity_value), retry_after)
-    }
-
-    fn allowance(capacity_value: u64, available: u64, replenishes_after: Duration) -> Allowance {
-        Allowance::new(capacity(capacity_value), available, replenishes_after).unwrap()
-    }
+    use crate::test_support::{
+        ManualClock, RecordedObservation, RecordedOperation, RecordingObserver, allowance,
+        gcra as policy, quota, subject, subjects_for_shard,
+    };
 
     fn with_clock<C: Clock>(config: MemoryStoreConfig, clock: C) -> GcraStore<C> {
         GcraStore::builder(config).with_clock(clock).build()
-    }
-
-    #[derive(Clone, Default)]
-    struct ManualClock {
-        millis: Arc<AtomicU64>,
-    }
-
-    impl ManualClock {
-        fn advance(&self, duration: Duration) {
-            self.millis.fetch_add(
-                u64::try_from(duration.as_millis()).unwrap(),
-                Ordering::Relaxed,
-            );
-        }
-
-        fn set(&self, duration: Duration) {
-            self.millis.store(
-                u64::try_from(duration.as_millis()).unwrap(),
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now(&self) -> Duration {
-            Duration::from_millis(self.millis.load(Ordering::Relaxed))
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct MaximumClock;
-
-    impl Clock for MaximumClock {
-        fn now(&self) -> Duration {
-            Duration::new(u64::MAX, 999_999_999)
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct SwitchableExtremeClock {
-        extreme: Arc<AtomicBool>,
-    }
-
-    impl SwitchableExtremeClock {
-        fn use_extreme_time(&self) {
-            self.extreme.store(true, Ordering::Relaxed);
-        }
-    }
-
-    impl Clock for SwitchableExtremeClock {
-        fn now(&self) -> Duration {
-            if self.extreme.load(Ordering::Relaxed) {
-                Duration::new(u64::MAX, 999_999_999)
-            } else {
-                Duration::ZERO
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum RecordedObservation {
-        Admission {
-            outcome: AdmissionOutcome,
-            consumption: ConsumptionStatus,
-        },
-        Cleanup {
-            outcome: CleanupOutcome,
-        },
-        Capacity {
-            used: u64,
-            capacity: u64,
-            shard_index: usize,
-        },
-    }
-
-    impl RecordedObservation {
-        fn from_observation(observation: &Observation<'_>) -> Self {
-            match observation {
-                Observation::Admission(admission) => Self::Admission {
-                    outcome: admission.outcome(),
-                    consumption: admission.consumption(),
-                },
-                Observation::Cleanup(cleanup) => Self::Cleanup {
-                    outcome: cleanup.outcome(),
-                },
-                Observation::Capacity(capacity) => Self::Capacity {
-                    used: capacity.used(),
-                    capacity: capacity.capacity(),
-                    shard_index: capacity.shard_index(),
-                },
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingObserver {
-        observations: Mutex<Vec<RecordedObservation>>,
-    }
-
-    impl RecordingObserver {
-        fn take(&self) -> Vec<RecordedObservation> {
-            std::mem::take(
-                &mut *self
-                    .observations
-                    .lock()
-                    .expect("recording observer mutex remains healthy"),
-            )
-        }
-    }
-
-    impl Observer for RecordingObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            self.observations
-                .lock()
-                .expect("recording observer mutex remains healthy")
-                .push(RecordedObservation::from_observation(observation));
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum RecordedAdmissionMetadata {
-        Check,
-        Batch { has_policy: bool },
-    }
-
-    #[derive(Default)]
-    struct AdmissionMetadataObserver {
-        admissions: Mutex<Vec<RecordedAdmissionMetadata>>,
-    }
-
-    impl Observer for AdmissionMetadataObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            let Observation::Admission(admission) = observation else {
-                return;
-            };
-            self.admissions
-                .lock()
-                .unwrap()
-                .push(match admission.operation() {
-                    AdmissionOperation::Check { .. } => RecordedAdmissionMetadata::Check,
-                    AdmissionOperation::Batch { policy, .. } => RecordedAdmissionMetadata::Batch {
-                        has_policy: policy.is_some(),
-                    },
-                });
-        }
-    }
-
-    struct ReentrantObserver {
-        store: Mutex<Option<Weak<GcraStore<ManualClock>>>>,
-        observations: Mutex<Vec<RecordedObservation>>,
-    }
-
-    impl Observer for ReentrantObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            if let Some(store) = self
-                .store
-                .lock()
-                .expect("reentrant observer store mutex remains healthy")
-                .as_ref()
-                .and_then(Weak::upgrade)
-            {
-                store
-                    .stats()
-                    .expect("observer runs after shard locks release");
-            }
-            self.observations
-                .lock()
-                .expect("reentrant observer observations mutex remains healthy")
-                .push(RecordedObservation::from_observation(observation));
-        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -578,21 +284,6 @@ mod tests {
         Duration::from_millis(
             u64::try_from(millis).expect("small reference-model durations fit in u64"),
         )
-    }
-
-    fn policy(id: &str, quota: u64, period: Duration, burst_capacity: u64) -> GcraPolicy {
-        GcraPolicy::new(
-            PolicyId::new(id).unwrap(),
-            ScopeId::new("client").unwrap(),
-            quota,
-            period,
-            burst_capacity,
-        )
-        .unwrap()
-    }
-
-    fn subject(byte: u8) -> SubjectKey {
-        SubjectKey::from_digest([byte; 32])
     }
 
     #[test]
@@ -987,31 +678,16 @@ mod tests {
 
     #[test]
     fn batch_observers_run_after_unlock_in_sorted_shard_order() {
-        let observer = Arc::new(ReentrantObserver {
-            store: Mutex::new(None),
-            observations: Mutex::new(Vec::new()),
-        });
+        let observer = Arc::new(RecordingObserver::default());
         let config = MemoryStoreConfig::new(2)
             .unwrap()
             .with_shard_count(2)
             .unwrap();
         let store =
             Arc::new(with_clock(config, ManualClock::default()).with_observer(observer.clone()));
-        *observer
-            .store
-            .lock()
-            .expect("reentrant observer store mutex remains healthy") =
-            Some(Arc::downgrade(&store));
+        observer.read_stats_on_observe(&store, GcraStore::stats);
         let policy = policy("api.observed-batch", 1, Duration::from_secs(1), 1);
-        let subject_for_shard = |target| {
-            (0..=u8::MAX)
-                .map(subject)
-                .find(|subject| {
-                    let check = Check::new((*subject).bind(&policy));
-                    store.shell.shards().shard_index(&check.counter_key()) == target
-                })
-                .expect("the deterministic subject space reaches each configured shard")
-        };
+        let subject_for_shard = |target| subjects_for_shard(&store.shell, &policy, target, 1)[0];
         let checks = [
             Check::new(subject_for_shard(1).bind(&policy)),
             Check::new(subject_for_shard(0).bind(&policy)),
@@ -1021,29 +697,19 @@ mod tests {
             store.check_all(&checks).unwrap().view(),
             BatchDecisionView::Allowed { .. }
         ));
+        let cleanup = RecordedObservation::Cleanup(8, CleanupOutcome::Confirmed { removed: 0 });
         assert_eq!(
-            *observer
-                .observations
-                .lock()
-                .expect("reentrant observer observations mutex remains healthy"),
-            vec![
-                RecordedObservation::Cleanup {
-                    outcome: CleanupOutcome::Confirmed { removed: 0 },
-                },
-                RecordedObservation::Capacity {
-                    used: 1,
-                    capacity: 1,
-                    shard_index: 0,
-                },
-                RecordedObservation::Cleanup {
-                    outcome: CleanupOutcome::Confirmed { removed: 0 },
-                },
-                RecordedObservation::Capacity {
-                    used: 1,
-                    capacity: 1,
-                    shard_index: 1,
-                },
+            observer.take(),
+            [
+                cleanup,
+                RecordedObservation::Capacity(CapacityObservation::new(1, 1, 0)),
+                cleanup,
+                RecordedObservation::Capacity(CapacityObservation::new(1, 1, 1)),
                 RecordedObservation::Admission {
+                    operation: RecordedOperation::Batch {
+                        batch_size: 2,
+                        has_policy: false
+                    },
                     outcome: AdmissionOutcome::Allowed,
                     consumption: ConsumptionStatus::Consumed,
                 },
@@ -1053,7 +719,10 @@ mod tests {
 
     #[test]
     fn extreme_clock_values_fail_closed_without_mutation() {
-        let store = with_clock(MemoryStoreConfig::new(1).unwrap(), MaximumClock);
+        let store = with_clock(
+            MemoryStoreConfig::new(1).unwrap(),
+            ManualClock::at(Duration::MAX),
+        );
         let policy = policy("api.read", MAX_LIMIT, Duration::from_millis(1), 1);
         let check = Check::new(subject(1).bind(&policy));
 
@@ -1063,9 +732,12 @@ mod tests {
 
     #[test]
     fn failed_gcra_checks_and_one_check_batches_keep_policy_metadata() {
-        let observer = Arc::new(AdmissionMetadataObserver::default());
-        let store = with_clock(MemoryStoreConfig::new(1).unwrap(), MaximumClock)
-            .with_observer(observer.clone());
+        let observer = Arc::new(RecordingObserver::default());
+        let store = with_clock(
+            MemoryStoreConfig::new(1).unwrap(),
+            ManualClock::at(Duration::MAX),
+        )
+        .with_observer(observer.clone());
         let policy = policy(
             "api.observed-overflow",
             MAX_LIMIT,
@@ -1079,18 +751,12 @@ mod tests {
             store.check_all(&[check]),
             Err(GcraBatchError::ArithmeticOverflow)
         );
-        assert_eq!(
-            observer.admissions.lock().unwrap().as_slice(),
-            [
-                RecordedAdmissionMetadata::Check,
-                RecordedAdmissionMetadata::Batch { has_policy: true },
-            ]
-        );
+        observer.assert_failed_check_and_batch();
     }
 
     #[test]
     fn arithmetic_preflight_preserves_expired_entries_and_emits_only_failure() {
-        let clock = SwitchableExtremeClock::default();
+        let clock = ManualClock::default();
         let observer = Arc::new(RecordingObserver::default());
         let store = with_clock(MemoryStoreConfig::new(1).unwrap(), clock.clone())
             .with_observer(observer.clone());
@@ -1103,7 +769,7 @@ mod tests {
         );
         observer.take();
 
-        clock.use_extreme_time();
+        clock.set(Duration::MAX);
         let overflowing = policy("api.overflowing", MAX_LIMIT, Duration::from_millis(1), 1);
         assert_eq!(
             store.check(&Check::new(subject(2).bind(&overflowing))),
@@ -1116,18 +782,18 @@ mod tests {
         );
         assert_eq!(
             observer.take(),
-            vec![RecordedObservation::Admission {
-                outcome: AdmissionOutcome::Failed,
-                consumption: ConsumptionStatus::NotConsumed,
-            }]
+            [RecordedObservation::failure(RecordedOperation::Check)]
         );
     }
 
     #[test]
     fn later_batch_overflow_supersedes_an_earlier_denial_without_effects() {
         let observer = Arc::new(RecordingObserver::default());
-        let store = with_clock(MemoryStoreConfig::new(2).unwrap(), MaximumClock)
-            .with_observer(observer.clone());
+        let store = with_clock(
+            MemoryStoreConfig::new(2).unwrap(),
+            ManualClock::at(Duration::MAX),
+        )
+        .with_observer(observer.clone());
         let limited = policy("api.limited", 1, Duration::from_millis(1), 1);
         let exhausted = Check::new(subject(1).bind(&limited));
         assert!(store.check(&exhausted).unwrap().permits_request());
@@ -1147,10 +813,10 @@ mod tests {
         );
         assert_eq!(
             observer.take(),
-            vec![RecordedObservation::Admission {
-                outcome: AdmissionOutcome::Failed,
-                consumption: ConsumptionStatus::NotConsumed,
-            }]
+            [RecordedObservation::failure(RecordedOperation::Batch {
+                batch_size: 2,
+                has_policy: false
+            })]
         );
     }
 
