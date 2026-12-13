@@ -127,3 +127,61 @@ fn legacy_metadata_does_not_prevent_inspection_or_packing() {
     commit(root);
     checked(run(root, COMMITTED));
 }
+
+#[test]
+fn packing_rejects_git_ignored_history_packs_without_mutating_tree() {
+    let dir = repo();
+    let root = dir.path();
+    fs::write(root.join(".gitignore"), "*.zst\n").unwrap();
+    commit(root);
+    rejected(root, &["pack", "--revision", "published"], "git ignores");
+    assert!(
+        !root.join("migrations/history").exists(),
+        "no archive created when pack path is ignored"
+    );
+    assert!(
+        root.join("migrations/10_a.up.sql").is_file(),
+        "loose migration survives rejected pack"
+    );
+
+    fs::write(root.join(".gitignore"), "migrations/history/\n").unwrap();
+    commit(root);
+    rejected(
+        &root.join("migrations"),
+        &["pack", "--dir", ".", "--revision", "published"],
+        "git ignores",
+    );
+    assert!(
+        !root.join("migrations/history").exists(),
+        "no archive created when history directory is ignored"
+    );
+
+    fs::write(root.join(".gitignore"), ".DS_Store\n").unwrap();
+    commit(root);
+    fs::write(root.join("migrations/.DS_Store"), [0xff]).unwrap();
+    checked(run(root, &["pack", "--revision", "published"]));
+    checked(run(root, &["verify", "--base", "HEAD"]));
+}
+
+#[test]
+fn packing_requires_committed_history_inventory_even_when_ignored() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["checkout", "-q", "--detach", "published"]);
+    fs::write(root.join(".gitignore"), "migrations/history.json\n").unwrap();
+    commit(root);
+    checked(run(root, &["init"]));
+    rejected(
+        root,
+        &["pack", "--revision", "published"],
+        "commit history.json before packing",
+    );
+    assert!(
+        !root.join("migrations/history").exists(),
+        "no archive created before history.json is committed"
+    );
+    assert!(
+        root.join("migrations/10_a.up.sql").is_file(),
+        "loose migration survives rejected pack"
+    );
+}

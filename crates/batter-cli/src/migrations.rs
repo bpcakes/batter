@@ -152,9 +152,10 @@ impl Arguments {
             Action::Pack { revision } => {
                 let commit = git::commit(&revision)?;
                 git::check_release(&self.dir, &commit)?;
-                catalog.verify_repack(&git::catalog(&self.dir, "HEAD")?)?;
+                catalog.verify_repack(&git::adopted_catalog(&self.dir, "HEAD")?)?;
                 let release = git::catalog(&self.dir, &commit)?;
                 let pending = catalog.prepare_pack(&release, &commit)?;
+                git::check_pack_not_ignored(&self.dir, &pending.pack.filename())?;
                 publish(&self.dir, &catalog, &pending)?;
                 writeln!(
                     out,

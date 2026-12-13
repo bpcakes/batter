@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::Catalog;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -67,17 +67,48 @@ pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> {
+    let pack = Path::new(directory(path)?).join("history").join(filename);
+    let pack = pack.to_str().context("non-UTF-8 pack path")?;
+    let output = Command::new("git")
+        .args(["check-ignore", "--", pack])
+        .output()
+        .context("running git")?;
+    match output.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => bail!("git ignores {pack}; allow history packs before packing"),
+        _ => bail!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+enum SnapshotMode {
+    Any,
+    Adopted,
+}
+
 pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, |_| true)
+    snapshot(path, revision, SnapshotMode::Any, |_| true)
+}
+
+pub(crate) fn adopted_catalog(path: &Path, revision: &str) -> Result<Catalog> {
+    snapshot(path, revision, SnapshotMode::Adopted, |_| true)
 }
 
 pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, |name| {
+    snapshot(path, revision, SnapshotMode::Any, |name| {
         matches!(name, "history" | "history.json") || name.starts_with("history/")
     })
 }
 
-fn snapshot(path: &Path, revision: &str, include: impl Fn(&str) -> bool) -> Result<Catalog> {
+fn snapshot(
+    path: &Path,
+    revision: &str,
+    mode: SnapshotMode,
+    include: impl Fn(&str) -> bool,
+) -> Result<Catalog> {
     let directory = directory(path)?;
     let tree = format!("{}:./{directory}", commit(revision)?);
     let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
@@ -132,9 +163,20 @@ fn snapshot(path: &Path, revision: &str, include: impl Fn(&str) -> bool) -> Resu
     let status = child.wait()?;
     result?;
     ensure!(status.success(), "git cat-file failed");
-    if temp.path().join("history.json").try_exists()? {
-        Catalog::load(temp.path())
-    } else {
-        Catalog::plain(temp.path())
+    match mode {
+        SnapshotMode::Adopted => {
+            ensure!(
+                temp.path().join("history.json").try_exists()?,
+                "commit history.json before packing"
+            );
+            Catalog::load(temp.path())
+        }
+        SnapshotMode::Any => {
+            if temp.path().join("history.json").try_exists()? {
+                Catalog::load(temp.path())
+            } else {
+                Catalog::plain(temp.path())
+            }
+        }
     }
 }

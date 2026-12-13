@@ -45,6 +45,8 @@ class ArchiveTests(unittest.TestCase):
                         "crates/batter/examples/http_service.rs",
                         "crates/batter-test-support/Cargo.toml", "crates/batter-test-support/src/lib.rs",
                         "examples/postgres-lifecycle/Cargo.toml", "examples/postgres-lifecycle/src/main.rs",
+                        "examples/postgres-lifecycle/migrations/history.json",
+                        "examples/postgres-lifecycle/migrations/history/" + "a" * 64 + ".tar.zst",
                         "runlimit/LICENSE-MIT", "runlimit/LICENSE-APACHE",
                         "runlimit/runlimit-postgres/attempts-migrations/initial.sql",
                         "runlimit/runlimit-postgres/gcra-migrations/initial.sql",
@@ -64,7 +66,9 @@ class ArchiveTests(unittest.TestCase):
                         ".env", "target/cache.rs", "validation/local/check.json",
                         "crates/batter/target/cache.rs", "examples/postgres-lifecycle/target/cache.rs",
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
-                        "runledger/runledger-postgres/target/cache.rs"]
+                        "runledger/runledger-postgres/target/cache.rs",
+                        "scratch.tar.zst",
+                        "examples/postgres-lifecycle/history/stray.tar.zst"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
