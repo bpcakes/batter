@@ -34,51 +34,36 @@ impl ScheduleDefinitionLockError {
     }
 }
 
-impl GuardLockContext {
-    fn set_schedule_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "set active schedule guard schedule lock timeout",
-            Self::DefinitionDisable => "set job definition disable schedule lock timeout",
-        }
-    }
+pub(in crate::jobs) enum CatalogLock {
+    SchedulesForWrite,
+    DefinitionsForWrite,
+    SchedulesForClaim,
+}
 
-    fn restore_schedule_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "restore active schedule guard schedule lock timeout",
-            Self::DefinitionDisable => "restore job definition disable schedule lock timeout",
-        }
-    }
+pub(in crate::jobs) struct LockContext {
+    pub(in crate::jobs) cap: &'static str,
+    pub(in crate::jobs) acquire: &'static str,
+    pub(in crate::jobs) restore: &'static str,
+}
 
-    fn schedule_lock_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => {
-                "lock job schedules before active schedule definition check"
-            }
-            Self::DefinitionDisable => "lock job schedules before disabling job definitions",
-        }
-    }
-
-    fn set_definition_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "set active schedule guard definition lock timeout",
-            Self::DefinitionDisable => "set job definition disable definition lock timeout",
-        }
-    }
-
-    fn restore_definition_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "restore active schedule guard definition lock timeout",
-            Self::DefinitionDisable => "restore job definition disable definition lock timeout",
-        }
-    }
-
-    fn definition_lock_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => {
-                "lock job definitions before active schedule definition check"
-            }
-            Self::DefinitionDisable => "lock job definitions before disabling job definitions",
-        }
+impl CatalogLock {
+    pub(in crate::jobs) async fn acquire_tx(
+        self,
+        tx: &mut DbTx<'_>,
+        timeout: PostgresTimeout,
+        context: LockContext,
+    ) -> Result<()> {
+        let statement = match self {
+            Self::SchedulesForWrite => "LOCK TABLE job_schedules IN SHARE ROW EXCLUSIVE MODE",
+            Self::DefinitionsForWrite => "LOCK TABLE job_definitions IN SHARE ROW EXCLUSIVE MODE",
+            Self::SchedulesForClaim => "LOCK TABLE job_schedules IN ROW EXCLUSIVE MODE",
+        };
+        let previous = cap_local_lock_timeout_tx(tx, timeout, context.cap).await?;
+        sqlx::query(statement)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| Error::from_query_sqlx_with_context(context.acquire, error))?;
+        set_local_lock_timeout_tx(tx, &previous, context.restore).await
     }
 }
 
@@ -110,62 +95,42 @@ pub(in crate::jobs) async fn lock_job_schedules_for_guard_tx(
     tx: &mut DbTx<'_>,
     context: GuardLockContext,
 ) -> Result<()> {
-    let previous_lock_timeout = cap_local_lock_timeout_tx(
-        tx,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        context.set_schedule_lock_timeout_context(),
-    )
-    .await?;
-
-    let lock_result = sqlx::query("LOCK TABLE job_schedules IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **tx)
-        .await;
-
-    match lock_result {
-        Ok(_) => {
-            set_local_lock_timeout_tx(
-                tx,
-                &previous_lock_timeout,
-                context.restore_schedule_lock_timeout_context(),
-            )
-            .await
-        }
-        Err(error) => Err(Error::from_query_sqlx_with_context(
-            context.schedule_lock_context(),
-            error,
-        )),
-    }
+    let context = match context {
+        GuardLockContext::ActiveScheduleWrite => LockContext {
+            cap: "set active schedule guard schedule lock timeout",
+            acquire: "lock job schedules before active schedule definition check",
+            restore: "restore active schedule guard schedule lock timeout",
+        },
+        GuardLockContext::DefinitionDisable => LockContext {
+            cap: "set job definition disable schedule lock timeout",
+            acquire: "lock job schedules before disabling job definitions",
+            restore: "restore job definition disable schedule lock timeout",
+        },
+    };
+    CatalogLock::SchedulesForWrite
+        .acquire_tx(tx, SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT, context)
+        .await
 }
 
 pub(in crate::jobs) async fn lock_job_definitions_for_guard_tx(
     tx: &mut DbTx<'_>,
     context: GuardLockContext,
 ) -> Result<()> {
-    let previous_lock_timeout = cap_local_lock_timeout_tx(
-        tx,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        context.set_definition_lock_timeout_context(),
-    )
-    .await?;
-
-    let lock_result = sqlx::query("LOCK TABLE job_definitions IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **tx)
-        .await;
-
-    match lock_result {
-        Ok(_) => {
-            set_local_lock_timeout_tx(
-                tx,
-                &previous_lock_timeout,
-                context.restore_definition_lock_timeout_context(),
-            )
-            .await
-        }
-        Err(error) => Err(Error::from_query_sqlx_with_context(
-            context.definition_lock_context(),
-            error,
-        )),
-    }
+    let context = match context {
+        GuardLockContext::ActiveScheduleWrite => LockContext {
+            cap: "set active schedule guard definition lock timeout",
+            acquire: "lock job definitions before active schedule definition check",
+            restore: "restore active schedule guard definition lock timeout",
+        },
+        GuardLockContext::DefinitionDisable => LockContext {
+            cap: "set job definition disable definition lock timeout",
+            acquire: "lock job definitions before disabling job definitions",
+            restore: "restore job definition disable definition lock timeout",
+        },
+    };
+    CatalogLock::DefinitionsForWrite
+        .acquire_tx(tx, SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT, context)
+        .await
 }
 
 pub(in crate::jobs) async fn reject_unavailable_definition_for_active_schedule_tx(
