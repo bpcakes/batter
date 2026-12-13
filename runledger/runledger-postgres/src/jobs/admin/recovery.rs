@@ -8,9 +8,8 @@ use crate::{DbPool, DbTx, Error, QueryError, QueryErrorKind, Result};
 use super::super::errors::{
     invalid_job_state_error, job_not_found_error, workflow_requeue_not_supported_error,
 };
-use super::super::queue::advance::{
-    AdvanceJobToNextRun, JOB_QUEUE_COLUMNS_SQL, advance_locked_job_to_next_run_tx,
-};
+use super::super::queue::advance::{AdvanceJobToNextRun, advance_locked_job_to_next_run_tx};
+use super::super::queue::candidate::{CandidateRead, REQUEUE};
 use super::super::queue::events::{
     RequeuedEventPayload, RequeuedJobEvent, insert_requeued_event_tx,
 };
@@ -277,109 +276,35 @@ struct CompareAndRequeueCandidate {
     canceled_lease_still_active: bool,
 }
 
-fn compare_and_requeue_candidate_from_row(
-    row: CompareAndRequeueCandidateRow,
-) -> Result<CompareAndRequeueCandidate> {
-    let job = row.job.into_record()?;
-    Ok(CompareAndRequeueCandidate {
-        job,
-        workflow_managed: row.workflow_managed,
-        canceled_lease_still_active: row.canceled_lease_still_active,
-    })
-}
-
-async fn lock_compare_and_requeue_candidate_tx(
+async fn read_requeue_candidate_tx(
     tx: &mut DbTx<'_>,
     request: &CompareAndRequeueJob<'_>,
-) -> Result<Option<JobQueueRecord>> {
-    // Requeue never changes the job's identity, so NO KEY UPDATE is sufficient
-    // and composes with the legacy keyed-enqueue path's KEY SHARE lock.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-            ) AS canceled_lease_still_active
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid
-           AND status::text = $3::text
-           AND run_number = $4::int4
-           AND NOT EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-           )
-           AND NOT (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-           )
-         FOR NO KEY UPDATE"
-    );
-    let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.job_id)
-        .bind(request.scope.organization_id())
-        .bind(request.expected_status.as_db_value())
-        .bind(request.expected_run_number)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("lock compare-and-requeue job", error)
-        })?;
-
-    let Some(candidate) = row
-        .map(compare_and_requeue_candidate_from_row)
-        .transpose()?
-    else {
-        return Ok(None);
-    };
-    debug_assert!(!candidate.workflow_managed);
-    debug_assert!(!candidate.canceled_lease_still_active);
-    Ok(Some(candidate.job))
-}
-
-async fn load_compare_and_requeue_candidate_for_classification_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndRequeueJob<'_>,
+    read: CandidateRead,
 ) -> Result<Option<CompareAndRequeueCandidate>> {
-    // A mismatch/no-mutation read deliberately omits row locking so a
-    // caller-owned transaction cannot stall a live worker or an operator
-    // acting on a rejected row.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-            ) AS canceled_lease_still_active
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid"
-    );
-    let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(REQUEUE.sql(read))
         .bind(request.job_id)
-        .bind(request.scope.organization_id())
+        .bind(request.scope.organization_id());
+    let (query, context) = match read {
+        CandidateRead::LockEligible => (
+            query
+                .bind(request.expected_status.as_db_value())
+                .bind(request.expected_run_number),
+            "lock compare-and-requeue job",
+        ),
+        CandidateRead::Classify => (query, "read compare-and-requeue mismatch"),
+    };
+    let row = query
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("read compare-and-requeue mismatch", error)
-        })?;
-
-    row.map(compare_and_requeue_candidate_from_row).transpose()
+        .map_err(|error| Error::from_query_sqlx_with_context(context, error))?;
+    row.map(|row| {
+        Ok(CompareAndRequeueCandidate {
+            job: row.job.into_record()?,
+            workflow_managed: row.workflow_managed,
+            canceled_lease_still_active: row.canceled_lease_still_active,
+        })
+    })
+    .transpose()
 }
 
 async fn update_compare_and_requeue_candidate_tx(
@@ -476,13 +401,16 @@ where
 {
     let tx = tx.as_tx();
     let before = loop {
-        if let Some(before) = lock_compare_and_requeue_candidate_tx(tx, &request).await? {
-            break before;
+        if let Some(candidate) =
+            read_requeue_candidate_tx(tx, &request, CandidateRead::LockEligible).await?
+        {
+            debug_assert!(!candidate.workflow_managed);
+            debug_assert!(!candidate.canceled_lease_still_active);
+            break candidate.job;
         }
 
         after_lock_miss().await?;
-        let Some(actual) =
-            load_compare_and_requeue_candidate_for_classification_tx(tx, &request).await?
+        let Some(actual) = read_requeue_candidate_tx(tx, &request, CandidateRead::Classify).await?
         else {
             return Ok(CompareAndRequeueJobOutcome::NotFound);
         };
