@@ -49,7 +49,11 @@ impl Case {
         let result = tokio::time::timeout(CASE_LIMIT, future).await;
         assert!(
             result.is_ok(),
-            "case deadline exceeded; replay preceding SCHEDULE record"
+            "case deadline exceeded at workers={} seed={} case={} family={}",
+            self.workers,
+            self.seed,
+            self.index,
+            self.family
         );
         self.event("end");
         result.ok().unwrap()
