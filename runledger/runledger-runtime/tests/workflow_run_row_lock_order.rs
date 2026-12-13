@@ -1,74 +1,19 @@
-use std::time::Duration;
-
-use runledger_core::jobs::{
-    JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowStepStatus,
-    WorkflowType,
-};
-use runledger_postgres::jobs::{
-    CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, cancel_workflow_run_tx,
-    complete_external_workflow_step_tx, enqueue_workflow_run, list_workflow_steps,
-};
-use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
-};
-use serde_json::json;
-use tokio::time::{sleep, timeout};
-
-use support::{query_error_code, register_job_definition};
+use runledger_core::jobs::WorkflowStepStatus;
+use runledger_postgres::jobs::{complete_external_workflow_step_tx, list_workflow_steps};
+use runledger_test_support::teardown_ephemeral_pool;
+use support::{gate_success, query_error_code};
 
 mod support;
-
-async fn wait_for_cancel_to_block_on_workflow_run_row(pool: &sqlx::PgPool) {
-    // `current_database()` keeps this probe from observing another test's
-    // intentionally blocked query on the shared PostgreSQL server.
-    for _ in 0..100 {
-        let waiting = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                 SELECT 1
-                 FROM pg_stat_activity
-                 WHERE datname = current_database()
-                   AND wait_event_type = 'Lock'
-                   AND query LIKE '%runledger:lock_workflow_run_row%'
-             )",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("query waiting cancel workflow run activity");
-        if waiting {
-            return;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("cancel workflow run did not block on the workflow run row");
-}
+#[path = "support/workflow_locks.rs"]
+mod workflow_locks;
+use workflow_locks::{await_spawned_task, setup_case, spawn_cancel, wait_for_lock_activity};
 
 #[tokio::test]
 async fn external_completion_conflicts_when_cancel_waits_on_the_run_row() {
-    let (pool, database) = setup_ephemeral_pool("workflow_external_cancel_run_row", 8).await;
-
-    let job_type = JobType::new("jobs.test.workflow_external_cancel_run_row");
-    register_job_definition(&pool, job_type).await;
-
-    let payload = json!({"test": "workflow_external_cancel_run_row"});
-    let metadata = json!({});
-    let gate = WorkflowStepEnqueueBuilder::new_external(StepKey::new("gate"), &payload)
-        .try_build()
-        .expect("build external gate step");
-    let dependent = WorkflowStepEnqueueBuilder::new(StepKey::new("dependent"), job_type, &payload)
-        .depends_on_success(&[StepKey::new("gate")])
-        .try_build()
-        .expect("build dependent job step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.external_cancel_run_row"),
-        &metadata,
-    )
-    .step(gate)
-    .step(dependent)
-    .try_build()
-    .expect("build workflow");
-    let run_id = enqueue_workflow_run(&pool, &workflow)
+    let (pool, database, case) = setup_case("external_cancel_run_row", 8).await;
+    let run_id = case
+        .enqueue(&pool, [case.gate(), case.job_after("dependent", "gate")])
         .await
-        .expect("enqueue workflow run")
         .id;
 
     let mut external_tx = pool.begin().await.expect("begin external tx");
@@ -83,50 +28,25 @@ async fn external_completion_conflicts_when_cancel_waits_on_the_run_row() {
         .await
         .expect("hold workflow step rows for external completion");
 
-    let cancel_pool = pool.clone();
-    let mut cancel_task = tokio::spawn(async move {
-        let mut tx = cancel_pool.begin().await.expect("begin cancel tx");
-        let result =
-            cancel_workflow_run_tx(&mut tx, run_id, None, Some("test.cancel"), None, None).await;
-        if result.is_ok() {
-            tx.commit().await.expect("commit cancel tx");
-        } else {
-            tx.rollback().await.expect("rollback cancel tx");
-        }
-        result.map(|_| ())
-    });
+    let mut cancel_task = spawn_cancel(&pool, run_id);
 
-    wait_for_cancel_to_block_on_workflow_run_row(&pool).await;
+    wait_for_lock_activity(&pool, "lock_workflow_run_row", 100).await;
 
-    let error = complete_external_workflow_step_tx(
-        &mut external_tx,
-        &CompleteExternalWorkflowStepInput {
-            workflow_run_id: run_id,
-            organization_id: None,
-            step_key: StepKey::new("gate"),
-            outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
-            status_reason: None,
-            last_error_code: None,
-            last_error_message: None,
-        },
-    )
-    .await
-    .expect_err("cancel-owned release lock should make external completion conflict");
+    let error = complete_external_workflow_step_tx(&mut external_tx, &gate_success(run_id))
+        .await
+        .expect_err("cancel-owned release lock should make external completion conflict");
     assert_eq!(query_error_code(&error), Some("workflow.release_conflict"));
     external_tx
         .rollback()
         .await
         .expect("rollback external completion");
 
-    match timeout(Duration::from_secs(5), &mut cancel_task).await {
-        Ok(joined) => joined
-            .expect("cancel task should not panic")
-            .expect("cancel workflow run should succeed"),
-        Err(_) => {
-            cancel_task.abort();
-            panic!("cancel should finish after external rollback");
-        }
-    }
+    await_spawned_task(
+        &mut cancel_task,
+        "cancel should finish after external rollback",
+    )
+    .await
+    .expect("cancel workflow run should succeed");
 
     let steps = list_workflow_steps(&pool, None, run_id)
         .await

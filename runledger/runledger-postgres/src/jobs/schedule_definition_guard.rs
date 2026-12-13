@@ -1,5 +1,3 @@
-use runledger_core::jobs::JobTypeName;
-
 use crate::{DbTx, Error, QueryError, QueryErrorCategory, Result};
 
 use super::row_decode::parse_job_type_name;
@@ -186,45 +184,30 @@ pub(in crate::jobs) async fn find_active_schedule_for_job_type_tx(
         .transpose()
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::jobs) enum ScheduleJobTypes<'a> {
+    Disabled(&'a [String]),
+    Absent(&'a [String]),
+}
+
 pub(in crate::jobs) async fn find_active_schedule_for_job_types_tx(
     tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
+    job_types: ScheduleJobTypes<'_>,
 ) -> Result<Option<JobScheduleJobTypeReference>> {
-    if job_types.is_empty() {
-        return Ok(None);
-    }
-
-    let job_types = job_type_strings(job_types);
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT name, job_type
+    let (job_types, sql, context) = match job_types {
+        ScheduleJobTypes::Disabled(types) => (
+            types,
+            "SELECT name, job_type
          FROM job_schedules
          WHERE is_active = true
            AND job_type = ANY($1::text[])
          ORDER BY name ASC
          LIMIT 1",
-    )
-    .bind(job_types.as_slice())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("find active schedule for job definitions", error)
-    })?;
-
-    row.map(|(name, job_type)| parse_schedule_job_type_reference(name, job_type))
-        .transpose()
-}
-
-pub(in crate::jobs) async fn find_active_schedule_for_enabled_job_types_tx(
-    tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
-) -> Result<Option<JobScheduleJobTypeReference>> {
-    if job_types.is_empty() {
-        return Ok(None);
-    }
-
-    let job_types = job_type_strings(job_types);
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT job_schedules.name, job_schedules.job_type
+            "find active schedule for job definitions",
+        ),
+        ScheduleJobTypes::Absent(types) => (
+            types,
+            "SELECT job_schedules.name, job_schedules.job_type
          FROM job_schedules
          INNER JOIN job_definitions
             ON job_definitions.job_type = job_schedules.job_type
@@ -233,16 +216,18 @@ pub(in crate::jobs) async fn find_active_schedule_for_enabled_job_types_tx(
            AND job_definitions.is_enabled = true
          ORDER BY job_schedules.name ASC
          LIMIT 1",
-    )
-    .bind(job_types.as_slice())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context(
             "find active schedule for enabled absent job definitions",
-            error,
-        )
-    })?;
+        ),
+    };
+    if job_types.is_empty() {
+        return Ok(None);
+    }
+
+    let row = sqlx::query_as::<_, (String, String)>(sql)
+        .bind(job_types)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| Error::from_query_sqlx_with_context(context, error))?;
 
     row.map(|(name, job_type)| parse_schedule_job_type_reference(name, job_type))
         .transpose()
@@ -269,13 +254,6 @@ pub(in crate::jobs) fn active_schedule_for_disabled_definition_error(
             reference.schedule_name, reference.job_type
         ),
     ))
-}
-
-fn job_type_strings(job_types: &[JobTypeName]) -> Vec<String> {
-    job_types
-        .iter()
-        .map(|job_type| job_type.as_str().to_owned())
-        .collect()
 }
 
 fn parse_schedule_job_type_reference(

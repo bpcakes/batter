@@ -24,6 +24,8 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+pub mod decisions;
+pub mod observer;
 mod sqlstate;
 pub mod timeout;
 

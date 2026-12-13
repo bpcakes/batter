@@ -657,10 +657,7 @@ pub async fn promote_job_enqueue_intents_for_types(
     }
     let limit = limit.min(PROMOTION_BATCH_LIMIT_MAX);
 
-    let allowed_job_types = allowed_job_types
-        .iter()
-        .map(|job_type| job_type.as_str().to_owned())
-        .collect::<Vec<_>>();
+    let allowed_job_types = super::job_type_strings(allowed_job_types);
     if !has_eligible_job_enqueue_intents(pool, &allowed_job_types).await? {
         return Ok(JobEnqueueIntentPromotionReport::default());
     }
