@@ -242,6 +242,13 @@ impl PostgresAttemptLimiter {
     }
 }
 
+fn admission_decode_error(error: sqlx::Error) -> ConnectionOutcome<CheckError> {
+    ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
+        "decode attempt admission response",
+        error,
+    ))
+}
+
 async fn admit_transaction(
     connection: &mut BoundedConnection<Check>,
     subject: AttemptSubject<'_>,
@@ -273,19 +280,13 @@ async fn admit_transaction(
         )
         .await?;
     let time = tx.fetch_one(PHASE, sql::SAMPLE_TIME_SQL.query()).await?;
-    let decode = |error| {
-        ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
-            "decode attempt admission response",
-            error,
-        ))
-    };
     let invariant = |detail| ConnectionOutcome::Reusable(CheckError::storage_invariant(detail));
-    let now_ms: i64 = time.try_get("now_ms").map_err(decode)?;
+    let now_ms: i64 = time.try_get("now_ms").map_err(admission_decode_error)?;
     let now = row::instant(now_ms);
     let stored = match rows.first() {
         Some(row) => Some(
             StoredAttempt::read(row)
-                .map_err(decode)?
+                .map_err(admission_decode_error)?
                 .state()
                 .map_err(invariant)?,
         ),
@@ -334,7 +335,9 @@ async fn admit_transaction(
             .await?
         }
     };
-    let token = token_row.try_get("lease_token").map_err(decode)?;
+    let token = token_row
+        .try_get("lease_token")
+        .map_err(admission_decode_error)?;
     tx.commit().await?;
     Ok(ConnectionOutcome::Reusable(AttemptAdmission::Admitted(
         PgAttemptReceipt {
@@ -349,19 +352,15 @@ async fn free_slot(
     shard: i16,
     maximum: u32,
 ) -> Result<Option<i32>, ConnectionOutcome<CheckError>> {
-    let decode = |error| {
-        ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
-            "decode attempt admission response",
-            error,
-        ))
-    };
     // A lower runtime bound counts every retained row, including slots
     // allocated by replicas using a higher bound. A hole in the new slot
     // interval is not proof that total shard occupancy is below the cap.
     let occupancy = tx
         .fetch_one(PHASE, sql::OCCUPANCY_SQL.query().bind(shard))
         .await?;
-    let row_count: i64 = occupancy.try_get("row_count").map_err(decode)?;
+    let row_count: i64 = occupancy
+        .try_get("row_count")
+        .map_err(admission_decode_error)?;
     let row_count = u64::try_from(row_count).map_err(|_| {
         ConnectionOutcome::Reusable(CheckError::storage_invariant(
             "attempt shard occupancy is negative",
@@ -379,7 +378,8 @@ async fn free_slot(
                 .bind(i64::from(maximum)),
         )
         .await?;
-    slot.try_get::<Option<i32>, _>("slot").map_err(decode)
+    slot.try_get::<Option<i32>, _>("slot")
+        .map_err(admission_decode_error)
 }
 
 async fn finish_denial(

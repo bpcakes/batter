@@ -5,23 +5,19 @@ use runlimit_core::{
     QuotaDenial, QuotaPeriod,
 };
 use sqlx::{
-    Row,
-    postgres::{PgRow, types::PgInterval},
+    postgres::types::PgInterval,
     types::chrono::{DateTime, Utc},
 };
 
 use crate::{
     CheckError, CheckPhase,
-    pending::{
-        Pending, PendingAllowance, PendingDenial, PendingQuotaDenial, SampledAllowance,
-        authoritative_elapsed,
-    },
-    protocol::{CAPACITY_SHARD_COUNT, advisory_lock_id, capacity_shard, shard_admits_new_row},
+    pending::{Pending, PendingAllowance, PendingDenial, SampledAllowance, authoritative_elapsed},
+    protocol::{advisory_lock_id, capacity_shard},
     statements::fixed_window as sql,
     transaction::{self, BoundedConnection, CheckTransaction, ConnectionOutcome},
 };
 
-const BATCH_UPDATE_RETURNED_UNDECODABLE_USAGE: &str = "batch update returned undecodable usage";
+mod decode;
 
 #[derive(Debug)]
 pub(crate) enum Admission {
@@ -191,10 +187,6 @@ pub(crate) async fn run_check_transaction<D>(
     finalize(transaction, pending, authoritative_elapsed, build).await
 }
 
-const fn reusable_check_error(error: CheckError) -> ConnectionOutcome<CheckError> {
-    ConnectionOutcome::Reusable(error)
-}
-
 async fn acquire_advisory_locks(
     transaction: &mut CheckTransaction<'_>,
     advisory_lock_ids: &[i64],
@@ -241,78 +233,8 @@ async fn first_capacity_denial(
         )
         .await?;
 
-    let mut pending_insertions = [0_u32; CAPACITY_SHARD_COUNT];
-    for row in rows {
-        let input_index: i64 = row
-            .try_get("input_index")
-            .map_err(|error| {
-                CheckError::storage_decode_invariant(
-                    "capacity preflight returned an undecodable input index",
-                    error,
-                )
-            })
-            .map_err(reusable_check_error)?;
-        let input_index = usize::try_from(input_index)
-            .map_err(|_| {
-                CheckError::storage_invariant("capacity preflight returned an invalid input index")
-            })
-            .map_err(reusable_check_error)?;
-        let expected_shard = input
-            .capacity_shards
-            .get(input_index)
-            .ok_or(CheckError::storage_invariant(
-                "capacity preflight returned an out-of-range input index",
-            ))
-            .map_err(reusable_check_error)?;
-        let returned_shard: i16 = row
-            .try_get("capacity_shard")
-            .map_err(|error| {
-                CheckError::storage_decode_invariant(
-                    "capacity preflight returned an undecodable shard",
-                    error,
-                )
-            })
-            .map_err(reusable_check_error)?;
-        if &returned_shard != expected_shard {
-            return Err(reusable_check_error(CheckError::storage_invariant(
-                "capacity preflight returned a mismatched shard",
-            )));
-        }
-        let shard_index = usize::try_from(returned_shard)
-            .map_err(|_| {
-                CheckError::storage_invariant("capacity preflight returned a negative shard")
-            })
-            .map_err(reusable_check_error)?;
-        let pending = pending_insertions
-            .get_mut(shard_index)
-            .ok_or(CheckError::storage_invariant(
-                "capacity preflight returned an out-of-range shard",
-            ))
-            .map_err(reusable_check_error)?;
-        let stored_rows: Option<i64> = row
-            .try_get("row_count")
-            .map_err(|error| {
-                CheckError::storage_decode_invariant(
-                    "capacity preflight returned an undecodable ledger count",
-                    error,
-                )
-            })
-            .map_err(reusable_check_error)?;
-        let stored_rows = stored_rows
-            .ok_or(CheckError::storage_invariant(
-                "capacity shard ledger row is missing",
-            ))
-            .map_err(reusable_check_error)?;
-        let stored_rows = u64::try_from(stored_rows)
-            .map_err(|_| CheckError::storage_invariant("capacity shard ledger count is negative"))
-            .map_err(reusable_check_error)?;
-        if !shard_admits_new_row(stored_rows, *pending, maximum_rows_per_shard) {
-            return Ok(Some((input_index, PendingDenial::StorageCapacity)));
-        }
-        *pending += 1;
-    }
-
-    Ok(None)
+    decode::capacity_denial(&rows, &input.capacity_shards, maximum_rows_per_shard)
+        .map_err(ConnectionOutcome::Reusable)
 }
 
 async fn execute_batch(
@@ -371,78 +293,7 @@ async fn preflight_batch(
         )
         .await?;
 
-    let database_now: DateTime<Utc> = preflight_row
-        .try_get("database_now")
-        .map_err(|error| {
-            CheckError::storage_decode_invariant(
-                "batch preflight returned an undecodable database time",
-                error,
-            )
-        })
-        .map_err(reusable_check_error)?;
-    let preflight_response_now: DateTime<Utc> = preflight_row
-        .try_get("response_now")
-        .map_err(|error| {
-            CheckError::storage_decode_invariant(
-                "batch preflight returned an undecodable response time",
-                error,
-            )
-        })
-        .map_err(reusable_check_error)?;
-    let denied_index: Option<i64> = preflight_row
-        .try_get("input_index")
-        .map_err(|error| {
-            CheckError::storage_decode_invariant(
-                "batch preflight returned an undecodable denial index",
-                error,
-            )
-        })
-        .map_err(reusable_check_error)?;
-    let denied_expiry: Option<DateTime<Utc>> = preflight_row
-        .try_get("window_expires_at")
-        .map_err(|error| {
-            CheckError::storage_decode_invariant(
-                "batch preflight returned an undecodable denial expiry",
-                error,
-            )
-        })
-        .map_err(reusable_check_error)?;
-
-    let denial = match (denied_index, denied_expiry) {
-        (Some(input_index), Some(expires_at)) => {
-            let input_index = usize::try_from(input_index)
-                .map_err(|_| {
-                    CheckError::storage_invariant("batch preflight returned an invalid input index")
-                })
-                .map_err(reusable_check_error)?;
-            let check = checks
-                .get(input_index)
-                .ok_or(CheckError::storage_invariant(
-                    "batch preflight returned an out-of-range input index",
-                ))
-                .map_err(reusable_check_error)?;
-            Some((
-                input_index,
-                PendingDenial::Quota(PendingQuotaDenial {
-                    limit: check.policy().limit(),
-                    retry_from_sample: duration_until(expires_at, database_now)
-                        .map_err(reusable_check_error)?,
-                }),
-            ))
-        }
-        (None, None) => None,
-        _ => {
-            return Err(reusable_check_error(CheckError::storage_invariant(
-                "batch preflight returned an incomplete denial",
-            )));
-        }
-    };
-
-    Ok(BatchPreflight {
-        database_now,
-        response_now: preflight_response_now,
-        denial,
-    })
+    decode::preflight(&preflight_row, checks).map_err(ConnectionOutcome::Reusable)
 }
 
 async fn upsert_batch(
@@ -467,65 +318,7 @@ async fn upsert_batch(
         )
         .await?;
 
-    if rows.is_empty() {
-        return Err(reusable_check_error(CheckError::storage_invariant(
-            "allowed batch update returned no decisions",
-        )));
-    }
-    let response_now: DateTime<Utc> = rows[0]
-        .try_get("response_now")
-        .map_err(|error| {
-            CheckError::storage_decode_invariant(
-                "batch update returned an undecodable response time",
-                error,
-            )
-        })
-        .map_err(reusable_check_error)?;
-
-    let mut allowances = Vec::with_capacity(checks.len());
-    for (output_position, row) in rows.iter().enumerate() {
-        let input_index: i64 = row
-            .try_get("input_index")
-            .map_err(|error| {
-                CheckError::storage_decode_invariant(
-                    "batch update returned an undecodable input index",
-                    error,
-                )
-            })
-            .map_err(reusable_check_error)?;
-        let input_index = usize::try_from(input_index)
-            .map_err(|_| {
-                CheckError::storage_invariant("batch evaluation returned an invalid input index")
-            })
-            .map_err(reusable_check_error)?;
-        let Some(check) = checks.get(input_index) else {
-            return Err(reusable_check_error(CheckError::storage_invariant(
-                "batch evaluation returned an out-of-range input index",
-            )));
-        };
-        let expires_at = read_expiry(row).map_err(reusable_check_error)?;
-        let remaining_from_sample =
-            duration_until(expires_at, database_now).map_err(reusable_check_error)?;
-
-        if input_index != output_position {
-            return Err(reusable_check_error(CheckError::storage_invariant(
-                "allowed batch decisions were not returned in caller order",
-            )));
-        }
-        let used = read_used(row).map_err(reusable_check_error)?;
-        let limit = check.policy().limit();
-        allowances.push(
-            PendingAllowance::new(limit, used, remaining_from_sample)
-                .map_err(reusable_check_error)?,
-        );
-    }
-
-    if allowances.len() != checks.len() {
-        return Err(reusable_check_error(CheckError::storage_invariant(
-            "allowed batch returned an incomplete decision set",
-        )));
-    }
-    Ok((allowances, response_now))
+    decode::allowances(&rows, checks, database_now).map_err(ConnectionOutcome::Reusable)
 }
 
 pub(crate) const fn interval(window: QuotaPeriod) -> PgInterval {
@@ -533,41 +326,5 @@ pub(crate) const fn interval(window: QuotaPeriod) -> PgInterval {
         months: 0,
         days: 0,
         microseconds: window.millis_i64() * 1_000,
-    }
-}
-
-fn read_used(row: &PgRow) -> Result<u64, CheckError> {
-    let used: i64 = row.try_get("used").map_err(|error| {
-        CheckError::storage_decode_invariant(BATCH_UPDATE_RETURNED_UNDECODABLE_USAGE, error)
-    })?;
-    u64::try_from(used).map_err(|_| CheckError::storage_invariant("stored usage is negative"))
-}
-
-fn read_expiry(row: &PgRow) -> Result<DateTime<Utc>, CheckError> {
-    row.try_get("window_expires_at").map_err(|error| {
-        CheckError::storage_decode_invariant("batch update returned undecodable expiry", error)
-    })
-}
-
-fn duration_until(
-    expires_at: DateTime<Utc>,
-    database_now: DateTime<Utc>,
-) -> Result<Duration, CheckError> {
-    expires_at
-        .signed_duration_since(database_now)
-        .to_std()
-        .map_err(|_| CheckError::storage_invariant("stored window is already expired"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::BATCH_UPDATE_RETURNED_UNDECODABLE_USAGE;
-
-    #[test]
-    fn stable_storage_invariant_classification_is_pinned_without_a_database() {
-        assert_eq!(
-            BATCH_UPDATE_RETURNED_UNDECODABLE_USAGE,
-            "batch update returned undecodable usage"
-        );
     }
 }
