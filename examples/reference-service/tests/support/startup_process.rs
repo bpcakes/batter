@@ -190,15 +190,15 @@ mod watchdog {
             mut command: Command,
             parent_pipe: Option<io::PipeWriter>,
         ) -> io::Result<Self> {
-            let (stdout_reader, stdout_writer) = io::pipe()?;
-            let (stderr_reader, stderr_writer) = io::pipe()?;
+            let (stdout_reader, stdout_writer) = with_spawn_lock(io::pipe)?;
+            let (stderr_reader, stderr_writer) = with_spawn_lock(io::pipe)?;
             command
                 .env("RUST_BACKTRACE", "0")
                 .stdout(stdout_writer)
                 .stderr(stderr_writer);
             let (mut command, stdout, stderr) =
                 start_captures(command, stdout_reader, stderr_reader, Capture::start)?;
-            let spawned = command.spawn();
+            let spawned = with_spawn_lock(|| command.spawn());
             // Command retains both writers; drop it so capture can observe EOF.
             drop(command);
             Ok(Self {
@@ -445,7 +445,7 @@ mod watchdog {
         }
 
         pub fn start_at(stage: &str, endpoint: &str, bind: &str) -> io::Result<Self> {
-            let (input, writer) = io::pipe()?;
+            let (input, writer) = with_spawn_lock(io::pipe)?;
             let mut command = Command::new(std::env::current_exe()?);
             configure(&mut command, endpoint, bind);
             command.args(launch::CHILD_ARGS).stdin(input);

@@ -237,6 +237,7 @@ async fn a_pending_initialization_run_keeps_the_original_total_deadline() {
 
 #[tokio::test]
 async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
+    let allowance = Duration::from_millis(200);
     let mut supervisor = supervisor();
     let runs = Arc::new(AtomicUsize::new(0));
     let counted = runs.clone();
@@ -246,13 +247,14 @@ async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
         first_success(
             SECOND * 10,
             SECOND * 10,
-            SECOND,
+            allowance,
             PeriodicShutdown::StopAtDrain,
         ),
         move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
-            async {
-                std::thread::sleep(Duration::from_millis(1_500));
+            async move {
+                // A timer yield here would let the deadline win before the late success.
+                std::thread::sleep(allowance + Duration::from_millis(50));
                 succeeded()
             }
         },
