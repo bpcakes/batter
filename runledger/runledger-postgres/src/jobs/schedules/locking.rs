@@ -1,13 +1,13 @@
 use crate::{DbTx, Error, Result};
 
-use super::super::transaction_settings::{cap_local_lock_timeout_tx, set_local_lock_timeout_tx};
+use super::super::transaction_settings::{
+    PostgresTimeout, cap_local_lock_timeout_tx, cap_local_statement_timeout_tx,
+    set_local_lock_timeout_tx,
+};
 
-const SCHEDULE_EXACT_SYNC_LOCK_TIMEOUT: &str = "5s";
-const SCHEDULE_EXACT_SYNC_LOCK_TIMEOUT_MS: i64 = 5_000;
-const SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT: &str = "30s";
-const SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT_MS: i64 = 30_000;
-const SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT: &str = "1s";
-const SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT_MS: i64 = 1_000;
+const SCHEDULE_EXACT_SYNC_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
+const SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(30);
+const SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(1);
 
 /// Applies transaction-local bounds and locks `job_schedules` for exact
 /// schedule sync.
@@ -31,7 +31,6 @@ pub async fn prepare_schedule_exact_sync_critical_section_tx(tx: &mut DbTx<'_>) 
     cap_local_statement_timeout_tx(
         tx,
         SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT,
-        SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT_MS,
         "set exact schedule sync statement timeout",
     )
     .await?;
@@ -42,7 +41,6 @@ async fn lock_job_schedules_for_schedule_exact_sync_tx(tx: &mut DbTx<'_>) -> Res
     let previous_lock_timeout = cap_local_lock_timeout_tx(
         tx,
         SCHEDULE_EXACT_SYNC_LOCK_TIMEOUT,
-        SCHEDULE_EXACT_SYNC_LOCK_TIMEOUT_MS,
         "set exact schedule sync lock timeout",
     )
     .await?;
@@ -74,7 +72,6 @@ pub(super) async fn lock_job_schedules_for_due_schedule_claim_tx(tx: &mut DbTx<'
     let previous_lock_timeout = cap_local_lock_timeout_tx(
         tx,
         SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT,
-        SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT_MS,
         "set due schedule claim lock timeout",
     )
     .await?;
@@ -97,21 +94,4 @@ pub(super) async fn lock_job_schedules_for_due_schedule_claim_tx(tx: &mut DbTx<'
             error,
         )),
     }
-}
-
-async fn cap_local_statement_timeout_tx(
-    tx: &mut DbTx<'_>,
-    statement_timeout: &str,
-    statement_timeout_ms: i64,
-    context: &'static str,
-) -> Result<()> {
-    super::super::transaction_settings::cap_local_statement_timeout_tx(
-        tx,
-        statement_timeout,
-        statement_timeout_ms,
-        context,
-    )
-    .await?;
-
-    Ok(())
 }

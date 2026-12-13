@@ -1,15 +1,12 @@
-use std::time::Duration;
-
 use crate::{DbTx, Result};
 
 use super::super::transaction_settings::{
-    PostgresTimeout, cap_local_lock_and_transaction_timeouts_duration_tx,
-    cap_local_lock_timeout_duration_tx, set_local_lock_timeout_tx,
+    PostgresTimeout, cap_local_lock_and_transaction_timeouts_tx, cap_local_lock_timeout_tx,
+    set_local_lock_timeout_tx,
 };
 
-const JOB_LIFECYCLE_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::new(Duration::from_secs(5));
-const JOB_LIFECYCLE_TRANSACTION_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(30));
+const JOB_LIFECYCLE_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
+const JOB_LIFECYCLE_TRANSACTION_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(30);
 const _: () = assert!(
     JOB_LIFECYCLE_TRANSACTION_TIMEOUT.milliseconds() > JOB_LIFECYCLE_LOCK_TIMEOUT.milliseconds()
 );
@@ -18,7 +15,7 @@ pub(super) async fn cap_bounded_job_lifecycle_timeouts_tx(
     tx: &mut DbTx<'_>,
     context: &'static str,
 ) -> Result<()> {
-    cap_local_lock_and_transaction_timeouts_duration_tx(
+    cap_local_lock_and_transaction_timeouts_tx(
         tx,
         JOB_LIFECYCLE_LOCK_TIMEOUT,
         JOB_LIFECYCLE_TRANSACTION_TIMEOUT,
@@ -32,7 +29,7 @@ pub(super) async fn cap_job_row_lock_timeout_tx(
     tx: &mut DbTx<'_>,
     context: &'static str,
 ) -> Result<String> {
-    cap_local_lock_timeout_duration_tx(tx, JOB_LIFECYCLE_LOCK_TIMEOUT, context).await
+    cap_local_lock_timeout_tx(tx, JOB_LIFECYCLE_LOCK_TIMEOUT, context).await
 }
 
 pub(super) async fn restore_job_row_lock_timeout_tx(

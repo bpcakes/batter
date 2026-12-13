@@ -4,17 +4,16 @@ use crate::{DbTx, Error, QueryError, QueryErrorCategory, Result};
 
 use super::row_decode::parse_job_type_name;
 use super::transaction_settings::{
-    cap_local_lock_timeout_tx, cap_local_statement_timeout_tx, set_local_lock_timeout_tx,
+    PostgresTimeout, cap_local_lock_timeout_tx, cap_local_statement_timeout_tx,
+    set_local_lock_timeout_tx,
 };
 use super::types::JobScheduleJobTypeReference;
 
 // All cross-table guards acquire job_schedules before job_definitions. Keep new
 // callers in that order so active-schedule writes and definition disables cannot
 // wait on the same tables in opposite directions.
-const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT: &str = "5s";
-const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS: i64 = 5_000;
-const DEFINITION_DISABLE_STATEMENT_TIMEOUT: &str = "30s";
-const DEFINITION_DISABLE_STATEMENT_TIMEOUT_MS: i64 = 30_000;
+const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
+const DEFINITION_DISABLE_STATEMENT_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(in crate::jobs) enum GuardLockContext {
@@ -89,7 +88,6 @@ pub(in crate::jobs) async fn cap_definition_disable_statement_timeout_tx(
     cap_local_statement_timeout_tx(
         tx,
         DEFINITION_DISABLE_STATEMENT_TIMEOUT,
-        DEFINITION_DISABLE_STATEMENT_TIMEOUT_MS,
         "set job definition disable statement timeout",
     )
     .await?;
@@ -115,7 +113,6 @@ pub(in crate::jobs) async fn lock_job_schedules_for_guard_tx(
     let previous_lock_timeout = cap_local_lock_timeout_tx(
         tx,
         SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS,
         context.set_schedule_lock_timeout_context(),
     )
     .await?;
@@ -147,7 +144,6 @@ pub(in crate::jobs) async fn lock_job_definitions_for_guard_tx(
     let previous_lock_timeout = cap_local_lock_timeout_tx(
         tx,
         SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS,
         context.set_definition_lock_timeout_context(),
     )
     .await?;
