@@ -1,5 +1,5 @@
 use runledger_core::jobs::JobType;
-use runledger_postgres::jobs::{JobEnqueue, JobEnqueueIntent};
+use runledger_postgres::jobs::JobEnqueueIntent;
 use runledger_postgres::{PgAtomicError, run_atomic};
 use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 
@@ -24,17 +24,7 @@ async fn intent_then_queue_runner_commits_or_rejects_as_one_unit() {
     for (id, commit) in [(1, true), (2, false)] {
         let payload = serde_json::json!({"id": id});
         let key = format!("runner-{id}");
-        let request = JobEnqueue {
-            job_type: JobType::new("test.atomic.runner"),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some(&key),
-            stage: None,
-        };
+        let request = support::keyed_test_job(JobType::new("test.atomic.runner"), &payload, &key);
         let intent = JobEnqueueIntent::new(JobType::new("test.atomic.runner"), &payload, &key);
         let result = run_atomic(&profiled, async |mut scope| {
             scope

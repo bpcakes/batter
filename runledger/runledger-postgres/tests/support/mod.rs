@@ -87,6 +87,17 @@ pub fn test_job<'a>(job_type: JobType<'a>, payload: &'a Value) -> JobEnqueue<'a>
     }
 }
 
+pub fn keyed_test_job<'a>(
+    job_type: JobType<'a>,
+    payload: &'a Value,
+    idempotency_key: &'a str,
+) -> JobEnqueue<'a> {
+    JobEnqueue {
+        idempotency_key: Some(idempotency_key),
+        ..test_job(job_type, payload)
+    }
+}
+
 pub async fn enqueue_test_job(
     pool: &DbPool,
     job_type: &str,

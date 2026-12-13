@@ -21,17 +21,7 @@ async fn transactional_enqueue_reports_inserted_or_existing_state() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_outcome", 4).await;
     register_test_job_definition(&pool, JOB_TYPE).await;
     let payload = json!({"target": "same-request"});
-    let request = JobEnqueue {
-        job_type: JobType::new(JOB_TYPE),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
-        idempotency_key: Some("enqueue-outcome-key"),
-        stage: None,
-    };
+    let request = support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "enqueue-outcome-key");
 
     let mut insert_tx = pool.begin().await.expect("begin inserted enqueue");
     let inserted = enqueue_job_with_outcome_tx(&mut insert_tx, &request)
@@ -105,17 +95,7 @@ async fn unkeyed_transactional_enqueue_always_reports_inserted() {
     let (pool, database) = setup_ephemeral_pool("postgres_unkeyed_enqueue_outcome", 4).await;
     register_test_job_definition(&pool, JOB_TYPE).await;
     let payload = json!({"target": "unkeyed"});
-    let request = JobEnqueue {
-        job_type: JobType::new(JOB_TYPE),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
-        idempotency_key: None,
-        stage: None,
-    };
+    let request = support::test_job(JobType::new(JOB_TYPE), &payload);
 
     let mut tx = pool.begin().await.expect("begin unkeyed enqueue");
     let first = enqueue_job_with_outcome_tx(&mut tx, &request)
@@ -159,15 +139,8 @@ async fn legacy_keyed_enqueue_keeps_concurrency_and_composes_with_requeue() {
     ] {
         let payload = json!({"target": "legacy-requeue-lock", "scope": scope_name});
         let request = JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
             organization_id,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some(idempotency_key),
-            stage: None,
+            ..support::keyed_test_job(JobType::new(JOB_TYPE), &payload, idempotency_key)
         };
 
         let mut seed_tx = pool.begin().await.expect("begin seed enqueue");
