@@ -1,6 +1,6 @@
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
-use intent_inspection::{inspect_intent, record_postgres_server_version};
+use intent_inspection::inspect_intent;
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,7 +26,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
+    record_postgres_server_version,
+    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 
 struct BlockingHandler {

@@ -12,7 +12,7 @@ use runledger_postgres::jobs::{
     reap_expired_leases, reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory, QueryErrorKind};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::{Row, types::Uuid};
 
@@ -182,27 +182,6 @@ fn event_timestamp(payload: &Value, key: &str) -> DateTime<Utc> {
         .unwrap_or_else(|| panic!("event {key} should be an RFC 3339 timestamp"))
 }
 
-async fn record_postgres_18_server_version(pool: &DbPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("load PostgreSQL server version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("load PostgreSQL server version number");
-    eprintln!(
-        "retry timing regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "retry timing regression must run on PostgreSQL 18"
-    );
-}
-
 fn assert_invalid_retry_delay_error(error: Error) {
     match error {
         Error::QueryError(query_error) => {
@@ -351,7 +330,7 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
 #[tokio::test]
 async fn terminal_panicked_and_exhausted_failures_dead_letter_without_retry_timing() {
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_ignored", 4).await;
-    record_postgres_18_server_version(&pool).await;
+    assert_postgres_18(&pool, "retry timing regression").await;
     register_job_definition(&pool).await;
 
     let cases = [
@@ -451,7 +430,7 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
         message: "retry after a positive sub-millisecond delay",
     };
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_relative", 4).await;
-    record_postgres_18_server_version(&pool).await;
+    assert_postgres_18(&pool, "retry timing regression").await;
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "relative_retry_timing").await;
     let job = claim_one_job(&pool, "worker-relative-retry-timing").await;
@@ -527,7 +506,7 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
 #[tokio::test]
 async fn policy_only_retry_persists_coherent_attempt_and_event() {
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_policy_only", 4).await;
-    record_postgres_18_server_version(&pool).await;
+    assert_postgres_18(&pool, "retry timing regression").await;
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "policy_only_retry_timing").await;
     let job = claim_one_job(&pool, "worker-policy-only-retry-timing").await;
@@ -598,7 +577,7 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
 #[tokio::test]
 async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_limit() {
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_absolute", 4).await;
-    record_postgres_18_server_version(&pool).await;
+    assert_postgres_18(&pool, "retry timing regression").await;
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-absolute-retry-timing").await;

@@ -11,7 +11,7 @@ use runledger_postgres::jobs::{
     upsert_job_definition_tx, upsert_job_schedule, upsert_job_schedule_tx,
 };
 use runledger_postgres::{DbPool, DbTx, Error, QueryError, QueryErrorCategory};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::time::{Duration, timeout};
@@ -110,27 +110,6 @@ async fn read_schedule_sql_state_tx(tx: &mut DbTx<'_>, name: &str) -> PersistedS
     .fetch_one(&mut **tx)
     .await
     .expect("read persisted schedule SQL state")
-}
-
-async fn record_postgres_18_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "{diagnostic} validation must run on PostgreSQL 18"
-    );
 }
 
 fn assert_schedule_result_parity_except_active(
@@ -253,7 +232,7 @@ async fn definition_catalog_sync_reports_empty_partial_all_absent_and_additive_c
     const OUTSIDE: &str = "jobs.definition.absent_set.outside";
 
     let (pool, database) = setup_ephemeral_pool("postgres_definition_absent_set", 4).await;
-    record_postgres_18_server_version(&pool, "definition catalog absent-set regression").await;
+    assert_postgres_18(&pool, "definition catalog absent-set regression").await;
 
     let alpha = definition_upsert(ALPHA, true);
     let beta = definition_upsert(BETA, true);
@@ -851,7 +830,7 @@ async fn schedule_upsert_returns_active_state_preserved_on_conflict() {
 #[tokio::test]
 async fn schedule_active_state_policy_matrix_preserves_result_and_sql_parity() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_active_state_policy", 4).await;
-    record_postgres_18_server_version(&pool, "schedule active-state policy").await;
+    assert_postgres_18(&pool, "schedule active-state policy").await;
 
     let mut definition_tx = pool.begin().await.expect("begin job definition tx");
     upsert_job_definition_tx(&mut definition_tx, &definition_upsert(SCHEDULE_JOB, true))

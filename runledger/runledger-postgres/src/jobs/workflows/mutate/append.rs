@@ -538,34 +538,15 @@ async fn load_append_result_tx(
 mod tests {
     use std::collections::BTreeMap;
 
-    use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+    use runledger_test_support::{
+        assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool,
+    };
     use serde_json::Value as JsonValue;
     use sqlx::types::Uuid;
 
     use crate::{DbPool, DbTx, jobs::workflows::locking::lock_workflow_run_row_tx};
 
     use super::{load_immediately_ready_appended_step_candidates_tx, resolve_appended_steps_tx};
-
-    async fn record_postgres_18_server_version(pool: &DbPool) {
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "append ready-candidate regression PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
-        assert_eq!(
-            server_version_num / 10_000,
-            18,
-            "append ready-candidate regression must run on PostgreSQL 18"
-        );
-    }
 
     async fn insert_running_workflow_run(pool: &DbPool, workflow_type: &str) -> Uuid {
         sqlx::query_scalar::<_, Uuid>(
@@ -711,7 +692,7 @@ mod tests {
     #[tokio::test]
     async fn ready_appended_candidates_filter_pending_preserve_input_order_and_skip_missing_rows() {
         let (pool, database) = setup_ephemeral_pool("workflow_append_ready_candidates", 4).await;
-        record_postgres_18_server_version(&pool).await;
+        assert_postgres_18(&pool, "append ready-candidate regression").await;
         seed_ready_candidate_plan_noise(&pool).await;
 
         let workflow_run_id =

@@ -1,6 +1,6 @@
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
-use intent_inspection::{inspect_intent, record_postgres_server_version};
+use intent_inspection::inspect_intent;
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -15,7 +15,9 @@ use runledger_postgres::jobs::{
     promote_job_enqueue_intents_for_types, record_job_enqueue_intent, record_job_enqueue_intent_tx,
     update_job_definition,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::time::{sleep, timeout};

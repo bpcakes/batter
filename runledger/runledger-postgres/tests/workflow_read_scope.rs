@@ -11,7 +11,7 @@ use runledger_postgres::jobs::{
     list_workflow_step_dependencies_page_with_scope, list_workflow_step_dependencies_with_scope,
     list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 use std::collections::BTreeSet;
@@ -28,27 +28,6 @@ macro_rules! assert_read_count {
     ($query:expr, $expected:expr, $message:literal) => {
         assert_eq!(($query).await.expect($message), $expected, $message);
     };
-}
-
-async fn record_postgres_server_version(pool: &DbPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "workflow read-scope regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "workflow read-scope regression must run on PostgreSQL 18"
-    );
 }
 
 async fn enqueue_scoped_workflow(
@@ -637,7 +616,7 @@ async fn assert_legacy_workflow_scope_wildcards(pool: &DbPool, fixture: &Workflo
 #[tokio::test]
 async fn workflow_read_scope_is_exact_for_get_list_and_count_apis() {
     let (pool, database) = setup_ephemeral_pool("postgres_workflow_read_scope", 4).await;
-    record_postgres_server_version(&pool).await;
+    assert_postgres_18(&pool, "workflow read-scope regression").await;
     let fixture = setup_workflow_read_scope_fixture(&pool).await;
 
     assert_scoped_workflow_gets(&pool, &fixture).await;

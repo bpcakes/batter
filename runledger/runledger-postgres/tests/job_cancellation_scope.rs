@@ -1,7 +1,9 @@
 use runledger_core::jobs::JobStatus;
 use runledger_postgres::jobs::{JobCancellationScope, cancel_job_with_scope, get_job_by_id};
 use runledger_postgres::{DbPool, Error};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::json;
 use sqlx::types::Uuid;
 
@@ -29,18 +31,7 @@ fn assert_error_code(error: Error, expected: &str) {
 #[tokio::test]
 async fn cancellation_scope_distinguishes_exact_tenants_from_admin() {
     let (pool, database) = setup_ephemeral_pool("postgres_job_cancellation_scope", 4).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "job cancellation scope regression PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "job cancellation scope regression").await;
 
     register_test_job_definition(&pool, JOB_TYPE).await;
     let organization_id = Uuid::from_u128(11_001);

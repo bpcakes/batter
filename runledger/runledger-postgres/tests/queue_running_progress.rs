@@ -7,26 +7,13 @@ use runledger_postgres::jobs::{
     mark_job_running_for_lease, update_job_ordinary_progress,
     update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::json;
 use sqlx::types::Uuid;
 
 const JOB_TYPE: &str = "jobs.test.running_progress";
-
-async fn record_postgres_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
-}
 
 async fn register_job_definition(pool: &DbPool) {
     let mut tx = pool.begin().await.expect("begin definition transaction");

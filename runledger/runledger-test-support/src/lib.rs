@@ -9,6 +9,7 @@ mod db_lifecycle;
 mod docker;
 mod env;
 mod postgres_container;
+mod version;
 
 pub use db_lifecycle::{
     EphemeralDatabase, TestDbConnectionBudgetPermit, acquire_test_db_connection_budget,
@@ -17,3 +18,4 @@ pub use db_lifecycle::{
     teardown_ephemeral_pool,
 };
 pub use env::ScopedEnv;
+pub use version::{assert_postgres_18, record_postgres_server_version};

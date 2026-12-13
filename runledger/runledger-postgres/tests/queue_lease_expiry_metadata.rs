@@ -6,7 +6,7 @@ use runledger_postgres::jobs::{
     claim_prestart_jobs_for_types, enqueue_job, get_job_by_id, list_job_events,
     reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
@@ -20,27 +20,6 @@ const PRESTART_RELEASE_REASON: &str = "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED";
 const RETRY_DELAY_MS: i32 = 1_234;
 
 type AttemptFailureMetadata = (Option<String>, Option<String>, Option<String>, Option<i32>);
-
-async fn record_postgres_server_version(pool: &DbPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "lease-expiry metadata parity PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "lease-expiry metadata parity must run on PostgreSQL 18"
-    );
-}
 
 async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
     let mut tx = pool
@@ -298,7 +277,7 @@ async fn assert_prestart_lease_expiry(pool: &DbPool, job_id: Uuid, claim: &JobQu
 #[tokio::test]
 async fn lease_expiry_metadata_stays_in_parity_across_queue_attempt_and_audit_rows() {
     let (pool, database) = setup_ephemeral_pool("postgres_lease_expiry_metadata", 6).await;
-    record_postgres_server_version(&pool).await;
+    assert_postgres_18(&pool, "lease-expiry metadata parity").await;
     for job_type in [TERMINAL_JOB_TYPE, RETRY_JOB_TYPE, PRESTART_JOB_TYPE] {
         register_job_definition(&pool, JobType::new(job_type)).await;
     }

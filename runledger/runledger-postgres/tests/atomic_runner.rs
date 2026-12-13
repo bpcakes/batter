@@ -1,7 +1,7 @@
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs::{JobEnqueue, JobEnqueueIntent};
 use runledger_postgres::{PgAtomicError, run_atomic};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 
 #[path = "atomic_runner/policy.rs"]
 mod policy;
@@ -15,17 +15,7 @@ mod support;
 async fn intent_then_queue_runner_commits_or_rejects_as_one_unit() {
     let (pool, database) = setup_ephemeral_pool("atomic_runner", 4).await;
     let profiled = support::profiled_database(&pool).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server version");
-    let major: i32 =
-        sqlx::query_scalar("SELECT current_setting('server_version_num')::int / 10000")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL major version");
-    assert_eq!(major, 18);
-    eprintln!("phase-scoped atomic runner PostgreSQL {version}");
+    assert_postgres_18(&pool, "phase-scoped atomic runner").await;
     support::register_test_job_definition(&pool, "test.atomic.runner").await;
     sqlx::query("CREATE TABLE atomic_audit (id integer)")
         .execute(&pool)
