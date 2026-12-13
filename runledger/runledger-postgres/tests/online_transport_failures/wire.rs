@@ -63,6 +63,20 @@ fn upstream_target(options: &PgConnectOptions) -> (String, u16) {
     (host, options.get_port())
 }
 
+async fn connect_relay(
+    listener: &TcpListener,
+    upstream: (String, u16),
+) -> io::Result<(TcpStream, TcpStream)> {
+    let (mut client, _) = listener.accept().await?;
+    let mut server = TcpStream::connect(upstream).await?;
+    // Forward split PostgreSQL frame headers and bodies without waiting for delayed ACKs.
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
+    let startup = body(&mut client).await?;
+    write_body(&mut server, &startup).await?;
+    Ok((client, server))
+}
+
 impl Relay {
     pub async fn start(options: &PgConnectOptions, fault: Fault) -> Self {
         let upstream = upstream_target(options);
@@ -75,10 +89,7 @@ impl Relay {
         let delivered = Arc::new(Notify::new());
         let events = (reached.clone(), release.clone(), delivered.clone());
         let task = tokio::spawn(async move {
-            let (mut client, _) = listener.accept().await?;
-            let mut server = TcpStream::connect(upstream).await?;
-            let startup = body(&mut client).await?;
-            write_body(&mut server, &startup).await?;
+            let (mut client, mut server) = connect_relay(&listener, upstream).await?;
             let (mut from_client, mut to_client) = client.split();
             let (mut from_server, mut to_server) = server.split();
             let poll_started = AtomicBool::new(false);

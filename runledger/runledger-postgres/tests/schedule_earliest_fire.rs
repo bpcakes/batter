@@ -8,7 +8,7 @@ use runledger_postgres::jobs::earliest_active_schedule_fire_at;
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::Value;
 
-mod support;
+use crate::support;
 
 #[path = "schedule_earliest_fire/failures.rs"]
 mod failures;

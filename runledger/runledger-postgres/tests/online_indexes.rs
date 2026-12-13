@@ -1,16 +1,16 @@
 use std::time::Duration;
 
-use runledger_postgres::{
-    MIGRATOR, OnlineIndexProblem, SchemaCompatibilityError,
-    prepare_online_indexes_for_external_migrator,
-};
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS,
     LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, build_waits_for_writers, hold_writer_lock, index_catalog,
     migrate_with_short_timeouts, raw_apply_through, sqlx_history, wait_for, writer_can_lock,
+};
+use runledger_postgres::{
+    MIGRATOR, OnlineIndexProblem, SchemaCompatibilityError,
+    prepare_online_indexes_for_external_migrator,
 };
 use sqlx::Connection;
 use sqlx::migrate::Migrate;
@@ -224,8 +224,8 @@ async fn protected_runner_repairs_missing_and_invalid_indexes_that_verification_
 
 #[tokio::test]
 async fn protected_runner_refuses_a_foreign_index_under_a_declared_name() {
-    let harness = Harness::fresh("online_idx_foreign").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness =
+        Harness::through("online_idx_foreign", LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     sqlx::raw_sql("CREATE INDEX idx_job_queue_created_id ON job_queue (id)")
         .execute(&harness.pool)
         .await
@@ -266,8 +266,8 @@ async fn protected_runner_refuses_a_foreign_index_under_a_declared_name() {
 
 #[tokio::test]
 async fn online_build_waits_without_stalling_writers_unlike_the_canonical_build() {
-    let harness = Harness::fresh("online_idx_writers").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness =
+        Harness::through("online_idx_writers", LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });
@@ -286,8 +286,11 @@ async fn online_build_waits_without_stalling_writers_unlike_the_canonical_build(
     assert_declared_indexes_valid(&harness.pool, "after online build under load").await;
     harness.teardown().await;
 
-    let harness = Harness::fresh("online_idx_canonical_writers").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_canonical_writers",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let holder = hold_writer_lock(&harness.pool).await;
     let raw_pool = harness.pool.clone();
     let raw_runner =
@@ -326,8 +329,11 @@ async fn online_build_waits_without_stalling_writers_unlike_the_canonical_build(
 
 #[tokio::test]
 async fn concurrent_protected_startups_both_succeed_with_pending_online_indexes() {
-    let harness = Harness::fresh("online_idx_concurrent").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_concurrent",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
 
     let holder = hold_writer_lock(&harness.pool).await;
     let first_pool = harness.pool.clone();
@@ -406,8 +412,7 @@ async fn concurrent_protected_startups_both_succeed_with_pending_online_indexes(
 
 #[tokio::test]
 async fn runledger_lock_wait_excludes_sqlx_holders_without_queueing_a_blocking_lock() {
-    let harness = Harness::fresh("online_idx_lock_key").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_idx_lock_key", LAST_VERSION_BEFORE_CUTOVER).await;
 
     let mut holder = sqlx::PgConnection::connect(harness.database.url())
         .await
@@ -460,8 +465,11 @@ async fn runledger_lock_wait_excludes_sqlx_holders_without_queueing_a_blocking_l
 
 #[tokio::test]
 async fn online_build_outlasts_the_profile_timeouts_while_it_waits_for_writers() {
-    let harness = Harness::fresh("online_idx_timeouts").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_timeouts",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_with_short_timeouts(&runner_pool).await });
@@ -488,8 +496,11 @@ async fn online_build_outlasts_the_profile_timeouts_while_it_waits_for_writers()
 
 #[tokio::test]
 async fn verification_reports_a_build_in_progress_instead_of_an_interrupted_one() {
-    let harness = Harness::fresh("online_idx_in_progress").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_in_progress",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });
@@ -523,8 +534,11 @@ async fn verification_reports_a_build_in_progress_instead_of_an_interrupted_one(
 
 #[tokio::test]
 async fn protected_runner_refuses_a_same_named_index_on_another_table() {
-    let harness = Harness::fresh("online_idx_foreign_table").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_foreign_table",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     sqlx::raw_sql("CREATE INDEX idx_job_queue_created_id ON job_attempts (id)")
         .execute(&harness.pool)
         .await
@@ -610,8 +624,11 @@ async fn verification_reports_a_missing_index_as_in_progress_under_a_held_migrat
 
 #[tokio::test]
 async fn protected_runner_refuses_a_table_under_a_declared_index_name() {
-    let harness = Harness::fresh("online_idx_foreign_table").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_foreign_table",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     sqlx::raw_sql("CREATE TABLE idx_job_queue_created_id (id bigint)")
         .execute(&harness.pool)
         .await

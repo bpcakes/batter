@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::time::Duration;

@@ -17,7 +17,7 @@ use sqlx::types::Uuid;
 use std::time::Duration;
 use tokio::time::timeout;
 
-mod support;
+use crate::support;
 
 use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
 
