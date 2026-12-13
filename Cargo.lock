@@ -447,6 +447,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "batter-migrations-consumer"
+version = "0.0.1"
+dependencies = [
+ "batter-migrations",
+ "sqlx",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "batter-otlp"
 version = "0.0.1"
 dependencies = [

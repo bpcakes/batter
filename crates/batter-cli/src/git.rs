@@ -73,7 +73,7 @@ pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
 
 pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
     snapshot(path, revision, |name| {
-        name == "history.json" || name.starts_with("history/")
+        matches!(name, "history" | "history.json") || name.starts_with("history/")
     })
 }
 
@@ -81,7 +81,7 @@ fn snapshot(path: &Path, revision: &str, include: impl Fn(&str) -> bool) -> Resu
     let directory = directory(path)?;
     let tree = format!("{}:./{directory}", commit(revision)?);
     let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
-    let temp = tempfile::tempdir()?;
+    let temp = crate::private_directory("batter-snapshot-").tempdir()?;
     let mut requests = tempfile::tempfile()?;
     let mut paths = Vec::new();
     for line in listing.split_terminator('\0') {

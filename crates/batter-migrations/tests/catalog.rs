@@ -1,6 +1,6 @@
 //! Catalog invariants and SQLx parity.
 
-use batter_migrations::{Catalog, Direction, PendingPack};
+use batter_migrations::{Catalog, Direction, PendingPack, embed};
 use sqlx::migrate::MigrationSource;
 use std::fs;
 use std::path::Path;
@@ -171,6 +171,79 @@ fn validates_names_directions_utf8_and_cross_source_collisions() {
 }
 
 #[test]
+fn ignored_os_metadata_is_safe_before_and_after_adoption() -> std::io::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    fs::write(root.join(".DS_Store"), [0xff])?;
+    let legacy = Catalog::plain(root).expect("ignore regular metadata");
+    Catalog::init(root).expect("adopt with ignored metadata");
+    let current = Catalog::load(root).expect("read with ignored metadata");
+    current.verify_repack(&legacy).expect("identical SQL");
+    assert!(
+        legacy.verify_repack(&current).is_err(),
+        "keep the adopted inventory"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_filter_does_not_silently_relax_the_adopted_layout() -> std::io::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    fs::write(root.join("notes.txt"), [0xff])?;
+    assert!(
+        Catalog::plain(root).is_ok(),
+        "pre-adoption SQLx ignored notes"
+    );
+    assert!(
+        Catalog::init(root).is_err(),
+        "reject before creating an unusable inventory"
+    );
+    assert!(!root.join("history.json").exists(), "no partial adoption");
+    for name in ["history", "history.json", "oops.sql"] {
+        let path = root.join(name);
+        fs::write(&path, "")?;
+        assert!(Catalog::plain(root).is_err(), "reject {name}");
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_case_alias_is_rejected_before_touching_output() -> std::io::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    Catalog::init(root).expect("initialize");
+    let out = tempdir()?;
+    let expression = out.path().join("ledger.rs");
+    let original = out.path().join("batter-ledger/original.sql");
+    fs::create_dir(out.path().join("batter-ledger"))?;
+    fs::write(&expression, "original expression")?;
+    fs::write(&original, "original SQL")?;
+    assert!(
+        embed(root, "Ledger", out.path()).is_err(),
+        "reject case alias"
+    );
+    assert_eq!(
+        fs::read_to_string(expression)?,
+        "original expression",
+        "keep expression"
+    );
+    assert_eq!(
+        fs::read_to_string(original)?,
+        "original SQL",
+        "keep catalog"
+    );
+    assert!(
+        !out.path()
+            .read_dir()?
+            .any(|entry| entry.unwrap().file_name() == "Ledger.rs"),
+        "no alias output"
+    );
+    Ok(())
+}
+
+#[test]
 fn release_must_match_exact_live_files() {
     let dir = release();
     let root = dir.path();
@@ -215,5 +288,11 @@ fn rejects_links() {
     assert!(
         Catalog::plain(dir.path()).is_err(),
         "reject symlinked migrations"
+    );
+    fs::remove_file(dir.path().join("21_link.sql")).unwrap();
+    std::os::unix::fs::symlink("10_coffee.sql", dir.path().join("notes.txt")).unwrap();
+    assert!(
+        Catalog::plain(dir.path()).is_err(),
+        "reject linked metadata"
     );
 }
