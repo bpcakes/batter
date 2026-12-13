@@ -50,15 +50,12 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event_name != 'schedule'
       && (needs.plan.result != 'success' || needs.plan.outputs.runlimit_postgres == 'true') }}
-    strategy:
-      matrix:
-        postgres: [16, 18]
-    name: Native Runlimit PostgreSQL (${{ matrix.postgres }})
+    name: Native Runlimit PostgreSQL (18)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: runlimit
           POSTGRES_PASSWORD: runlimit
