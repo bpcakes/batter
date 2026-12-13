@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobStage, JobType, JobTypeName};
 use serde_json::Value;
@@ -18,9 +16,8 @@ use super::super::transaction_isolation::{
     ensure_read_committed_executor, finish_owned_transaction,
 };
 use super::super::transaction_settings::{
-    PostgresTimeout, cap_local_lock_timeout_duration_tx, cap_local_statement_timeout_duration_tx,
-    cap_local_transaction_timeout_duration_tx, set_local_lock_timeout_tx,
-    set_local_statement_timeout_tx,
+    PostgresTimeout, cap_local_lock_timeout_tx, cap_local_statement_timeout_tx,
+    cap_local_transaction_timeout_tx, set_local_lock_timeout_tx, set_local_statement_timeout_tx,
 };
 use super::super::types::{
     JobEnqueue, JobEnqueueDisposition, JobEnqueueIntent, JobEnqueueIntentDisposition,
@@ -43,16 +40,14 @@ const PROMOTE_COMMIT_OPERATION: &str = "commit promote job enqueue intents trans
 // collision with embedding-application locks only over-serializes work.
 const RUNLEDGER_ADVISORY_LOCK_NAMESPACE: i32 = 0x7275_6e6c;
 const JOB_ENQUEUE_INTENT_RETENTION_LOCK: i32 = 0x696e_7465;
-const JOB_ENQUEUE_INTENT_PROMOTION_LOCK_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(5));
+const JOB_ENQUEUE_INTENT_PROMOTION_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
 const JOB_ENQUEUE_INTENT_PROMOTION_TRANSACTION_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(25));
+    PostgresTimeout::from_secs(25);
 const JOB_ENQUEUE_INTENT_RETENTION_FENCE_LOCK_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(30));
-const JOB_ENQUEUE_INTENT_RETENTION_LOCK_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(5));
+    PostgresTimeout::from_secs(30);
+const JOB_ENQUEUE_INTENT_RETENTION_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
 const JOB_ENQUEUE_INTENT_RETENTION_STATEMENT_TIMEOUT: PostgresTimeout =
-    PostgresTimeout::new(Duration::from_secs(35));
+    PostgresTimeout::from_secs(35);
 // These ordering constraints are the liveness contract between the shared and
 // exclusive sides of the fence. Keep them compile-time checked when tuning.
 const _: () = assert!(
@@ -1250,7 +1245,7 @@ async fn delete_promoted_job_enqueue_intents_in_retention_critical_section_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
     job_ids: &[Uuid],
 ) -> Result<u64> {
-    let previous_statement_timeout = cap_local_statement_timeout_duration_tx(
+    let previous_statement_timeout = cap_local_statement_timeout_tx(
         tx.as_tx(),
         JOB_ENQUEUE_INTENT_RETENTION_STATEMENT_TIMEOUT,
         "cap statement timeout for job enqueue intent retention",
@@ -1332,7 +1327,7 @@ async fn lock_retained_jobs_tx(tx: &mut DbTx<'_>, job_ids: &[Uuid]) -> Result<()
 }
 
 async fn cap_job_enqueue_intent_promotion_lock_timeout_tx(tx: &mut DbTx<'_>) -> Result<String> {
-    cap_local_lock_timeout_duration_tx(
+    cap_local_lock_timeout_tx(
         tx,
         JOB_ENQUEUE_INTENT_PROMOTION_LOCK_TIMEOUT,
         "cap lock timeout for job enqueue intent promotion",
@@ -1343,7 +1338,7 @@ async fn cap_job_enqueue_intent_promotion_lock_timeout_tx(tx: &mut DbTx<'_>) -> 
 async fn cap_job_enqueue_intent_retention_fence_lock_timeout_tx(
     tx: &mut DbTx<'_>,
 ) -> Result<String> {
-    cap_local_lock_timeout_duration_tx(
+    cap_local_lock_timeout_tx(
         tx,
         JOB_ENQUEUE_INTENT_RETENTION_FENCE_LOCK_TIMEOUT,
         "cap lock timeout for job enqueue intent retention fence",
@@ -1352,7 +1347,7 @@ async fn cap_job_enqueue_intent_retention_fence_lock_timeout_tx(
 }
 
 async fn cap_job_enqueue_intent_retention_lock_timeout_tx(tx: &mut DbTx<'_>) -> Result<String> {
-    cap_local_lock_timeout_duration_tx(
+    cap_local_lock_timeout_tx(
         tx,
         JOB_ENQUEUE_INTENT_RETENTION_LOCK_TIMEOUT,
         "cap lock timeout for job enqueue intent retention critical section",
@@ -1375,7 +1370,7 @@ async fn restore_job_enqueue_intent_lock_timeout_tx(
 async fn prepare_job_enqueue_intent_promotion_critical_section_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
 ) -> Result<()> {
-    cap_local_transaction_timeout_duration_tx(
+    cap_local_transaction_timeout_tx(
         tx.as_tx(),
         JOB_ENQUEUE_INTENT_PROMOTION_TRANSACTION_TIMEOUT,
         "cap transaction timeout for job enqueue intent promotion",
