@@ -685,24 +685,31 @@ async fn database_ceiling_enforces_bounds_even_for_direct_inserts() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     let db = Database::new().await;
-    sqlx::raw_sql("CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON runlimit_gcra DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_gcra_commit();")
-        .execute(&db.pool).await.unwrap();
+    // Only the deferred trigger should outlast the default operation budget.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_catalog.pg_sleep(10);
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON runlimit_gcra
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_gcra_commit();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     let observer = Arc::new(Recorder::default());
-    let limiter = db
-        .limiter()
-        .with_config(
-            PostgresConfig::new()
-                .with_operation_timeout(Duration::from_millis(100))
-                .unwrap(),
-        )
-        .with_observer(observer.clone());
+    let limiter = db.limiter().with_observer(observer.clone());
     let error = limiter.check(&check).await.unwrap_err();
-    assert!(matches!(
-        error,
-        CheckError::CommitOutcomeUnknown(_) | CheckError::CommitTimedOut
-    ));
+    assert!(
+        matches!(
+            error,
+            CheckError::CommitOutcomeUnknown(_) | CheckError::CommitTimedOut
+        ),
+        "expected an uncertain commit, got {error:?}"
+    );
     assert_eq!(error.consumption(), ConsumptionStatus::PossiblyConsumed);
     assert_eq!(
         observer.0.lock().unwrap().as_slice(),
