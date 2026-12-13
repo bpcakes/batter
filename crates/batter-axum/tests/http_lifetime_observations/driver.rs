@@ -16,7 +16,13 @@ pub async fn run(case: &str, capture: Arc<Capture>) {
     let (fixture, running) = timeout_at(startup_deadline, Fixture::start(case))
         .await
         .expect("fixture construction deadline; no running owner returned");
-    let startup = timeout_at(startup_deadline, fixture.handle.status().wait_ready()).await;
+    let status = fixture.handle.status();
+    let startup = timeout_at(startup_deadline, status.wait_ready());
+    let startup = if case == "startup_timeout" {
+        wait_on_test_clock(startup_deadline, startup).await
+    } else {
+        startup.await
+    };
     let ready = matches!(startup, Ok(Ok(())));
     let exercise = if ready {
         let observed = fixture.clone();
@@ -45,7 +51,15 @@ pub async fn run(case: &str, capture: Arc<Capture>) {
     fixture.release_graceful.notify_one();
     fixture.handle.request();
     let teardown_deadline = Instant::now() + TEARDOWN;
+    let delayed = super::limits::delayed_report(case);
+    if delayed {
+        // The client has seen EOF. Reconciliation takes ownership of the clock again below.
+        tokio::time::pause();
+    }
     let report = timeout_at(teardown_deadline, running.wait()).await;
+    if delayed {
+        tokio::time::resume();
+    }
     let reconciliation = if let Ok(Ok(report)) = &report {
         fixture.events.record("terminal-report");
         let report = report.clone();
