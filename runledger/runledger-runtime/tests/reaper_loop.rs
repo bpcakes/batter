@@ -1,3 +1,7 @@
+#[path = "support/worker.rs"]
+mod worker_fixture;
+use self::worker_fixture::{persisted_job, worker_config};
+
 #[path = "support/jobs.rs"]
 mod test_jobs;
 use test_jobs::{queued_job, register_jobs};
@@ -12,7 +16,7 @@ use runledger_core::jobs::{
     JobFailure, JobStatus, JobType,
 };
 use runledger_postgres::jobs::{
-    JobRunningUpdate, claim_jobs_for_types, enqueue_job, get_job_by_id, mark_job_running,
+    JobRunningUpdate, claim_jobs_for_types, enqueue_job, mark_job_running,
 };
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::observer::{
@@ -27,6 +31,14 @@ use tokio::time::{Instant, sleep, timeout};
 use runledger_test_support::{
     setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
 };
+
+fn reaper_config(reaper_interval: Duration) -> JobsConfig {
+    JobsConfig {
+        poll_interval: Duration::from_secs(30),
+        reaper_interval,
+        ..worker_config("runtime-reaper-test")
+    }
+}
 
 struct ShutdownAwareTerminalHookHandler {
     terminal_starts: Arc<AtomicUsize>,
@@ -112,10 +124,7 @@ async fn wait_for_status(
 ) {
     timeout(timeout_after, async {
         loop {
-            let persisted = get_job_by_id(pool, None, job_id)
-                .await
-                .expect("load job")
-                .expect("job exists");
+            let persisted = persisted_job(pool, job_id).await;
             if persisted.status == expected {
                 break;
             }
@@ -181,16 +190,7 @@ async fn run_reaper_loop_reaps_later_batches_while_reaped_observer_is_pending() 
         started_count: observer_started_count.clone(),
         active_callbacks: active_callbacks.clone(),
     });
-    let config = JobsConfig {
-        worker_id: "runtime-reaper-test".to_string(),
-        poll_interval: Duration::from_secs(30),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_millis(10),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = reaper_config(Duration::from_millis(10));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut task = tokio::spawn(run_reaper_loop_with_observer(
         pool.clone(),
@@ -302,25 +302,13 @@ async fn run_reaper_loop_shutdown_waits_for_inflight_terminal_hook_delivery() {
         release: release.clone(),
     });
 
-    let config = JobsConfig {
-        worker_id: "runtime-reaper-test".to_string(),
-        poll_interval: Duration::from_secs(30),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(5),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = reaper_config(Duration::from_secs(5));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(run_reaper_loop(pool.clone(), registry, config, shutdown_rx));
 
     let status_deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let persisted = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let persisted = persisted_job(&pool, job_id).await;
         if persisted.status == JobStatus::DeadLettered {
             break;
         }
@@ -442,16 +430,7 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
         deliveries: deliveries.clone(),
     });
 
-    let config = JobsConfig {
-        worker_id: "runtime-reaper-test".to_string(),
-        poll_interval: Duration::from_secs(30),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(5),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = reaper_config(Duration::from_secs(5));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(run_reaper_loop(pool.clone(), registry, config, shutdown_rx));
 
@@ -501,10 +480,7 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
     assert_eq!(dead_letter.origin, JobDeadLetterOrigin::Reaper);
     assert_eq!(dead_letter.reason, JobDeadLetterReason::LeaseExpired);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert!(
         persisted.worker_id.is_none(),

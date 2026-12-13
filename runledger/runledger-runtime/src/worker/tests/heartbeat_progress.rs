@@ -132,10 +132,7 @@ async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat/progress race")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(persisted.progress_done, Some(1));
     assert_eq!(persisted.progress_total, Some(2));
@@ -250,10 +247,7 @@ async fn transient_heartbeat_lock_timeouts_retry_within_one_maintenance_budget()
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat retry")
-        .expect("job exists after heartbeat retry");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
@@ -350,10 +344,7 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
     assert_eq!(lease_lost[0].failure.kind, JobFailureKind::LeaseExpired);
     assert_eq!(lease_lost[0].failure.code, "job.lease_maintenance_failed");
 
-    let abandoned = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat timeout")
-        .expect("job exists after heartbeat timeout");
+    let abandoned = persisted_job(&pool, job_id).await;
     assert_eq!(abandoned.status, JobStatus::Leased);
     assert_eq!(abandoned.attempt, 1);
     assert!(
@@ -381,10 +372,7 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         1
     );
 
-    let recovered = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load reaped heartbeat-timeout job")
-        .expect("reaped job exists");
+    let recovered = persisted_job(&pool, job_id).await;
     assert_eq!(recovered.status, JobStatus::Pending);
     assert_eq!(recovered.attempt, 1, "the expired attempt remains recorded");
     let (attempt_finished, attempt_outcome, attempt_error_code) =

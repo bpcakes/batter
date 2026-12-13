@@ -11,7 +11,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{WorkerLoop, WorkerLoopControl, run_worker_loop};
-use super::{CountingHandler, setup_ephemeral_pool, teardown_ephemeral_pool};
+use super::{
+    CountingHandler, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool, worker_config,
+};
 use crate::config::JobsConfig;
 use crate::observer::JobLifecycleObservers;
 use crate::registry::JobRegistry;
@@ -19,7 +21,7 @@ use crate::settlement::TaskRegistry;
 use crate::shutdown::{self, ShutdownSignal};
 use crate::{RuntimeLoopExit, RuntimeShutdownCause};
 use runledger_core::jobs::{JobStatus, JobType};
-use runledger_postgres::jobs::{enqueue_job, get_job_by_id};
+use runledger_postgres::jobs::enqueue_job;
 
 mod overtaken_claims;
 
@@ -29,14 +31,10 @@ const REFILL_JOB_TYPE: JobType<'static> = JobType::new("jobs.test.pre_run_lease_
 
 fn capacity_config(max_global_concurrency: usize, poll_interval: Duration) -> JobsConfig {
     JobsConfig {
-        worker_id: "worker-capacity-test".to_owned(),
         poll_interval,
         claim_batch_size: 4,
-        lease_ttl_seconds: 30,
         max_global_concurrency,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("worker-capacity-test")
     }
 }
 
@@ -257,10 +255,7 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
     );
     assert_eq!(runs.load(Ordering::SeqCst), JOBS);
     for job_id in job_ids {
-        let persisted = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load refill job")
-            .expect("refill job exists");
+        let persisted = persisted_job(&pool, job_id).await;
         assert_eq!(persisted.status, JobStatus::Succeeded);
     }
 

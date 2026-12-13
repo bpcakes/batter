@@ -30,10 +30,7 @@ async fn process_claimed_job_survives_terminal_failure_hook_panic() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -71,10 +68,7 @@ async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -168,10 +162,7 @@ async fn process_claimed_job_reports_attempt_exhaustion_to_dead_letter_hook() {
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Retryable);
     assert_eq!(dead_letter.max_attempts, Some(1));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -210,10 +201,7 @@ async fn worker_dead_letter_hook_receives_latest_committed_checkpoint() {
         );
     }
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load dead-lettered job")
-        .expect("dead-lettered job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(
         persisted.checkpoint,
@@ -263,10 +251,7 @@ async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook()
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
     assert_eq!(dead_letter.max_attempts, Some(3));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -311,10 +296,7 @@ async fn process_claimed_job_persists_handler_failure_with_reserved_lease_code()
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
     assert_eq!(dead_letter.failure.code, "job.lease_owner_mismatch");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(
         persisted.last_error_code.as_deref(),
@@ -393,10 +375,7 @@ async fn assert_handler_panic_records(
     expected_message: &str,
     secret: &str,
 ) {
-    let persisted = get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("PANICKED"));
     assert_eq!(
@@ -526,16 +505,7 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
         runs: success_runs.clone(),
     });
 
-    let config = JobsConfig {
-        worker_id: "handler-panic-loop-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("handler-panic-loop-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
 

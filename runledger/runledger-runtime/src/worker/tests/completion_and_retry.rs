@@ -71,10 +71,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
         .await
         .expect("success observer should verify committed state");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);
@@ -125,10 +122,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.continued().len(), 1, Duration::from_millis(500)).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load continued job")
-        .expect("continued job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -162,10 +156,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let succeeded = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load succeeded job")
-        .expect("succeeded job exists");
+    let succeeded = persisted_job(&pool, job_id).await;
     assert_eq!(succeeded.status, JobStatus::Succeeded);
     assert_eq!(succeeded.run_number, 2);
     assert_eq!(succeeded.attempt, 1);
@@ -262,10 +253,7 @@ async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failu
     assert!(observer.persist_failed().is_empty());
     assert!(observer.continued().is_empty());
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load expired continuation lease")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Leased);
     assert_eq!(persisted.run_number, 1);
 
@@ -383,10 +371,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     let registry = Arc::new(registry);
     process_claimed_job(pool.clone(), registry.clone(), claim, 30).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load workflow job")
-        .expect("workflow job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -414,10 +399,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     assert_eq!(second_claim.attempt, 1);
     process_claimed_job(pool.clone(), registry, second_claim, 30).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load terminal workflow job")
-        .expect("workflow job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(persisted.run_number, 2);
     assert_eq!(persisted.attempt, 1);
@@ -510,10 +492,7 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     let succeeded = observer.succeeded();
     assert_eq!(succeeded.len(), 1);
     assert_eq!(persisted.status, JobStatus::Succeeded);
@@ -588,10 +567,7 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after slow running observer test")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert!(
@@ -667,10 +643,7 @@ async fn process_claimed_job_dead_letter_hook_is_not_delayed_by_slow_running_obs
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -706,10 +679,7 @@ async fn process_claimed_job_observer_reports_retryable_failure_after_commit() {
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after retryable failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);
@@ -765,10 +735,7 @@ async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit()
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after absolute retryable failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(persisted.next_run_at, requested_retry_at);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -828,10 +795,7 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after dead-letter failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let failed = observer.failed();
@@ -887,10 +851,7 @@ async fn process_claimed_job_observer_reports_timeout_failure_after_commit() {
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after timeout")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);

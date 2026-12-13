@@ -1,3 +1,7 @@
+#[path = "support/worker.rs"]
+mod worker_fixture;
+use self::worker_fixture::{persisted_job, worker_config};
+
 #[path = "support/jobs.rs"]
 mod test_jobs;
 use test_jobs::{queued_job, register_jobs};
@@ -12,8 +16,7 @@ use std::time::Duration;
 
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobStatus, JobType};
 use runledger_postgres::jobs::{
-    JobEnqueue, JobEnqueueIntent, JobEnqueueIntentStatus, enqueue_job, get_job_by_id,
-    record_job_enqueue_intent,
+    JobEnqueue, JobEnqueueIntent, JobEnqueueIntentStatus, enqueue_job, record_job_enqueue_intent,
 };
 use runledger_runtime::RuntimeLoopExit;
 use runledger_runtime::config::{IntentPromoterConfig, JobsConfig};
@@ -172,14 +175,9 @@ async fn worker_promotes_registered_intents_and_leaves_unregistered_types_pendin
         runs: Arc::clone(&runs),
     });
     let config = JobsConfig {
-        worker_id: "intent-promotion-worker".to_owned(),
-        poll_interval: Duration::from_millis(25),
         claim_batch_size: 2,
-        lease_ttl_seconds: 30,
         max_global_concurrency: 2,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("intent-promotion-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let promoter_task = tokio::spawn(run_intent_promoter_loop(
@@ -220,14 +218,11 @@ async fn worker_promotes_registered_intents_and_leaves_unregistered_types_pendin
         .expect("load registered intent")
         .expect("registered intent exists");
     assert_eq!(registered.status(), JobEnqueueIntentStatus::Promoted);
-    let job = get_job_by_id(
+    let job = persisted_job(
         &pool,
-        None,
         registered.promoted_job_id().expect("promoted job id"),
     )
-    .await
-    .expect("load promoted job")
-    .expect("promoted job exists");
+    .await;
     assert_eq!(job.status, JobStatus::Succeeded);
 
     let unregistered = inspect_intent(&pool, None, unregistered_intent.intent_id)
@@ -342,16 +337,7 @@ async fn contended_intent_promotion_does_not_delay_existing_job_claims() {
         job_type,
         runs: Arc::clone(&runs),
     });
-    let config = JobsConfig {
-        worker_id: "intent-promotion-contention-worker".to_owned(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("intent-promotion-contention-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let promoter_task = tokio::spawn(run_intent_promoter_loop(
         pool.clone(),
@@ -386,10 +372,7 @@ async fn contended_intent_promotion_does_not_delay_existing_job_claims() {
         RuntimeLoopExit::Shutdown
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let job = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let job = persisted_job(&pool, job_id).await;
     assert_eq!(job.status, JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -504,14 +487,8 @@ async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_
 
     let poll_interval = Duration::from_secs(3);
     let config = JobsConfig {
-        worker_id: "shutdown-wait-worker".to_string(),
         poll_interval,
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("shutdown-wait-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let promoter_task = tokio::spawn(run_intent_promoter_loop(
@@ -558,16 +535,13 @@ async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_
     .await
     .expect("intent promoter should run while worker execution is saturated");
     assert_eq!(
-        get_job_by_id(
+        persisted_job(
             &pool,
-            None,
             saturated_intent
                 .promoted_job_id()
-                .expect("promoted intent links its queued job"),
+                .expect("promoted intent links its queued job")
         )
         .await
-        .expect("load job queued while saturated")
-        .expect("job queued while saturated exists")
         .status,
         JobStatus::Pending,
         "the ordinary queue, not execution permits, provides promotion backpressure"
@@ -594,10 +568,7 @@ async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -640,16 +611,7 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
         }) as Arc<dyn JobLifecycleObserver>,
     ]);
 
-    let config = JobsConfig {
-        worker_id: "hung-running-terminal-success-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("hung-running-terminal-success-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(run_worker_loop_with_observer(
         pool.clone(),
@@ -665,10 +627,7 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
 
     let status_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let persisted = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let persisted = persisted_job(&pool, job_id).await;
         if persisted.status == JobStatus::Succeeded {
             break;
         }
@@ -692,10 +651,7 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
         .expect("worker task should not panic");
     assert_eq!(exit, RuntimeLoopExit::Shutdown);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after shutdown")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(running_calls.load(Ordering::SeqCst), 1);
@@ -754,14 +710,9 @@ async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
 
     let poll_interval = Duration::from_secs(2);
     let config = JobsConfig {
-        worker_id: "batch-fill-worker".to_string(),
         poll_interval,
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
         max_global_concurrency: 2,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("batch-fill-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
@@ -792,16 +743,10 @@ async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
     for job_id in [first_job_id, second_job_id] {
-        let persisted = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let persisted = persisted_job(&pool, job_id).await;
         assert_eq!(persisted.status, JobStatus::Succeeded);
     }
-    let third = get_job_by_id(&pool, None, third_job_id)
-        .await
-        .expect("load third job")
-        .expect("third job exists");
+    let third = persisted_job(&pool, third_job_id).await;
     assert_eq!(third.status, JobStatus::Pending);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -865,14 +810,9 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
     });
 
     let config = JobsConfig {
-        worker_id: "poison-starvation-worker".to_string(),
         poll_interval: Duration::from_secs(3),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
         max_global_concurrency: 2,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("poison-starvation-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
@@ -901,16 +841,10 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
         "poison job handler should never start when running progress persistence fails"
     );
 
-    let poison = get_job_by_id(&pool, None, poison_job_id)
-        .await
-        .expect("load poison job")
-        .expect("poison job exists");
+    let poison = persisted_job(&pool, poison_job_id).await;
     assert_eq!(poison.status, JobStatus::Pending);
 
-    let healthy = get_job_by_id(&pool, None, healthy_job_id)
-        .await
-        .expect("load healthy job")
-        .expect("healthy job exists");
+    let healthy = persisted_job(&pool, healthy_job_id).await;
     assert_eq!(healthy.status, JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;

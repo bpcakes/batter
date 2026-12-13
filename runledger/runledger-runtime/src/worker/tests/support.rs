@@ -100,10 +100,7 @@ pub(super) async fn wait_for_status(
     let deadline = Instant::now() + timeout_after;
 
     loop {
-        let job = get_job_by_id(pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let job = persisted_job(pool, job_id).await;
         if job.status == expected {
             return job;
         }
@@ -217,10 +214,7 @@ where
     process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
     let db_now_after = database_now(&pool).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     let events = list_job_events(&pool, None, job_id, 50, None)
         .await
         .expect("list job events");

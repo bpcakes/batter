@@ -7,14 +7,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use super::super::super::{overtaken_claim_release_no_longer_applies, run_worker_loop};
-use super::super::{CountingHandler, setup_ephemeral_pool, teardown_ephemeral_pool};
+use super::super::{CountingHandler, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool};
 use super::{capacity_config, enqueue_refill_jobs};
 use crate::RuntimeLoopExit;
 use crate::registry::JobRegistry;
 use runledger_core::jobs::JobStatus;
-use runledger_postgres::jobs::{
-    JobLeaseIdentity, JobQueueRecord, get_job_by_id, release_unstarted_job_claim,
-};
+use runledger_postgres::jobs::{JobLeaseIdentity, JobQueueRecord, release_unstarted_job_claim};
 
 async fn wait_for_claim_to_block_on_queue_lock(pool: &PgPool) {
     for _ in 0..100 {
@@ -96,10 +94,7 @@ async fn stop_overtaking_an_in_flight_claim_releases_unstarted_jobs() {
         "a claim overtaken by a stop request must not start its jobs"
     );
     for job_id in job_ids {
-        let job = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load released job")
-            .expect("released job exists");
+        let job = persisted_job(&pool, job_id).await;
         assert_eq!(job.status, JobStatus::Pending);
         assert_eq!(job.attempt, 0, "release restores the attempt budget");
         assert!(job.worker_id.is_none());
@@ -149,10 +144,7 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
     let mut left_leased = Vec::new();
     let mut released = Vec::new();
     for job_id in job_ids {
-        let job = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load overtaken job")
-            .expect("overtaken job exists");
+        let job = persisted_job(&pool, job_id).await;
         match job.status {
             JobStatus::Leased => left_leased.push(job),
             JobStatus::Pending => released.push(job),

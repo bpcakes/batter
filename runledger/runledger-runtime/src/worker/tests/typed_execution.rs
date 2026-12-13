@@ -85,10 +85,7 @@ async fn invalid_partial_progress_is_terminal_and_preserves_the_last_commit() {
             enqueue_and_claim_job(&pool, JOB_TYPE, 3, payload.clone(), "typed-worker").await;
         let dead_payload = Arc::new(Mutex::new(None));
         process_claimed_job(pool.clone(), registry(dead_payload.clone()), job, 30).await;
-        let saved = get_job_by_id(&pool, None, id)
-            .await
-            .expect("read")
-            .expect("job");
+        let saved = persisted_job(&pool, id).await;
         assert_eq!(
             saved.status,
             JobStatus::DeadLettered,
@@ -142,14 +139,7 @@ async fn typed_worker_persists_partial_progress_and_resumes_a_continuation() {
     );
     assert_eq!(next.checkpoint, Some(json!(2)));
     process_claimed_job(pool.clone(), registry, next, 30).await;
-    assert_eq!(
-        get_job_by_id(&pool, None, id)
-            .await
-            .expect("read")
-            .expect("job")
-            .status,
-        JobStatus::Succeeded
-    );
+    assert_eq!(persisted_job(&pool, id).await.status, JobStatus::Succeeded);
     teardown_ephemeral_pool(pool, database).await;
 }
 
@@ -161,10 +151,7 @@ async fn typed_worker_rejects_malformed_payload_before_progress_and_passes_raw_j
         enqueue_and_claim_job(&pool, JOB_TYPE, 3, payload.clone(), "typed-worker").await;
     let dead_payload = Arc::new(Mutex::new(None));
     process_claimed_job(pool.clone(), registry(dead_payload.clone()), job, 30).await;
-    let saved = get_job_by_id(&pool, None, id)
-        .await
-        .expect("read")
-        .expect("job");
+    let saved = persisted_job(&pool, id).await;
     assert_eq!(saved.status, JobStatus::DeadLettered);
     assert_eq!(
         saved.last_error_code.as_deref(),

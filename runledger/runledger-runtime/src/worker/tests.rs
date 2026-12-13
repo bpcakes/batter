@@ -1,3 +1,7 @@
+#[path = "../../tests/support/worker.rs"]
+mod worker_fixture;
+use self::worker_fixture::{persisted_job, worker_config};
+
 use crate::test_jobs::{queued_job, register_jobs};
 use std::future::pending;
 use std::sync::{
@@ -16,9 +20,8 @@ use runledger_postgres::jobs::{
     JobCompletionUpdate, JobEnqueue, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
     JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs,
     complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_job,
-    enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events, list_workflow_steps,
-    mark_job_running, reap_expired_leases, release_unstarted_job_claim,
-    update_job_ordinary_progress,
+    enqueue_workflow_run, heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
+    reap_expired_leases, release_unstarted_job_claim, update_job_ordinary_progress,
 };
 use runledger_test_support::{
     record_postgres_server_version,
@@ -912,11 +915,7 @@ impl JobLifecycleObserver for RecordingObserver {
 #[async_trait::async_trait]
 impl JobLifecycleObserver for CommitCheckingSucceededObserver {
     async fn on_job_succeeded(&self, event: JobSucceededEvent) {
-        let status = get_job_by_id(&self.pool, None, event.job.job_id)
-            .await
-            .expect("success observer should read committed job")
-            .expect("success observer job should exist")
-            .status;
+        let status = persisted_job(&self.pool, event.job.job_id).await.status;
         *self
             .committed_status
             .lock()

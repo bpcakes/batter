@@ -189,11 +189,7 @@ fn assert_running(started: &mut Started) {
 }
 
 async fn status(pool: &PgPool, job_id: uuid::Uuid) -> JobStatus {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("read job")
-        .expect("job")
-        .status
+    persisted_job(pool, job_id).await.status
 }
 
 async fn install_outcome_gate(pool: &PgPool) {
@@ -277,10 +273,7 @@ async fn returned_results_panics_and_deadlines_end_the_invocation_before_the_out
         (Exit::Pending, 1, Some(1), JobStatus::DeadLettered),
     ] {
         let (job_id, _) = gated_exit(&pool, exit, max_attempts, timeout_seconds).await;
-        let saved = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("read outcome")
-            .expect("job");
+        let saved = persisted_job(&pool, job_id).await;
         assert_eq!(saved.status, expected, "{exit:?}");
         if timeout_seconds.is_some() {
             assert_eq!(
@@ -452,13 +445,7 @@ async fn enqueue_exit_job(pool: &PgPool) -> uuid::Uuid {
 
 fn loop_config() -> JobsConfig {
     JobsConfig {
-        worker_id: "exit-loop-worker".to_owned(),
         poll_interval: Duration::from_millis(20),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("exit-loop-worker")
     }
 }

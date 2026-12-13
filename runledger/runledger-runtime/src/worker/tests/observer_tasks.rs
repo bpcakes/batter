@@ -563,14 +563,8 @@ async fn run_worker_loop_exits_when_shutdown_sender_is_dropped() {
         .expect("construct lazy pool");
     let registry = JobRegistry::new();
     let config = JobsConfig {
-        worker_id: "dropped-shutdown-worker".to_string(),
         poll_interval: Duration::from_secs(30),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("dropped-shutdown-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop(pool, registry, config, shutdown_rx));
@@ -613,16 +607,7 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
         started: observer_started.clone(),
         release: observer_release.clone(),
     });
-    let config = JobsConfig {
-        worker_id: "terminal-observer-shutdown-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("terminal-observer-shutdown-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop_with_observer(
         pool.clone(),
@@ -656,10 +641,7 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
     .await;
     assert_eq!(exit, RuntimeLoopExit::Shutdown);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after terminal observer shutdown")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer_calls.load(Ordering::SeqCst), 1);
@@ -702,16 +684,7 @@ async fn run_worker_loop_shutdown_delivers_terminal_after_hanging_running_observ
         succeeded_seen: succeeded_seen.clone(),
         succeeded_calls: succeeded_calls.clone(),
     });
-    let config = JobsConfig {
-        worker_id: "terminal-after-hanging-running-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("terminal-after-hanging-running-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop_with_observer(
         pool.clone(),

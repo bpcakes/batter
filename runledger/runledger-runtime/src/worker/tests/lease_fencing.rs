@@ -135,10 +135,7 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
         success_job_id,
         failure_job_id,
     ] {
-        let job = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
+        let job = persisted_job(&pool, job_id).await;
         assert_eq!(job.status, JobStatus::Leased);
     }
 
@@ -240,10 +237,7 @@ async fn successful_completion_persists_completion_update() {
     .await
     .expect("success completion should persist completion update");
 
-    let job = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let job = persisted_job(&pool, job_id).await;
     assert_eq!(job.status, JobStatus::Succeeded);
     assert_eq!(job.stage, runledger_core::jobs::JobStage::Completed);
     assert_eq!(job.progress_done, Some(2));
@@ -289,10 +283,7 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
         .expect("reset default isolation to read committed");
     result.expect("standalone job completion does not require workflow isolation");
 
-    let job = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let job = persisted_job(&pool, job_id).await;
     assert_eq!(job.status, JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -333,10 +324,7 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
     assert_eq!(dead_letter.failure.code, "job.invalid_continuation_delay");
     assert_eq!(dead_letter.max_attempts, Some(3));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
     assert_eq!(
@@ -420,10 +408,7 @@ async fn handler_validation_terminally_fails_invalid_success_progress_without_re
     assert!(!dead_letter.failure.message.contains("stored progress"));
     assert_eq!(dead_letter.max_attempts, Some(3));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
     assert_eq!(
@@ -524,10 +509,7 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
     assert_eq!(dead_letter.failure.code, "job.invalid_completion_progress");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(
         persisted.last_error_code.as_deref(),
@@ -619,10 +601,7 @@ async fn handler_validation_reports_the_continuation_path() {
     );
     assert!(!dead_letters[0].failure.message.contains("stored progress"));
     assert!(!dead_letters[0].failure.message.contains("invalid success"));
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load stale continuation progress job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
@@ -670,10 +649,7 @@ async fn process_claimed_job_aborts_before_handler_when_lease_owner_changes_pre_
         "handler must not execute if lease ownership is lost before starting"
     );
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Leased);
     assert_eq!(persisted.worker_id.as_deref(), Some("worker-2"));
 
