@@ -47,43 +47,69 @@ struct JobReleaseSpec<'candidate> {
     execution_resource_key: Option<&'candidate str>,
 }
 
-impl StepReleaseCandidate {
-    #[must_use]
-    pub(in crate::jobs::workflows) fn from_decoded_fields(init: StepReleaseCandidateInit) -> Self {
-        let StepReleaseCandidateInit {
-            id,
-            workflow_run_id,
-            execution_kind,
-            job_type,
-            organization_id,
-            payload,
-            priority,
-            max_attempts,
-            timeout_seconds,
-            stage,
-            execution_resource_key,
-        } = init;
-        let stored_execution = match execution_kind {
+pub(super) struct StepReleaseRow {
+    pub(super) id: Uuid,
+    pub(super) workflow_run_id: Uuid,
+    pub(super) execution_kind: String,
+    pub(super) job_type: Option<String>,
+    pub(super) organization_id: Option<Uuid>,
+    pub(super) payload: serde_json::Value,
+    pub(super) priority: Option<i32>,
+    pub(super) max_attempts: Option<i32>,
+    pub(super) timeout_seconds: Option<i32>,
+    pub(super) stage: Option<String>,
+    pub(super) execution_resource_key: Option<String>,
+}
+
+// SQLx gives the append and terminal queries distinct anonymous rows with extra counter fields.
+macro_rules! step_release_row {
+    ($row:ident) => {
+        $crate::jobs::workflows::release::StepReleaseRow {
+            id: $row.id,
+            workflow_run_id: $row.workflow_run_id,
+            execution_kind: $row.execution_kind,
+            job_type: $row.job_type,
+            organization_id: $row.organization_id,
+            payload: $row.payload,
+            priority: $row.priority,
+            max_attempts: $row.max_attempts,
+            timeout_seconds: $row.timeout_seconds,
+            stage: $row.stage,
+            execution_resource_key: $row.execution_resource_key,
+        }
+    };
+}
+
+pub(super) use step_release_row;
+
+impl StepReleaseRow {
+    pub(super) fn into_candidate(self) -> Result<StepReleaseCandidate> {
+        let kind = parse_workflow_step_execution_kind(self.execution_kind)?;
+        let job_type = self.job_type.map(parse_job_type_name).transpose()?;
+        let stage = self.stage.map(parse_job_stage).transpose()?;
+        let stored_execution = match kind {
             WorkflowStepExecutionKind::Job => StoredStepReleaseExecution::Job {
                 job_type,
-                priority,
-                max_attempts,
-                timeout_seconds,
+                priority: self.priority,
+                max_attempts: self.max_attempts,
+                timeout_seconds: self.timeout_seconds,
                 stage,
-                execution_resource_key,
+                execution_resource_key: self.execution_resource_key,
             },
             WorkflowStepExecutionKind::External => StoredStepReleaseExecution::External,
         };
 
-        Self {
-            id,
-            workflow_run_id,
-            organization_id,
-            payload,
+        Ok(StepReleaseCandidate {
+            id: self.id,
+            workflow_run_id: self.workflow_run_id,
+            organization_id: self.organization_id,
+            payload: self.payload,
             stored_execution,
-        }
+        })
     }
+}
 
+impl StepReleaseCandidate {
     #[must_use]
     pub(in crate::jobs::workflows) fn id(&self) -> Uuid {
         self.id
@@ -98,79 +124,23 @@ impl StepReleaseCandidate {
                 timeout_seconds,
                 stage,
                 execution_resource_key,
-            } => Ok(ReleasableStepExecution::Job(
-                JobReleaseSpec::from_nullable_fields(
-                    job_type.as_ref(),
-                    *priority,
-                    *max_attempts,
-                    *timeout_seconds,
-                    *stage,
-                    execution_resource_key.as_deref(),
-                )?,
-            )),
+            } => Ok(ReleasableStepExecution::Job(JobReleaseSpec {
+                job_type: required(job_type.as_ref(), "job_type")?,
+                priority: required(*priority, "priority")?,
+                max_attempts: required(*max_attempts, "max_attempts")?,
+                timeout_seconds: required(*timeout_seconds, "timeout_seconds")?,
+                stage: required(*stage, "stage")?,
+                execution_resource_key: execution_resource_key.as_deref(),
+            })),
             StoredStepReleaseExecution::External => Ok(ReleasableStepExecution::External),
         }
     }
 }
 
-pub(in crate::jobs::workflows) struct StepReleaseCandidateInit {
-    pub(in crate::jobs::workflows) id: Uuid,
-    pub(in crate::jobs::workflows) workflow_run_id: Uuid,
-    pub(in crate::jobs::workflows) execution_kind: WorkflowStepExecutionKind,
-    pub(in crate::jobs::workflows) job_type: Option<JobTypeName>,
-    pub(in crate::jobs::workflows) organization_id: Option<Uuid>,
-    pub(in crate::jobs::workflows) payload: serde_json::Value,
-    pub(in crate::jobs::workflows) priority: Option<i32>,
-    pub(in crate::jobs::workflows) max_attempts: Option<i32>,
-    pub(in crate::jobs::workflows) timeout_seconds: Option<i32>,
-    pub(in crate::jobs::workflows) stage: Option<JobStage>,
-    pub(in crate::jobs::workflows) execution_resource_key: Option<String>,
-}
-
-impl<'candidate> JobReleaseSpec<'candidate> {
-    fn from_nullable_fields(
-        job_type: Option<&'candidate JobTypeName>,
-        priority: Option<i32>,
-        max_attempts: Option<i32>,
-        timeout_seconds: Option<i32>,
-        stage: Option<JobStage>,
-        execution_resource_key: Option<&'candidate str>,
-    ) -> Result<Self> {
-        let Some(job_type) = job_type else {
-            return Err(workflow_internal_state_error(
-                "job workflow step release is missing job_type",
-            ));
-        };
-        let Some(priority) = priority else {
-            return Err(workflow_internal_state_error(
-                "job workflow step release is missing priority",
-            ));
-        };
-        let Some(max_attempts) = max_attempts else {
-            return Err(workflow_internal_state_error(
-                "job workflow step release is missing max_attempts",
-            ));
-        };
-        let Some(timeout_seconds) = timeout_seconds else {
-            return Err(workflow_internal_state_error(
-                "job workflow step release is missing timeout_seconds",
-            ));
-        };
-        let Some(stage) = stage else {
-            return Err(workflow_internal_state_error(
-                "job workflow step release is missing stage",
-            ));
-        };
-
-        Ok(Self {
-            job_type,
-            priority,
-            max_attempts,
-            timeout_seconds,
-            stage,
-            execution_resource_key,
-        })
-    }
+fn required<T>(value: Option<T>, field: &'static str) -> Result<T> {
+    value.ok_or_else(|| {
+        workflow_internal_state_error(format!("job workflow step release is missing {field}"))
+    })
 }
 
 pub(crate) async fn enqueue_root_steps_tx(
@@ -178,7 +148,8 @@ pub(crate) async fn enqueue_root_steps_tx(
     run_lock: &WorkflowRunRowLock,
 ) -> Result<()> {
     let workflow_run_id = run_lock.workflow_run_id();
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        StepReleaseRow,
         "SELECT
             id,
             workflow_run_id,
@@ -206,19 +177,7 @@ pub(crate) async fn enqueue_root_steps_tx(
     })?;
 
     for row in rows {
-        let candidate = StepReleaseCandidate::from_decoded_fields(StepReleaseCandidateInit {
-            id: row.id,
-            workflow_run_id: row.workflow_run_id,
-            execution_kind: parse_workflow_step_execution_kind(row.execution_kind)?,
-            job_type: row.job_type.map(parse_job_type_name).transpose()?,
-            organization_id: row.organization_id,
-            payload: row.payload,
-            priority: row.priority,
-            max_attempts: row.max_attempts,
-            timeout_seconds: row.timeout_seconds,
-            stage: row.stage.map(parse_job_stage).transpose()?,
-            execution_resource_key: row.execution_resource_key,
-        });
+        let candidate = row.into_candidate()?;
         release_candidate_step_tx(tx, run_lock, &candidate).await?;
     }
 
@@ -440,34 +399,32 @@ async fn workflow_run_allows_step_release_tx(
 
 #[cfg(test)]
 mod tests {
-    use runledger_core::jobs::{JobStage, JobTypeName, WorkflowStepExecutionKind};
+    use runledger_core::jobs::JobStage;
     use serde_json::json;
     use sqlx::types::Uuid;
 
     use crate::{Error, QueryErrorCategory};
 
-    use super::{
-        JobReleaseSpec, ReleasableStepExecution, StepReleaseCandidate, StepReleaseCandidateInit,
-    };
+    use super::{JobReleaseSpec, ReleasableStepExecution, StepReleaseRow};
 
-    fn valid_job_candidate_init() -> StepReleaseCandidateInit {
-        StepReleaseCandidateInit {
+    fn job_release_row() -> StepReleaseRow {
+        StepReleaseRow {
             id: Uuid::nil(),
             workflow_run_id: Uuid::now_v7(),
-            execution_kind: WorkflowStepExecutionKind::Job,
-            job_type: Some(JobTypeName::new("jobs.test.release").expect("valid job type")),
+            execution_kind: "JOB".into(),
+            job_type: Some("jobs.test.release".into()),
             organization_id: Some(Uuid::now_v7()),
             payload: json!({"release": "candidate"}),
             priority: Some(42),
             max_attempts: Some(3),
             timeout_seconds: Some(60),
-            stage: Some(JobStage::Queued),
+            stage: Some("queued".into()),
             execution_resource_key: Some("provider-account:release".to_owned()),
         }
     }
 
-    fn assert_job_release_shape_error(init: StepReleaseCandidateInit, expected_message: &str) {
-        let candidate = StepReleaseCandidate::from_decoded_fields(init);
+    fn assert_job_release_shape_error(row: StepReleaseRow, expected_message: &str) {
+        let candidate = row.into_candidate().expect("valid release row");
         let result = candidate.releasable_execution();
         let Err(Error::QueryError(error)) = result else {
             panic!("expected malformed job release shape to return an internal state error");
@@ -479,9 +436,9 @@ mod tests {
 
     #[test]
     fn release_candidate_converts_complete_job_shape_into_release_spec() {
-        let init = valid_job_candidate_init();
-        let workflow_run_id = init.workflow_run_id;
-        let candidate = StepReleaseCandidate::from_decoded_fields(init);
+        let row = job_release_row();
+        let workflow_run_id = row.workflow_run_id;
+        let candidate = row.into_candidate().expect("valid release row");
         let execution = candidate
             .releasable_execution()
             .expect("complete job shape should decode");
@@ -512,16 +469,16 @@ mod tests {
 
     #[test]
     fn release_candidate_converts_external_shape_without_job_release_settings() {
-        let mut init = valid_job_candidate_init();
-        init.execution_kind = WorkflowStepExecutionKind::External;
-        init.job_type = None;
-        init.priority = None;
-        init.max_attempts = None;
-        init.timeout_seconds = None;
-        init.stage = None;
-        init.execution_resource_key = None;
+        let mut row = job_release_row();
+        row.execution_kind = "EXTERNAL".into();
+        row.job_type = None;
+        row.priority = None;
+        row.max_attempts = None;
+        row.timeout_seconds = None;
+        row.stage = None;
+        row.execution_resource_key = None;
 
-        let candidate = StepReleaseCandidate::from_decoded_fields(init);
+        let candidate = row.into_candidate().expect("valid release row");
         assert!(matches!(
             candidate
                 .releasable_execution()
@@ -531,36 +488,65 @@ mod tests {
     }
 
     #[test]
+    fn release_rows_validate_kind_then_type_then_stage_even_for_external_steps() {
+        let mut row = job_release_row();
+        row.execution_kind = "unknown".into();
+        row.job_type = Some(" ".into());
+        row.stage = Some("invalid".into());
+        assert_invalid_row(row, "workflow.invalid_step_execution_kind");
+
+        let mut row = job_release_row();
+        row.execution_kind = "EXTERNAL".into();
+        row.job_type = Some(" ".into());
+        row.stage = Some("invalid".into());
+        assert_invalid_row(row, "job.invalid_job_type");
+
+        let mut row = job_release_row();
+        row.execution_kind = "EXTERNAL".into();
+        row.job_type = None;
+        row.stage = Some("invalid".into());
+        assert_invalid_row(row, "job.invalid_stage");
+    }
+
+    fn assert_invalid_row(row: StepReleaseRow, expected_code: &str) {
+        let Err(Error::QueryError(error)) = row.into_candidate() else {
+            panic!("expected a release decoding error");
+        };
+        assert_eq!(error.category(), QueryErrorCategory::Internal);
+        assert_eq!(error.code(), expected_code);
+    }
+
+    #[test]
     fn release_candidate_preserves_job_shape_error_order() {
-        let mut missing_job_type = valid_job_candidate_init();
+        let mut missing_job_type = job_release_row();
         missing_job_type.job_type = None;
         assert_job_release_shape_error(
             missing_job_type,
             "job workflow step release is missing job_type",
         );
 
-        let mut missing_priority = valid_job_candidate_init();
+        let mut missing_priority = job_release_row();
         missing_priority.priority = None;
         assert_job_release_shape_error(
             missing_priority,
             "job workflow step release is missing priority",
         );
 
-        let mut missing_max_attempts = valid_job_candidate_init();
+        let mut missing_max_attempts = job_release_row();
         missing_max_attempts.max_attempts = None;
         assert_job_release_shape_error(
             missing_max_attempts,
             "job workflow step release is missing max_attempts",
         );
 
-        let mut missing_timeout_seconds = valid_job_candidate_init();
+        let mut missing_timeout_seconds = job_release_row();
         missing_timeout_seconds.timeout_seconds = None;
         assert_job_release_shape_error(
             missing_timeout_seconds,
             "job workflow step release is missing timeout_seconds",
         );
 
-        let mut missing_stage = valid_job_candidate_init();
+        let mut missing_stage = job_release_row();
         missing_stage.stage = None;
         assert_job_release_shape_error(missing_stage, "job workflow step release is missing stage");
     }

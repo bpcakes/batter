@@ -6,9 +6,6 @@ use runledger_core::jobs::{
 };
 use sqlx::types::Uuid;
 
-use crate::jobs::row_decode::{
-    parse_job_stage, parse_job_type_name, parse_workflow_step_execution_kind,
-};
 use crate::jobs::rows::WorkflowStepRow;
 use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::jobs::workflow_types::{
@@ -29,9 +26,7 @@ use super::super::locking::{
     lock_workflow_steps_for_update_tx, try_lock_workflow_run_release_shared_tx,
 };
 use super::super::read::load_workflow_run_by_id_tx;
-use super::super::release::{
-    StepReleaseCandidate, StepReleaseCandidateInit, release_candidate_step_tx,
-};
+use super::super::release::{StepReleaseCandidate, release_candidate_step_tx, step_release_row};
 use super::super::runtime::{recompute_workflow_run_status_tx, resolve_terminal_step_queue_tx};
 use super::super::snapshot::{CanonicalAppendRequest, canonical_append_request};
 use super::super::steps::{
@@ -430,23 +425,8 @@ async fn load_immediately_ready_appended_step_candidates_tx(
 
     rows.into_iter()
         .map(|row| {
-            let execution_kind = parse_workflow_step_execution_kind(row.execution_kind)?;
-            let job_type = row.job_type.map(parse_job_type_name).transpose()?;
-            let stage = row.stage.map(parse_job_stage).transpose()?;
             Ok(ImmediatelyReadyAppendedStepCandidate {
-                candidate: StepReleaseCandidate::from_decoded_fields(StepReleaseCandidateInit {
-                    id: row.id,
-                    workflow_run_id: row.workflow_run_id,
-                    execution_kind,
-                    job_type,
-                    organization_id: row.organization_id,
-                    payload: row.payload,
-                    priority: row.priority,
-                    max_attempts: row.max_attempts,
-                    timeout_seconds: row.timeout_seconds,
-                    stage,
-                    execution_resource_key: row.execution_resource_key,
-                }),
+                candidate: step_release_row!(row).into_candidate()?,
                 dependency_count_unsatisfied: row.dependency_count_unsatisfied,
             })
         })
