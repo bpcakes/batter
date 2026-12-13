@@ -11,10 +11,38 @@ from unittest.mock import patch
 
 from check_runledger_consumer import ROUND_TRIP, require_round_trip, selected_cargo
 from refresh_runledger_sqlx import CARGO_DISABLE_PGHOSTADDR_ARGS, migrations_current, query, refresh
-from runledger_source import copy_source, run, validate_consumer
+from runledger_source import consumer_source, copy_source, run, validate_consumer
 
 
 class SourceTests(unittest.TestCase):
+    def test_consumer_paths_follow_the_exact_copy_without_reusing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "Cargo.toml"
+            manifest.write_text("first")
+            sqlx = root / ".sqlx"
+            sqlx.mkdir()
+            (sqlx / "query.json").write_text("{}")
+            os.utime(sqlx, (10, 10))
+            with consumer_source(root, root.name) as first:
+                self.assertEqual((first / ".sqlx").stat().st_mtime_ns, sqlx.stat().st_mtime_ns)
+                (first / "stale.rs").touch()
+                with consumer_source(root, root.name) as concurrent:
+                    self.assertNotEqual(first, concurrent)
+                    self.assertEqual((concurrent / "Cargo.toml").read_text(), "first")
+                    self.assertFalse((concurrent / "stale.rs").exists())
+                self.assertTrue(first.exists())
+            self.assertFalse(first.exists())
+            with consumer_source(root, root.name) as second:
+                self.assertEqual(first, second)
+                self.assertFalse((second / "stale.rs").exists())
+            timestamp = manifest.stat().st_mtime_ns
+            manifest.write_text("other")
+            os.utime(manifest, ns=(timestamp, timestamp))
+            with consumer_source(root, root.name) as changed:
+                self.assertNotEqual(first, changed)
+                self.assertEqual((changed / "Cargo.toml").read_text(), "other")
+
     def test_standalone_toolchain_comes_from_source_or_explicit_override(self):
         with patch.dict(os.environ, {}, clear=True), \
              patch('check_runledger_consumer.run', return_value='1.100.0-host (overridden by source)') as command:

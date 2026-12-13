@@ -3,7 +3,9 @@ import copy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +18,7 @@ from check_runlimit_workspace import (
     validate_assets,
     validate_graph,
     package_archives,
+    package_scratch,
     validate_provenance,
     validate_published,
 )
@@ -199,6 +202,21 @@ class AssetTests(unittest.TestCase):
                     validate_published([clean, archive('copy.crate', [(member, data)])],
                                        records)
 
+    def test_package_builds_reuse_artifacts_without_reusing_extracted_sources(self):
+        with tempfile.TemporaryDirectory() as target:
+            with package_scratch(target) as first:
+                (first / 'package').mkdir()
+                (first / 'package/example.rs').touch()
+                (first / 'debug').mkdir()
+                (first / 'debug/dependency').touch()
+            self.assertFalse(first.exists())
+            with package_scratch(target) as second:
+                self.assertTrue((second / 'debug/dependency').exists())
+                self.assertFalse((second / 'package').exists())
+                with package_scratch(target) as concurrent:
+                    self.assertFalse((concurrent / 'debug').exists())
+                    self.assertTrue((second / 'debug/dependency').exists())
+
     def test_package_verification_refuses_a_directory_inside_the_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -206,3 +224,23 @@ class AssetTests(unittest.TestCase):
                 with self.subTest(inside=inside), self.assertRaisesRegex(ValueError, 'inside the checkout'):
                     package_archives(root, inside)
 
+    def test_cached_package_build_rejects_broken_replacement_with_old_mtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ['batter-test-support', 'batter-core', *('runlimit-' + suffix for suffix in NATIVE)]
+            (root / 'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers = ' + json.dumps(names))
+            for name in names:
+                (root / name / 'src').mkdir(parents=True)
+                (root / name / 'Cargo.toml').write_text(
+                    f'[package]\nname="{name}"\nversion="{EXPECTED_VERSION}"\nedition="2021"\n')
+                (root / name / 'src/lib.rs').touch()
+            subprocess.run(['cargo', 'generate-lockfile', '--offline'], check=True, cwd=root)
+            with package_scratch(root / 'target') as scratch:
+                package_archives(root, scratch)
+            source = root / 'runlimit-core/src/lib.rs'
+            timestamp = source.stat().st_mtime_ns
+            source.write_text('compile_error!("broken replacement");')
+            os.utime(source, ns=(timestamp, timestamp))
+            with package_scratch(root / 'target') as scratch:
+                with self.assertRaisesRegex(ValueError, 'broken replacement'):
+                    package_archives(root, scratch)

@@ -316,6 +316,13 @@ class MatrixTests(unittest.TestCase):
                 mock.patch.object(matrix, "render_outcomes"):
             return matrix.main()
 
+    def test_source_consumers_never_share_their_build_directory_concurrently(self):
+        planned = matrix.parts()
+        users = {"runledger-consumer", "runlimit-consumer", "single-facade-consumer"}
+        for jobs in (1, 4):
+            for labels, _ in matrix.selected_batches(planned, sorted(matrix.CONSUMER_PARTS), jobs):
+                self.assertLessEqual(len(users.intersection(labels)), 1, labels)
+
     def test_matrix_scale_overflow_renders_context_and_final_failure(self):
         command = python("import sys; sys.stdout.buffer.write(b'BUILD_START\\n' + "
                          "b'x' * (9 * 1024 * 1024) + b'\\nFINAL_TEST_FAILURE\\n'); "
