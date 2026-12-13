@@ -54,13 +54,13 @@ enum PreparedEnqueue<'a> {
     Unkeyed,
 }
 
-struct PreparedKeyedEnqueue<'a> {
-    idempotency_key: &'a str,
-    enqueue_request: Value,
+pub(super) struct PreparedKeyedEnqueue<'a> {
+    pub(super) idempotency_key: &'a str,
+    pub(super) enqueue_request: Value,
 }
 
 impl<'a> PreparedKeyedEnqueue<'a> {
-    fn new(
+    pub(super) fn new(
         payload: &JobEnqueue<'_>,
         idempotency_key: &'a str,
         stage: &'static str,
@@ -218,16 +218,14 @@ pub(in crate::jobs) async fn enqueue_replayed_job_with_outcome_tx(
 pub(super) async fn enqueue_job_from_intent_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
+    prepared: PreparedKeyedEnqueue<'_>,
     execution_resource_key: Option<&str>,
 ) -> Result<IntentEnqueueResolution> {
     let stage = payload.stage.unwrap_or(JobStage::Queued).as_db_value();
-    let prepared =
-        PreparedKeyedEnqueue::new(payload, idempotency_key, stage, execution_resource_key)?;
-    match enqueue_idempotent_job_with_existing_lock_read_committed_tx(
-        tx,
+    match enqueue_job_with_existing_lock_tx_inner(
+        tx.as_tx(),
         payload,
-        prepared,
+        PreparedEnqueue::Keyed(prepared),
         execution_resource_key,
         ExistingJobLock::MutationReady,
         EnqueuedEventPayload::Ordinary,
@@ -264,62 +262,22 @@ async fn enqueue_job_with_existing_lock_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let stage = payload
-        .stage
-        .unwrap_or(runledger_core::jobs::JobStage::Queued)
-        .as_db_value();
-    if let Some(execution_resource_key) = execution_resource_key {
-        validate_execution_resource_key(execution_resource_key)?;
+    let stage = payload.stage.unwrap_or(JobStage::Queued).as_db_value();
+    validate_execution_resource_key(execution_resource_key)?;
+    let prepared = PreparedEnqueue::new(payload, stage, execution_resource_key)?;
+    if matches!(prepared, PreparedEnqueue::Keyed(_)) {
+        require_read_committed(
+            tx,
+            "job idempotent enqueue",
+            "job.enqueue_idempotency_unsupported_isolation",
+            "Job idempotent enqueue requires READ COMMITTED transaction isolation.",
+        )
+        .await?;
     }
-    match PreparedEnqueue::new(payload, stage, execution_resource_key)? {
-        PreparedEnqueue::Keyed(prepared) => {
-            require_read_committed(
-                tx,
-                "job idempotent enqueue",
-                "job.enqueue_idempotency_unsupported_isolation",
-                "Job idempotent enqueue requires READ COMMITTED transaction isolation.",
-            )
-            .await?;
-
-            enqueue_job_with_existing_lock_tx_inner(
-                tx,
-                payload,
-                PreparedEnqueue::Keyed(prepared),
-                execution_resource_key,
-                existing_job_lock,
-                event_payload,
-                stage,
-            )
-            .await
-        }
-        PreparedEnqueue::Unkeyed => {
-            enqueue_job_with_existing_lock_tx_inner(
-                tx,
-                payload,
-                PreparedEnqueue::Unkeyed,
-                execution_resource_key,
-                existing_job_lock,
-                event_payload,
-                stage,
-            )
-            .await
-        }
-    }
-}
-
-async fn enqueue_idempotent_job_with_existing_lock_read_committed_tx(
-    tx: &mut ReadCommittedTx<'_, '_>,
-    payload: &JobEnqueue<'_>,
-    prepared: PreparedKeyedEnqueue<'_>,
-    execution_resource_key: Option<&str>,
-    existing_job_lock: ExistingJobLock,
-    event_payload: EnqueuedEventPayload<'_>,
-    stage: &'static str,
-) -> Result<JobEnqueueOutcome> {
     enqueue_job_with_existing_lock_tx_inner(
-        tx.as_tx(),
+        tx,
         payload,
-        PreparedEnqueue::Keyed(prepared),
+        prepared,
         execution_resource_key,
         existing_job_lock,
         event_payload,
@@ -401,14 +359,7 @@ where
         let PreparedEnqueue::Keyed(prepared) = &prepared else {
             return Err(job_definition_unavailable_error());
         };
-        return resolve_existing_idempotent_job_tx(
-            tx,
-            payload,
-            prepared.idempotency_key,
-            &prepared.enqueue_request,
-            existing_job_lock,
-        )
-        .await;
+        return resolve_existing_idempotent_job_tx(tx, payload, prepared, existing_job_lock).await;
     };
 
     let job_id: Uuid = row.id;
@@ -460,21 +411,14 @@ where
 async fn resolve_existing_idempotent_job_tx<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
-    enqueue_request: &Value,
+    prepared: &PreparedKeyedEnqueue<'_>,
     existing_job_lock: ExistingJobLock,
 ) -> Result<JobEnqueueOutcome>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let Some(existing) = load_existing_idempotent_job_tx(
-        tx,
-        payload,
-        idempotency_key,
-        enqueue_request,
-        existing_job_lock,
-    )
-    .await?
+    let Some(existing) =
+        load_existing_idempotent_job_tx(tx, payload, prepared, existing_job_lock).await?
     else {
         if job_definition_available_tx(tx, payload.job_type.as_str()).await? {
             return Err(idempotent_job_missing_existing_error(
@@ -525,13 +469,14 @@ where
 async fn load_existing_idempotent_job_tx<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
-    enqueue_request: &Value,
+    prepared: &PreparedKeyedEnqueue<'_>,
     existing_job_lock: ExistingJobLock,
 ) -> Result<Option<ExistingIdempotentJobRow>>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    let idempotency_key = prepared.idempotency_key;
+    let enqueue_request = &prepared.enqueue_request;
     // The outcome API gives callers a mutation-ready lock. The legacy UUID-only
     // API uses KEY SHARE so identical keyed enqueues remain concurrent while a
     // later compare-and-requeue can acquire NO KEY UPDATE without a lock upgrade
@@ -699,7 +644,10 @@ pub(super) fn canonical_job_enqueue_request_v1(
     })
 }
 
-pub(super) fn validate_execution_resource_key(execution_resource_key: &str) -> Result<()> {
+pub(super) fn validate_execution_resource_key(execution_resource_key: Option<&str>) -> Result<()> {
+    let Some(execution_resource_key) = execution_resource_key else {
+        return Ok(());
+    };
     if execution_resource_key.trim().is_empty() || execution_resource_key.len() > 512 {
         return Err(Error::QueryError(QueryError::from_classified(
             QueryErrorCategory::Validation,
