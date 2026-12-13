@@ -136,12 +136,6 @@ struct ControlledDeadLetterFailureHandler {
     dead_letter_notified: Arc<Notify>,
 }
 
-struct HangingDeadLetterFailureHandler {
-    runs: Arc<AtomicUsize>,
-    started: Arc<Notify>,
-    drops: Arc<AtomicUsize>,
-}
-
 struct HangingHandler {
     job_type_name: &'static str,
     runs: Arc<AtomicUsize>,
@@ -439,38 +433,6 @@ impl JobHandler for ControlledDeadLetterFailureHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for HangingDeadLetterFailureHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.hanging_dead_letter_hook")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.hanging_dead_letter_hook",
-            "terminal failure for hook cancellation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        let _drop_notify = DropNotify {
-            drops: self.drops.clone(),
-        };
-        self.started.notify_one();
-        pending::<()>().await;
-    }
-}
-
-#[async_trait::async_trait]
 impl JobHandler for HangingHandler {
     fn job_type(&self) -> JobType<'static> {
         JobType::new(self.job_type_name)
@@ -661,16 +623,6 @@ impl JobLifecycleObserver for CommitCheckingSucceededObserver {
     }
 }
 
-struct TerminalHookPanicHandler {
-    runs: Arc<AtomicUsize>,
-    terminal_failures: Arc<AtomicUsize>,
-}
-
-struct TerminalHookHangHandler {
-    runs: Arc<AtomicUsize>,
-    terminal_failures: Arc<AtomicUsize>,
-}
-
 struct RetryDelayOverrideObservation {
     status: JobStatus,
     next_run_at: DateTime<Utc>,
@@ -684,64 +636,6 @@ struct RetryDelayOverrideObservation {
     db_now_before: DateTime<Utc>,
     db_now_after: DateTime<Utc>,
     runs: usize,
-}
-
-#[async_trait::async_trait]
-impl JobHandler for TerminalHookHangHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.terminal_hook_hang")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.terminal_failure",
-            "terminal failure for timeout isolation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        self.terminal_failures.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for TerminalHookPanicHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.terminal_hook_panic")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.terminal_failure",
-            "terminal failure for panic isolation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        self.terminal_failures.fetch_add(1, Ordering::SeqCst);
-        panic!("panic from worker terminal failure hook");
-    }
 }
 
 async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
