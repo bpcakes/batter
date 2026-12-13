@@ -13,7 +13,7 @@ use archive::Inventory;
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 enum Layout {
     Plain,
@@ -88,8 +88,9 @@ impl Catalog {
     }
 
     fn read(root: &Path, layout: Layout) -> Result<Self> {
+        let normalized: PathBuf = root.components().collect();
         ensure!(
-            fs::symlink_metadata(root)?.is_dir(),
+            fs::symlink_metadata(&normalized)?.is_dir(),
             "expected a migration directory"
         );
         let mut catalog = Self::default();

@@ -99,7 +99,9 @@ pub(crate) fn adopted_catalog(path: &Path, revision: &str) -> Result<Catalog> {
 
 pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
     snapshot(path, revision, SnapshotMode::Any, |name| {
-        matches!(name, "history" | "history.json") || name.starts_with("history/")
+        matches!(name, "history" | "history.json")
+            || name.starts_with("history/")
+            || name.starts_with("history.json/")
     })
 }
 

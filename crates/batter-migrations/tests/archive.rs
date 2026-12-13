@@ -60,3 +60,55 @@ fn rejects_aliases_hidden_data_and_duplicates() {
         );
     }
 }
+
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[test]
+fn rejects_oversized_compressed_pack() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let hash = "a".repeat(64);
+    fs::create_dir(root.join("history"))?;
+    fs::File::create(root.join(format!("history/{hash}.tar.zst")))?.set_len(MAX_BYTES + 1)?;
+    let inventory = serde_json::json!({
+        "format": 1,
+        "packs": [{"revision": "b".repeat(40), "sha256": hash, "files": 1}]
+    });
+    fs::write(root.join("history.json"), inventory.to_string())?;
+    let error = Catalog::load(root).expect_err("oversized compressed pack");
+    assert!(
+        error.to_string().contains("oversized pack"),
+        "expected oversized pack, got {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_oversized_expanded_pack() -> anyhow::Result<()> {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let bytes = zstd::stream::encode_all(std::io::repeat(0).take(MAX_BYTES + 1), 1)?;
+    assert!(
+        (bytes.len() as u64) < MAX_BYTES,
+        "compressed fixture must stay under compressed limit"
+    );
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::create_dir(root.join("history"))?;
+    fs::write(root.join(format!("history/{hash}.tar.zst")), bytes)?;
+    let inventory = serde_json::json!({
+        "format": 1,
+        "packs": [{"revision": "b".repeat(40), "sha256": hash, "files": 1}]
+    });
+    fs::write(root.join("history.json"), inventory.to_string())?;
+    let error = Catalog::load(root).expect_err("oversized expanded pack");
+    assert!(
+        error.to_string().contains("expanded pack exceeds 64 MiB"),
+        "expected expanded pack limit, got {error}"
+    );
+    Ok(())
+}

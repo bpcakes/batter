@@ -9,6 +9,7 @@ import unittest
 import zipfile
 
 from check_package import files, rust_delimiters
+from runledger_source import copy_source
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,7 +99,10 @@ class ArchiveTests(unittest.TestCase):
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
                         "runledger/runledger-postgres/target/cache.rs",
                         "scratch.tar.zst",
-                        "examples/postgres-lifecycle/history/stray.tar.zst"]
+                        "examples/postgres-lifecycle/history/stray.tar.zst",
+                        "examples/postgres-lifecycle/.batter-recovery-abc/1_saved.sql",
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history.json",
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +140,14 @@ class ArchiveTests(unittest.TestCase):
                 for name in excluded:
                     self.assertNotIn("batter/" + name, names)
                 self.assertTrue(archive.getinfo("batter/scripts/jig").external_attr >> 16 & 0o111)
+
+            copied = copy_source(repo, Path(directory) / "copy")
+            self.assertTrue((copied / "examples/postgres-lifecycle/migrations/history.json").is_file())
+            self.assertTrue(
+                (copied / ("examples/postgres-lifecycle/migrations/history/" + "a" * 64 + ".tar.zst")).is_file()
+            )
+            self.assertFalse((copied / "examples/postgres-lifecycle/.batter-recovery-abc").exists())
+            self.assertFalse((copied / "examples/postgres-lifecycle/.batter-stage-xyz").exists())
 
 
 if __name__ == "__main__":
