@@ -204,16 +204,11 @@ impl<C: Clock> GcraStore<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, Barrier},
-        thread,
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use runlimit_core::{
         AdmissionOutcome, BatchDecision, BatchDecisionView, BatchError, CapacityObservation, Check,
-        CleanupOutcome, ConsumptionStatus, Decision, DecisionView, Denial, GcraPolicy, MAX_LIMIT,
-        QuotaMode,
+        CleanupOutcome, ConsumptionStatus, Decision, Denial, GcraPolicy, MAX_LIMIT, QuotaMode,
     };
 
     use super::{GcraBatchError, GcraCheckError, GcraStore};
@@ -221,7 +216,9 @@ mod tests {
 
     use crate::test_support::{
         ManualClock, RecordedObservation, RecordedOperation, RecordingObserver, allowance,
-        gcra as policy, quota, subject, subjects_for_shard,
+        assert_concurrent_quota, assert_shadow_capacity, assert_shadow_rollback,
+        bounded_cleanup_config, fill_and_expire, gcra as policy, quota, subject,
+        subjects_for_shard,
     };
 
     fn with_clock<C: Clock>(config: MemoryStoreConfig, clock: C) -> GcraStore<C> {
@@ -453,43 +450,22 @@ mod tests {
     #[test]
     fn bounded_expiry_cleanup_releases_hard_capacity() {
         let clock = ManualClock::default();
-        let config = MemoryStoreConfig::new(3)
-            .unwrap()
-            .with_max_expired_removals_per_check(1)
-            .unwrap();
-        let store = with_clock(config, clock.clone());
-        let policy = policy("api.read", 1, Duration::from_millis(10), 1);
-
-        for byte in 1..=3 {
-            assert!(
-                store
-                    .check(&Check::new(subject(byte).bind(&policy)))
-                    .unwrap()
-                    .permits_request()
-            );
-        }
-        assert!(
-            !store
-                .check(&Check::new(subject(4).bind(&policy)))
-                .unwrap()
-                .permits_request()
-        );
-
-        clock.advance(Duration::from_millis(10));
-        assert!(
+        let store = with_clock(bounded_cleanup_config(), clock.clone());
+        let period = Duration::from_millis(10);
+        let policy = policy("api.read", 1, period, 1);
+        let check = |byte| {
             store
-                .check(&Check::new(subject(4).bind(&policy)))
+                .check(&Check::new(subject(byte).bind(&policy)))
                 .unwrap()
-                .permits_request()
-        );
+        };
+        fill_and_expire(&clock, period, check);
+        assert!(check(4).permits_request());
         assert_eq!(store.stats().unwrap().entries(), 3);
     }
 
     #[test]
     fn concurrent_same_key_checks_consume_exactly_one_burst() {
-        const ATTEMPTS: usize = 32;
         const BURST: usize = 7;
-
         let store = with_clock(MemoryStoreConfig::new(1).unwrap(), ManualClock::default());
         let policy = policy(
             "api.concurrent",
@@ -498,46 +474,7 @@ mod tests {
             u64::try_from(BURST).unwrap(),
         );
         let check = Check::new(subject(1).bind(&policy));
-        let barrier = Arc::new(Barrier::new(ATTEMPTS + 1));
-
-        let decisions = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(ATTEMPTS);
-            let store_ref = &store;
-            for _ in 0..ATTEMPTS {
-                let barrier = Arc::clone(&barrier);
-                handles.push(scope.spawn(move || {
-                    barrier.wait();
-                    store_ref.check(&check).unwrap()
-                }));
-            }
-            barrier.wait();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("admission thread does not panic"))
-                .collect::<Vec<_>>()
-        });
-
-        assert_eq!(
-            decisions
-                .iter()
-                .filter(|decision| matches!(decision.view(), DecisionView::Allowed { .. }))
-                .count(),
-            BURST
-        );
-        assert_eq!(
-            decisions
-                .iter()
-                .filter(|decision| {
-                    matches!(
-                        decision.view(),
-                        DecisionView::Denied {
-                            denial: Denial::QuotaExceeded(_),
-                        }
-                    )
-                })
-                .count(),
-            ATTEMPTS - BURST
-        );
+        assert_concurrent_quota(32, BURST, || store.check(&check).unwrap());
         assert_eq!(store.stats().unwrap().entries(), 1);
     }
 
@@ -636,22 +573,10 @@ mod tests {
         let store = with_clock(MemoryStoreConfig::new(8).unwrap(), ManualClock::default());
         let shadow =
             policy("api.read", 1, Duration::from_secs(1), 1).with_quota_mode(QuotaMode::Shadow);
-        let first = Check::new(subject(1).bind(&shadow));
-        let second = Check::new(subject(2).bind(&shadow));
-
-        assert!(store.check(&first).unwrap().permits_request());
-        let result = store.check_all(&[first, second]).unwrap();
-        assert!(matches!(
-            result.view(),
-            BatchDecisionView::ShadowDenied {
-                index: 0,
-                batch_size,
-                ..
-            } if batch_size.get() == 2
-        ));
-        assert!(
-            store.check(&second).unwrap().permits_request(),
-            "a shadow-denied batch must not consume any member"
+        assert_shadow_rollback(
+            &shadow,
+            |check| store.check(check).unwrap(),
+            |checks| store.check_all(checks).unwrap(),
         );
     }
 
@@ -660,20 +585,7 @@ mod tests {
         let store = with_clock(MemoryStoreConfig::new(1).unwrap(), ManualClock::default());
         let shadow =
             policy("api.read", 1, Duration::from_secs(1), 1).with_quota_mode(QuotaMode::Shadow);
-
-        assert!(
-            store
-                .check(&Check::new(subject(1).bind(&shadow)))
-                .unwrap()
-                .permits_request()
-        );
-        let decision = store.check(&Check::new(subject(2).bind(&shadow))).unwrap();
-        assert!(matches!(
-            decision.view(),
-            DecisionView::Denied {
-                denial: Denial::StorageCapacity { .. },
-            }
-        ));
+        assert_shadow_capacity(&shadow, |check| store.check(check).unwrap());
     }
 
     #[test]
