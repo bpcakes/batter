@@ -9,7 +9,6 @@ include = [
 exclude = [
   "runlimit/runlimit-postgres/src/lib.rs",
   "runlimit/runlimit-postgres/tests/postgres.rs",
-  "runledger/runledger-core/src/jobs/workflow_enqueue/tests/builders.rs",
   "runledger/runledger-postgres/src/error.rs",
   "runledger/runledger-postgres/src/jobs/queue/failure_transition.rs",
   "runledger/runledger-postgres/src/jobs/queue/intents.rs",
@@ -42,15 +41,6 @@ max_lines = 800
 # Native source imported from Runledger master 46b5cd085d011e597de9552dfebbed4c19416453.
 # Ceilings match imported sizes except for rules 13, 27, and 29, which allow 25% growth.
 # Remove each specific rule/exclusion when its file is reduced below 800 lines.
-
-[[rules]]
-id = "runledger-import-01"
-category = "source"
-include = ["runledger/runledger-core/src/jobs/workflow_enqueue/tests/builders.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 975
 
 [[rules]]
 id = "runledger-import-02"
