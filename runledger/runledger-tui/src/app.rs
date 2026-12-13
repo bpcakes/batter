@@ -7,6 +7,7 @@ use crate::data::{
     DashboardData, DefinitionsData, JobDetailData, JobsData, QueueStatusFilter, WorkflowDetailData,
     WorkflowsData,
 };
+use crate::format::truncate_str;
 use crate::scope::Scope;
 
 pub(crate) mod fetch;
@@ -21,6 +22,31 @@ pub enum TopScreen {
     Queue,
     Workflows,
     Definitions,
+}
+
+impl TopScreen {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Dashboard,
+        Self::Queue,
+        Self::Workflows,
+        Self::Definitions,
+    ];
+
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Queue => "Queue",
+            Self::Workflows => "Workflows",
+            Self::Definitions => "Definitions",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|tab| *tab == self)
+            .expect("every top screen has a tab")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +164,7 @@ pub struct App {
     pub scope: Scope,
     pub current_frame: ScreenFrame,
     pub screen_stack: Vec<ScreenFrame>,
-    pub top_view_states: [ViewState; 4],
+    pub top_view_states: [ViewState; TopScreen::ALL.len()],
     pub payload_raw: bool,
     pub payload_wrap: bool,
     pub queue_filter: QueueStatusFilter,
@@ -160,8 +186,6 @@ pub struct App {
 }
 
 impl App {
-    const TOP_SCREEN_COUNT: usize = 4;
-
     pub fn new(config: Config) -> Self {
         let scope = config.org.map(Scope::for_org).unwrap_or_else(Scope::global);
         Self {
@@ -169,7 +193,7 @@ impl App {
             scope,
             current_frame: ScreenFrame::new(Screen::Dashboard),
             screen_stack: Vec::new(),
-            top_view_states: [ViewState::default(); Self::TOP_SCREEN_COUNT],
+            top_view_states: [ViewState::default(); TopScreen::ALL.len()],
             payload_raw: false,
             payload_wrap: false,
             queue_filter: QueueStatusFilter::All,
@@ -200,12 +224,7 @@ impl App {
     }
 
     pub fn top_screen_index(&self) -> usize {
-        match self.top_screen() {
-            TopScreen::Dashboard => 0,
-            TopScreen::Queue => 1,
-            TopScreen::Workflows => 2,
-            TopScreen::Definitions => 3,
-        }
+        self.top_screen().index()
     }
 
     pub fn top_screen(&self) -> TopScreen {
@@ -219,12 +238,9 @@ impl App {
 
     pub fn screen_title(&self) -> &'static str {
         match &self.current_frame.screen {
-            Screen::Dashboard => "Dashboard",
-            Screen::Queue => "Queue",
             Screen::JobDetail { .. } => "Job",
-            Screen::Workflows => "Workflows",
             Screen::WorkflowDetail { .. } => "Workflow",
-            Screen::Definitions => "Definitions",
+            _ => self.top_screen().title(),
         }
     }
 
@@ -263,7 +279,7 @@ impl App {
             .last_error
             .as_ref()
             .or(self.notice.as_ref())
-            .map(|e| format!(" | {}", truncate_status(e, 52)))
+            .map(|e| format!(" | {}", truncate_str(e, 52)))
             .unwrap_or_default();
         format!(
             "{} | {} | {} | {} | {}{}",
@@ -349,15 +365,9 @@ impl App {
     pub fn navigate_top(&mut self, top: TopScreen) {
         self.save_current_top_view_state();
         self.screen_stack.clear();
-        let index = match top {
-            TopScreen::Dashboard => 0,
-            TopScreen::Queue => 1,
-            TopScreen::Workflows => 2,
-            TopScreen::Definitions => 3,
-        };
         self.current_frame = ScreenFrame {
             screen: Self::screen_from_top(top),
-            state: self.top_view_states[index],
+            state: self.top_view_states[top.index()],
         };
         self.clamp_selection();
     }
@@ -547,17 +557,6 @@ impl JobDetailPane {
     }
 }
 
-fn truncate_status(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_owned();
-    }
-    let mut end = max;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
-}
-
 fn format_duration(duration: Duration) -> String {
     format!("query {:.0}ms", duration.as_secs_f64() * 1000.0)
 }
@@ -577,6 +576,7 @@ fn format_duration_short(duration: Duration) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use crossterm::event::KeyCode;
     use runledger_core::jobs::{
         JobEventType, JobStage, JobTypeName, StepKeyName, WorkflowRunStatus,
         WorkflowStepExecutionKind, WorkflowStepStatus, WorkflowTypeName,
@@ -680,7 +680,19 @@ mod tests {
         }
     }
 
-    fn seed_all_caches(app: &mut App) {
+    fn queue_data(count: usize) -> JobsData {
+        JobsData {
+            jobs: (0..count)
+                .map(|index| {
+                    job_record_with_payload(Uuid::new_v4(), serde_json::json!({ "index": index }))
+                })
+                .collect(),
+        }
+    }
+
+    fn cached_app() -> App {
+        let mut app = test_app();
+        app.current_frame.state.list_selection = 7;
         let job_id = Uuid::new_v4();
         app.dashboard = Some(DashboardData {
             metrics: Vec::new(),
@@ -688,7 +700,7 @@ mod tests {
             failed_workflows: 0,
             external_waits: 0,
         });
-        app.jobs = Some(JobsData { jobs: Vec::new() });
+        app.jobs = Some(queue_data(0));
         app.job_detail = Some(JobDetailData {
             job: job_record_with_payload(job_id, serde_json::json!({})),
             events: Vec::new(),
@@ -700,6 +712,23 @@ mod tests {
         app.definitions = Some(DefinitionsData {
             definitions: Vec::new(),
         });
+        app
+    }
+
+    fn assert_invalidated(app: &App, expected: &[&str]) {
+        let caches = [
+            ("dashboard", app.dashboard.is_none()),
+            ("jobs", app.jobs.is_none()),
+            ("job_detail", app.job_detail.is_none()),
+            ("workflows", app.workflows.is_none()),
+            ("workflow_detail", app.workflow_detail.is_none()),
+            ("definitions", app.definitions.is_none()),
+        ];
+        let missing: Vec<_> = caches
+            .into_iter()
+            .filter_map(|(name, empty)| empty.then_some(name))
+            .collect();
+        assert_eq!(missing, expected);
     }
 
     #[test]
@@ -728,7 +757,7 @@ mod tests {
 
         assert_eq!(app.active_input(), &ActiveInput::None);
 
-        app.handle_key(key(crossterm::event::KeyCode::Char('o')));
+        app.handle_key(key(KeyCode::Char('o')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Organization {
@@ -736,7 +765,7 @@ mod tests {
             }
         );
 
-        app.handle_key(key(crossterm::event::KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Char(':')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Organization {
@@ -745,8 +774,8 @@ mod tests {
             "an active organization input routes character keys to its current buffer"
         );
 
-        app.handle_key(key(crossterm::event::KeyCode::Esc));
-        app.handle_key(key(crossterm::event::KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char(':')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Command {
@@ -761,19 +790,19 @@ mod tests {
 
         assert!(app.allows_fetch());
 
-        app.handle_key(key(crossterm::event::KeyCode::Char('o')));
+        app.handle_key(key(KeyCode::Char('o')));
         assert!(!app.allows_fetch());
-        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
 
-        app.handle_key(key(crossterm::event::KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('t')));
         assert!(!app.allows_fetch());
-        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
 
-        app.handle_key(key(crossterm::event::KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('/')));
         assert!(app.allows_fetch());
-        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
 
-        app.handle_key(key(crossterm::event::KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Char(':')));
         assert!(app.allows_fetch());
     }
 
@@ -785,26 +814,26 @@ mod tests {
                 ActiveInput::Organization {
                     text: "organization".to_owned(),
                 },
-                crossterm::event::KeyCode::Left,
+                KeyCode::Left,
             ),
             (
                 ActiveInput::Filter {
                     target: FilterTarget::Workflow,
                     text: "workflow".to_owned(),
                 },
-                crossterm::event::KeyCode::Tab,
+                KeyCode::Tab,
             ),
             (
                 ActiveInput::Search {
                     text: "search".to_owned(),
                 },
-                crossterm::event::KeyCode::Down,
+                KeyCode::Down,
             ),
             (
                 ActiveInput::Command {
                     text: "command".to_owned(),
                 },
-                crossterm::event::KeyCode::PageUp,
+                KeyCode::PageUp,
             ),
         ];
 
@@ -820,12 +849,12 @@ mod tests {
         let mut app = test_app();
         let original_scope = Scope::for_org(Uuid::new_v4());
         app.scope = original_scope;
-        app.jobs = Some(JobsData { jobs: Vec::new() });
+        app.jobs = Some(queue_data(0));
         app.active_input = ActiveInput::Organization {
             text: "not-a-uuid".to_owned(),
         };
 
-        assert!(!app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        assert!(!app.handle_key(key(KeyCode::Enter)));
         assert_eq!(app.scope, original_scope);
         assert_eq!(app.last_error.as_deref(), Some("Invalid organization UUID"));
         assert!(app.jobs.is_some());
@@ -840,78 +869,65 @@ mod tests {
             text: "scope global".to_owned(),
         };
 
-        assert!(app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        assert!(app.handle_key(key(KeyCode::Enter)));
         assert_eq!(app.scope, Scope::global());
         assert_eq!(app.active_input(), &ActiveInput::None);
 
         app.active_input = ActiveInput::Command {
             text: "refresh 5s".to_owned(),
         };
-        assert!(!app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        assert!(!app.handle_key(key(KeyCode::Enter)));
         assert_eq!(app.config.refresh_ms, 5_000);
         assert_eq!(app.active_input(), &ActiveInput::None);
     }
 
     #[test]
     fn scope_transition_invalidates_every_cache_without_moving_selection() {
-        let mut app = test_app();
-        seed_all_caches(&mut app);
-        app.current_frame.state.list_selection = 7;
+        let mut app = cached_app();
         let scope = Scope::for_org(Uuid::new_v4());
 
         assert!(app.transition_scope(scope));
 
         assert_eq!(app.scope, scope);
-        assert!(app.dashboard.is_none());
-        assert!(app.jobs.is_none());
-        assert!(app.job_detail.is_none());
-        assert!(app.workflows.is_none());
-        assert!(app.workflow_detail.is_none());
-        assert!(app.definitions.is_none());
+        assert_invalidated(
+            &app,
+            &[
+                "dashboard",
+                "jobs",
+                "job_detail",
+                "workflows",
+                "workflow_detail",
+                "definitions",
+            ],
+        );
         assert_eq!(app.current_frame.state.list_selection, 7);
     }
 
     #[test]
     fn queue_status_transition_invalidates_only_jobs_and_preserves_selection() {
-        let mut app = test_app();
-        seed_all_caches(&mut app);
-        app.current_frame.state.list_selection = 7;
+        let mut app = cached_app();
 
         assert!(app.transition_queue_status_filter(QueueStatusFilter::Pending));
 
         assert_eq!(app.queue_filter, QueueStatusFilter::Pending);
-        assert!(app.jobs.is_none());
-        assert!(app.dashboard.is_some());
-        assert!(app.job_detail.is_some());
-        assert!(app.workflows.is_some());
-        assert!(app.workflow_detail.is_some());
-        assert!(app.definitions.is_some());
+        assert_invalidated(&app, &["jobs"]);
         assert_eq!(app.current_frame.state.list_selection, 7);
     }
 
     #[test]
     fn job_type_transition_invalidates_jobs_and_definitions_and_preserves_selection() {
-        let mut app = test_app();
-        seed_all_caches(&mut app);
-        app.current_frame.state.list_selection = 7;
+        let mut app = cached_app();
 
         assert!(app.transition_job_type_filter(Some("jobs.filtered".to_owned())));
 
         assert_eq!(app.job_type_filter.as_deref(), Some("jobs.filtered"));
-        assert!(app.jobs.is_none());
-        assert!(app.definitions.is_none());
-        assert!(app.dashboard.is_some());
-        assert!(app.job_detail.is_some());
-        assert!(app.workflows.is_some());
-        assert!(app.workflow_detail.is_some());
+        assert_invalidated(&app, &["jobs", "definitions"]);
         assert_eq!(app.current_frame.state.list_selection, 7);
     }
 
     #[test]
     fn workflow_type_transition_invalidates_only_workflows_and_preserves_selection() {
-        let mut app = test_app();
-        seed_all_caches(&mut app);
-        app.current_frame.state.list_selection = 7;
+        let mut app = cached_app();
 
         assert!(app.transition_workflow_type_filter(Some("workflows.filtered".to_owned())));
 
@@ -919,30 +935,18 @@ mod tests {
             app.workflow_type_filter.as_deref(),
             Some("workflows.filtered")
         );
-        assert!(app.workflows.is_none());
-        assert!(app.dashboard.is_some());
-        assert!(app.jobs.is_some());
-        assert!(app.job_detail.is_some());
-        assert!(app.workflow_detail.is_some());
-        assert!(app.definitions.is_some());
+        assert_invalidated(&app, &["workflows"]);
         assert_eq!(app.current_frame.state.list_selection, 7);
     }
 
     #[test]
     fn table_search_transition_reuses_caches_and_resets_selection_without_refresh() {
-        let mut app = test_app();
-        seed_all_caches(&mut app);
-        app.current_frame.state.list_selection = 7;
+        let mut app = cached_app();
 
         assert!(!app.transition_table_search(Some("needle".to_owned())));
 
         assert_eq!(app.table_search.as_deref(), Some("needle"));
-        assert!(app.dashboard.is_some());
-        assert!(app.jobs.is_some());
-        assert!(app.job_detail.is_some());
-        assert!(app.workflows.is_some());
-        assert!(app.workflow_detail.is_some());
-        assert!(app.definitions.is_some());
+        assert_invalidated(&app, &[]);
         assert_eq!(app.current_frame.state.list_selection, 0);
     }
 
@@ -956,22 +960,16 @@ mod tests {
             failed_workflows: 0,
             external_waits: 0,
         });
-        app.jobs = Some(JobsData {
-            jobs: (0..3)
-                .map(|index| {
-                    job_record_with_payload(Uuid::new_v4(), serde_json::json!({ "index": index }))
-                })
-                .collect(),
-        });
+        app.jobs = Some(queue_data(3));
         app.definitions = Some(DefinitionsData {
             definitions: Vec::new(),
         });
-        app.top_view_states[1] = ViewState {
+        app.top_view_states[TopScreen::Queue.index()] = ViewState {
             list_selection: 2,
             ..ViewState::default()
         };
 
-        assert!(app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        assert!(app.handle_key(key(KeyCode::Enter)));
 
         assert_eq!(app.current_frame.screen, Screen::Queue);
         assert_eq!(app.job_type_filter.as_deref(), Some(target_job_type));
@@ -983,16 +981,11 @@ mod tests {
 
     #[test]
     fn clearing_definition_job_type_filter_invalidates_queue_and_definition_caches() {
-        let mut app = test_app();
+        let mut app = cached_app();
         app.current_frame.screen = Screen::Definitions;
         app.job_type_filter = Some("jobs.filtered".to_owned());
-        app.jobs = Some(JobsData { jobs: Vec::new() });
-        app.definitions = Some(DefinitionsData {
-            definitions: Vec::new(),
-        });
-        app.current_frame.state.list_selection = 7;
 
-        assert!(app.handle_key(key(crossterm::event::KeyCode::Char('c'))));
+        assert!(app.handle_key(key(KeyCode::Char('c'))));
 
         assert!(app.job_type_filter.is_none());
         assert!(app.jobs.is_none());
@@ -1002,13 +995,8 @@ mod tests {
 
     #[test]
     fn type_filter_input_selects_the_target_and_invalidates_its_cache() {
-        let mut app = test_app();
-        app.jobs = Some(JobsData { jobs: Vec::new() });
-        app.definitions = Some(DefinitionsData {
-            definitions: Vec::new(),
-        });
-
-        app.handle_key(key(crossterm::event::KeyCode::Char('t')));
+        let mut app = cached_app();
+        app.handle_key(key(KeyCode::Char('t')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Filter {
@@ -1016,15 +1004,14 @@ mod tests {
                 text: String::new()
             }
         );
-        app.handle_key(key(crossterm::event::KeyCode::Char('j')));
-        assert!(app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert!(app.handle_key(key(KeyCode::Enter)));
         assert_eq!(app.job_type_filter.as_deref(), Some("j"));
         assert!(app.jobs.is_none());
         assert!(app.definitions.is_none());
 
         app.current_frame.screen = Screen::Workflows;
-        app.workflows = Some(WorkflowsData { runs: Vec::new() });
-        app.handle_key(key(crossterm::event::KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('t')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Filter {
@@ -1032,8 +1019,8 @@ mod tests {
                 text: String::new()
             }
         );
-        app.handle_key(key(crossterm::event::KeyCode::Char('w')));
-        assert!(app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert!(app.handle_key(key(KeyCode::Enter)));
         assert_eq!(app.workflow_type_filter.as_deref(), Some("w"));
         assert!(app.workflows.is_none());
     }
@@ -1042,20 +1029,20 @@ mod tests {
     fn search_input_edits_without_scheduling_a_fetch_and_resets_selection() {
         let mut app = test_app();
         app.current_frame.screen = Screen::Queue;
-        app.jobs = Some(JobsData { jobs: Vec::new() });
+        app.jobs = Some(queue_data(0));
         app.table_search = Some("saved".to_owned());
         app.current_frame.state.list_selection = 9;
 
-        app.handle_key(key(crossterm::event::KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(
             app.active_input(),
             &ActiveInput::Search {
                 text: "saved".to_owned()
             }
         );
-        app.handle_key(key(crossterm::event::KeyCode::Backspace));
-        app.handle_key(key(crossterm::event::KeyCode::Char('d')));
-        assert!(!app.handle_key(key(crossterm::event::KeyCode::Enter)));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(!app.handle_key(key(KeyCode::Enter)));
 
         assert_eq!(app.table_search.as_deref(), Some("saved"));
         assert_eq!(app.current_frame.state.list_selection, 0);
@@ -1105,7 +1092,7 @@ mod tests {
         app.table_search = Some(SEARCH_SENTINEL.to_owned());
 
         assert_eq!(app.list_len(), 1);
-        app.handle_key(key(crossterm::event::KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(
             app.current_frame.screen,
             Screen::JobDetail {
@@ -1182,6 +1169,19 @@ mod tests {
             external_waits: 0,
         };
 
+        let assert_activation = |data: &DashboardData, query: &str, expected: &str| {
+            let mut app = test_app();
+            app.table_search = Some(query.to_owned());
+            app.dashboard = Some(data.clone());
+            assert_eq!(app.list_len(), 1, "query {query}");
+            assert!(app.handle_key(key(KeyCode::Enter)), "query {query}");
+            assert_eq!(app.current_frame.screen, Screen::Queue, "query {query}");
+            assert_eq!(
+                app.job_type_filter.as_deref(),
+                Some(expected),
+                "query {query}"
+            );
+        };
         for query in [
             "continuation_target",
             "10101",
@@ -1195,21 +1195,7 @@ mod tests {
             "90909",
             "100011",
         ] {
-            let mut app = test_app();
-            app.table_search = Some(query.to_owned());
-            app.dashboard = Some(dashboard.clone());
-
-            assert_eq!(app.list_len(), 1, "query {query}");
-
-            let refresh = app.handle_key(key(crossterm::event::KeyCode::Enter));
-
-            assert!(refresh, "query {query}");
-            assert_eq!(app.current_frame.screen, Screen::Queue, "query {query}");
-            assert_eq!(
-                app.job_type_filter.as_deref(),
-                Some(TARGET_JOB_TYPE),
-                "query {query}"
-            );
+            assert_activation(&dashboard, query, TARGET_JOB_TYPE);
         }
 
         let mut app = test_app();
@@ -1220,27 +1206,13 @@ mod tests {
         let mut duration_other = job_metrics("jobs.duration_other");
         duration_other.p50_duration_ms_24h = Some(1.0);
         duration_other.p95_duration_ms_24h = Some(2.0);
-        let mut app = test_app();
-        app.table_search = Some("—".to_owned());
-        app.dashboard = Some(DashboardData {
+        let missing_duration = DashboardData {
             metrics: vec![duration_other, job_metrics("jobs.no_duration_target")],
             continuation_metrics: std::collections::BTreeMap::new(),
             failed_workflows: 0,
             external_waits: 0,
-        });
-
-        assert_eq!(
-            app.list_len(),
-            1,
-            "rendered em dash matches missing duration"
-        );
-        let refresh = app.handle_key(key(crossterm::event::KeyCode::Enter));
-        assert!(refresh);
-        assert_eq!(app.current_frame.screen, Screen::Queue);
-        assert_eq!(
-            app.job_type_filter.as_deref(),
-            Some("jobs.no_duration_target")
-        );
+        };
+        assert_activation(&missing_duration, "—", "jobs.no_duration_target");
     }
 
     #[test]
@@ -1282,13 +1254,7 @@ mod tests {
     fn top_navigation_preserves_selection_for_cached_screens() {
         let mut app = test_app();
         app.current_frame.screen = Screen::Queue;
-        app.jobs = Some(JobsData {
-            jobs: vec![
-                job_record_with_payload(Uuid::new_v4(), serde_json::json!({"i": 0})),
-                job_record_with_payload(Uuid::new_v4(), serde_json::json!({"i": 1})),
-                job_record_with_payload(Uuid::new_v4(), serde_json::json!({"i": 2})),
-            ],
-        });
+        app.jobs = Some(queue_data(3));
         let queue_state = ViewState {
             list_selection: 2,
             job_detail_viewport: JobDetailViewport {
