@@ -1,5 +1,4 @@
-//! Explicit PostgreSQL 18 acceptance. Run with a dedicated disposable database:
-//! DATABASE_URL=... cargo test -p batter-runlimit --features postgres --test attempts_live -- --ignored
+//! PostgreSQL 18 acceptance tests using a disposable DATABASE_URL.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::operation::OperationContext;
@@ -111,6 +110,33 @@ fn context(ms: u64) -> OperationContext {
         .into_context()
 }
 
+async fn failure_before_verification(
+    runner: &AttemptRunner,
+    context: &OperationContext,
+    subject: AttemptSubject<'_>,
+) -> AttemptError<(), (), Infallible, sqlx::Error> {
+    let calls = AtomicUsize::new(0);
+    let Err(error) = runner
+        .run(
+            context,
+            subject,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            },
+            async |_, ()| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Authentication::Accepted(()))
+            },
+        )
+        .await
+    else {
+        panic!("expected admission to fail before verification")
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    error
+}
+
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn rejection_commits_audit_and_failure_then_success_resets_only_retry_state() {
@@ -180,27 +206,11 @@ async fn native_busy_denial_invokes_neither_factory() {
     let AttemptAdmission::Admitted(_held) = f.native.admit(f.subject()).await.unwrap() else {
         panic!("admit")
     };
-    let calls = AtomicUsize::new(0);
-    let result = f
-        .runner
-        .run(
-            &context(1000),
-            f.subject(),
-            |_| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(())
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
+    let error = failure_before_verification(&f.runner, &context(1000), f.subject()).await;
     assert!(matches!(
-        result,
-        Err(AttemptError::Denied(AttemptDenial::Busy { .. }))
+        error,
+        AttemptError::Denied(AttemptDenial::Busy { .. })
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
     f.pool.close().await;
 }
 
