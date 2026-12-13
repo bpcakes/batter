@@ -1,5 +1,45 @@
+macro_rules! impl_text_traits {
+    ($identifier:ty) => {
+        impl PartialEq<&str> for $identifier {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+
+        impl PartialEq<$identifier> for &str {
+            fn eq(&self, other: &$identifier) -> bool {
+                *self == other.as_str()
+            }
+        }
+
+        impl PartialEq<String> for $identifier {
+            fn eq(&self, other: &String) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl PartialEq<$identifier> for String {
+            fn eq(&self, other: &$identifier) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl std::borrow::Borrow<str> for $identifier {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl fmt::Display for $identifier {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
 macro_rules! define_identifier {
-    ($identifier:ident, $blank_error:ident) => {
+    ($identifier:ident, $owned_identifier:ident, $blank_error:ident) => {
         #[derive(
             Debug,
             Clone,
@@ -32,42 +72,6 @@ macro_rules! define_identifier {
             }
         }
 
-        impl PartialEq<&str> for $identifier<'_> {
-            fn eq(&self, other: &&str) -> bool {
-                self.0 == *other
-            }
-        }
-
-        impl PartialEq<$identifier<'_>> for &str {
-            fn eq(&self, other: &$identifier<'_>) -> bool {
-                *self == other.0
-            }
-        }
-
-        impl PartialEq<String> for $identifier<'_> {
-            fn eq(&self, other: &String) -> bool {
-                self.0 == other.as_str()
-            }
-        }
-
-        impl PartialEq<$identifier<'_>> for String {
-            fn eq(&self, other: &$identifier<'_>) -> bool {
-                self.as_str() == other.0
-            }
-        }
-
-        impl std::borrow::Borrow<str> for $identifier<'_> {
-            fn borrow(&self) -> &str {
-                self.0
-            }
-        }
-
-        impl fmt::Display for $identifier<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.0)
-            }
-        }
-
         impl<'a> TryFrom<&'a str> for $identifier<'a> {
             type Error = IdentifierValidationError;
 
@@ -75,20 +79,18 @@ macro_rules! define_identifier {
                 Self::try_new(value)
             }
         }
-    };
-}
 
-macro_rules! define_owned_identifier {
-    ($owned_identifier:ident, $borrowed_identifier:ident, $blank_error:ident) => {
+        super::identifier_macros::impl_text_traits!($identifier<'_>);
+        super::identifier_macros::impl_text_traits!($owned_identifier);
+
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
         #[serde(transparent)]
         pub struct $owned_identifier(String);
 
         impl $owned_identifier {
             pub fn new(value: impl AsRef<str>) -> Result<Self, IdentifierValidationError> {
-                let value = value.as_ref();
-                validate_identifier(value, IdentifierValidationError::$blank_error)?;
-                Ok(Self(value.to_owned()))
+                let value = $identifier::try_new(value.as_ref())?;
+                Ok(Self(value.as_str().to_owned()))
             }
 
             #[must_use]
@@ -110,26 +112,14 @@ macro_rules! define_owned_identifier {
             }
 
             #[must_use]
-            pub fn as_borrowed(&self) -> $borrowed_identifier<'_> {
-                $borrowed_identifier::new(self.as_str())
-            }
-        }
-
-        impl std::borrow::Borrow<str> for $owned_identifier {
-            fn borrow(&self) -> &str {
-                self.as_str()
+            pub fn as_borrowed(&self) -> $identifier<'_> {
+                $identifier::new(self.as_str())
             }
         }
 
         impl AsRef<str> for $owned_identifier {
             fn as_ref(&self) -> &str {
                 self.as_str()
-            }
-        }
-
-        impl fmt::Display for $owned_identifier {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
             }
         }
 
@@ -145,7 +135,8 @@ macro_rules! define_owned_identifier {
             type Error = IdentifierValidationError;
 
             fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
+                $identifier::try_new(&value)?;
+                Ok(Self(value))
             }
         }
 
@@ -163,14 +154,14 @@ macro_rules! define_owned_identifier {
                 D: serde::Deserializer<'de>,
             {
                 let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-                Self::new(value).map_err(serde::de::Error::custom)
+                Self::try_from(value).map_err(serde::de::Error::custom)
             }
         }
 
-        impl TryFrom<$borrowed_identifier<'_>> for $owned_identifier {
+        impl TryFrom<$identifier<'_>> for $owned_identifier {
             type Error = IdentifierValidationError;
 
-            fn try_from(value: $borrowed_identifier<'_>) -> Result<Self, Self::Error> {
+            fn try_from(value: $identifier<'_>) -> Result<Self, Self::Error> {
                 Self::new(value.as_str())
             }
         }
@@ -181,37 +172,13 @@ macro_rules! define_owned_identifier {
             }
         }
 
-        impl PartialEq<&str> for $owned_identifier {
-            fn eq(&self, other: &&str) -> bool {
-                self.as_str() == *other
-            }
-        }
-
-        impl PartialEq<$owned_identifier> for &str {
-            fn eq(&self, other: &$owned_identifier) -> bool {
-                *self == other.as_str()
-            }
-        }
-
-        impl PartialEq<String> for $owned_identifier {
-            fn eq(&self, other: &String) -> bool {
+        impl PartialEq<$identifier<'_>> for $owned_identifier {
+            fn eq(&self, other: &$identifier<'_>) -> bool {
                 self.as_str() == other.as_str()
             }
         }
 
-        impl PartialEq<$owned_identifier> for String {
-            fn eq(&self, other: &$owned_identifier) -> bool {
-                self.as_str() == other.as_str()
-            }
-        }
-
-        impl PartialEq<$borrowed_identifier<'_>> for $owned_identifier {
-            fn eq(&self, other: &$borrowed_identifier<'_>) -> bool {
-                self.as_str() == other.as_str()
-            }
-        }
-
-        impl PartialEq<$owned_identifier> for $borrowed_identifier<'_> {
+        impl PartialEq<$owned_identifier> for $identifier<'_> {
             fn eq(&self, other: &$owned_identifier) -> bool {
                 self.as_str() == other.as_str()
             }
@@ -219,5 +186,5 @@ macro_rules! define_owned_identifier {
     };
 }
 
-pub(crate) use define_identifier;
-pub(crate) use define_owned_identifier;
+pub(super) use define_identifier;
+pub(super) use impl_text_traits;
