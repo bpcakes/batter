@@ -52,3 +52,56 @@ macro_rules! scoped_lookup {
 }
 
 pub(super) use scoped_lookup;
+
+// The two partial unique indexes require separate predicates. SQLx also needs
+// literal SQL for each combination of scope and row lock.
+macro_rules! keyed_lookup {
+    ($row:path, $executor:expr, $job:expr, $keyed:expr,
+     $select:literal, $source:literal, $lock:literal $(,)?) => {{
+        let job = $job;
+        let keyed = $keyed;
+        match job.organization_id {
+            Some(organization_id) => {
+                sqlx::query_as!(
+                    $row,
+                    $select
+                        + " = $4::jsonb "
+                        + $source
+                        + "
+             WHERE job_type = $1
+               AND organization_id = $2
+               AND idempotency_key = $3
+             LIMIT 1
+             FOR " + $lock,
+                    job.job_type as _,
+                    organization_id,
+                    keyed.idempotency_key,
+                    &keyed.enqueue_request,
+                )
+                .fetch_optional($executor)
+                .await
+            }
+            None => {
+                sqlx::query_as!(
+                    $row,
+                    $select
+                        + " = $3::jsonb "
+                        + $source
+                        + "
+             WHERE job_type = $1
+               AND organization_id IS NULL
+               AND idempotency_key = $2
+             LIMIT 1
+             FOR " + $lock,
+                    job.job_type as _,
+                    keyed.idempotency_key,
+                    &keyed.enqueue_request,
+                )
+                .fetch_optional($executor)
+                .await
+            }
+        }
+    }};
+}
+
+pub(super) use keyed_lookup;

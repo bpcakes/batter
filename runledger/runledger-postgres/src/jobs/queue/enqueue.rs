@@ -475,102 +475,30 @@ async fn load_existing_idempotent_job_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let idempotency_key = prepared.idempotency_key;
-    let enqueue_request = &prepared.enqueue_request;
-    // The outcome API gives callers a mutation-ready lock. The legacy UUID-only
-    // API uses KEY SHARE so identical keyed enqueues remain concurrent while a
-    // later compare-and-requeue can acquire NO KEY UPDATE without a lock upgrade
-    // cycle. Neither path permits the row identity to be deleted or changed.
-    // Keep the nullable scope split so PostgreSQL can prove the predicate of the
-    // matching partial unique index. `IS NOT DISTINCT FROM` is logically
-    // equivalent here but forces a scan.
-    let result = match (payload.organization_id, existing_job_lock) {
-        (Some(organization_id), ExistingJobLock::MutationReady) => {
-            sqlx::query_as!(
+    macro_rules! lookup {
+        ($lock:literal) => {
+            super::super::scoped_read::keyed_lookup!(
                 ExistingIdempotentJobRow,
+                tx.executor(),
+                payload,
+                prepared,
                 r#"SELECT
                 id,
                 status::text AS "status!",
                 run_number,
-                enqueue_request = $4::jsonb AS "enqueue_request_matches?"
-             FROM job_queue
-             WHERE job_type = $1
-               AND organization_id = $2
-               AND idempotency_key = $3
-             LIMIT 1
-             FOR NO KEY UPDATE"#,
-                payload.job_type as _,
-                organization_id,
-                idempotency_key,
-                enqueue_request,
+                enqueue_request"#,
+                r#"AS "enqueue_request_matches?"
+             FROM job_queue"#,
+                $lock,
             )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (None, ExistingJobLock::MutationReady) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                id,
-                status::text AS "status!",
-                run_number,
-                enqueue_request = $3::jsonb AS "enqueue_request_matches?"
-             FROM job_queue
-             WHERE job_type = $1
-               AND organization_id IS NULL
-               AND idempotency_key = $2
-             LIMIT 1
-             FOR NO KEY UPDATE"#,
-                payload.job_type as _,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (Some(organization_id), ExistingJobLock::KeyShare) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                    id,
-                    status::text AS "status!",
-                    run_number,
-                    enqueue_request = $4::jsonb AS "enqueue_request_matches?"
-                 FROM job_queue
-                 WHERE job_type = $1
-                   AND organization_id = $2
-                   AND idempotency_key = $3
-                 LIMIT 1
-                 FOR KEY SHARE"#,
-                payload.job_type as _,
-                organization_id,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (None, ExistingJobLock::KeyShare) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                    id,
-                    status::text AS "status!",
-                    run_number,
-                    enqueue_request = $3::jsonb AS "enqueue_request_matches?"
-                 FROM job_queue
-                 WHERE job_type = $1
-                   AND organization_id IS NULL
-                   AND idempotency_key = $2
-                 LIMIT 1
-                 FOR KEY SHARE"#,
-                payload.job_type as _,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
+        };
+    }
+
+    // The legacy UUID-only path must compose with a later compare-and-requeue
+    // without a lock upgrade cycle. Outcome callers need a mutation-ready lock.
+    let result = match existing_job_lock {
+        ExistingJobLock::MutationReady => lookup!("NO KEY UPDATE"),
+        ExistingJobLock::KeyShare => lookup!("KEY SHARE"),
     };
     result
         .map_err(|error| Error::from_query_sqlx_with_context("load idempotent job enqueue", error))

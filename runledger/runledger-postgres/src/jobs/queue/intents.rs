@@ -315,25 +315,24 @@ async fn insert_intent_if_absent<T: PgTransactionalExecutor + ?Sized>(
     tx: &mut ReadCommittedExecutor<'_, T>,
     prepared: &PreparedIntent<'_>,
 ) -> Result<Option<JobEnqueueIntentOutcomeRow>> {
-    let enqueue = &prepared.enqueue;
-    let idempotency_key = prepared.keyed.idempotency_key;
-    if let Some(organization_id) = enqueue.organization_id {
-        insert_org_scoped_intent(tx, prepared, organization_id, idempotency_key).await
-    } else {
-        insert_unscoped_intent(tx, prepared, idempotency_key).await
-    }
+    let result = match prepared.enqueue.organization_id {
+        Some(id) => insert_org_scoped_intent(tx, prepared, id).await,
+        None => insert_unscoped_intent(tx, prepared).await,
+    };
+    result.map_err(|error| Error::from_query_sqlx_with_context(RECORD_OPERATION, error))
 }
 
-async fn insert_org_scoped_intent<T: PgTransactionalExecutor + ?Sized>(
-    tx: &mut ReadCommittedExecutor<'_, T>,
-    prepared: &PreparedIntent<'_>,
-    organization_id: Uuid,
-    idempotency_key: &str,
-) -> Result<Option<JobEnqueueIntentOutcomeRow>> {
-    let enqueue = &prepared.enqueue;
-    sqlx::query_as!(
-        JobEnqueueIntentOutcomeRow,
-        "INSERT INTO job_enqueue_intents (
+macro_rules! intent_insert {
+    ($name:ident, $values_and_index:literal $(, $organization_id:ident)? $(,)?) => {
+        async fn $name<T: PgTransactionalExecutor + ?Sized>(
+            tx: &mut ReadCommittedExecutor<'_, T>,
+            prepared: &PreparedIntent<'_>,
+            $($organization_id: Uuid,)?
+        ) -> sqlx::Result<Option<JobEnqueueIntentOutcomeRow>> {
+            let enqueue = &prepared.enqueue;
+            sqlx::query_as!(
+                JobEnqueueIntentOutcomeRow,
+                "INSERT INTO job_enqueue_intents (
                 job_type,
                 organization_id,
                 payload,
@@ -347,80 +346,46 @@ async fn insert_org_scoped_intent<T: PgTransactionalExecutor + ?Sized>(
                 enqueue_request,
                 execution_resource_key
              )
-             VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+             VALUES " + $values_and_index + "
+             DO NOTHING
+             RETURNING
+                id,
+                status,
+                promoted_job_id,
+                TRUE AS \"enqueue_request_matches!\"",
+                enqueue.job_type as _,
+                $($organization_id,)?
+                enqueue.payload,
+                enqueue.priority,
+                enqueue.max_attempts,
+                enqueue.timeout_seconds,
+                enqueue.next_run_at,
+                prepared.keyed.idempotency_key,
+                prepared.stage,
+                JOB_ENQUEUE_REQUEST_VERSION,
+                &prepared.keyed.enqueue_request,
+                prepared.execution_resource_key,
+            )
+            .fetch_optional(tx.as_tx().executor())
+            .await
+        }
+    };
+}
+
+intent_insert!(
+    insert_org_scoped_intent,
+    "($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
              ON CONFLICT (job_type, organization_id, idempotency_key)
-             WHERE organization_id IS NOT NULL
-             DO NOTHING
-             RETURNING
-                id,
-                status,
-                promoted_job_id,
-                TRUE AS \"enqueue_request_matches!\"",
-        enqueue.job_type as _,
-        organization_id,
-        enqueue.payload,
-        enqueue.priority,
-        enqueue.max_attempts,
-        enqueue.timeout_seconds,
-        enqueue.next_run_at,
-        idempotency_key,
-        prepared.stage,
-        JOB_ENQUEUE_REQUEST_VERSION,
-        &prepared.keyed.enqueue_request,
-        prepared.execution_resource_key,
-    )
-    .fetch_optional(tx.as_tx().executor())
-    .await
-    .map_err(|error| Error::from_query_sqlx_with_context(RECORD_OPERATION, error))
-}
+             WHERE organization_id IS NOT NULL",
+    organization_id,
+);
 
-async fn insert_unscoped_intent<T: PgTransactionalExecutor + ?Sized>(
-    tx: &mut ReadCommittedExecutor<'_, T>,
-    prepared: &PreparedIntent<'_>,
-    idempotency_key: &str,
-) -> Result<Option<JobEnqueueIntentOutcomeRow>> {
-    let enqueue = &prepared.enqueue;
-    sqlx::query_as!(
-        JobEnqueueIntentOutcomeRow,
-        "INSERT INTO job_enqueue_intents (
-                job_type,
-                organization_id,
-                payload,
-                priority,
-                max_attempts,
-                timeout_seconds,
-                next_run_at,
-                idempotency_key,
-                stage,
-                enqueue_request_version,
-                enqueue_request,
-                execution_resource_key
-             )
-             VALUES ($1, NULL, $2::jsonb, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+intent_insert!(
+    insert_unscoped_intent,
+    "($1, NULL, $2::jsonb, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
              ON CONFLICT (job_type, idempotency_key)
-             WHERE organization_id IS NULL
-             DO NOTHING
-             RETURNING
-                id,
-                status,
-                promoted_job_id,
-                TRUE AS \"enqueue_request_matches!\"",
-        enqueue.job_type as _,
-        enqueue.payload,
-        enqueue.priority,
-        enqueue.max_attempts,
-        enqueue.timeout_seconds,
-        enqueue.next_run_at,
-        idempotency_key,
-        prepared.stage,
-        JOB_ENQUEUE_REQUEST_VERSION,
-        &prepared.keyed.enqueue_request,
-        prepared.execution_resource_key,
-    )
-    .fetch_optional(tx.as_tx().executor())
-    .await
-    .map_err(|error| Error::from_query_sqlx_with_context(RECORD_OPERATION, error))
-}
+             WHERE organization_id IS NULL",
+);
 
 async fn load_conflicting_intent_outcome<T: PgTransactionalExecutor + ?Sized>(
     tx: &mut ReadCommittedExecutor<'_, T>,
@@ -449,51 +414,20 @@ async fn load_existing_intent_with_key_share<T: PgTransactionalExecutor + ?Sized
     tx: &mut ReadCommittedExecutor<'_, T>,
     prepared: &PreparedIntent<'_>,
 ) -> Result<Option<JobEnqueueIntentOutcomeRow>> {
-    let enqueue = &prepared.enqueue;
-    let idempotency_key = prepared.keyed.idempotency_key;
-    let result = if let Some(organization_id) = enqueue.organization_id {
-        sqlx::query_as!(
-            JobEnqueueIntentOutcomeRow,
-            "SELECT
+    let result = super::super::scoped_read::keyed_lookup!(
+        JobEnqueueIntentOutcomeRow,
+        tx.as_tx().executor(),
+        &prepared.enqueue,
+        &prepared.keyed,
+        "SELECT
                 id,
                 status,
                 promoted_job_id,
-                enqueue_request = $4::jsonb AS \"enqueue_request_matches!\"
-             FROM job_enqueue_intents
-             WHERE job_type = $1
-               AND organization_id = $2
-               AND idempotency_key = $3
-             LIMIT 1
-             FOR KEY SHARE",
-            enqueue.job_type as _,
-            organization_id,
-            idempotency_key,
-            &prepared.keyed.enqueue_request,
-        )
-        .fetch_optional(tx.as_tx().executor())
-        .await
-    } else {
-        sqlx::query_as!(
-            JobEnqueueIntentOutcomeRow,
-            "SELECT
-                id,
-                status,
-                promoted_job_id,
-                enqueue_request = $3::jsonb AS \"enqueue_request_matches!\"
-             FROM job_enqueue_intents
-             WHERE job_type = $1
-               AND organization_id IS NULL
-               AND idempotency_key = $2
-             LIMIT 1
-             FOR KEY SHARE",
-            enqueue.job_type as _,
-            idempotency_key,
-            &prepared.keyed.enqueue_request,
-        )
-        .fetch_optional(tx.as_tx().executor())
-        .await
-    };
-
+                enqueue_request",
+        r#"AS "enqueue_request_matches!"
+             FROM job_enqueue_intents"#,
+        "KEY SHARE",
+    );
     result.map_err(|error| {
         Error::from_query_sqlx_with_context("load existing job enqueue intent", error)
     })
