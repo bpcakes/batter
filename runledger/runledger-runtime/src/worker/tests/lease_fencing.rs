@@ -639,40 +639,14 @@ async fn handler_validation_reports_the_continuation_path() {
 async fn process_claimed_job_aborts_before_handler_when_lease_owner_changes_pre_run() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_pre_run_lease", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.pre_run_lease_loss"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.pre_run_lease_loss"),
-            organization_id: None,
-            payload: &json!({"kind":"pre-run-mismatch"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.pre_run_lease_loss"),
+        3,
+        json!({"kind":"pre-run-mismatch"}),
+        "worker-1",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-1").await;
+    .await;
 
     sqlx::query(
         "UPDATE job_queue

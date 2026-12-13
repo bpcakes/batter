@@ -1,3 +1,7 @@
+#[path = "support/jobs.rs"]
+mod test_jobs;
+use test_jobs::{queued_job, register_jobs};
+
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
 use intent_inspection::inspect_intent;
@@ -8,8 +12,8 @@ use std::time::Duration;
 
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobStatus, JobType};
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobEnqueueIntent, JobEnqueueIntentStatus, enqueue_job,
-    get_job_by_id, record_job_enqueue_intent, upsert_job_definition_tx,
+    JobEnqueue, JobEnqueueIntent, JobEnqueueIntentStatus, enqueue_job, get_job_by_id,
+    record_job_enqueue_intent,
 };
 use runledger_runtime::RuntimeLoopExit;
 use runledger_runtime::config::{IntentPromoterConfig, JobsConfig};
@@ -159,23 +163,7 @@ async fn worker_promotes_registered_intents_and_leaves_unregistered_types_pendin
     .await
     .expect("record unregistered intent before definition");
 
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    for job_type in [registered_type, unregistered_type] {
-        upsert_job_definition_tx(
-            &mut tx,
-            &JobDefinitionUpsert {
-                job_type,
-                version: 1,
-                max_attempts: 3,
-                default_timeout_seconds: 30,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert intent job definition");
-    }
-    tx.commit().await.expect("commit definitions");
+    register_jobs(&pool, &[registered_type, unregistered_type], 3, 30).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -255,21 +243,7 @@ async fn worker_promotes_registered_intents_and_leaves_unregistered_types_pendin
 async fn full_intent_batches_drain_without_poll_interval_delay() {
     let (pool, database) = setup_ephemeral_pool("jobs_intent_promoter_full_batch", 8).await;
     let job_type = JobType::new("jobs.test.intent_full_batch");
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert intent definition");
-    tx.commit().await.expect("commit intent definition");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "full-batch"});
     for index in 0..25 {
@@ -330,35 +304,15 @@ async fn contended_intent_promotion_does_not_delay_existing_job_claims() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_intent_promotion_contention", 8).await;
     let job_type = JobType::new("jobs.test.intent_promotion_contention");
 
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit definition");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "survives-promotion-contention"});
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
             idempotency_key: Some("survives-promotion-contention"),
             stage: None,
+            ..queued_job(job_type, &payload)
         },
     )
     .await
@@ -447,24 +401,7 @@ async fn shutdown_cancels_a_lock_blocked_intent_promotion_pass() {
     record_postgres_server_version(&pool, "intent promoter blocked-shutdown regression").await;
     let job_type = JobType::new("jobs.test.intent_blocked_shutdown");
 
-    let mut definition_tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut definition_tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert intent definition");
-    definition_tx
-        .commit()
-        .await
-        .expect("commit intent definition");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let recorded = record_job_enqueue_intent(
         &pool,
@@ -545,35 +482,14 @@ async fn shutdown_cancels_a_lock_blocked_intent_promotion_pass() {
 async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_wait() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_shutdown_wait", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new("jobs.test.shutdown_wait")], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            organization_id: None,
-            payload: &json!({"kind":"shutdown-wait"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new("jobs.test.shutdown_wait"),
+            &json!({"kind":"shutdown-wait"}),
+        ),
     )
     .await
     .expect("enqueue job");
@@ -693,35 +609,11 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
         setup_ephemeral_pool("jobs_worker_hung_running_terminal_success", 8).await;
     let job_type = JobType::new("jobs.test.hung_running_terminal_success");
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"hung-running-terminal-success"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(job_type, &json!({"kind":"hung-running-terminal-success"})),
     )
     .await
     .expect("enqueue job");
@@ -820,69 +712,34 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
 async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_batch_fill", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new("jobs.test.shutdown_wait")], 3, 30).await;
 
     let first_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            organization_id: None,
-            payload: &json!({"kind":"batch-fill-1"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new("jobs.test.shutdown_wait"),
+            &json!({"kind":"batch-fill-1"}),
+        ),
     )
     .await
     .expect("enqueue first job");
 
     let second_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            organization_id: None,
-            payload: &json!({"kind":"batch-fill-2"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new("jobs.test.shutdown_wait"),
+            &json!({"kind":"batch-fill-2"}),
+        ),
     )
     .await
     .expect("enqueue second job");
 
     let third_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.shutdown_wait"),
-            organization_id: None,
-            payload: &json!({"kind":"batch-fill-3"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new("jobs.test.shutdown_wait"),
+            &json!({"kind":"batch-fill-3"}),
+        ),
     )
     .await
     .expect("enqueue third job");
@@ -954,39 +811,26 @@ async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
 async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_failing() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_progress_starvation", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    for job_type in [
-        JobType::new("jobs.test.poison_progress_failure"),
-        JobType::new("jobs.test.healthy_after_poison"),
-    ] {
-        upsert_job_definition_tx(
-            &mut tx,
-            &JobDefinitionUpsert {
-                job_type,
-                version: 1,
-                max_attempts: 3,
-                default_timeout_seconds: 30,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert job definition");
-    }
-    tx.commit().await.expect("commit tx");
+    register_jobs(
+        &pool,
+        &[
+            JobType::new("jobs.test.poison_progress_failure"),
+            JobType::new("jobs.test.healthy_after_poison"),
+        ],
+        3,
+        30,
+    )
+    .await;
 
     let poison_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.poison_progress_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"poison"}),
             priority: Some(200),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
             idempotency_key: Some("poison-progress-failure"),
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(
+                JobType::new("jobs.test.poison_progress_failure"),
+                &json!({"kind":"poison"}),
+            )
         },
     )
     .await
@@ -995,15 +839,12 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
     let healthy_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.healthy_after_poison"),
-            organization_id: None,
-            payload: &json!({"kind":"healthy"}),
             priority: Some(100),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
             idempotency_key: Some("healthy-after-poison"),
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(
+                JobType::new("jobs.test.healthy_after_poison"),
+                &json!({"kind":"healthy"}),
+            )
         },
     )
     .await

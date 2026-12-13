@@ -1,4 +1,4 @@
-use runledger_core::jobs::{JobInvocation, JobStage};
+use runledger_core::jobs::JobInvocation;
 use tokio::sync::mpsc;
 
 use super::*;
@@ -444,38 +444,10 @@ async fn graceful_drain_keeps_the_invocation_and_forced_abandonment_ends_it() {
 }
 
 async fn enqueue_exit_job(pool: &PgPool) -> uuid::Uuid {
-    let mut tx = pool.begin().await.expect("begin definition");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: EXIT_TYPE,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert definition");
-    tx.commit().await.expect("commit definition");
-    let payload = json!({});
-    enqueue_job(
-        pool,
-        &JobEnqueue {
-            job_type: EXIT_TYPE,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job")
+    register_jobs(pool, &[EXIT_TYPE], 3, 30).await;
+    enqueue_job(pool, &queued_job(EXIT_TYPE, &json!({})))
+        .await
+        .expect("enqueue job")
 }
 
 fn loop_config() -> JobsConfig {

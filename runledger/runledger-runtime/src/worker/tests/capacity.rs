@@ -1,3 +1,4 @@
+use crate::test_jobs::{queued_job, register_jobs};
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,9 +19,7 @@ use crate::settlement::TaskRegistry;
 use crate::shutdown::{self, ShutdownSignal};
 use crate::{RuntimeLoopExit, RuntimeShutdownCause};
 use runledger_core::jobs::{JobStatus, JobType};
-use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, enqueue_job, get_job_by_id, upsert_job_definition_tx,
-};
+use runledger_postgres::jobs::{enqueue_job, get_job_by_id};
 
 mod overtaken_claims;
 
@@ -70,37 +69,13 @@ fn saturated_worker(shutdown: watch::Receiver<bool>, tasks: TaskRegistry) -> Wor
 }
 
 async fn enqueue_refill_jobs(pool: &PgPool, jobs: usize) -> Vec<uuid::Uuid> {
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: REFILL_JOB_TYPE,
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(pool, &[REFILL_JOB_TYPE], 1, 30).await;
     let mut job_ids = Vec::with_capacity(jobs);
     for index in 0..jobs {
         job_ids.push(
             enqueue_job(
                 pool,
-                &JobEnqueue {
-                    job_type: REFILL_JOB_TYPE,
-                    organization_id: None,
-                    payload: &json!({ "refill": index }),
-                    priority: None,
-                    max_attempts: None,
-                    timeout_seconds: None,
-                    next_run_at: None,
-                    idempotency_key: None,
-                    stage: Some(runledger_core::jobs::JobStage::Queued),
-                },
+                &queued_job(REFILL_JOB_TYPE, &json!({ "refill": index })),
             )
             .await
             .expect("enqueue refill job"),

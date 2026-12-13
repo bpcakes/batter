@@ -1,3 +1,4 @@
+use crate::test_jobs::{queued_job, register_jobs};
 use std::future::pending;
 use std::sync::{
     Arc, Mutex,
@@ -12,12 +13,12 @@ use runledger_core::jobs::{
     WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry, JobFailureUpdate,
-    JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate,
-    claim_prestart_jobs, complete_job_failure_with_outcome_for_lease, complete_job_success,
-    enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events,
-    list_workflow_steps, mark_job_running, reap_expired_leases, release_unstarted_job_claim,
-    update_job_ordinary_progress, upsert_job_definition_tx,
+    JobCompletionUpdate, JobEnqueue, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+    JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_job,
+    enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events, list_workflow_steps,
+    mark_job_running, reap_expired_leases, release_unstarted_job_claim,
+    update_job_ordinary_progress,
 };
 use runledger_test_support::{
     record_postgres_server_version,
@@ -1008,10 +1009,7 @@ impl JobHandler for TerminalHookPanicHandler {
 }
 
 async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
-    let mut claimed = claim_prestart_jobs(pool, worker_id, 30, 1)
-        .await
-        .expect("claim jobs");
-    claimed.pop().expect("expected one claimed job")
+    claim_with_lease_ttl(pool, worker_id, 30).await
 }
 
 fn observer_task_test_job() -> JobObserverLogContext {

@@ -8,40 +8,14 @@ async fn process_claimed_job_survives_terminal_failure_hook_panic() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_panic", 8).await;
     record_postgres_server_version(&pool, "worker terminal-hook panic policy").await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.terminal_hook_panic"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.terminal_hook_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-hook-panic"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.terminal_hook_panic"),
+        1,
+        json!({"kind":"terminal-hook-panic"}),
+        "worker-terminal-hook-panic",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-terminal-hook-panic").await;
+    .await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let terminal_failures = Arc::new(AtomicUsize::new(0));
@@ -70,40 +44,14 @@ async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_hang", 8).await;
     record_postgres_server_version(&pool, "worker terminal-hook timeout policy").await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.terminal_hook_hang"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.terminal_hook_hang"),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-hook-hang"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.terminal_hook_hang"),
+        1,
+        json!({"kind":"terminal-hook-hang"}),
+        "worker-terminal-hook-hang",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-terminal-hook-hang").await;
+    .await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let terminal_failures = Arc::new(AtomicUsize::new(0));
@@ -385,40 +333,14 @@ async fn process_claimed_job_catches_main_handler_panic() {
     let expected_message = "Job handler panicked.";
     let secret = "handler-panic-secret";
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"handler-panic"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.handler_panic"),
+        3,
+        json!({"kind":"handler-panic"}),
+        "worker-handler-panic",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-handler-panic").await;
+    .await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -558,39 +480,25 @@ async fn assert_handler_panic_records(
 async fn run_worker_loop_continues_processing_after_handler_panic() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_handler_panic_loop", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    for job_type in [
-        JobType::new("jobs.test.handler_panic"),
-        JobType::new("jobs.test.handler_panic_successor"),
-    ] {
-        upsert_job_definition_tx(
-            &mut tx,
-            &JobDefinitionUpsert {
-                job_type,
-                version: 1,
-                max_attempts: 1,
-                default_timeout_seconds: 30,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert job definition");
-    }
-    tx.commit().await.expect("commit tx");
+    register_jobs(
+        &pool,
+        &[
+            JobType::new("jobs.test.handler_panic"),
+            JobType::new("jobs.test.handler_panic_successor"),
+        ],
+        1,
+        30,
+    )
+    .await;
 
     let panic_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"loop-panic"}),
             priority: Some(200),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(
+                JobType::new("jobs.test.handler_panic"),
+                &json!({"kind":"loop-panic"}),
+            )
         },
     )
     .await
@@ -598,15 +506,11 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
     let success_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic_successor"),
-            organization_id: None,
-            payload: &json!({"kind":"loop-success"}),
             priority: Some(100),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(
+                JobType::new("jobs.test.handler_panic_successor"),
+                &json!({"kind":"loop-success"}),
+            )
         },
     )
     .await

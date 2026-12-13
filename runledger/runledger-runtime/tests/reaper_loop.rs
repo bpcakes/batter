@@ -1,3 +1,7 @@
+#[path = "support/jobs.rs"]
+mod test_jobs;
+use test_jobs::{queued_job, register_jobs};
+
 use std::future::pending;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,8 +12,7 @@ use runledger_core::jobs::{
     JobFailure, JobStatus, JobType,
 };
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobRunningUpdate, claim_jobs_for_types, enqueue_job,
-    get_job_by_id, mark_job_running, upsert_job_definition_tx,
+    JobRunningUpdate, claim_jobs_for_types, enqueue_job, get_job_by_id, mark_job_running,
 };
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::observer::{
@@ -128,51 +131,23 @@ async fn run_reaper_loop_reaps_later_batches_while_reaped_observer_is_pending() 
     let (pool, database) = setup_ephemeral_pool("runtime_reaper_observer_nonblocking", 8).await;
     let job_type = JobType::new("jobs.test.reaper.observer.pending");
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let first_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
+        &queued_job(
             job_type,
-            organization_id: None,
-            payload: &json!({"kind":"observer-nonblocking", "index": 1}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+            &json!({"kind":"observer-nonblocking", "index": 1}),
+        ),
     )
     .await
     .expect("enqueue first job");
     let second_job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
+        &queued_job(
             job_type,
-            organization_id: None,
-            payload: &json!({"kind":"observer-nonblocking", "index": 2}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+            &json!({"kind":"observer-nonblocking", "index": 2}),
+        ),
     )
     .await
     .expect("enqueue second job");
@@ -262,35 +237,20 @@ async fn run_reaper_loop_reaps_later_batches_while_reaped_observer_is_pending() 
 async fn run_reaper_loop_shutdown_waits_for_inflight_terminal_hook_delivery() {
     let (pool, database) = setup_ephemeral_pool("runtime_reaper_hook_delivery", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.reaper.hook.shutdown.persist"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
+    register_jobs(
+        &pool,
+        &[JobType::new("jobs.test.reaper.hook.shutdown.persist")],
+        1,
+        30,
     )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    .await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.reaper.hook.shutdown.persist"),
-            organization_id: None,
-            payload: &json!({"kind":"hook-shutdown-persist"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new("jobs.test.reaper.hook.shutdown.persist"),
+            &json!({"kind":"hook-shutdown-persist"}),
+        ),
     )
     .await
     .expect("enqueue shutdown-persist job");
@@ -436,35 +396,11 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
     let job_type = JobType::new("jobs.test.reaper.hook.identity");
     let lease_owner = "reaper-hook-identity-worker";
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 1, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"hook-identity"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(job_type, &json!({"kind":"hook-identity"})),
     )
     .await
     .expect("enqueue hook-identity job");

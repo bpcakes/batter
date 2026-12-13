@@ -592,35 +592,11 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_observer_shutdown", 8).await;
     let job_type = JobType::new("jobs.test.handler_panic_successor");
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"terminal-observer-shutdown"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(job_type, &json!({"kind":"terminal-observer-shutdown"})),
     )
     .await
     .expect("enqueue job");
@@ -698,35 +674,14 @@ async fn run_worker_loop_shutdown_delivers_terminal_after_hanging_running_observ
     let (pool, database) =
         setup_ephemeral_pool("jobs_worker_terminal_after_hanging_running", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new(JOB_TYPE)], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-after-hanging-running"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new(JOB_TYPE),
+            &json!({"kind":"terminal-after-hanging-running"}),
+        ),
     )
     .await
     .expect("enqueue job");

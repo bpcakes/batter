@@ -18,44 +18,27 @@ pub(super) async fn enqueue_and_claim_job_with_lease_ttl(
     worker_id: &str,
     lease_ttl_seconds: i32,
 ) -> (uuid::Uuid, runledger_postgres::jobs::JobQueueRecord) {
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(pool, &[job_type], max_attempts, 30).await;
 
-    let job_id = enqueue_job(
-        pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-
-    let mut claimed = claim_prestart_jobs(pool, worker_id, lease_ttl_seconds, 1)
+    let job_id = enqueue_job(pool, &queued_job(job_type, &payload))
         .await
-        .expect("claim jobs with requested lease TTL");
-    let claimed_job = claimed.pop().expect("expected one claimed job");
-    (job_id, claimed_job)
+        .expect("enqueue job");
+
+    let claimed = claim_with_lease_ttl(pool, worker_id, lease_ttl_seconds).await;
+    assert_eq!(claimed.id, job_id);
+    (job_id, claimed)
+}
+
+pub(super) async fn claim_with_lease_ttl(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_ttl_seconds: i32,
+) -> runledger_postgres::jobs::JobQueueRecord {
+    claim_prestart_jobs(pool, worker_id, lease_ttl_seconds, 1)
+        .await
+        .expect("claim jobs with requested lease TTL")
+        .pop()
+        .expect("expected one claimed job")
 }
 
 pub(super) async fn connect_closed_pool(database_url: &str) -> PgPool {

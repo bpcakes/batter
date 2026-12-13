@@ -5,40 +5,14 @@ async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_missing_lease_owner", 8).await;
     record_postgres_server_version(&pool, "missing claimed-job lease owner regression").await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, mut claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"missing-lease-owner"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.persistence_failure"),
+        1,
+        json!({"kind":"missing-lease-owner"}),
+        "worker-missing-lease-owner",
     )
-    .await
-    .expect("enqueue job");
-
-    let mut claimed_job = claim_one_job(&pool, "worker-missing-lease-owner").await;
+    .await;
     sqlx::query("UPDATE job_queue SET worker_id = NULL WHERE id = $1")
         .bind(job_id)
         .execute(&pool)
@@ -84,40 +58,14 @@ async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
 async fn process_claimed_job_aborts_when_running_progress_cannot_be_persisted() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_progress_persist_fail", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"running-progress-persistence-failure"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.persistence_failure"),
+        3,
+        json!({"kind":"running-progress-persistence-failure"}),
+        "worker-persistence-failure",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-persistence-failure").await;
+    .await;
     let worker_pool = connect_closed_pool(database.url()).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
@@ -151,40 +99,14 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
     let (pool, database) = setup_ephemeral_pool("jobs_worker_release_not_applicable", 8).await;
     record_postgres_server_version(&pool, "unstarted-claim release after running persists").await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"release-not-applicable"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.persistence_failure"),
+        3,
+        json!({"kind":"release-not-applicable"}),
+        "worker-release-not-applicable",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-release-not-applicable").await;
+    .await;
     mark_job_running(
         &pool,
         claimed_job.id,
@@ -230,40 +152,14 @@ async fn strict_unstarted_claim_release_reports_identity_mismatch() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_release_owner_mismatch", 8).await;
     record_postgres_server_version(&pool, "strict unstarted-claim identity mismatch").await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"release-owner-mismatch"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.persistence_failure"),
+        3,
+        json!({"kind":"release-owner-mismatch"}),
+        "worker-release-owner-a",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-release-owner-a").await;
+    .await;
     sqlx::query(
         "UPDATE job_queue
          SET worker_id = 'worker-release-owner-b'
@@ -388,40 +284,14 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
 async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_progress_reaper_requeue", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.persistence_failure"),
-            organization_id: None,
-            payload: &json!({"kind":"running-progress-reaper-requeue"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.persistence_failure"),
+        1,
+        json!({"kind":"running-progress-reaper-requeue"}),
+        "worker-persistence-failure",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-persistence-failure").await;
+    .await;
     let worker_pool = connect_closed_pool(database.url()).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
@@ -485,46 +355,20 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
 async fn reaper_does_not_burn_retry_attempt_when_later_attempt_never_started() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_retry_attempt_not_burned", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.retry_then_success"),
-            version: 1,
-            max_attempts: 2,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
-        &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.retry_then_success"),
-            organization_id: None,
-            payload: &json!({"kind":"retry-attempt-pre-run-failure"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-
     let first_runs = Arc::new(AtomicUsize::new(0));
     let mut first_registry = JobRegistry::new();
     first_registry.register(RetryThenSuccessHandler {
         runs: first_runs.clone(),
     });
 
-    let first_claimed_job = claim_one_job(&pool, "worker-retry-1").await;
+    let (job_id, first_claimed_job) = enqueue_and_claim_job(
+        &pool,
+        JobType::new("jobs.test.retry_then_success"),
+        2,
+        json!({"kind":"retry-attempt-pre-run-failure"}),
+        "worker-retry-1",
+    )
+    .await;
     process_claimed_job(
         pool.clone(),
         Arc::new(first_registry),

@@ -349,21 +349,7 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
 async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_workflow_continuation", 8).await;
     let job_type = JobType::new("jobs.test.continue_then_success");
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert workflow job definition");
-    tx.commit().await.expect("commit definition transaction");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "workflow-continuation"});
     let metadata = json!({"test": "workflow-continuation"});
@@ -547,43 +533,19 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     const SLOW_RUNNING_OBSERVERS: usize = 25;
 
     let (pool, database) = setup_ephemeral_pool("jobs_worker_slow_running_observer", 8).await;
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 10,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new(JOB_TYPE)], 3, 10).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &json!({"kind":"slow-running-observer-heartbeat"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new(JOB_TYPE),
+            &json!({"kind":"slow-running-observer-heartbeat"}),
+        ),
     )
     .await
     .expect("enqueue job");
-    let mut claimed =
-        claim_prestart_jobs(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS, 1)
-            .await
-            .expect("claim job with short lease");
-    let claimed_job = claimed.pop().expect("expected one claimed job");
+    let claimed_job =
+        claim_with_lease_ttl(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -895,34 +857,13 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
 async fn process_claimed_job_observer_reports_timeout_failure_after_commit() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_timeout_failure", 8).await;
     let job_type = JobType::new("jobs.test.observer.timeout");
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 1,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 3, 1).await;
 
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"observer-timeout"}),
-            priority: None,
-            max_attempts: None,
             timeout_seconds: Some(1),
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(job_type, &json!({"kind":"observer-timeout"}))
         },
     )
     .await

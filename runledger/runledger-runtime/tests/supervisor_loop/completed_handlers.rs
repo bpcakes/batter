@@ -69,41 +69,20 @@ async fn exercise(outcome: Outcome, during_shutdown: bool) {
     let (pool, database) = setup_ephemeral_pool("runtime_completed_handler", 6).await;
     runledger_test_support::record_postgres_server_version(&pool, "completed handler settlement")
         .await;
-    let mut tx = pool.begin().await.expect("definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: if matches!(outcome, Outcome::LeaseLost) {
-                30
-            } else {
-                1
-            },
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("register definition");
-    tx.commit().await.expect("commit definition");
-    let job = enqueue_job(
+    register_jobs(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB),
-            organization_id: None,
-            payload: &json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+        &[JobType::new(JOB)],
+        1,
+        if matches!(outcome, Outcome::LeaseLost) {
+            30
+        } else {
+            1
         },
     )
-    .await
-    .expect("enqueue");
+    .await;
+    let job = enqueue_job(&pool, &queued_job(JobType::new(JOB), &json!({})))
+        .await
+        .expect("enqueue");
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
     let returned = Arc::new(Notify::new());
