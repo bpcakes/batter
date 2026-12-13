@@ -321,35 +321,15 @@ pub(crate) use impl_limiter;
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
-    use runlimit_core::{BatchError, Observation, Observer};
+    use crate::test_observer::{EMPTY_BATCH_AND_CLEANUP, RecordingObserver};
+    use runlimit_core::{BatchError, Observer};
 
     use crate::{
         BatchCheckError, PostgresConfig, PostgresGcraLimiter, PostgresLimiter,
         attempts::PostgresAttemptLimiter,
     };
-
-    #[derive(Default)]
-    struct RecordingObserver(Mutex<Vec<String>>);
-
-    impl Observer for RecordingObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            let entry = match observation {
-                Observation::Admission(admission) => {
-                    format!("{:?} {:?}", admission.outcome(), admission.consumption())
-                }
-                Observation::Cleanup(cleanup) => {
-                    format!("cleanup {} {:?}", cleanup.requested(), cleanup.outcome())
-                }
-                Observation::Capacity(_) => "capacity".to_owned(),
-            };
-            self.0.lock().unwrap().push(entry);
-        }
-    }
 
     #[tokio::test]
     async fn both_quota_limiters_validate_skip_and_observe_through_one_path() {
@@ -372,12 +352,8 @@ mod tests {
         assert_eq!(fixed_window.cleanup_expired(0).await.unwrap(), 0);
         assert_eq!(gcra.cleanup_expired(0).await.unwrap(), 0);
 
-        let observed = fixed_window_observer.0.lock().unwrap().clone();
-        assert_eq!(
-            observed,
-            ["Failed NotConsumed", "cleanup 0 Confirmed { removed: 0 }"]
-        );
-        assert_eq!(*gcra_observer.0.lock().unwrap(), observed);
+        assert_eq!(fixed_window_observer.take(), EMPTY_BATCH_AND_CLEANUP);
+        assert_eq!(gcra_observer.take(), EMPTY_BATCH_AND_CLEANUP);
     }
 
     async fn large_admission<T>(outcome: T) -> T {

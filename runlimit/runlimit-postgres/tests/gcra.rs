@@ -5,23 +5,21 @@
     clippy::disallowed_types,
     reason = "tests provision and inspect database state with their own SQL"
 )]
-use std::{
-    ops::Deref,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{ops::Deref, sync::Arc, time::Duration};
 
 use runlimit_core::{
     AdmissionOutcome, BatchDecisionView, BatchError, Check, ConsumptionStatus, DecisionView,
-    Denial, GcraPolicy, Limiter, MAX_LIMIT, Observation, Observer, PolicyId, QuotaMode, ScopeId,
-    SubjectKey,
+    Denial, GcraPolicy, Limiter, MAX_LIMIT, PolicyId, QuotaMode, ScopeId, SubjectKey,
 };
 use runlimit_postgres::{
     BatchCheckError, CREATE_RUNLIMIT_GCRA_SQL, CheckError, GCRA_MIGRATOR,
     INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL, MIGRATOR, PostgresConfig, PostgresGcraLimiter,
 };
 use sqlx::postgres::PgPoolOptions;
-use support::{IsolatedSchema, key_in_capacity_shard};
+use support::{
+    IsolatedSchema, key_in_capacity_shard,
+    observer::{Event, RecordingObserver},
+};
 use tokio::sync::Barrier;
 
 #[path = "gcra/clock.rs"]
@@ -109,19 +107,6 @@ fn subject(id: u8, shard: u8, policy: &GcraPolicy) -> SubjectKey {
     key_in_capacity_shard(policy, shard, id)
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<(AdmissionOutcome, ConsumptionStatus)>>);
-impl Observer for Recorder {
-    fn observe(&self, event: &Observation<'_>) {
-        if let Observation::Admission(admission) = event {
-            self.0
-                .lock()
-                .unwrap()
-                .push((admission.outcome(), admission.consumption()));
-        }
-    }
-}
-
 #[test]
 fn migration_streams_are_independent_and_trait_remains_generic() {
     fn accepts<L: Limiter<Policy = GcraPolicy>>() {}
@@ -146,14 +131,14 @@ async fn invalid_batches_and_unpolled_futures_do_not_access_the_database() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgresql://invalid:invalid@127.0.0.1:1/invalid")
         .unwrap();
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Arc::new(RecordingObserver::default());
     let limiter =
         PostgresGcraLimiter::new(pool, support::default_schema()).with_observer(recorder.clone());
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 1, &policy).bind(&policy));
     drop(Limiter::check(&limiter, &check));
     drop(Limiter::check_all(&limiter, &[check]));
-    assert!(recorder.0.lock().unwrap().is_empty());
+    assert_eq!(recorder.take(), []);
     assert!(matches!(
         limiter.check_all(&[]).await,
         Err(BatchCheckError::InvalidBatch(BatchError::EmptyBatch))
@@ -686,7 +671,7 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     .unwrap();
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
-    let observer = Arc::new(Recorder::default());
+    let observer = Arc::new(RecordingObserver::default());
     let limiter = db.limiter().with_observer(observer.clone());
     let error = limiter.check(&check).await.unwrap_err();
     assert!(
@@ -698,8 +683,8 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     );
     assert_eq!(error.consumption(), ConsumptionStatus::PossiblyConsumed);
     assert_eq!(
-        observer.0.lock().unwrap().as_slice(),
-        &[(
+        observer.take(),
+        [Event::Check(
             AdmissionOutcome::Failed,
             ConsumptionStatus::PossiblyConsumed
         )]
