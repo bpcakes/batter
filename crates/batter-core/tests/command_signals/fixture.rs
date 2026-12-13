@@ -1,3 +1,5 @@
+include!("../../../../test-support/process/spawn.rs");
+
 use crate::{capture::Capture, launch};
 use std::{
     io::{self, Write},
@@ -48,8 +50,8 @@ pub(crate) struct SignalledChild {
 
 impl SignalledChild {
     pub(crate) fn spawn(scenario: &'static str) -> Self {
-        let (input, authority) = io::pipe().expect("launch pipe");
-        let (reader, writer) = io::pipe().expect("output pipe");
+        let (input, authority) = with_spawn_lock(io::pipe).expect("launch pipe");
+        let (reader, writer) = with_spawn_lock(io::pipe).expect("output pipe");
         let mut command = Command::new(std::env::current_exe().expect("test binary path"));
         command
             .args(launch::CHILD_ARGS)
@@ -58,7 +60,7 @@ impl SignalledChild {
             .stdout(writer.try_clone().expect("output pipe"))
             .stderr(writer);
         let capture = Capture::start(reader).expect("output capture");
-        let spawned = command.spawn();
+        let spawned = with_spawn_lock(|| command.spawn());
         // Command retains its pipe ends after spawn; drop them so the capture
         // thread observes EOF once the child is reaped.
         drop(command);
