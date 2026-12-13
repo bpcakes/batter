@@ -33,13 +33,6 @@ fn workflow_step_dependency_db_record_from_lookup_row(
     })
 }
 
-const fn legacy_workflow_read_scope(organization_id: Option<Uuid>) -> WorkflowRunReadScope {
-    match organization_id {
-        Some(organization_id) => WorkflowRunReadScope::Organization(organization_id),
-        None => WorkflowRunReadScope::Admin,
-    }
-}
-
 /// Loads a workflow run by ID, returning `None` if it is absent or outside `scope`.
 pub async fn get_workflow_run_by_id_with_scope(
     pool: &DbPool,
@@ -118,7 +111,7 @@ pub async fn list_workflow_steps(
 ) -> Result<Vec<WorkflowStepDbRecord>> {
     list_workflow_steps_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
     )
     .await
@@ -189,7 +182,7 @@ pub async fn list_workflow_steps_page(
 ) -> Result<Vec<WorkflowStepDbRecord>> {
     list_workflow_steps_page_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
         limit,
         offset,
@@ -269,7 +262,7 @@ pub async fn count_workflow_steps(
 ) -> Result<i64> {
     count_workflow_steps_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
     )
     .await
@@ -307,7 +300,7 @@ pub async fn list_workflow_runs(
     filter: &WorkflowRunListFilter<'_>,
 ) -> Result<Vec<WorkflowRunDbRecord>> {
     let scoped_filter = WorkflowRunReadListFilter {
-        scope: legacy_workflow_read_scope(filter.organization_id),
+        scope: WorkflowRunReadScope::from_legacy(filter.organization_id),
         status: filter.status,
         workflow_type: filter.workflow_type,
         limit: filter.limit,
@@ -369,7 +362,7 @@ pub async fn count_workflow_runs(
     filter: &WorkflowRunCountFilter<'_>,
 ) -> Result<i64> {
     let scoped_filter = WorkflowRunReadCountFilter {
-        scope: legacy_workflow_read_scope(filter.organization_id),
+        scope: WorkflowRunReadScope::from_legacy(filter.organization_id),
         status: filter.status,
         workflow_type: filter.workflow_type,
     };
@@ -410,7 +403,7 @@ pub async fn get_latest_workflow_run_by_type(
 ) -> Result<Option<WorkflowRunDbRecord>> {
     get_latest_workflow_run_by_type_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_type,
     )
     .await
@@ -469,7 +462,7 @@ pub async fn list_workflow_step_dependencies(
 ) -> Result<Vec<WorkflowStepDependencyDbRecord>> {
     list_workflow_step_dependencies_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
     )
     .await
@@ -525,7 +518,7 @@ pub async fn list_workflow_step_dependencies_page(
 ) -> Result<Vec<WorkflowStepDependencyDbRecord>> {
     list_workflow_step_dependencies_page_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
         limit,
         offset,
@@ -588,7 +581,7 @@ pub async fn count_workflow_step_dependencies(
 ) -> Result<i64> {
     count_workflow_step_dependencies_with_scope(
         pool,
-        legacy_workflow_read_scope(organization_id),
+        WorkflowRunReadScope::from_legacy(organization_id),
         workflow_run_id,
     )
     .await

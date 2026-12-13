@@ -1,3 +1,30 @@
+use sqlx::types::Uuid;
+
+macro_rules! impl_visibility {
+    ($scope:ty) => {
+        impl $scope {
+            pub(in crate::jobs) const fn from_legacy(organization_id: Option<Uuid>) -> Self {
+                match organization_id {
+                    Some(organization_id) => Self::Organization(organization_id),
+                    None => Self::Admin,
+                }
+            }
+
+            pub(in crate::jobs) const fn visibility_predicate(self) -> (bool, Option<Uuid>) {
+                match self {
+                    Self::Global => (false, None),
+                    Self::Organization(organization_id) => (false, Some(organization_id)),
+                    Self::Admin => (true, None),
+                }
+            }
+        }
+    };
+}
+
+impl_visibility!(super::JobReadScope);
+impl_visibility!(super::WorkflowRunReadScope);
+impl_visibility!(super::JobCancellationScope);
+
 // SQLx requires literal SQL for compile-time checking. Keep the projection and
 // filters at each call site, but select the scope predicate here. Separate
 // statements keep organization predicates indexable even with generic prepared
