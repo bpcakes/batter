@@ -11,8 +11,8 @@ use std::{
 };
 
 use runlimit_core::{
-    Check, FixedWindowPolicy, GcraPolicy, KeyHasher, Observation, Observer, PolicyId, QuotaPeriod,
-    ScopeId,
+    Check, FixedWindowPolicy, GcraPolicy, KeyHasher, Limiter, Observation, Observer, PolicyId,
+    QuotaPeriod, ScopeId,
     attempts::{
         AttemptAdmission, AttemptCompletionResult, AttemptDenial, AttemptObservation,
         AttemptObserver, AttemptOutcome, AttemptPolicy,
@@ -21,6 +21,10 @@ use runlimit_core::{
 use runlimit_memory::{
     Clock, GcraStore, MemoryStore, MemoryStoreConfig, attempts::MemoryAttemptLimiter,
 };
+
+#[path = "support/quota.rs"]
+mod quota;
+use quota::{consume_last_allowance, poll_ready};
 
 struct FrozenClock;
 impl Clock for FrozenClock {
@@ -53,59 +57,54 @@ impl AttemptObserver for PanickingObserver {
     }
 }
 
-#[test]
-fn fixed_window_returns_consumption_and_later_denial_despite_observer_payload() {
+fn assert_quota_survives_panic<L: Limiter>(
+    policy: &L::Policy,
+    build: impl Fn(MemoryStoreConfig, Arc<PanickingObserver>) -> L,
+) {
+    let hasher = KeyHasher::new([7; 32]).unwrap();
+    let check = Check::new(hasher.hash_for(policy, b"subject"));
     for batch in [false, true] {
         let observer = Arc::new(PanickingObserver::default());
-        let store = MemoryStore::builder(MemoryStoreConfig::new(1).unwrap())
-            .with_clock(FrozenClock)
-            .build()
-            .with_observer(observer.clone());
-        let policy = FixedWindowPolicy::new(
-            PolicyId::new("quota").unwrap(),
-            ScopeId::new("subject").unwrap(),
-            1,
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        let hasher = KeyHasher::new([7; 32]).unwrap();
-        let check = Check::new(hasher.hash_for(&policy, b"subject"));
-        if batch {
-            assert!(store.check_all(&[check]).unwrap().permits_request());
-        } else {
-            assert!(store.check(&check).unwrap().permits_request());
-        }
-        assert!(!store.check(&check).unwrap().permits_request());
+        let store = build(MemoryStoreConfig::new(1).unwrap(), Arc::clone(&observer));
+        consume_last_allowance(&store, &check, batch);
+        assert!(!poll_ready(store.check(&check)).unwrap().permits_request());
         assert_eq!(observer.0.load(Ordering::SeqCst), 2);
     }
 }
 
 #[test]
-fn gcra_returns_consumption_and_later_denial_despite_observer_payload() {
-    for batch in [false, true] {
-        let observer = Arc::new(PanickingObserver::default());
-        let store = GcraStore::builder(MemoryStoreConfig::new(1).unwrap())
+fn fixed_window_returns_consumption_and_later_denial_despite_observer_payload() {
+    let policy = FixedWindowPolicy::new(
+        PolicyId::new("quota").unwrap(),
+        ScopeId::new("subject").unwrap(),
+        1,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_quota_survives_panic(&policy, |config, observer| {
+        MemoryStore::builder(config)
             .with_clock(FrozenClock)
             .build()
-            .with_observer(observer.clone());
-        let policy = GcraPolicy::new(
-            PolicyId::new("quota").unwrap(),
-            ScopeId::new("subject").unwrap(),
-            1,
-            Duration::from_secs(60),
-            1,
-        )
-        .unwrap();
-        let hasher = KeyHasher::new([7; 32]).unwrap();
-        let check = Check::new(hasher.hash_for(&policy, b"subject"));
-        if batch {
-            assert!(store.check_all(&[check]).unwrap().permits_request());
-        } else {
-            assert!(store.check(&check).unwrap().permits_request());
-        }
-        assert!(!store.check(&check).unwrap().permits_request());
-        assert_eq!(observer.0.load(Ordering::SeqCst), 2);
-    }
+            .with_observer(observer)
+    });
+}
+
+#[test]
+fn gcra_returns_consumption_and_later_denial_despite_observer_payload() {
+    let policy = GcraPolicy::new(
+        PolicyId::new("quota").unwrap(),
+        ScopeId::new("subject").unwrap(),
+        1,
+        Duration::from_secs(60),
+        1,
+    )
+    .unwrap();
+    assert_quota_survives_panic(&policy, |config, observer| {
+        GcraStore::builder(config)
+            .with_clock(FrozenClock)
+            .build()
+            .with_observer(observer)
+    });
 }
 
 #[test]
