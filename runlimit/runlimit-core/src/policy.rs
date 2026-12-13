@@ -5,11 +5,6 @@ use thiserror::Error;
 
 use crate::{PolicyId, ScopeId};
 
-// These domain strings and the byte layouts in `fingerprint` and
-// `gcra_fingerprint` are persistent cross-replica protocols. Changing any byte
-// splits storage keys during rolling deployments. A deliberate incompatible
-// change therefore requires a new domain version and a semver-signaled storage
-// migration, never an in-place rewrite of either v1 encoding.
 const FIXED_WINDOW_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/fixed-window-policy/v1\0";
 const GCRA_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/gcra-policy/v1\0";
 const MAX_EXACT_DOUBLE_INTEGER: u64 = 1_u64 << f64::MANTISSA_DIGITS;
@@ -282,6 +277,26 @@ pub trait RateLimitPolicy: fmt::Debug + Send + Sync {
 pub struct PolicyFingerprint([u8; 32]);
 
 impl PolicyFingerprint {
+    // Persisted keys depend on the domain, NUL separators and ordered big-endian fields.
+    // Changing this encoding requires a new domain version and a storage migration.
+    pub(crate) fn derive(
+        domain: &[u8],
+        id: &PolicyId,
+        scope: &ScopeId,
+        parameters: &[u64],
+    ) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(domain);
+        digest.update(id.as_str().as_bytes());
+        digest.update([0]);
+        digest.update(scope.as_str().as_bytes());
+        digest.update([0]);
+        for value in parameters {
+            digest.update(value.to_be_bytes());
+        }
+        Self::from_digest(digest.finalize().into())
+    }
+
     /// Constructs a fingerprint from an already domain-separated digest.
     ///
     /// This is intended for third-party [`RateLimitPolicy`] implementations.
@@ -376,7 +391,12 @@ impl FixedWindowPolicy {
                 PolicyError::WindowTooLarge { actual, maximum }
             }
         })?;
-        let fingerprint = fingerprint(&id, &scope, limit, window);
+        let fingerprint = PolicyFingerprint::derive(
+            FIXED_WINDOW_FINGERPRINT_DOMAIN,
+            &id,
+            &scope,
+            &[limit.get(), window.millis()],
+        );
 
         Ok(Self {
             id,
@@ -518,23 +538,6 @@ impl<'de> serde::Deserialize<'de> for FixedWindowPolicy {
     }
 }
 
-fn fingerprint(
-    id: &PolicyId,
-    scope: &ScopeId,
-    limit: Capacity,
-    window: QuotaPeriod,
-) -> PolicyFingerprint {
-    let mut digest = Sha256::new();
-    digest.update(FIXED_WINDOW_FINGERPRINT_DOMAIN);
-    digest.update(id.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(scope.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(limit.get().to_be_bytes());
-    digest.update(window.millis().to_be_bytes());
-    PolicyFingerprint(digest.finalize().into())
-}
-
 /// A generic-cell-rate-algorithm policy.
 ///
 /// `quota` units are replenished uniformly during `period`, while
@@ -586,17 +589,20 @@ impl GcraPolicy {
                 GcraPolicyError::PeriodTooLarge { actual, maximum }
             }
         })?;
-        let full_refill_millis = div_ceil_u128(
-            u128::from(burst_capacity.get()) * u128::from(period.millis()),
-            u128::from(quota.get()),
-        );
+        let full_refill_millis = (u128::from(burst_capacity.get()) * u128::from(period.millis()))
+            .div_ceil(u128::from(quota.get()));
         if full_refill_millis > u128::from(MAX_WINDOW_MILLIS) {
             return Err(GcraPolicyError::RefillDurationTooLarge {
                 actual_millis: full_refill_millis,
                 maximum_millis: MAX_WINDOW_MILLIS,
             });
         }
-        let fingerprint = gcra_fingerprint(&id, &scope, quota, period, burst_capacity);
+        let fingerprint = PolicyFingerprint::derive(
+            GCRA_FINGERPRINT_DOMAIN,
+            &id,
+            &scope,
+            &[quota.get(), period.millis(), burst_capacity.get()],
+        );
 
         Ok(Self {
             id,
@@ -743,34 +749,6 @@ impl<'de> serde::Deserialize<'de> for GcraPolicy {
         .map(|policy| policy.with_quota_mode(wire.quota_mode))
         .map_err(serde::de::Error::custom)
     }
-}
-
-fn gcra_fingerprint(
-    id: &PolicyId,
-    scope: &ScopeId,
-    quota: Capacity,
-    period: QuotaPeriod,
-    burst_capacity: Capacity,
-) -> PolicyFingerprint {
-    let mut digest = Sha256::new();
-    digest.update(GCRA_FINGERPRINT_DOMAIN);
-    digest.update(id.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(scope.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(quota.get().to_be_bytes());
-    digest.update(period.millis().to_be_bytes());
-    digest.update(burst_capacity.get().to_be_bytes());
-    PolicyFingerprint(digest.finalize().into())
-}
-
-const fn div_ceil_u128(numerator: u128, denominator: u128) -> u128 {
-    numerator / denominator
-        + if numerator.is_multiple_of(denominator) {
-            0
-        } else {
-            1
-        }
 }
 
 /// An invalid fixed-window policy configuration.
