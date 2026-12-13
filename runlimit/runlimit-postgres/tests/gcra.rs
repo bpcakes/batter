@@ -222,6 +222,13 @@ async fn denial_rolls_back_every_member_and_returns_first_input_failure() {
     db.teardown().await;
 }
 
+fn contention_config() -> PostgresConfig {
+    // Up to 32 transactions intentionally queue on the same shard locks.
+    PostgresConfig::new()
+        .with_operation_timeout(Duration::from_secs(10))
+        .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn independent_replicas_and_opposite_batches_cannot_over_admit() {
@@ -231,7 +238,7 @@ async fn independent_replicas_and_opposite_batches_cannot_over_admit() {
     let barrier = Arc::new(Barrier::new(33));
     let mut tasks = Vec::new();
     for index in 0..32 {
-        let limiter = db.limiter();
+        let limiter = db.limiter().with_config(contention_config());
         let policy = policy.clone();
         let barrier = barrier.clone();
         tasks.push(tokio::spawn(async move {
@@ -256,6 +263,7 @@ async fn independent_replicas_and_opposite_batches_cannot_over_admit() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn shard_capacity_is_atomic_enforced_in_shadow_and_existing_rows_remain_usable() {
     let db = Database::new().await;
+    db.freeze_time().await;
     let policy = policy(1, 1000, 3).with_quota_mode(QuotaMode::Shadow);
     let limiter = db.limiter().with_config(
         PostgresConfig::new()
@@ -289,11 +297,9 @@ async fn concurrent_new_subjects_cannot_exceed_capacity() {
     let policy = Arc::new(policy(1, 1000, 3));
     let mut tasks = Vec::new();
     for id in 0..24 {
-        let limiter = db.limiter().with_config(
-            PostgresConfig::new()
-                .with_maximum_rows_per_shard(2)
-                .unwrap(),
-        );
+        let limiter = db
+            .limiter()
+            .with_config(contention_config().with_maximum_rows_per_shard(2).unwrap());
         let policy = policy.clone();
         tasks.push(tokio::spawn(async move {
             limiter
@@ -656,11 +662,13 @@ async fn database_ceiling_enforces_bounds_even_for_direct_inserts() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     let db = Database::new().await;
-    // Only the deferred trigger should outlast the default operation budget.
     sqlx::raw_sql(
-        "CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        "CREATE TABLE commit_gate (id integer);
+         CREATE SEQUENCE commit_attempts;
+         CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
          BEGIN
-             PERFORM pg_catalog.pg_sleep(10);
+             PERFORM pg_catalog.nextval('commit_attempts');
+             PERFORM 1 FROM commit_gate;
              RETURN NEW;
          END $$;
          CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON runlimit_gcra
@@ -669,6 +677,11 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     .execute(&db.pool)
     .await
     .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE commit_gate IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     let observer = Arc::new(RecordingObserver::default());
@@ -690,6 +703,13 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
         )]
     );
     assert_eq!(db.row_count().await, 0);
+    // Sequence increments survive rollback, so a replay is visible even if both commits time out.
+    let attempts: (i64, bool) = sqlx::query_as("SELECT last_value, is_called FROM commit_attempts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, (1, true));
+    blocker.rollback().await.unwrap();
     db.teardown().await;
 }
 
@@ -711,7 +731,7 @@ async fn cancellation_before_admission_cannot_late_commit() {
     });
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let waiters: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT capacity_shard, row_count, observed_at_ms FROM runlimit_gcra_shards%'")
+            let waiters: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'SELECT capacity_shard, row_count, observed_at_ms FROM runlimit_gcra_shards%'")
                 .fetch_one(&db.admin_pool).await.unwrap();
             if waiters > 0 { break; }
             tokio::task::yield_now().await;

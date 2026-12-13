@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::Connection as _;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
@@ -358,7 +359,7 @@ struct RollbackCase {
 
 impl RollbackCase {
     async fn new(label: &str, shard: u8, config: PostgresConfig) -> Self {
-        let db = isolated_fixed_window(2).await;
+        let db = isolated_fixed_window(1).await;
         let limiter = db.fixed_window_limiter().with_config(config);
         let policy = unique_policy(label, 10, Duration::from_mins(1));
         let subject = key_in_capacity_shard(&policy, shard, 1);
@@ -471,6 +472,15 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
     .execute(&case.db.admin_pool)
     .await
     .expect("restore the migration-defined usage type");
+    // PostgreSQL cannot reuse the prepared RETURNING plan across a result type change.
+    case.db
+        .pool
+        .acquire()
+        .await
+        .expect("reacquire the sole session")
+        .clear_cached_statements()
+        .await
+        .expect("clear the temporary numeric result type");
 
     case.assert_recovered().await;
 }

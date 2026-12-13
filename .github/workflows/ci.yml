@@ -60,10 +60,12 @@ jobs:
           POSTGRES_USER: runlimit
           POSTGRES_PASSWORD: runlimit
           POSTGRES_DB: runlimit
+          PGDATA: /var/lib/postgresql/ci
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U runlimit -d runlimit"
+          --tmpfs /var/lib/postgresql/ci:rw,size=512m
+          --health-cmd "pg_isready -h 127.0.0.1 -U runlimit -d runlimit"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
@@ -87,8 +89,21 @@ jobs:
       - name: Execute native PostgreSQL tests with default and all features
         if: steps.reuse.outcome == 'skipped'
         run: |
-          cargo test -p runlimit-postgres --tests --locked -- --ignored --test-threads=1
-          cargo test -p runlimit-postgres --tests --all-features --locked -- --ignored --test-threads=1
+          # Separate databases isolate the default schema and advisory locks.
+          docker exec "${{ job.services.postgres.id }}" createdb -U runlimit runlimit_all
+          # Keep libtest's partial lines from mixing the two feature runs.
+          defaults_log=$(mktemp)
+          trap 'rm -f "$defaults_log"' EXIT
+          cargo test -p runlimit-postgres --tests --locked -- --ignored --test-threads=1 >"$defaults_log" 2>&1 &
+          defaults=$!
+          status=0
+          echo "Runlimit PostgreSQL with all features"
+          RUNLIMIT_POSTGRES_TEST_DATABASE_URL="${RUNLIMIT_POSTGRES_TEST_DATABASE_URL}_all" \
+            cargo test -p runlimit-postgres --tests --all-features --locked -- --ignored --test-threads=1 || status=$?
+          wait "$defaults" || status=$?
+          echo "Runlimit PostgreSQL with default features"
+          cat "$defaults_log"
+          exit "$status"
 
   subprocess-macos:
     needs: plan

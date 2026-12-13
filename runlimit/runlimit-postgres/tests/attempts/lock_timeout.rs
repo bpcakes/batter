@@ -40,8 +40,7 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
         .await
         .expect("hold attempt shard advisory lock");
 
-    let lock_error = limiter
-        .admit(subject)
+    let lock_error = TimeoutProbe::server_response(limiter.admit(subject))
         .await
         .expect_err("held attempt shard lock must trigger 55P03");
     probe.assert_check_lock(&lock_error).await;
@@ -61,8 +60,7 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
     .await
     .expect("install slow attempt insert trigger");
 
-    let stmt_error = limiter
-        .admit(subject)
+    let stmt_error = TimeoutProbe::server_response(limiter.admit(subject))
         .await
         .expect_err("slow attempt insert must trigger 57014");
     probe
