@@ -129,33 +129,19 @@ impl App {
             KeyCode::Char('f') if matches!(self.current_frame.screen, Screen::Queue) => {
                 Some(self.transition_queue_status_filter(self.queue_filter.next()))
             }
-            KeyCode::Char('1') => {
-                self.navigate_top(TopScreen::Dashboard);
+            KeyCode::Char(digit @ '1'..='9') => {
+                let index = digit as usize - '1' as usize;
+                self.navigate_top(*TopScreen::ALL.get(index)?);
                 Some(true)
             }
-            KeyCode::Char('2') => {
-                self.navigate_top(TopScreen::Queue);
-                Some(true)
-            }
-            KeyCode::Char('3') => {
-                self.navigate_top(TopScreen::Workflows);
-                Some(true)
-            }
-            KeyCode::Char('4') => {
-                self.navigate_top(TopScreen::Definitions);
-                Some(true)
-            }
-            KeyCode::Tab => {
-                let next =
-                    top_screen_from_index((self.top_screen_index() + 1) % Self::TOP_SCREEN_COUNT);
-                self.navigate_top(next);
-                Some(true)
-            }
-            KeyCode::BackTab => {
-                let next = top_screen_from_index(
-                    (self.top_screen_index() + Self::TOP_SCREEN_COUNT - 1) % Self::TOP_SCREEN_COUNT,
-                );
-                self.navigate_top(next);
+            KeyCode::Tab | KeyCode::BackTab => {
+                let count = TopScreen::ALL.len();
+                let step = if key.code == KeyCode::Tab {
+                    1
+                } else {
+                    count - 1
+                };
+                self.navigate_top(TopScreen::ALL[(self.top_screen_index() + step) % count]);
                 Some(true)
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -268,15 +254,6 @@ impl App {
     }
 }
 
-fn top_screen_from_index(index: usize) -> TopScreen {
-    match index {
-        0 => TopScreen::Dashboard,
-        1 => TopScreen::Queue,
-        2 => TopScreen::Workflows,
-        _ => TopScreen::Definitions,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -295,6 +272,35 @@ mod tests {
         let line = app.status_line(status);
         assert!(line.contains("database unreachable"), "{line}");
         assert!(!line.contains("Auto-refresh resumed"), "{line}");
+    }
+
+    #[test]
+    fn status_messages_are_truncated_by_character() {
+        let mut app = test_app();
+        let prefix = "猫".repeat(52);
+        app.last_error = Some(format!("{prefix}!"));
+        assert!(
+            app.status_line(Default::default())
+                .ends_with(&format!("{prefix}…"))
+        );
+    }
+
+    #[test]
+    fn numeric_shortcuts_and_tab_cycles_agree_with_rendered_titles() {
+        let mut app = test_app();
+        let titles = ["Dashboard", "Queue", "Workflows", "Definitions"];
+        assert_eq!(TopScreen::ALL.map(TopScreen::title), titles);
+        for (index, digit) in "1234".chars().enumerate() {
+            assert!(app.handle_key(key(KeyCode::Char(digit))));
+            assert_eq!(app.top_screen_index(), index);
+            assert_eq!(app.screen_title(), titles[index]);
+            assert!(app.handle_key(key(KeyCode::Tab)));
+            assert_eq!(app.top_screen_index(), (index + 1) % TopScreen::ALL.len());
+            assert!(app.handle_key(key(KeyCode::BackTab)));
+            assert_eq!(app.top_screen_index(), index);
+        }
+        assert!(!app.handle_key(key(KeyCode::Char('5'))));
+        assert_eq!(app.top_screen(), TopScreen::Definitions);
     }
 
     enum ExpectedAction {
