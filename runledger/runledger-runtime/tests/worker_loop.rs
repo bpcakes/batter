@@ -1,3 +1,7 @@
+#[path = "support/counting.rs"]
+mod counting;
+use counting::CountingHandler;
+
 #[path = "support/worker.rs"]
 mod worker_fixture;
 use self::worker_fixture::{persisted_job, worker_config};
@@ -82,18 +86,16 @@ struct BlockingHandler {
     release: Arc<Notify>,
 }
 
-struct CountingHandler {
-    job_type: JobType<'static>,
-    runs: Arc<AtomicUsize>,
+fn register_counter(registry: &mut JobRegistry, job_type: JobType<'static>) -> Arc<AtomicUsize> {
+    let handler = CountingHandler::new(job_type);
+    let runs = Arc::clone(&handler.runs);
+    registry.register(handler);
+    runs
 }
 
 fn counting_registry(job_type: JobType<'static>) -> (JobRegistry, Arc<AtomicUsize>) {
-    let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(CountingHandler {
-        job_type,
-        runs: runs.clone(),
-    });
+    let runs = register_counter(&mut registry, job_type);
     (registry, runs)
 }
 
@@ -126,22 +128,6 @@ impl JobHandler for BlockingHandler {
     ) -> Result<JobCompletion, JobFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
-        Ok(JobCompletion::success())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for CountingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        self.job_type
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
         Ok(JobCompletion::success())
     }
 }
@@ -702,26 +688,16 @@ async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
 async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_failing() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_progress_starvation", 8).await;
 
-    register_jobs(
-        &pool,
-        &[
-            JobType::new("jobs.test.poison_progress_failure"),
-            JobType::new("jobs.test.healthy_after_poison"),
-        ],
-        3,
-        30,
-    )
-    .await;
+    let poison_type = JobType::new("jobs.test.poison_progress_failure");
+    let healthy_type = JobType::new("jobs.test.healthy_after_poison");
+    register_jobs(&pool, &[poison_type, healthy_type], 3, 30).await;
 
     let poison_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
             priority: Some(200),
             idempotency_key: Some("poison-progress-failure"),
-            ..queued_job(
-                JobType::new("jobs.test.poison_progress_failure"),
-                &json!({"kind":"poison"}),
-            )
+            ..queued_job(poison_type, &json!({"kind":"poison"}))
         },
     )
     .await
@@ -732,10 +708,7 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
         &JobEnqueue {
             priority: Some(100),
             idempotency_key: Some("healthy-after-poison"),
-            ..queued_job(
-                JobType::new("jobs.test.healthy_after_poison"),
-                &json!({"kind":"healthy"}),
-            )
+            ..queued_job(healthy_type, &json!({"kind":"healthy"}))
         },
     )
     .await
@@ -743,17 +716,9 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
 
     fail_stage_changed_inserts_for_job(&pool, poison_job_id).await;
 
-    let poison_runs = Arc::new(AtomicUsize::new(0));
-    let healthy_runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(CountingHandler {
-        job_type: JobType::new("jobs.test.poison_progress_failure"),
-        runs: poison_runs.clone(),
-    });
-    registry.register(CountingHandler {
-        job_type: JobType::new("jobs.test.healthy_after_poison"),
-        runs: healthy_runs.clone(),
-    });
+    let poison_runs = register_counter(&mut registry, poison_type);
+    let healthy_runs = register_counter(&mut registry, healthy_type);
 
     let config = JobsConfig {
         poll_interval: Duration::from_secs(3),

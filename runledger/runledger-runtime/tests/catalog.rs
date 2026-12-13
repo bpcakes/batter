@@ -1,25 +1,32 @@
+#[path = "support/counting.rs"]
+mod counting;
+use counting::CountingHandler;
+
+#[path = "support/supervisor.rs"]
+mod supervisor_fixture;
+use supervisor_fixture::{assert_processed_once, supervisor_config};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use runledger_core::jobs::{
-    JobCompletion, JobContext, JobFailure, JobStage, JobStatus, JobType, WorkflowBuildError,
+    JobCompletion, JobContext, JobFailure, JobStage, JobType, WorkflowBuildError,
 };
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionRecord, JobDefinitionUpdate, enqueue_job, get_job_by_id,
-    get_job_definition_by_type, update_job_definition, upsert_job_schedule,
+    JobDefinitionRecord, JobDefinitionUpdate, enqueue_job, get_job_definition_by_type,
+    update_job_definition, upsert_job_schedule,
 };
 use runledger_runtime::Supervisor;
 use runledger_runtime::catalog::{
     CatalogError, CatalogJobEnqueueInput, CatalogJobScheduleInput, JobCatalog, JobCatalogDefaults,
     JobCatalogDefinitionOverrides, JobCatalogSyncReport,
 };
-use runledger_runtime::config::JobsConfig;
 use runledger_runtime::registry::JobHandler;
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use runledger_test_support::{
@@ -30,32 +37,8 @@ use runledger_test_support::{
 const CATALOG_TEST_JOB: &str = "jobs.test.catalog";
 const CATALOG_OTHER_JOB: &str = "jobs.catalog.other";
 
-struct CountingHandler {
-    job_type: &'static str,
-    runs: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl JobHandler for CountingHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::success())
-    }
-}
-
 fn handler(job_type: &'static str) -> CountingHandler {
-    CountingHandler {
-        job_type,
-        runs: Arc::default(),
-    }
+    CountingHandler::new(JobType::new(job_type))
 }
 
 fn test_catalog() -> JobCatalog {
@@ -106,19 +89,6 @@ impl JobHandler for ChangingIdentityHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         Ok(JobCompletion::success())
-    }
-}
-
-fn test_config() -> JobsConfig {
-    JobsConfig {
-        worker_id: "catalog-test-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 4,
-        lease_ttl_seconds: 10,
-        max_global_concurrency: 4,
-        reaper_interval: Duration::from_millis(50),
-        schedule_poll_interval: Duration::from_millis(50),
-        reaper_retry_delay_ms: 1_000,
     }
 }
 
@@ -246,7 +216,7 @@ async fn supervisor_with_catalog_processes_enqueued_job_after_sync() {
         })
         .expect("catalog enqueue input");
 
-    let supervisor = Supervisor::builder(&pool, test_config())
+    let supervisor = Supervisor::builder(&pool, supervisor_config("catalog-test-worker"))
         .expect("supervisor builder has runtime")
         .with_catalog(&catalog)
         .build()
@@ -256,36 +226,7 @@ async fn supervisor_with_catalog_processes_enqueued_job_after_sync() {
         .await
         .expect("enqueue catalog job");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let job = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("load job")
-            .expect("job exists");
-        if job.status == JobStatus::Succeeded {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for catalog job; last status {:?}",
-            job.status
-        );
-        sleep(Duration::from_millis(25)).await;
-    }
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let budget = runledger_runtime::RuntimeShutdownBudget::new(
-        Duration::from_secs(10),
-        Duration::from_secs(1),
-    )
-    .expect("valid shutdown budget");
-    assert!(
-        matches!(
-            supervisor.shutdown_report(budget).await.classify(),
-            runledger_runtime::RuntimeSettlement::Clean(_)
-        ),
-        "supervisor shutdown"
-    );
+    assert_processed_once(&pool, job_id, &runs, supervisor).await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
