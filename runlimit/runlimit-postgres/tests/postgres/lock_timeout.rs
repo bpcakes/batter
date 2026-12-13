@@ -1,12 +1,9 @@
 use std::time::Duration;
 
-use runlimit_core::{Check, ConsumptionStatus, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey};
-use runlimit_postgres::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig,
-    PostgresLimiter,
-};
+use runlimit_core::{Check, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey};
+use runlimit_postgres::{CheckPhase, CleanupPhase, MaintenanceError, PostgresLimiter};
 
-use crate::support::{IsolatedSchema, backend_pid, source_sqlstate};
+use crate::support::{IsolatedSchema, timeout::TimeoutProbe};
 
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
@@ -16,8 +13,7 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
         .migrate()
         .await
         .expect("migrate fixed-window schema");
-    let tested_pool = db.additional_pool(1).await;
-    let pid_before = backend_pid(&tested_pool).await;
+    let probe = TimeoutProbe::new(&mut db).await;
 
     let fixed_policy = FixedWindowPolicy::new(
         PolicyId::new("callback").expect("valid policy id"),
@@ -29,17 +25,14 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
     let subject = SubjectKey::from_digest([0x44; 32]);
     let check = Check::new(subject.bind(&fixed_policy));
 
-    let seeded = PostgresLimiter::new(tested_pool.clone(), db.limiter_schema())
+    let seeded = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
         .check(&check)
         .await
         .expect("seed counter row");
     assert!(seeded.permits_request());
 
-    let timeout_config = PostgresConfig::new()
-        .with_operation_timeout(Duration::from_secs(1))
-        .expect("valid operation timeout");
-    let limiter =
-        PostgresLimiter::new(tested_pool.clone(), db.limiter_schema()).with_config(timeout_config);
+    let limiter = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
+        .with_config(TimeoutProbe::config());
 
     let mut blocker = db.pool.begin().await.expect("begin row lock blocker");
     sqlx::query(
@@ -52,29 +45,7 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
     .await
     .expect("hold counter row lock");
 
-    let lock_error = limiter
-        .check(&check)
-        .await
-        .expect_err("held row lock must trigger 55P03");
-    assert!(matches!(lock_error, CheckError::DefinitelyNotConsumed(_)));
-    assert_eq!(lock_error.consumption(), ConsumptionStatus::NotConsumed);
-    assert_eq!(source_sqlstate(&lock_error).as_deref(), Some("55P03"));
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
-
-    let batch_lock_error = limiter
-        .check_all(std::slice::from_ref(&check))
-        .await
-        .expect_err("held row lock must trigger 55P03 for batch");
-    assert!(matches!(
-        batch_lock_error,
-        BatchCheckError::Check(CheckError::DefinitelyNotConsumed(_))
-    ));
-    assert_eq!(
-        batch_lock_error.consumption(),
-        ConsumptionStatus::NotConsumed
-    );
-    assert_eq!(source_sqlstate(&batch_lock_error).as_deref(), Some("55P03"));
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe.assert_quota_locks(&limiter, &check).await;
 
     blocker.rollback().await.expect("release counter row lock");
 
@@ -92,17 +63,9 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
         .check(&check)
         .await
         .expect_err("slow update must trigger 57014");
-    assert_eq!(stmt_error.consumption(), ConsumptionStatus::NotConsumed);
-    assert!(matches!(
-        stmt_error,
-        CheckError::TimedOutBeforeCommit {
-            phase: CheckPhase::UpdatingCounters
-        }
-    ));
-    assert_eq!(source_sqlstate(&stmt_error), None);
-    assert_ne!(source_sqlstate(&lock_error), source_sqlstate(&stmt_error));
-    // Server-side 57014 keeps the connection reusable; Tokio's client timeout closes it.
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe
+        .assert_check_statement(&stmt_error, CheckPhase::UpdatingCounters)
+        .await;
 
     let used: i64 = sqlx::query_scalar(
         "SELECT used FROM runlimit_fixed_windows \
@@ -126,8 +89,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
         .migrate()
         .await
         .expect("migrate fixed-window schema");
-    let tested_pool = db.additional_pool(1).await;
-    let pid_before = backend_pid(&tested_pool).await;
+    let probe = TimeoutProbe::new(&mut db).await;
 
     let fixed_policy = FixedWindowPolicy::new(
         PolicyId::new("cleanup").expect("valid policy id"),
@@ -137,7 +99,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
     )
     .expect("valid fixed-window policy");
     let check = Check::new(SubjectKey::from_digest([0x55; 32]).bind(&fixed_policy));
-    PostgresLimiter::new(tested_pool.clone(), db.limiter_schema())
+    PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
         .check(&check)
         .await
         .expect("seed counter row");
@@ -150,11 +112,8 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
     .await
     .expect("expire counter row");
 
-    let timeout_config = PostgresConfig::new()
-        .with_operation_timeout(Duration::from_secs(1))
-        .expect("valid operation timeout");
-    let limiter =
-        PostgresLimiter::new(tested_pool.clone(), db.limiter_schema()).with_config(timeout_config);
+    let limiter = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
+        .with_config(TimeoutProbe::config());
 
     let mut blocker = db.pool.begin().await.expect("begin table lock blocker");
     sqlx::query("LOCK TABLE runlimit_fixed_windows IN ACCESS EXCLUSIVE MODE")
@@ -168,8 +127,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
         .expect_err("held table lock must trigger 55P03");
     assert!(matches!(lock_error, MaintenanceError::Database(_)));
     assert!(!lock_error.may_have_removed_rows());
-    assert_eq!(source_sqlstate(&lock_error).as_deref(), Some("55P03"));
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe.assert_lock(&lock_error).await;
 
     blocker.rollback().await.expect("release table lock");
 
@@ -194,10 +152,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
             phase: CleanupPhase::DeletingExpiredWindows
         }
     ));
-    assert_eq!(source_sqlstate(&stmt_error), None);
-    assert_ne!(source_sqlstate(&lock_error), source_sqlstate(&stmt_error));
-    // Reusing the same backend proves PostgreSQL's 57014 fired before Tokio's client timeout.
-    assert_eq!(backend_pid(&tested_pool).await, pid_before);
+    probe.assert_statement(&stmt_error).await;
 
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM runlimit_fixed_windows")
         .fetch_one(&db.pool)

@@ -1446,12 +1446,7 @@ EXECUTE FUNCTION {schema}.corrupt_returned_usage();
         .check(&Check::new(subject.bind(&policy)))
         .await
         .expect_err("usage above the policy limit is a storage invariant failure");
-    let CheckError::StorageInvariant(invariant) = &error else {
-        panic!("expected a storage invariant");
-    };
-    assert_eq!(invariant.detail(), "stored usage exceeds its policy limit");
-    assert!(std::error::Error::source(invariant).is_none());
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::assert_semantic_invariant(&error, "stored usage exceeds its policy limit");
     assert!(!counter_exists(&pool, &policy, subject).await);
     assert_eq!(capacity_row_count(&pool, i16::from(shard)).await, 0);
 
@@ -1506,18 +1501,7 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
         .check(&Check::new(subject.bind(&policy)))
         .await
         .expect_err("an undecodable returned field is a storage invariant failure");
-    let CheckError::StorageInvariant(invariant) = &error else {
-        panic!("expected a storage invariant");
-    };
-    assert_eq!(
-        invariant.detail(),
-        "batch update returned undecodable usage"
-    );
-    assert!(
-        std::error::Error::source(invariant)
-            .is_some_and(|source| source.downcast_ref::<sqlx::Error>().is_some())
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::assert_decode_invariant(&error, "batch update returned undecodable usage");
     assert!(!counter_exists(&pool, &policy, subject).await);
     assert_eq!(capacity_row_count(&pool, i16::from(shard)).await, 0);
 
@@ -2577,21 +2561,7 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
         .expect("bounded check")
         .expect("request task")
         .expect_err("row remains locked");
-    // Server lock_timeout and the client deadline can still race under load on a tight budget.
-    assert!(
-        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
-            || matches!(
-                &error,
-                CheckError::DefinitelyNotConsumed(cause)
-                    if cause
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .as_deref()
-                        == Some("55P03")
-            ),
-        "unexpected row lock timeout error: {error:?}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::timeout::assert_lock_deadline(&error);
     tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock')")
@@ -2654,21 +2624,7 @@ FOR UPDATE
         .check(&check)
         .await
         .expect_err("row lock must outlive the operation deadline");
-    // Server lock_timeout and the client deadline can still race under load on a tight budget.
-    assert!(
-        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
-            || matches!(
-                &error,
-                CheckError::DefinitelyNotConsumed(cause)
-                    if cause
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .as_deref()
-                        == Some("55P03")
-            ),
-        "unexpected row lock timeout error: {error:?}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::timeout::assert_lock_deadline(&error);
 
     let probe: i32 = tokio::time::timeout(
         Duration::from_millis(500),

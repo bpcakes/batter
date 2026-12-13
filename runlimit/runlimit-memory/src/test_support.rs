@@ -9,32 +9,12 @@ use runlimit_core::{
     PolicyId, QuotaDenial, ScopeId, SubjectKey,
 };
 
-use crate::{
-    Clock, MemoryStoreStats, PoisonedShardError, shards::QuotaAlgorithm, shell::StoreShell,
-};
+use crate::{MemoryStoreStats, PoisonedShardError, shards::QuotaAlgorithm, shell::StoreShell};
 
-#[derive(Clone, Default)]
-pub(crate) struct ManualClock(Arc<Mutex<Duration>>);
+pub(crate) mod attempts;
+mod clock;
 
-impl ManualClock {
-    pub(crate) fn at(now: Duration) -> Self {
-        Self(Arc::new(Mutex::new(now)))
-    }
-
-    pub(crate) fn advance(&self, duration: Duration) {
-        *self.0.lock().unwrap() += duration;
-    }
-
-    pub(crate) fn set(&self, now: Duration) {
-        *self.0.lock().unwrap() = now;
-    }
-}
-
-impl Clock for ManualClock {
-    fn now(&self) -> Duration {
-        *self.0.lock().unwrap()
-    }
-}
+pub(crate) use clock::ManualClock;
 
 fn capacity(value: u64) -> Capacity {
     Capacity::new(value).unwrap()

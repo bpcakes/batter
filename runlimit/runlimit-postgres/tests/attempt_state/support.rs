@@ -1,4 +1,4 @@
-use crate::schema::IsolatedSchema;
+use crate::support::IsolatedSchema;
 use runlimit_core::{
     PolicyId, QuotaPeriod, ScopeId,
     attempts::{
@@ -8,7 +8,6 @@ use runlimit_core::{
 };
 use runlimit_memory::Clock;
 use std::{
-    ops::Deref,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -96,20 +95,11 @@ pub fn policy() -> AttemptPolicy {
     .unwrap()
 }
 
-pub struct Database(IsolatedSchema);
-impl Deref for Database {
-    type Target = IsolatedSchema;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+pub async fn database() -> IsolatedSchema {
+    IsolatedSchema::with_attempts("attempt_state", 2).await
 }
-impl Database {
-    pub async fn new() -> Self {
-        let schema = IsolatedSchema::create("attempt_state", 2).await;
-        schema.attempt_limiter().migrate().await.unwrap();
-        Self(schema)
-    }
+
+impl IsolatedSchema {
     pub async fn advance(&self, minutes: i64) {
         sqlx::query(
             "UPDATE runlimit_attempts SET last_failure_ms=last_failure_ms-$1,\
@@ -119,8 +109,5 @@ impl Database {
         .execute(&self.pool)
         .await
         .unwrap();
-    }
-    pub async fn close(self) {
-        self.0.teardown().await;
     }
 }

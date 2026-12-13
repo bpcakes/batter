@@ -636,21 +636,7 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
         .await
         .unwrap();
     let error = limiter.check(&check).await.unwrap_err();
-    // Server lock_timeout and the client deadline can still race under load on a tight budget.
-    assert!(
-        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
-            || matches!(
-                &error,
-                CheckError::DefinitelyNotConsumed(cause)
-                    if cause
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .as_deref()
-                        == Some("55P03")
-            ),
-        "unexpected shard lock timeout error: {error:?}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::timeout::assert_lock_deadline(&error);
     blocker.rollback().await.unwrap();
     assert_eq!(db.row_count().await, 0);
     // Admission after the blocker is gone is not a timing assertion, so it uses
