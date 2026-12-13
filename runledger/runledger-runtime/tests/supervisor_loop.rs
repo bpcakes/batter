@@ -1,10 +1,6 @@
-#[path = "support/counting.rs"]
-mod counting;
-use counting::CountingHandler;
+use crate::counting::CountingHandler;
 
-#[path = "support/supervisor.rs"]
-mod supervisor_fixture;
-use supervisor_fixture::{assert_processed_once, supervisor_config};
+use crate::supervisor_fixture::{assert_processed_once, supervisor_config};
 
 #[path = "support/jobs.rs"]
 mod test_jobs;

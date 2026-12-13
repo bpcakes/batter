@@ -1,8 +1,8 @@
 use super::*;
 
 pub fn process_contracts() {
-    let (stdout_reader, stdout_writer) = io::pipe().unwrap();
-    let (stderr_reader, stderr_writer) = io::pipe().unwrap();
+    let (stdout_reader, stdout_writer) = with_spawn_lock(io::pipe).unwrap();
+    let (stderr_reader, stderr_writer) = with_spawn_lock(io::pipe).unwrap();
     let mut command = Command::new("/bin/true");
     command.stdout(stdout_writer).stderr(stderr_writer);
     let mut starts = 0;

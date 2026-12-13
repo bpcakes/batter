@@ -44,15 +44,18 @@ REFERENCE_RUNNER_TESTS = [sys.executable, "-m", "unittest", "discover", "-s", "s
                           "-p", "test_reference_live.py", "-v"]
 SQLX_RUNNER_TESTS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                      "-p", "test_sqlx_live.py", "-v"]
-RUNLIMIT_FEATURES = [sys.executable, "scripts/check_runlimit_features.py"]
+# Standalone consumers build their own dependency trees outside our workspace
+# profiles. Keep debug assertions but omit debug info from those private builds.
+CONSUMER_PYTHON = ["env", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0", sys.executable]
+RUNLIMIT_FEATURES = [*CONSUMER_PYTHON, "scripts/check_runlimit_features.py"]
 RUNLEDGER_GRAPH = [sys.executable, "scripts/check_runledger_workspace.py"]
 RUNLEDGER_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                       "-p", "test_runledger_workspace.py", "-v"]
-RUNLEDGER_CONSUMER = [sys.executable, "scripts/check_runledger_consumer.py"]
+RUNLEDGER_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_runledger_consumer.py"]
 RUNLEDGER_TOOL_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                           "-p", "test_runledger_tools.py", "-v"]
-RUNLIMIT_CONSUMER = [sys.executable, "scripts/check_runlimit_consumer.py"]
-SINGLE_FACADE_CONSUMER = [sys.executable, "scripts/check_single_facade_consumer.py"]
+RUNLIMIT_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_runlimit_consumer.py"]
+SINGLE_FACADE_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_single_facade_consumer.py"]
 SINGLE_FACADE_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                           "-p", "test_single_facade_consumer.py", "-v"]
 RUNLIMIT_CONSUMER_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
@@ -62,9 +65,9 @@ RUNLIMIT_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "script
                      "-p", "test_runlimit_workspace.py", "-v"]
 RUNLIMIT_DEFAULT = ["cargo", "test", "-p", "runlimit-core", "-p", "runlimit-memory",
                     "-p", "runlimit-postgres", "-p", "runlimit-http", "-p", "runlimit-axum", "--locked"]
-FACADE_FEATURES = [sys.executable, "scripts/check_facade_features.py"]
+FACADE_FEATURES = [*CONSUMER_PYTHON, "scripts/check_facade_features.py"]
 OUTBOUND_MEASUREMENTS = [sys.executable, "scripts/measure_outbound_http.py", "--check"]
-FACADE_CACHE_CONTROLS = [sys.executable, "scripts/test_facade_features.py", "-v"]
+FACADE_CACHE_CONTROLS = [*CONSUMER_PYTHON, "scripts/test_facade_features.py", "-v"]
 
 # Cargo uplifts one debug executable per binary target, and reference-service
 # integration tests spawn it through CARGO_BIN_EXE_*. Cargo releases the build
@@ -111,7 +114,7 @@ def _scheduled(planned):
     return planned
 
 
-def parts():
+def parts(*, split_release=False):
     """Map each part to ordered batches; a failed batch stops only its own part.
 
     Focused runs use these batches directly. Each batch uses the bounded process
@@ -119,13 +122,17 @@ def parts():
     that uplift one binary under different feature selections are kept in
     different batches; `_scheduled` refuses a plan that pairs them again.
     """
+    # The workspace and hostile configuration runs uplift the same reference
+    # executable. Only the independent release build can move to another runner.
+    build = (["workspace-tests", "reference-runner-controls"], [WORKSPACE_TESTS, REFERENCE_RUNNER_TESTS])
+    hostile = (["configuration-hostile-environment"], [HOSTILE_CONFIGURATION])
+    release = (["release-future-sizes"], [FUTURE_SIZE_RELEASE])
+    if split_release:
+        workspace = {"workspace-debug": [build, hostile], "release": [release]}
+    else:
+        workspace = {"workspace": [build, (hostile[0] + release[0], hostile[1] + release[1])]}
     return _scheduled({
-        # The all-feature workspace run and the default-feature reference tests
-        # both uplift the reference executable, so they never share a batch.
-        "workspace": [(["workspace-tests", "reference-runner-controls"],
-                       [WORKSPACE_TESTS, REFERENCE_RUNNER_TESTS]),
-                      (["configuration-hostile-environment", "release-future-sizes"],
-                       [HOSTILE_CONFIGURATION, FUTURE_SIZE_RELEASE])],
+        **workspace,
         # The outbound leaf's tests assert tight timing, so they run alone in
         # their own batch after its library check compiled with the others. The
         # shipped-feature example build excludes the dev-only control client,
@@ -136,15 +143,15 @@ def parts():
                                 (["outbound-shipped-features"], [OUTBOUND_SHIPPED_EXAMPLE]),
                                 (["at-rest-tests"], [AT_REST_TESTS])],
         "doctests": [(["doctests"], [DOC_TESTS])],
-        # Consumer builds use private target directories. The first two batches
-        # bound concurrent builds and keep shared facade cache users apart.
-        "consumers": [(["facade-feature-controls", "runledger-consumer", "runledger-workspace", "runledger-graph-controls"],
-                       [FACADE_FEATURES, RUNLEDGER_CONSUMER, RUNLEDGER_GRAPH, RUNLEDGER_CONTROLS]),
-                      (["facade-cache-controls", "runlimit-consumer", "runlimit-isolated-features", "runledger-tool-controls"],
-                       [FACADE_CACHE_CONTROLS, RUNLIMIT_CONSUMER, RUNLIMIT_FEATURES, RUNLEDGER_TOOL_CONTROLS]),
-                      # The single-facade consumer owns a PostgreSQL container and
-                      # a full facade build; keep other consumers out of its batch.
-                      (["single-facade-consumer"], [SINGLE_FACADE_CONSUMER])],
+        # The cache regression must run after the real facade feature checks.
+        "features": [(["facade-feature-controls", "runlimit-isolated-features"],
+                      [FACADE_FEATURES, RUNLIMIT_FEATURES]),
+                     (["facade-cache-controls"], [FACADE_CACHE_CONTROLS])],
+        "sources": [(["runledger-consumer", "runledger-workspace", "runledger-graph-controls"],
+                     [RUNLEDGER_CONSUMER, RUNLEDGER_GRAPH, RUNLEDGER_CONTROLS]),
+                    (["runlimit-consumer", "runledger-tool-controls"],
+                     [RUNLIMIT_CONSUMER, RUNLEDGER_TOOL_CONTROLS]),
+                    (["single-facade-consumer"], [SINGLE_FACADE_CONSUMER])],
         "runlimit": [(["runlimit-default", "runlimit-workspace"],
                       [RUNLIMIT_DEFAULT, RUNLIMIT_GRAPH])],
         "scripts": [(["runner-controls", "smoke-controls", "sqlx-runner-controls", "runlimit-controls"],
@@ -155,25 +162,33 @@ def parts():
     })
 
 
-CONSUMER_PARTS = {"consumers", "doctests", "runlimit"}
+CONSUMER_PARTS = {"sources", "doctests", "runlimit"}
 
 
 def selected_batches(planned, selected, jobs):
-    if jobs == 1 or set(selected) != CONSUMER_PARTS:
+    combined = set(selected) == CONSUMER_PARTS | {"features"}
+    consumers = set(selected) in (CONSUMER_PARTS, CONSUMER_PARTS | {"release"})
+    if jobs == 1 or not (combined or consumers):
         return [batch for part in selected for batch in planned[part]]
 
-    # These three parts build in independent directories; only the doctests
-    # and native default tests use the workspace target. Keep those apart, as
-    # well as the two Docker consumers and the two facade-feature cache users.
-    # Pair the expensive builds, leaving at most two of them active at a time.
+    # Use the source consumer target and workspace target at most once each
+    # per batch. The two Docker consumers must also run separately.
     commands = {label: command for part in selected for labels, batch in planned[part]
                 for label, command in zip(labels, batch)}
-    groups = [
-        ["facade-feature-controls", "runledger-consumer", "runledger-workspace", "runledger-graph-controls"],
-        ["runlimit-isolated-features", "runlimit-workspace", "facade-cache-controls", "runledger-tool-controls"],
-        ["runlimit-consumer", "runlimit-default"],
-        ["single-facade-consumer", "doctests"],
-    ]
+    if combined:
+        groups = [
+            ["facade-feature-controls", "runlimit-isolated-features", "doctests", "runledger-consumer"],
+            ["runlimit-consumer", "runlimit-workspace", "runlimit-default", "runledger-workspace"],
+            ["single-facade-consumer", "facade-cache-controls", "runledger-graph-controls", "runledger-tool-controls"],
+        ]
+    else:
+        groups = [
+            ["runledger-consumer", "runlimit-workspace", "runledger-workspace", "runledger-graph-controls"],
+            ["runlimit-consumer", "runlimit-default", "runledger-tool-controls"],
+            ["single-facade-consumer", "doctests"],
+        ]
+        if "release" in selected:
+            groups.append(["release-future-sizes"])
     batches = [(labels, [commands.pop(label) for label in labels]) for labels in groups]
     if commands:
         raise ValueError(f"combined schedule omitted checks: {sorted(commands)}")
@@ -182,8 +197,22 @@ def selected_batches(planned, selected, jobs):
 
 # Only these broad test runs are split. Each build and all its shards settle
 # before the next batch can replace an executable or start outbound wire tests.
-SHARDED = {"workspace-tests", "core-tests"}
+SHARDED = {"workspace-tests", "core-tests", "local-tests"}
 BATCH_TIMEOUT = 1500
+
+
+def default_jobs():
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return min(4, max(1, cpus or 1))
+
+
+def limit_shared_postgres(commands):
+    # Each test binary owns a connection budget. On an external server all
+    # those budgets compete for the same PostgreSQL connection slots.
+    if (len(commands) < 2 or not os.environ.get("RUNLEDGER_TEST_ADMIN_DATABASE_URL")
+            or "RUST_TEST_THREADS" in os.environ):
+        return commands
+    return [["env", f"RUST_TEST_THREADS={default_jobs()}", *command] for command in commands]
 
 
 def run_batch(labels, commands, timeout):
@@ -192,7 +221,8 @@ def run_batch(labels, commands, timeout):
                         cwd=ROOT, retain_tail=True)
 
 
-def run_part(batches, jobs):
+def run_part(batches, jobs, *, report=None):
+    report = report or render_outcomes
     for labels, commands in batches:
         timeout = BATCH_TIMEOUT
         split = next((i for i, label in enumerate(labels) if label in SHARDED), None)
@@ -204,34 +234,42 @@ def run_part(batches, jobs):
             build_labels[split] += "-build"
             outcomes = run_batch(build_labels, build_commands, timeout)
             build = outcomes[split]
-            render_outcomes(build_labels, outcomes, hide_success_stdout=(build_labels[split],))
+            report(build_labels, outcomes, hide_success_stdout=(build_labels[split],))
             if not all(outcome.ok for outcome in outcomes):
                 return 1
-            commands = test_shards(commands[split], build.stdout, jobs)
+            commands = limit_shared_postgres(test_shards(commands[split], build.stdout, jobs))
             labels = [f"{labels[split]}-{i + 1}" for i in range(len(commands))]
             timeout = deadline - monotonic()
             if timeout <= 0:
                 print("Test budget expired before Cargo shards could start", file=sys.stderr)
                 return 1
         outcomes = run_batch(labels, commands, timeout)
-        render_outcomes(labels, outcomes)
+        report(labels, outcomes)
         if not all(outcome.ok for outcome in outcomes):
             return 1
     return 0
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    planned = parts()
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="workspace includes workspace-debug and release, consumers includes features and sources")
+    batches = parts()
+    planned = {*batches, "consumers", "workspace-debug", "release"}
     parser.add_argument("part", nargs="+", choices=sorted(planned))
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     parser.add_argument("--jobs", type=int, choices=range(1, 5),
-                        default=min(4, max(1, (cpus or 1) // 2)),
+                        default=default_jobs(),
                         help="workspace/core test shards (1 also runs selected parts in their original order)")
     args = parser.parse_args()
-    if len(set(args.part)) != len(args.part):
+    if {"workspace-debug", "release"}.intersection(args.part):
+        if "workspace" in args.part:
+            parser.error("workspace already includes workspace-debug and release")
+        batches = parts(split_release=True)
+    selected = [name for part in args.part
+                for name in (("features", "sources") if part == "consumers" else (part,))]
+    if len(set(selected)) != len(selected):
         parser.error("select each matrix part only once")
-    return run_part(selected_batches(planned, args.part, args.jobs), args.jobs)
+    return run_part(selected_batches(batches, selected, args.jobs), args.jobs)
 
 
 if __name__ == "__main__":

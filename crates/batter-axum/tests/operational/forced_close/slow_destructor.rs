@@ -116,8 +116,10 @@ async fn cleanup_waits_for_a_slow_in_flight_handler_destructor_or_is_skipped() {
 }
 
 async fn slow_destructor(register: RegisterHttp, holder: Holder) {
-    destroyed_within_the_allowance(register, holder).await;
-    still_destroying_at_the_abort_deadline(register, holder).await;
+    tokio::join!(
+        destroyed_within_the_allowance(register, holder),
+        still_destroying_at_the_abort_deadline(register, holder)
+    );
 }
 
 async fn destroyed_within_the_allowance(register: RegisterHttp, holder: Holder) {

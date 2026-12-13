@@ -1,10 +1,6 @@
-#[path = "support/worker.rs"]
-mod worker_fixture;
-use self::worker_fixture::{persisted_job, worker_config};
+use crate::worker_fixture::{persisted_job, worker_config};
 
-#[path = "support/jobs.rs"]
-mod test_jobs;
-use test_jobs::{queued_job, register_jobs};
+use crate::test_jobs::{queued_job, register_jobs};
 
 use std::future::pending;
 use std::sync::atomic::{AtomicUsize, Ordering};

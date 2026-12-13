@@ -4,9 +4,8 @@ import argparse
 import json
 import os
 from pathlib import Path
-import tempfile
 
-from runledger_source import copy_source, external_sources, run, validate_consumer
+from runledger_source import consumer_source, consumer_target, external_sources, run, validate_consumer
 
 ROOT = Path(__file__).resolve().parent.parent
 ROUND_TRIP = "tests::shared_contract_transaction_and_worker_round_trip"
@@ -43,10 +42,9 @@ def main():
     locked = (ROOT / "Cargo.lock").read_bytes()
     metadata = json.loads(run([*cargo, "metadata", "--format-version", "1",
                                "--all-features", "--locked"], ROOT))
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "runledger-consumer"
-    with tempfile.TemporaryDirectory(prefix="batter-native-consumer-") as directory:
-        parent = Path(directory)
-        source = copy_source(ROOT, parent / "source")
+    target = consumer_target(metadata)
+    with consumer_source(ROOT, "batter-native-consumer") as source:
+        parent = source.parent
         if (source / ".git").exists():
             raise RuntimeError("source copy must not contain Git metadata")
         consumer = parent / "consumer"

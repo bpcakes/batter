@@ -12,16 +12,14 @@ pub(super) async fn backend(pool: &DbPool) -> i32 {
 }
 
 pub(super) async fn blocked_by(pool: &DbPool, waiter: i32, blocker: i32) -> bool {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-         WHERE datname = current_database() AND pid = $1
-           AND wait_event_type = 'Lock' AND $2 = ANY(pg_blocking_pids(pid)))",
-    )
-    .bind(waiter)
-    .bind(blocker)
-    .fetch_one(pool)
-    .await
-    .expect("observe blocker")
+    // Both PIDs belong to the fixture. A separate pg_stat_activity snapshot
+    // need not describe the same instant as the lock manager's blocker list.
+    sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+        .bind(waiter)
+        .bind(blocker)
+        .fetch_one(pool)
+        .await
+        .expect("observe blocker")
 }
 
 pub(super) async fn wait_blocked(pool: &DbPool, waiter: i32, blocker: i32) -> bool {

@@ -2,7 +2,7 @@
 mod commit;
 #[path = "intent_reconciliation/fixture.rs"]
 mod fixture;
-mod support;
+use crate::support;
 
 use fixture::*;
 use runledger_core::jobs::JobType;

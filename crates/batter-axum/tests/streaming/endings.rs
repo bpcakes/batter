@@ -159,7 +159,6 @@ impl Drop for EmptyBuffer {
 struct EndsWithSlowEmpty {
     polls: u8,
     slow: Slow,
-    blocks: Duration,
 }
 
 impl HttpBody for EndsWithSlowEmpty {
@@ -172,7 +171,7 @@ impl HttpBody for EndsWithSlowEmpty {
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         self.polls += 1;
         let destroying = match self.slow {
-            Slow::FrameDestructor => self.blocks,
+            Slow::FrameDestructor => super::support::SLOW_POLL,
             Slow::EndQuery => Duration::ZERO,
         };
         match self.polls {
@@ -187,7 +186,7 @@ impl HttpBody for EndsWithSlowEmpty {
     fn is_end_stream(&self) -> bool {
         if self.polls == 2 {
             match self.slow {
-                Slow::EndQuery => std::thread::sleep(self.blocks),
+                Slow::EndQuery => std::thread::sleep(super::support::SLOW_POLL),
                 Slow::FrameDestructor => tracing::info!("{END_ASKED_AFTER_SLOW_FRAME}"),
             }
         }
@@ -197,7 +196,6 @@ impl HttpBody for EndsWithSlowEmpty {
 
 #[test]
 fn a_final_empty_frame_answered_after_a_bound_is_not_a_clean_end() {
-    let blocks = Duration::from_millis(400);
     let cases = [(60_000, "idle_timeout"), (200, "deadline_exceeded")];
     for ((total, outcome), slow) in cases
         .into_iter()
@@ -217,11 +215,7 @@ fn a_final_empty_frame_answered_after_a_bound_is_not_a_clean_end() {
                         )
                         .unwrap();
                         admitted.into_streaming_response(budget, move |_scope| {
-                            Body::new(EndsWithSlowEmpty {
-                                polls: 0,
-                                slow,
-                                blocks,
-                            })
+                            Body::new(EndsWithSlowEmpty { polls: 0, slow })
                         })
                     }),
                 ),

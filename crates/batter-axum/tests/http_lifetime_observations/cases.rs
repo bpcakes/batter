@@ -244,9 +244,10 @@ async fn disconnect(case: &str, fixture: &Fixture, mut client: Client, capture: 
     } else {
         client.close();
     }
-    tokio::time::timeout(super::limits::DISCONNECT, async {
+    let deadline = tokio::time::Instant::now() + super::limits::DISCONNECT;
+    tokio::time::timeout_at(deadline, async {
         if case == "missing_disconnect_event" {
-            fixture.events.wait("never-disconnected").await;
+            wait_on_test_clock(deadline, fixture.events.wait("never-disconnected")).await;
         }
         fixture
             .events

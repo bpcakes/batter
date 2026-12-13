@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -293,7 +293,7 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
     let external_result = external_result.expect("external completion joins");
     assert!(
         job_reached_gate && synchronized && job_still_parked,
-        "interleaving must be observed before opening the gate"
+        "before opening the gate: job reached gate={job_reached_gate}, synchronized={synchronized}, job parked={job_still_parked}"
     );
     if returned_under_gate {
         assert!(matches!(&external_result, Err(Error::QueryError(error))

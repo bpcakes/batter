@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
-from scheduling_process import SignalAfterReady, run_process
+from scheduling_process import AfterReady, run_process
 
 
 READY = "PostgreSQL lifecycle ready"
@@ -28,7 +28,7 @@ def run_smoke(command, signum, *, startup_timeout=15, shutdown_timeout=25,
     return run_process(
         command, timeout=startup_timeout, output_limit=output_limit,
         reap_allowance=reap_allowance,
-        ready_signal=SignalAfterReady(READY.encode(), signum, shutdown_timeout),
+        after_ready=AfterReady(READY.encode(), shutdown_timeout, signum),
     )
 
 

@@ -9,7 +9,7 @@ mod policy;
 mod query_recorder;
 #[path = "atomic_runner/statement_budget.rs"]
 mod statement_budget;
-mod support;
+use crate::support;
 
 #[tokio::test]
 async fn intent_then_queue_runner_commits_or_rejects_as_one_unit() {

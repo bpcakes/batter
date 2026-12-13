@@ -2,13 +2,11 @@
 """Execute original native and facade quota consumers from a Git-free source copy."""
 import argparse
 import json
-import os
 from pathlib import Path
-import tempfile
 
 from check_runledger_consumer import selected_cargo
 from check_runlimit_workspace import NATIVE, validate_assets
-from runledger_source import copy_source, external_sources, run, validate_consumer
+from runledger_source import consumer_source, consumer_target, external_sources, run, validate_consumer
 
 ROOT = Path(__file__).resolve().parent.parent
 IDENTITIES = ('batter', 'batter-core', 'batter-sqlx', 'batter-axum', 'batter-runlimit',
@@ -47,10 +45,9 @@ def main():
     locked = (ROOT / 'Cargo.lock').read_bytes()
     metadata = json.loads(run([*cargo, 'metadata', '--format-version', '1',
                                '--all-features', '--locked'], ROOT))
-    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve() / 'runlimit-consumer'
-    with tempfile.TemporaryDirectory(prefix='batter-runlimit-consumer-') as directory:
-        parent = Path(directory)
-        source = copy_source(ROOT, parent / 'source')
+    target = consumer_target(metadata)
+    with consumer_source(ROOT, 'batter-runlimit-consumer') as source:
+        parent = source.parent
         if (source / '.git').exists():
             raise RuntimeError('consumer source copy contains Git metadata')
         validate_assets(source)

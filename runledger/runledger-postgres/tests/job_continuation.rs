@@ -17,7 +17,7 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::{Row, types::Uuid};
 
-mod support;
+use crate::support;
 
 use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
 

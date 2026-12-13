@@ -4,14 +4,13 @@ use runledger_postgres::{
 };
 use sqlx::{AssertSqlSafe, migrate::MigrateError};
 
-mod online_support;
-use online_support::{Harness, LAST_VERSION_BEFORE_CUTOVER, raw_apply_through, wait_for};
+use crate::online_support;
+use online_support::{Harness, LAST_VERSION_BEFORE_CUTOVER, wait_for};
 
 #[tokio::test]
 async fn both_entry_points_retain_independent_operation_and_unlock_failures() {
     for prepare in [false, true] {
-        let harness = Harness::fresh("online_unlock_causes").await;
-        raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+        let harness = Harness::through("online_unlock_causes", LAST_VERSION_BEFORE_CUTOVER).await;
         sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
             .bind(vec![0_u8; 48])
             .bind(LAST_VERSION_BEFORE_CUTOVER)

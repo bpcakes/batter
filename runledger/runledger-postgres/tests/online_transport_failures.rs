@@ -6,15 +6,13 @@ use runledger_postgres::{
     prepare_online_indexes_for_external_migrator,
 };
 
-mod online_support;
-#[path = "online_transport_failures/wire.rs"]
-mod online_wire;
-mod support;
+use crate::online_support;
+use crate::online_wire;
+use crate::support;
 
 use online_support::{
     Harness, LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
-    build_waits_for_writers, hold_writer_lock, index_catalog, raw_apply_through, sqlx_history,
-    wait_for,
+    build_waits_for_writers, hold_writer_lock, index_catalog, sqlx_history, wait_for,
 };
 use online_wire::{Fault, Relay};
 
@@ -92,8 +90,11 @@ async fn both_entrypoints_reject_an_already_ready_success_after_expiry() {
 }
 
 async fn restore_disconnect(cancel_build: bool) {
-    let harness = Harness::fresh("online_restore_disconnect").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_restore_disconnect",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let holder = if cancel_build {
         Some(hold_writer_lock(&harness.pool).await)
     } else {

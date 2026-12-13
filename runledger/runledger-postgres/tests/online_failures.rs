@@ -9,14 +9,14 @@ use runledger_postgres::{
 use sqlx::migrate::Migrate;
 use sqlx::{AssertSqlSafe, Connection};
 
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 
 use online_support::{
     Harness, LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, assert_lock_wait_expires, build_waits_for_writers,
     hold_writer_lock, index_catalog, migrate_with_profile_timeouts, migrate_with_short_timeouts,
-    migrate_with_transaction_timeout, raw_apply_through, sqlx_history, wait_for,
+    migrate_with_transaction_timeout, sqlx_history, wait_for,
 };
 use support::{migrate_profiled, verify_profiled};
 
@@ -55,8 +55,8 @@ async fn wait_for_backend_exit(pool: &sqlx::PgPool, pid: i32) {
 
 #[tokio::test]
 async fn cancelling_the_runner_releases_the_backend_and_lock_before_the_writer() {
-    let harness = Harness::fresh("online_disconnect").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness =
+        Harness::through("online_disconnect", LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });
@@ -87,8 +87,8 @@ async fn cancelling_the_runner_releases_the_backend_and_lock_before_the_writer()
 
 #[tokio::test]
 async fn a_failed_build_retains_the_acknowledged_migration_and_native_cause() {
-    let harness = Harness::fresh("online_build_error").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness =
+        Harness::through("online_build_error", LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });
@@ -138,8 +138,11 @@ async fn a_failed_build_retains_the_acknowledged_migration_and_native_cause() {
 
 #[tokio::test]
 async fn restricted_verifier_recognizes_hidden_build_progress_and_settled_interruption() {
-    let harness = Harness::fresh("online_restricted_progress").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_restricted_progress",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let role = format!("online_reader_{}", sqlx::types::Uuid::new_v4().simple());
     sqlx::raw_sql(AssertSqlSafe(format!(
         "CREATE ROLE {role}; GRANT USAGE ON SCHEMA public TO {role};
@@ -232,8 +235,11 @@ async fn restricted_verifier_recognizes_hidden_build_progress_and_settled_interr
 
 #[tokio::test]
 async fn verification_uses_the_migration_lock_for_invalid_indexes_without_build_progress() {
-    let harness = Harness::fresh("online_invalid_under_lock").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_invalid_under_lock",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let writer = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });
@@ -397,8 +403,11 @@ async fn external_preparation_exposes_the_same_typed_lock_wait_expiry() {
 
 #[tokio::test]
 async fn lock_wait_honors_the_profile_lock_timeout() {
-    let harness = Harness::fresh("online_idx_lock_timeout").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_lock_timeout",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     assert_lock_wait_expires(
         &harness,
         MigrationTimeoutSetting::Lock,
@@ -414,8 +423,11 @@ async fn lock_wait_honors_the_profile_lock_timeout() {
 
 #[tokio::test]
 async fn lock_wait_honors_the_profile_statement_timeout_when_lock_timeout_is_zero() {
-    let harness = Harness::fresh("online_idx_statement_timeout").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_statement_timeout",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     assert_lock_wait_expires(
         &harness,
         MigrationTimeoutSetting::Statement,
@@ -433,8 +445,11 @@ async fn lock_wait_honors_the_profile_statement_timeout_when_lock_timeout_is_zer
 
 #[tokio::test]
 async fn lock_wait_honors_the_profile_transaction_timeout_when_the_others_are_zero() {
-    let harness = Harness::fresh("online_idx_transaction_timeout").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_idx_transaction_timeout",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     assert_lock_wait_expires(&harness, MigrationTimeoutSetting::Transaction, Duration::from_millis(500), |pool| async move {
         migrate_with_transaction_timeout(&pool, Duration::from_millis(500)).await
     })
@@ -482,6 +497,7 @@ async fn a_lock_released_after_the_deadline_cannot_be_admitted_on_delayed_resump
     ready_rx.await.expect("holder acquired lock");
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_with_short_timeouts(&runner_pool).await });
+    // A substring search also matches earlier probes on idle pool connections.
     wait_for(
         "the runner to complete its first unsuccessful poll",
         || async {
@@ -489,7 +505,7 @@ async fn a_lock_released_after_the_deadline_cannot_be_admitted_on_delayed_resump
                 "SELECT EXISTS (
                 SELECT 1 FROM pg_catalog.pg_stat_activity
                 WHERE datname = current_database() AND pid <> pg_backend_pid()
-                  AND state = 'idle' AND query LIKE '%pg_try_advisory_lock%'
+                  AND state = 'idle' AND query = 'SELECT pg_catalog.pg_try_advisory_lock($1)'
              )",
             )
             .fetch_one(&harness.pool)
