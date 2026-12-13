@@ -306,6 +306,21 @@ class ShardTests(unittest.TestCase):
             controls.partition(unittest.TestSuite([test, test]), 4)
 
 
+    def test_only_general_discovery_permits_opt_in_skips(self):
+        class Optional(unittest.TestCase):
+            @unittest.skip("opt-in fixture")
+            def test_optional(self):
+                self.fail()
+
+        for allow_skips in (False, True):
+            tests = [Optional("test_optional")]
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(io.StringIO()):
+                code = controls.run_shard(tests, allow_skips=allow_skips)
+            self.assertEqual(code, 0 if allow_skips else 1)
+            self.assertIn(tests[0].id(), output.getvalue())
+
+
 class MatrixTests(unittest.TestCase):
     success = ProcessOutcome(0, b"", b"", 0, False, False, True, True, ())
     failure = ProcessOutcome(7, b"failure", b"", 0, False, False, True, True, ())
