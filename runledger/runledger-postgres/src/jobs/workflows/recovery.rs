@@ -9,7 +9,7 @@ use serde_json::Value;
 use sqlx::types::Uuid;
 
 use crate::jobs::transaction_isolation::{
-    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
+    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_executor,
     finish_owned_transaction,
 };
 use crate::{DbPool, DbTx, Error, QueryError, QueryErrorCategory, Result};
@@ -21,8 +21,8 @@ use super::super::workflow_types::{
 use super::enqueue::{enqueue_or_get_active_workflow_tx, enqueue_workflow_run_tx};
 use super::read::load_workflow_run_by_id_tx;
 use super::snapshot::{
-    StoredCanonicalWorkflowDependency, StoredCanonicalWorkflowStep,
-    deserialize_recovery_append_snapshot, deserialize_recovery_enqueue_snapshot,
+    CanonicalWorkflowDependency, CanonicalWorkflowStep, deserialize_recovery_append_snapshot,
+    deserialize_recovery_enqueue_snapshot,
 };
 
 #[derive(sqlx::FromRow)]
@@ -69,7 +69,7 @@ struct RecoveryBlueprint {
 }
 
 struct RecoveryStep {
-    canonical: StoredCanonicalWorkflowStep,
+    canonical: CanonicalWorkflowStep,
     source_state: RecoverySourceStepState,
 }
 
@@ -97,7 +97,7 @@ enum ValidatedRecoveryStepKind<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ValidatedRecoveryDependencies<'a>(&'a [StoredCanonicalWorkflowDependency]);
+struct ValidatedRecoveryDependencies<'a>(&'a [CanonicalWorkflowDependency]);
 
 #[derive(Clone, Copy, Debug)]
 struct ValidatedRecoveryDependency<'a> {
@@ -106,10 +106,7 @@ struct ValidatedRecoveryDependency<'a> {
 }
 
 impl<'a> ValidatedRecoveryDependencies<'a> {
-    fn validate(
-        step_key: &str,
-        dependencies: &'a [StoredCanonicalWorkflowDependency],
-    ) -> Result<Self> {
+    fn validate(step_key: &str, dependencies: &'a [CanonicalWorkflowDependency]) -> Result<Self> {
         for dependency in dependencies {
             if WorkflowDependencyReleaseMode::from_db_value(&dependency.release_mode).is_none() {
                 return Err(unsafe_recovery_snapshot_error(format!(
@@ -297,7 +294,7 @@ pub async fn recover_workflow_run_tx(
     request: &WorkflowRecoveryRequest<'_>,
 ) -> Result<WorkflowRecoveryOutcome> {
     validate_recovery_request(request)?;
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow recovery",
         "workflow.recovery_unsupported_isolation",
@@ -475,7 +472,7 @@ fn validate_recovery_step<'a>(
 }
 
 fn validate_recovery_step_kind<'a>(
-    step: &'a StoredCanonicalWorkflowStep,
+    step: &'a CanonicalWorkflowStep,
     source_state: &RecoverySourceStepState,
     execution_kind: WorkflowStepExecutionKind,
 ) -> Result<ValidatedRecoveryStepKind<'a>> {
@@ -584,7 +581,7 @@ fn build_recovery_step_enqueue<'a>(
 }
 
 fn resolved_source_step_setting(
-    step: &StoredCanonicalWorkflowStep,
+    step: &CanonicalWorkflowStep,
     field: &str,
     requested_value: Option<i32>,
     source_value: Option<i32>,
@@ -605,7 +602,7 @@ fn resolved_source_step_setting(
 }
 
 fn pair_recovery_steps(
-    steps_by_key: BTreeMap<String, StoredCanonicalWorkflowStep>,
+    steps_by_key: BTreeMap<String, CanonicalWorkflowStep>,
     mut source_step_state_by_key: BTreeMap<String, RecoverySourceStepState>,
 ) -> Result<Vec<RecoveryStep>> {
     // This is a load-bearing reconstruction invariant: every path that adds
@@ -677,8 +674,8 @@ async fn load_recovery_source_step_state_tx(
 }
 
 fn insert_recovery_step(
-    steps_by_key: &mut BTreeMap<String, StoredCanonicalWorkflowStep>,
-    step: StoredCanonicalWorkflowStep,
+    steps_by_key: &mut BTreeMap<String, CanonicalWorkflowStep>,
+    step: CanonicalWorkflowStep,
 ) -> Result<()> {
     let step_key = step.step_key.clone();
     if steps_by_key.insert(step_key.clone(), step).is_some() {
@@ -840,13 +837,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Error, RecoverySourceStepState, RecoveryStep, StoredCanonicalWorkflowDependency,
-        StoredCanonicalWorkflowStep, deserialize_recovery_enqueue_snapshot, pair_recovery_steps,
+        CanonicalWorkflowDependency, CanonicalWorkflowStep, Error, RecoverySourceStepState,
+        RecoveryStep, deserialize_recovery_enqueue_snapshot, pair_recovery_steps,
         validate_recovery_step,
     };
 
-    fn canonical_step(step_key: &str) -> StoredCanonicalWorkflowStep {
-        StoredCanonicalWorkflowStep {
+    fn canonical_step(step_key: &str) -> CanonicalWorkflowStep {
+        CanonicalWorkflowStep {
             step_key: step_key.to_owned(),
             execution_kind: "JOB".to_owned(),
             job_type: Some("jobs.test.recovery.child".to_owned()),
@@ -998,7 +995,7 @@ mod tests {
 
     #[test]
     fn recovery_step_validation_preserves_stage_before_dependency_error_precedence() {
-        let step = StoredCanonicalWorkflowStep {
+        let step = CanonicalWorkflowStep {
             step_key: "child".to_owned(),
             execution_kind: "JOB".to_owned(),
             job_type: Some("jobs.test.recovery.child".to_owned()),
@@ -1010,7 +1007,7 @@ mod tests {
             stage: Some("FUTURE_STAGE".to_owned()),
             allow_handler_continuation: false,
             execution_resource_key: None,
-            dependencies: vec![StoredCanonicalWorkflowDependency {
+            dependencies: vec![CanonicalWorkflowDependency {
                 prerequisite_step_key: "gate".to_owned(),
                 release_mode: "FUTURE_RELEASE_MODE".to_owned(),
             }],

@@ -12,7 +12,8 @@ use runlimit_core::{
 use sqlx::{PgPool, migrate::Migrator};
 
 use crate::{
-    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresSchema,
+    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresAdmissionLimit,
+    PostgresConfig, PostgresSchema,
     transaction::{
         self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, Maintenance,
         SchemaCheck,
@@ -23,6 +24,7 @@ pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
     schema: PostgresSchema,
     config: PostgresConfig,
+    admission_limit: Option<PostgresAdmissionLimit>,
     observer: Option<Arc<O>>,
 }
 
@@ -32,6 +34,7 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
             pool: self.pool.clone(),
             schema: self.schema.clone(),
             config: self.config,
+            admission_limit: self.admission_limit.clone(),
             observer: self.observer.clone(),
         }
     }
@@ -43,12 +46,29 @@ impl<O: ?Sized> PgLimiterBase<O> {
             pool,
             schema,
             config: PostgresConfig::new(),
+            admission_limit: None,
             observer: None,
         }
     }
 
     pub(crate) const fn set_config(&mut self, config: PostgresConfig) {
         self.config = config;
+    }
+
+    pub(crate) fn set_admission_limit(&mut self, limit: PostgresAdmissionLimit) {
+        self.admission_limit = Some(limit);
+    }
+
+    pub(crate) async fn run_admission<T, F: Future<Output = Result<T, CheckError>>>(
+        &self,
+        admission: impl FnOnce() -> F,
+    ) -> Result<T, CheckError> {
+        let _permit = self
+            .admission_limit
+            .as_ref()
+            .map(PostgresAdmissionLimit::try_acquire)
+            .transpose()?;
+        admission().await
     }
 
     pub(crate) fn set_observer(&mut self, observer: Arc<O>) {
@@ -152,7 +172,7 @@ impl PgLimiterBase<dyn Observer> {
         F: Future<Output = Result<Decision, CheckError>>,
     {
         let started = Instant::now();
-        let result = admission().await;
+        let result = self.run_admission(admission).await;
         self.observe_check(check, &result, started.elapsed());
         result
     }
@@ -167,7 +187,10 @@ impl PgLimiterBase<dyn Observer> {
     {
         let started = Instant::now();
         let result = match validate_batch(checks, self.config.max_batch_size()) {
-            Ok(()) => admission().await.map_err(BatchCheckError::from),
+            Ok(()) => self
+                .run_admission(admission)
+                .await
+                .map_err(BatchCheckError::from),
             Err(error) => Err(error.into()),
         };
         self.observe_batch(checks, &result, started.elapsed());
@@ -242,6 +265,60 @@ impl PgLimiterBase<dyn Observer> {
     }
 }
 
+macro_rules! impl_limiter {
+    ($limiter:ident, $observer:ident) => {
+        impl std::fmt::Debug for $limiter {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.base.fmt_debug(stringify!($limiter), formatter)
+            }
+        }
+
+        impl $limiter {
+            /// Uses the default bounds and pins operations to the supplied schema.
+            /// Choose the schema holding the existing tables and run [`Self::migrate`] before use.
+            pub const fn new(pool: sqlx::PgPool, schema: $crate::PostgresSchema) -> Self {
+                Self {
+                    base: $crate::base::PgLimiterBase::new(pool, schema),
+                }
+            }
+
+            /// Sets timeouts and operational bounds without changing policy semantics.
+            #[must_use]
+            pub const fn with_config(mut self, config: $crate::PostgresConfig) -> Self {
+                self.base.set_config(config);
+                self
+            }
+
+            /// Caps admissions before pool acquisition. A full limit returns [`CheckError::Overloaded`].
+            /// Cleanup and attempt completion use no permit.
+            #[must_use]
+            pub fn with_admission_limit(mut self, limit: $crate::PostgresAdmissionLimit) -> Self {
+                self.base.set_admission_limit(limit);
+                self
+            }
+
+            /// Installs an observer. Callback panics cannot change the operation's result.
+            #[must_use]
+            pub fn with_observer(mut self, observer: std::sync::Arc<dyn $observer>) -> Self {
+                self.base.set_observer(observer);
+                self
+            }
+
+            /// Returns the pool to use for operations on this limiter's tables.
+            pub const fn pool(&self) -> &sqlx::PgPool {
+                self.base.pool()
+            }
+
+            /// Returns the runtime configuration.
+            pub const fn config(&self) -> $crate::PostgresConfig {
+                self.base.config()
+            }
+        }
+    };
+}
+
+pub(crate) use impl_limiter;
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -250,7 +327,6 @@ mod tests {
     };
 
     use runlimit_core::{BatchError, Observation, Observer};
-    use sqlx::postgres::PgPoolOptions;
 
     use crate::{
         BatchCheckError, PostgresConfig, PostgresGcraLimiter, PostgresLimiter,
@@ -277,9 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn both_quota_limiters_validate_skip_and_observe_through_one_path() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let fixed_window_observer = Arc::new(RecordingObserver::default());
         let gcra_observer = Arc::new(RecordingObserver::default());
         let fixed_window = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
@@ -315,9 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_observed_wrappers_hold_the_admission_future_once() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let base =
             super::PgLimiterBase::<dyn Observer>::new(pool, crate::schema::unit_test_schema());
         let hasher = runlimit_core::KeyHasher::new([1; 32]).expect("valid test secret");
@@ -348,9 +420,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_limiter_exposes_the_same_shell() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let config = PostgresConfig::new()
             .with_operation_timeout(Duration::from_secs(7))
             .expect("valid operation timeout");

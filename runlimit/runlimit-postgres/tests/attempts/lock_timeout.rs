@@ -13,7 +13,7 @@ const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 #[ignore = "requires disposable PostgreSQL"]
 async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
     let mut db = IsolatedSchema::create("attempt_lock", 4).await;
-    PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
+    db.attempt_limiter()
         .migrate()
         .await
         .expect("migrate attempts schema");

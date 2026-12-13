@@ -304,6 +304,7 @@ impl TaskRegistry {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn track<T>(&self, task: &'static str, handle: JoinHandle<T>) -> SharedJoin<T>
     where
         T: Clone + Send + Sync + 'static,
@@ -658,12 +659,6 @@ impl TaskRegistry {
             })
             .collect();
         (state.records.clone(), pending)
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> From<JoinHandle<T>> for SharedJoin<T> {
-    fn from(handle: JoinHandle<T>) -> Self {
-        TaskRegistry::default().track("native_task", handle)
     }
 }
 

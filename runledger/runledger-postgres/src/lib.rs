@@ -359,11 +359,6 @@ pub use migrations::{
     WorkflowJobLinkTriggerProblem, ensure_schema_compatible_after_idempotency_cutover,
     migrate_after_idempotency_cutover, prepare_online_indexes_for_external_migrator,
 };
-#[allow(
-    deprecated,
-    reason = "deprecated migration entrypoints remain re-exported for semver compatibility"
-)]
-pub use migrations::{ensure_schema_compatible, migrate};
 
 /// Common `runledger-postgres` imports for integration crates.
 ///

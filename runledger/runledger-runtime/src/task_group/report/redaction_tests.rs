@@ -19,15 +19,7 @@ async fn supervised_loop_join_logs_identity_without_payloads() {
             format!("is_panic={}", error.is_panic()),
         ];
         let log = LogBuffer::default();
-        let writer = log.clone();
-        let _capture = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let _capture = tracing::dispatcher::set_default(&log.dispatch(tracing::Level::DEBUG));
         let (shutdown, _) = ShutdownSignal::channel();
         let mut records = Vec::new();
         record_result("scheduler", Err(error), false, &mut records, &shutdown);

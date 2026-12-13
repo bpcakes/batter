@@ -6,7 +6,7 @@ use runledger_core::jobs::{
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
+use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::{DbTx, Error, Result};
 
 use super::super::super::row_decode::{
@@ -129,7 +129,7 @@ pub(crate) async fn process_workflow_step_terminal_by_job_id_tx(
         return Ok(());
     }
 
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow job terminal completion",
         "workflow.terminal_completion_unsupported_isolation",
@@ -277,7 +277,7 @@ pub async fn complete_external_workflow_step_tx(
     tx: &mut DbTx<'_>,
     input: &CompleteExternalWorkflowStepInput<'_>,
 ) -> Result<WorkflowStepDbRecord> {
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow external step completion",
         "workflow.external_completion_unsupported_isolation",

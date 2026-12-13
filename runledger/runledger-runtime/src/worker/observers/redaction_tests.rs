@@ -62,25 +62,13 @@ async fn running_notification_join_logs_omit_the_payload() {
 
 #[tokio::test]
 async fn observer_task_set_join_logs_omit_the_payload() {
-    type Drain = fn(&mut TaskSet<()>);
     for payload in SentinelPayload::ALL {
-        let cases: [(&str, Drain); 2] = [
-            (
-                "terminal observer task crashed",
-                drain_finished_terminal_observer_tasks,
-            ),
-            (
-                "running observer drain task crashed",
-                drain_finished_running_observer_tasks,
-            ),
-        ];
-        for (message, drain) in cases {
-            let mut tasks = panicked_task_set(payload).await;
-            let log = LogBuffer::default();
-            let _capture = capture_logs(&log);
-            drain(&mut tasks);
-            assert_classified(&log, message);
-        }
+        let mut tasks = panicked_task_set(payload).await;
+        let log = LogBuffer::default();
+        let capture = capture_logs(&log);
+        drain_finished_terminal_observer_tasks(&mut tasks);
+        assert_classified(&log, "terminal observer task crashed");
+        drop(capture);
 
         let mut tasks = panicked_task_set(payload).await;
         let log = LogBuffer::default();
@@ -101,14 +89,5 @@ async fn observer_task_set_join_logs_omit_the_payload() {
             "terminal observer task failed after worker shutdown abort",
         );
         drop(capture);
-
-        let mut tasks = panicked_task_set(payload).await;
-        let log = LogBuffer::default();
-        let _capture = capture_logs(&log);
-        assert_eq!(drain_aborted_running_observer_tasks(&mut tasks).await, 0);
-        assert_classified(
-            &log,
-            "running observer drain task failed after worker shutdown abort",
-        );
     }
 }

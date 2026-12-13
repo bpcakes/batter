@@ -13,7 +13,7 @@ use super::queue::events::EnqueuedEventPayload;
 use super::row_decode::parse_job_status;
 use super::rows::JobQueueRow;
 use super::transaction_isolation::{
-    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
+    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_executor,
     finish_owned_transaction,
 };
 use super::types::{
@@ -273,7 +273,7 @@ pub async fn compare_and_replay_succeeded_job_tx(
     request: CompareAndReplaySucceededJob<'_>,
 ) -> Result<CompareAndReplaySucceededJobOutcome> {
     validate_job_replay_request(request.replay_request_key, request.reason)?;
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "successful job compare-and-replay",
         "job.compare_and_replay_unsupported_isolation",

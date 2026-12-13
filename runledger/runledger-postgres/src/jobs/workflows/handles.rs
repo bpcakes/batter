@@ -146,7 +146,7 @@ impl WorkflowRunHandle {
     pub async fn get_run(
         &self,
     ) -> std::result::Result<Option<WorkflowRunDbRecord>, WorkflowRunHandleError> {
-        load_workflow_run_for_scope(&self.pool, self.scope, self.workflow_run_id)
+        get_workflow_run_by_id_with_scope(&self.pool, self.scope, self.workflow_run_id)
             .await
             .map_err(WorkflowRunHandleError::from)
     }
@@ -605,14 +605,6 @@ async fn load_workflow_run_status(
     .map_err(|error| Error::from_query_sqlx_with_context("load workflow handle status", error))?;
 
     status.map(parse_workflow_run_status).transpose()
-}
-
-async fn load_workflow_run_for_scope(
-    pool: &DbPool,
-    scope: WorkflowRunReadScope,
-    workflow_run_id: Uuid,
-) -> Result<Option<WorkflowRunDbRecord>> {
-    get_workflow_run_by_id_with_scope(pool, scope, workflow_run_id).await
 }
 
 async fn load_workflow_run_result(

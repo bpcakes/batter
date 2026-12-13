@@ -106,38 +106,6 @@ mod tests {
         }
     }
 
-    struct MismatchHandler;
-
-    #[async_trait]
-    impl JobHandler for MismatchHandler {
-        fn job_type(&self) -> JobType<'static> {
-            JobType::new("jobs.other")
-        }
-
-        async fn execute(
-            &self,
-            _context: JobContext,
-            _payload: Value,
-        ) -> Result<JobCompletion, JobFailure> {
-            Ok(JobCompletion::success())
-        }
-    }
-
-    #[test]
-    fn legacy_try_job_rejects_blank_declared_job_type() {
-        #[allow(deprecated, reason = "regression coverage for the compatibility API")]
-        let error = JobCatalog::new()
-            .try_job("   ", StaticHandler("jobs.test"))
-            .expect_err("blank declared job type");
-        assert!(matches!(
-            error,
-            CatalogError::InvalidJobType {
-                job_type,
-                source: runledger_core::jobs::IdentifierValidationError::BlankJobType,
-            } if job_type == "   "
-        ));
-    }
-
     #[test]
     fn rejects_blank_handler_job_type() {
         let error = JobCatalog::new()
@@ -150,27 +118,6 @@ mod tests {
                 source: runledger_core::jobs::IdentifierValidationError::BlankJobType,
             } if handler_job_type == "   "
         ));
-    }
-
-    #[test]
-    fn legacy_try_job_preserves_handler_job_type_mismatch_diagnostic() {
-        #[allow(deprecated, reason = "regression coverage for the compatibility API")]
-        let error = JobCatalog::new()
-            .try_job("jobs.catalog.expected", MismatchHandler)
-            .expect_err("handler mismatch");
-        assert!(matches!(error, CatalogError::HandlerJobTypeMismatch { .. }));
-    }
-
-    #[test]
-    fn legacy_and_handler_registration_have_equivalent_identity() {
-        let handler_catalog = JobCatalog::new().handler(StaticHandler("jobs.test"));
-        #[allow(deprecated, reason = "equivalence coverage for the compatibility API")]
-        let legacy_catalog = JobCatalog::new().job("jobs.test", StaticHandler("jobs.test"));
-
-        assert_eq!(
-            handler_catalog.to_registry().registered_types(),
-            legacy_catalog.to_registry().registered_types()
-        );
     }
 
     #[test]

@@ -493,8 +493,7 @@ EXECUTE FUNCTION {schema}.sleep_during_cleanup();
 async fn cleanup_uses_an_indexable_cutoff_and_skips_locked_rows() {
     let fixture = cleanup_schema(4).await;
     let pool = fixture.pool.clone();
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
+    let limiter = fixture.fixed_window_limiter().with_config(test_config());
     let locked_policy = unique_policy("cleanup-locked-expired", 1, Duration::from_secs(1));
     let expired_policy = unique_policy("cleanup-expired", 1, Duration::from_secs(1));
     let active_policy = unique_policy("cleanup-active", 1, Duration::from_hours(1));
@@ -592,8 +591,7 @@ EXECUTE FUNCTION {schema}.sleep_before_delete();
     let short_config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_millis(100))
         .expect("short nonzero timeout is valid");
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(short_config);
+    let limiter = fixture.fixed_window_limiter().with_config(short_config);
     let error = limiter
         .cleanup_expired(1)
         .await
@@ -616,7 +614,8 @@ EXECUTE FUNCTION {schema}.sleep_before_delete();
     let cancellation_config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_secs(5))
         .expect("long cleanup timeout is valid");
-    let cancellable_limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
+    let cancellable_limiter = fixture
+        .fixed_window_limiter()
         .with_config(cancellation_config);
     let cancelled = tokio::time::timeout(
         Duration::from_millis(100),
@@ -680,7 +679,7 @@ async fn pool_wait_does_not_spend_admission_or_cleanup_operation_budget() {
         .expect("ten-second pool budget is valid")
         .with_operation_timeout(operation_budget)
         .expect("two-second operation budget is valid");
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
+    let limiter = fixture.fixed_window_limiter().with_config(config);
 
     let held_connection = pool
         .acquire()
@@ -749,7 +748,7 @@ WHERE
 async fn migration_coexists_with_an_ignore_missing_host_and_discards_errors() {
     let fixture = migration_schema(1).await;
     let pool = fixture.pool.clone();
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
+    let limiter = fixture.fixed_window_limiter();
 
     run_test_host_migrations(&pool).await;
     limiter
@@ -860,7 +859,7 @@ async fn migration_upgrades_the_published_0_1_table_additively() {
         "the published 0.1.0 migration unexpectedly contains storage tuning"
     );
 
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
+    let limiter = fixture.fixed_window_limiter();
     limiter
         .migrate()
         .await
@@ -930,7 +929,7 @@ async fn cancelling_migration_discards_its_session_lock() {
     .await
     .expect("block migration metadata access");
 
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
+    let limiter = fixture.fixed_window_limiter();
     let migration_task = tokio::spawn({
         let limiter = limiter.clone();
         async move { limiter.migrate().await }
@@ -1078,7 +1077,8 @@ async fn configured_capacity_denies_only_new_keys_in_the_full_shard() {
         .with_maximum_rows_per_shard(2)
         .expect("two rows per shard is valid");
     let observer = Arc::new(RecordingObserver::default());
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
+    let limiter = fixture
+        .fixed_window_limiter()
         .with_config(config)
         .with_observer(observer.clone());
 
@@ -1146,7 +1146,8 @@ async fn expired_rows_hold_capacity_until_cleanup_commits() {
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
     let observer = Arc::new(RecordingObserver::default());
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
+    let limiter = fixture
+        .fixed_window_limiter()
         .with_config(config)
         .with_observer(observer.clone());
 
@@ -1192,7 +1193,7 @@ async fn capacity_denied_batch_rolls_back_and_remains_enforced_in_shadow_mode() 
     let config = test_config()
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
+    let limiter = fixture.fixed_window_limiter().with_config(config);
 
     let result = limiter
         .check_all(&[
@@ -1229,8 +1230,7 @@ async fn shadow_quota_denial_is_reported_without_consuming_more_quota() {
         unique_policy("shadow-quota", 1, Duration::from_mins(1)).with_quota_mode(QuotaMode::Shadow);
     let earlier_subject = key_in_capacity_shard(&policy, 30, 1);
     let exhausted_subject = key_in_capacity_shard(&policy, 30, 2);
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
+    let limiter = fixture.fixed_window_limiter().with_config(test_config());
 
     let allowed = limiter
         .check(&Check::new(exhausted_subject.bind(&policy)))
@@ -1350,8 +1350,7 @@ async fn database_trigger_rejects_storage_key_updates_without_ledger_drift() {
     let replacement_shard = 34;
     let original_subject = key_in_capacity_shard(&policy, original_shard, 1);
     let replacement_subject = key_in_capacity_shard(&policy, replacement_shard, 2);
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
+    let limiter = fixture.fixed_window_limiter().with_config(test_config());
 
     let admitted = limiter
         .check(&Check::new(original_subject.bind(&policy)))
@@ -1441,8 +1440,7 @@ EXECUTE FUNCTION {schema}.corrupt_returned_usage();
         .execute(&setup_pool)
         .await
         .expect("install malformed-response trigger");
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
+    let limiter = fixture.fixed_window_limiter().with_config(test_config());
 
     let error = limiter
         .check(&Check::new(subject.bind(&policy)))
@@ -1502,8 +1500,7 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
     .execute(&setup_pool)
     .await
     .expect("make returned usage undecodable as an i64");
-    let limiter =
-        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
+    let limiter = fixture.fixed_window_limiter().with_config(test_config());
 
     let error = limiter
         .check(&Check::new(subject.bind(&policy)))
@@ -1580,7 +1577,7 @@ EXECUTE FUNCTION {schema}.fail_after_capacity_accounting();
     let config = test_config()
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
-    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
+    let limiter = fixture.fixed_window_limiter().with_config(config);
 
     let failed = limiter.check(&Check::new(subject.bind(&policy))).await;
     assert!(matches!(failed, Err(CheckError::DefinitelyNotConsumed(_))));
@@ -2355,15 +2352,12 @@ async fn concurrent_pools_never_over_admit() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
     let pool = test_pool(6).await;
-    let limiter =
-        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
-    let policy = Arc::new(unique_policy(
-        "concurrent-fresh-single",
-        1,
-        Duration::from_secs(10),
-    ));
+    let limiter = PostgresLimiter::new(pool.clone(), support::default_schema())
+        .with_config(test_config())
+        .with_admission_limit(runlimit_postgres::PostgresAdmissionLimit::new(2).unwrap());
+    let policy = unique_policy("concurrent-fresh-single", 1, Duration::from_secs(10));
     let subject = key(156);
-    let check = Check::new(subject.bind(policy.as_ref()));
+    let check = Check::new(subject.bind(&policy));
     let logical_lock_id = advisory_lock_id(&check);
 
     let mut blocker = pool.begin().await.expect("begin logical-lock blocker");
@@ -2373,32 +2367,21 @@ async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
         .await
         .expect("hold the fresh key's logical lock");
 
-    let barrier = Arc::new(Barrier::new(3));
-    let mut tasks = Vec::with_capacity(2);
-    for _ in 0..2 {
-        let task_limiter = limiter.clone();
-        let task_policy = Arc::clone(&policy);
-        let task_barrier = Arc::clone(&barrier);
-        tasks.push(tokio::spawn(async move {
-            task_barrier.wait().await;
-            task_limiter
-                .check(&Check::new(subject.bind(task_policy.as_ref())))
-                .await
-        }));
-    }
-    barrier.wait().await;
-
-    wait_for_advisory_waiters(&pool, "WITH RECURSIVE acquired(position, locked)", 2).await;
-
-    blocker.commit().await.expect("release fresh-key lock");
+    let (first, second, ()) = tokio::join!(
+        biased;
+        limiter.check(&check),
+        limiter.check(&check),
+        async {
+            wait_for_advisory_waiters(&pool, "WITH RECURSIVE acquired(position, locked)", 2).await;
+            assert!(matches!(limiter.check(&check).await, Err(CheckError::Overloaded)));
+            blocker.commit().await.expect("release fresh-key lock");
+        }
+    );
 
     let mut allowed = 0;
     let mut denied = 0;
-    for task in tasks {
-        let decision = task
-            .await
-            .expect("fresh-key check task does not panic")
-            .expect("snapshot fallback returns a decision");
+    for result in [first, second] {
+        let decision = result.expect("snapshot fallback returns a decision");
         allowed += usize::from(decision.permits_request());
         denied += usize::from(!decision.permits_request());
     }

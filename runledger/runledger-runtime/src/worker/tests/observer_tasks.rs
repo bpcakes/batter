@@ -162,103 +162,33 @@ async fn observer_task_owner_drains_completed_tasks_before_new_admission() {
 }
 
 #[tokio::test]
-async fn observer_task_owner_aborts_running_drain_overflow() {
+async fn running_callback_does_not_consume_terminal_capacity() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(1);
-    let job = observer_task_test_job();
-
-    let first_running_started = Arc::new(AtomicUsize::new(0));
-    let first_running_started_for_task = first_running_started.clone();
-    let first_running_task = tokio::spawn(async move {
-        first_running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    });
-    assert!(
-        wait_for_counter_at_least(&first_running_started, 1, Duration::from_millis(500)).await,
-        "first underlying running observer should start"
-    );
-
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(first_running_task, job),
-            tracing::Span::current(),
-        )
-        .await;
-    assert_eq!(tasks.in_flight_count().await, 1);
-
-    let overflow_running_started = Arc::new(AtomicUsize::new(0));
-    let overflow_running_started_for_task = overflow_running_started.clone();
+    let started = Arc::new(Notify::new());
     let drops = Arc::new(AtomicUsize::new(0));
-    let drop_notify = DropNotify {
+    let observers = JobLifecycleObservers::from_observer(HangingDropRunningObserver {
+        started: started.clone(),
         drops: drops.clone(),
-    };
-    let overflow_running_task = tokio::spawn(async move {
-        let _drop_notify = drop_notify;
-        overflow_running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
     });
-    assert!(
-        wait_for_counter_at_least(&overflow_running_started, 1, Duration::from_millis(500)).await,
-        "overflow underlying running observer should start"
+    let notification = JobRunningNotification::spawn_in(
+        observers,
+        observer_task_observed_job(),
+        &tasks.registry(),
     );
+    timeout(Duration::from_millis(500), started.notified())
+        .await
+        .expect("running callback should start");
 
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(overflow_running_task, observer_task_test_job()),
-            tracing::Span::current(),
-        )
-        .await;
-
+    assert_eq!(tasks.in_flight_count().await, 0);
     assert!(
-        wait_for_counter_at_least(&drops, 1, Duration::from_millis(500)).await,
-        "dropped running drain should abort the underlying running observer task"
+        tasks
+            .spawn_terminal(async {}, &observer_task_test_job())
+            .await
     );
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(tasks.in_flight_count().await, 1);
-
     tasks.drain_for_shutdown().await;
-}
-
-#[tokio::test]
-async fn observer_task_owner_runs_terminal_when_running_drains_are_at_cap() {
-    let tasks = TerminalObserverTasks::owned_with_max_concurrency(1);
-    let running_job = observer_task_test_job();
-
-    let running_started = Arc::new(AtomicUsize::new(0));
-    let running_started_for_task = running_started.clone();
-    let running_task = tokio::spawn(async move {
-        running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    });
-    assert!(
-        wait_for_counter_at_least(&running_started, 1, Duration::from_millis(500)).await,
-        "underlying running observer should start"
-    );
-
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(running_task, running_job),
-            tracing::Span::current(),
-        )
-        .await;
-    assert_eq!(tasks.in_flight_count().await, 1);
-
-    let terminal_started = Arc::new(AtomicUsize::new(0));
-    let terminal_started_for_task = terminal_started.clone();
-    tasks
-        .spawn_terminal(
-            async move {
-                terminal_started_for_task.fetch_add(1, Ordering::SeqCst);
-            },
-            &observer_task_test_job(),
-        )
-        .await;
-
-    assert!(
-        wait_for_counter_at_least(&terminal_started, 1, Duration::from_millis(500)).await,
-        "terminal observer should run even while running drains are at cap"
-    );
-
-    tasks.drain_for_shutdown().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(notification);
+    assert!(wait_for_counter_at_least(&drops, 1, Duration::from_millis(500)).await);
 }
 
 #[tokio::test]

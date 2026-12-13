@@ -224,12 +224,6 @@ pub mod test_support {
     }
 }
 
-#[deprecated(note = "Use WorkflowRunDbRecord instead.")]
-pub type WorkflowRunRecord = WorkflowRunDbRecord;
-
-#[deprecated(note = "Use WorkflowStepDbRecord instead.")]
-pub type WorkflowStepRecord = WorkflowStepDbRecord;
-
 pub(crate) use self::queue::record_job_enqueue_intent_in_transaction;
 pub(crate) use self::queue::{
     enqueue_job_with_execution_resource_in_transaction, enqueue_job_with_outcome_in_transaction,

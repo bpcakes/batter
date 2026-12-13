@@ -37,8 +37,7 @@ impl JobCatalog {
     where
         H: JobHandler + 'static,
     {
-        let handler_type = Self::validate_handler_job_type(&handler)?;
-        self.insert_handler(handler_type, Arc::new(handler))
+        self.insert_handler(handler.job_type(), Arc::new(handler))
     }
 
     /// Registers a handler using the job type returned by the handler, panicking
@@ -50,44 +49,6 @@ impl JobCatalog {
     {
         self.try_handler(handler).unwrap_or_else(|error| {
             panic!("invalid job catalog handler registration: {error}");
-        })
-    }
-
-    #[deprecated(
-        since = "0.11.0",
-        note = "use JobCatalog::try_handler(handler); the handler now supplies the catalog identity"
-    )]
-    pub fn try_job<H>(self, job_type: &'static str, handler: H) -> Result<Self, CatalogError>
-    where
-        H: JobHandler + 'static,
-    {
-        let declared = Self::validate_declared_job_type(job_type)?;
-        let handler_type = Self::validate_handler_job_type(&handler)?;
-        if declared != handler_type {
-            return Err(CatalogError::HandlerJobTypeMismatch {
-                declared: declared.as_str().to_owned(),
-                handler: handler_type.as_str().to_owned(),
-            });
-        }
-
-        self.insert_handler(handler_type, Arc::new(handler))
-    }
-
-    #[must_use]
-    #[deprecated(
-        since = "0.11.0",
-        note = "use JobCatalog::handler(handler); the handler now supplies the catalog identity"
-    )]
-    pub fn job<H>(self, job_type: &'static str, handler: H) -> Self
-    where
-        H: JobHandler + 'static,
-    {
-        #[allow(
-            deprecated,
-            reason = "compatibility wrapper delegates to legacy validation"
-        )]
-        self.try_job(job_type, handler).unwrap_or_else(|error| {
-            panic!("invalid job catalog registration for {job_type:?}: {error}");
         })
     }
 
@@ -105,7 +66,7 @@ impl JobCatalog {
     where
         H: JobHandler + 'static,
     {
-        let job_type = Self::validate_handler_job_type(&handler)?;
+        let job_type = handler.job_type();
         self.insert_handler(job_type, Arc::new(handler))?
             .try_definition_overrides(job_type.as_str(), overrides)
     }
@@ -125,50 +86,6 @@ impl JobCatalog {
             .unwrap_or_else(|error| {
                 panic!(
                     "invalid job catalog handler registration with definition overrides: {error}"
-                );
-            })
-    }
-
-    #[deprecated(
-        since = "0.11.0",
-        note = "use JobCatalog::try_handler_with_definition_overrides(handler, overrides); the handler now supplies the catalog identity"
-    )]
-    pub fn try_job_with_definition_overrides<H>(
-        self,
-        job_type: &'static str,
-        handler: H,
-        overrides: JobCatalogDefinitionOverrides,
-    ) -> Result<Self, CatalogError>
-    where
-        H: JobHandler + 'static,
-    {
-        #[allow(
-            deprecated,
-            reason = "compatibility wrapper preserves mismatch diagnostics"
-        )]
-        self.try_job(job_type, handler)?
-            .try_definition_overrides(job_type, overrides)
-    }
-
-    #[must_use]
-    #[deprecated(
-        since = "0.11.0",
-        note = "use JobCatalog::handler_with_definition_overrides(handler, overrides); the handler now supplies the catalog identity"
-    )]
-    pub fn job_with_definition_overrides<H>(
-        self,
-        job_type: &'static str,
-        handler: H,
-        overrides: JobCatalogDefinitionOverrides,
-    ) -> Self
-    where
-        H: JobHandler + 'static,
-    {
-        #[allow(deprecated, reason = "compatibility wrapper delegates to fallible legacy API")]
-        self.try_job_with_definition_overrides(job_type, handler, overrides)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "invalid job catalog registration with definition overrides for {job_type:?}: {error}"
                 );
             })
     }
@@ -415,27 +332,6 @@ impl JobCatalog {
                 job_type: job_type.to_owned(),
             })
         }
-    }
-
-    fn validate_declared_job_type(
-        job_type: &'static str,
-    ) -> Result<JobType<'static>, CatalogError> {
-        JobType::try_new(job_type).map_err(|source| CatalogError::InvalidJobType {
-            job_type: job_type.to_owned(),
-            source,
-        })
-    }
-
-    fn validate_handler_job_type<H: JobHandler + ?Sized>(
-        handler: &H,
-    ) -> Result<JobType<'static>, CatalogError> {
-        let handler_job_type = handler.job_type();
-        JobType::try_new(handler_job_type.as_str()).map_err(|source| {
-            CatalogError::InvalidHandlerJobType {
-                handler_job_type: handler_job_type.as_str().to_owned(),
-                source,
-            }
-        })
     }
 
     pub(super) fn insert_handler(

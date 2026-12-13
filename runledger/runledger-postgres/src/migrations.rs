@@ -249,14 +249,6 @@ pub async fn migrate_after_idempotency_cutover(
     validate_idempotency_cutover_constraints(&mut *conn, database).await
 }
 
-#[deprecated(
-    since = "0.1.2",
-    note = "use migrate_after_idempotency_cutover to make the enqueue request snapshot cutover explicit"
-)]
-pub async fn migrate(database: &RunledgerDatabase) -> Result<(), SchemaCompatibilityError> {
-    migrate_after_idempotency_cutover(database).await
-}
-
 /// Validate that the target database's SQLx migration history matches the
 /// bundled Runledger migrations.
 ///
@@ -425,18 +417,6 @@ async fn inspect_schema(
     let applied_versions: HashSet<i64> = applied_by_version.keys().copied().collect();
     online::verify_applied_indexes(conn, database, &applied_versions).await?;
     reject_legacy_idempotency_rows(conn, database).await
-}
-
-#[deprecated(
-    since = "0.1.2",
-    note = "use ensure_schema_compatible_after_idempotency_cutover to make the enqueue request snapshot cutover explicit"
-)]
-pub async fn ensure_schema_compatible(
-    database: &RunledgerDatabase,
-) -> Result<(), SchemaCompatibilityError> {
-    ensure_schema_compatible_after_idempotency_cutover(database)
-        .await
-        .map(|_| ())
 }
 
 async fn has_migrations_table(

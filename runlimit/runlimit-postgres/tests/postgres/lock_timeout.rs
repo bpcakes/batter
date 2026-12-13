@@ -12,7 +12,7 @@ use crate::support::{IsolatedSchema, backend_pid, source_sqlstate};
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
     let mut db = IsolatedSchema::create("fixed_lock", 4).await;
-    PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
+    db.fixed_window_limiter()
         .migrate()
         .await
         .expect("migrate fixed-window schema");
@@ -122,7 +122,7 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
     let mut db = IsolatedSchema::create("maint_lock", 4).await;
-    PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
+    db.fixed_window_limiter()
         .migrate()
         .await
         .expect("migrate fixed-window schema");

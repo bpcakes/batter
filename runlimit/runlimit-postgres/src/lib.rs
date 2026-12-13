@@ -51,6 +51,10 @@
 //!
 //! # Failure semantics
 //!
+//! After validation, a full [`PostgresAdmissionLimit`] returns [`CheckError::Overloaded`]
+//! before pool acquisition. It consumes no quota and creates no reservation.
+//! Batches wrap this error in [`BatchCheckError::Check`].
+//!
 //! Pre-commit database failures and pre-commit timeouts mean the transaction
 //! did not commit. A
 //! [`CheckError::CommitOutcomeUnknown`] or [`CheckError::CommitTimedOut`] error
@@ -89,12 +93,13 @@
 //! cargo test -p runlimit-postgres --tests -- --ignored --test-threads=1
 //! ```
 
-use std::{fmt, future::Future, sync::Arc};
+use std::future::Future;
 
 use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, Observer};
-use sqlx::{PgPool, migrate::Migrator};
+use sqlx::migrate::Migrator;
 
 mod admission;
+mod admission_limit;
 pub mod attempts;
 mod base;
 mod gcra;
@@ -111,6 +116,7 @@ mod schema;
 mod statements;
 mod transaction;
 
+pub use admission_limit::{InvalidAdmissionLimit, PostgresAdmissionLimit};
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
@@ -196,65 +202,16 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// A replica-safe rate limiter backed by a `PostgreSQL` pool.
 ///
-/// Cloning this value is cheap because [`PgPool`] is internally reference
+/// Cloning this value is cheap because [`sqlx::PgPool`] is internally reference
 /// counted.
 #[derive(Clone)]
 pub struct PostgresLimiter {
     base: PgLimiterBase<dyn Observer>,
 }
 
-impl fmt::Debug for PostgresLimiter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.base.fmt_debug("PostgresLimiter", formatter)
-    }
-}
+crate::base::impl_limiter!(PostgresLimiter, Observer);
 
 impl PostgresLimiter {
-    /// Creates a limiter using `pool`, the tables in `schema` and the default
-    /// [`PostgresConfig`].
-    ///
-    /// Call [`Self::migrate`] during application startup before admitting
-    /// requests. Every operation runs under a `search_path` pinned to
-    /// `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresLimiter::new(pool)` became `PostgresLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
-    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
-        Self {
-            base: PgLimiterBase::new(pool, schema),
-        }
-    }
-
-    /// Returns this limiter with an explicit runtime configuration.
-    #[must_use]
-    pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.base.set_config(config);
-        self
-    }
-
-    /// Returns this limiter with an operational observer.
-    ///
-    /// Observer callbacks run only after a database operation has released its
-    /// connection. Callback panics are isolated and cannot change admission or
-    /// cleanup results.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.base.set_observer(observer);
-        self
-    }
-
-    /// Returns the underlying connection pool.
-    pub const fn pool(&self) -> &PgPool {
-        self.base.pool()
-    }
-
-    /// Returns the backend runtime configuration.
-    pub const fn config(&self) -> PostgresConfig {
-        self.base.config()
-    }
-
     /// Applies the bundled Runlimit database migrations.
     ///
     /// Unrelated successful versions in `_sqlx_migrations` are ignored, which
@@ -283,19 +240,17 @@ impl PostgresLimiter {
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
-    ///
-    /// A denied decision does not change the stored counter. A single check
-    /// has no batch structure to validate, so it goes straight to the
-    /// database and its error type carries no batch-only variants.
+    /// A denied decision leaves the stored counter unchanged.
     ///
     /// # Errors
     ///
-    /// Pool acquisition, a `57014` statement timeout, or the client operation
-    /// deadline before commit is [`CheckError::TimedOutBeforeCommit`]. A
-    /// pre-commit `55P03` lock timeout and other database failures before
-    /// commit are [`CheckError::DefinitelyNotConsumed`] with their native
-    /// cause. Any commit error is conservatively classified as
-    /// [`CheckError::CommitOutcomeUnknown`].
+    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// Before commit, pool acquisition and operation deadlines or a `57014` statement
+    /// timeout yield [`CheckError::TimedOutBeforeCommit`]. A `55P03` lock timeout retains
+    /// its native cause in [`CheckError::DefinitelyNotConsumed`].
+    /// [`CheckError::CommitOutcomeUnknown`] and [`CheckError::CommitTimedOut`] mean
+    /// quota may have been consumed. See [`CheckError::consumption`].
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -326,9 +281,9 @@ impl PostgresLimiter {
     ///
     /// # Errors
     ///
-    /// Structural batch failures are [`BatchCheckError::InvalidBatch`] and
-    /// consume nothing. Database failures are [`BatchCheckError::Check`] with
-    /// the same classification as [`Self::check`].
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, BatchCheckError> {
         self.base
             .observed_batch(checks, || {
@@ -395,6 +350,13 @@ impl Limiter for PostgresLimiter {
     ) -> impl Future<Output = Result<BatchDecision, Self::CheckAllError>> + Send {
         PostgresLimiter::check_all(self, checks)
     }
+}
+
+#[cfg(test)]
+fn lazy_pool() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
+        .expect("syntactically valid database URL")
 }
 
 #[cfg(test)]
@@ -577,9 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn observer_reports_connection_free_operations_and_isolates_panics() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let observer = Arc::new(RecordingObserver::default());
         let limiter = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
             .with_observer(observer.clone());
@@ -609,9 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_postgres_batches_preserve_one_item_policy_metadata() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let observer = Arc::new(AdmissionMetadataObserver::default());
         let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
             .with_observer(observer.clone());
@@ -662,9 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_observations_map_every_backend_effect_class() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let observer = Arc::new(RecordingObserver::default());
         let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
             .with_observer(observer.clone());
@@ -942,9 +898,7 @@ mod tests {
             Check::new(key(8).bind(&alpha)),
             Check::new(key(8).bind(&alpha)),
         ];
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
@@ -969,9 +923,7 @@ mod tests {
             Check::new(key(1).bind(&first_policy)),
             Check::new(key(2).bind(&second_policy)),
         ];
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let config = PostgresConfig::new()
             .with_max_batch_size(1)
             .expect("one is a valid batch limit");
@@ -1000,9 +952,7 @@ mod tests {
             Check::new(key(1).bind(&enforced)),
             Check::new(key(2).bind(&shadow)),
         ];
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
-            .expect("syntactically valid database URL");
+        let pool = crate::lazy_pool();
         let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter

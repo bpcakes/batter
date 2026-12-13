@@ -10,7 +10,6 @@ use runlimit_core::{
     attempts::{AttemptAdmission, AttemptOutcome, AttemptPolicy},
 };
 use runlimit_memory::attempts::MemoryAttemptLimiter;
-use runlimit_postgres::attempts::PostgresAttemptLimiter;
 use sqlx::AssertSqlSafe;
 use std::{
     num::NonZeroUsize,
@@ -110,8 +109,7 @@ fn run_memory(policy: &AttemptPolicy, recorder: Arc<Recorder>) -> Vec<Seen> {
 
 async fn run_postgres(policy: &AttemptPolicy, recorder: Arc<Recorder>) -> Vec<Seen> {
     let db = Database::new().await;
-    let limiter =
-        PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_observer(recorder);
+    let limiter = db.attempt_limiter().with_observer(recorder);
     let subject = KeyHasher::new([7; 32])
         .unwrap()
         .hash_attempt_for(policy, b"user");
@@ -168,7 +166,7 @@ async fn memory_and_postgres_share_attempt_transition_semantics() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_corrected() {
     let db = Database::new().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
+    let limiter = db.attempt_limiter();
     let policy = policy();
     let subject = KeyHasher::new([7; 32])
         .unwrap()
@@ -245,7 +243,7 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
     let db = Database::new().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
+    let limiter = db.attempt_limiter();
     let policy = policy();
     let subject = KeyHasher::new([7; 32])
         .unwrap()
@@ -307,7 +305,7 @@ async fn completing_a_lease_with_an_invalid_failure_count_is_a_storage_invariant
         (-2, "invalid attempt failure count"),
     ] {
         let db = Database::new().await;
-        let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
+        let limiter = db.attempt_limiter();
         let policy = policy();
         let subject = KeyHasher::new([7; 32])
             .unwrap()

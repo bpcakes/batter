@@ -655,16 +655,6 @@ impl JobFailure {
         Self::new(JobFailureKind::Panicked, code, message)
     }
 
-    #[deprecated(
-        since = "0.8.0",
-        note = "use retry_not_before_delay; relative retry timing is a lower bound, not an exact override"
-    )]
-    #[must_use]
-    pub fn retry_after(mut self, delay: Duration) -> Self {
-        self.retry_timing = Some(JobRetryTiming::After(delay));
-        self
-    }
-
     /// Requests that another attempt not run before `delay` has elapsed when
     /// this failure remains retryable.
     ///
@@ -677,16 +667,6 @@ impl JobFailure {
     #[must_use]
     pub fn retry_not_before_delay(mut self, delay: Duration) -> Self {
         self.retry_timing = Some(JobRetryTiming::After(delay));
-        self
-    }
-
-    #[deprecated(
-        since = "0.8.0",
-        note = "use retry_not_before; absolute retry timing is a lower bound, not an exact override"
-    )]
-    #[must_use]
-    pub fn retry_at(mut self, retry_at: DateTime<Utc>) -> Self {
-        self.retry_timing = Some(JobRetryTiming::At(retry_at));
         self
     }
 

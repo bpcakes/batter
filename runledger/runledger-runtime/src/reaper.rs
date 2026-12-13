@@ -533,7 +533,7 @@ mod tests {
     ) -> runledger_postgres::jobs::ReapedLeaseRecord {
         postgres_reaped_lease_record(
             job_id,
-            job_type.clone(),
+            job_type,
             None,
             1,
             1,

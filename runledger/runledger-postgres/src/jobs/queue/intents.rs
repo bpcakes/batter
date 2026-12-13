@@ -15,7 +15,7 @@ use super::super::rows::{
 };
 use super::super::transaction_isolation::{
     ReadCommittedExecutor, ReadCommittedTx, begin_owned_read_committed_tx,
-    ensure_read_committed_executor, ensure_read_committed_tx, finish_owned_transaction,
+    ensure_read_committed_executor, finish_owned_transaction,
 };
 use super::super::transaction_settings::{
     PostgresTimeout, cap_local_lock_timeout_duration_tx, cap_local_statement_timeout_duration_tx,
@@ -1236,7 +1236,7 @@ pub async fn delete_promoted_job_enqueue_intents_for_jobs_tx(
         return Ok(0);
     }
     validate_job_enqueue_intent_retention_batch_size(job_ids.len())?;
-    let mut tx = ensure_read_committed_tx(
+    let mut tx = ensure_read_committed_executor(
         tx,
         "job enqueue intent retention",
         "job.intent_retention_unsupported_isolation",

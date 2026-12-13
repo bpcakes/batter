@@ -70,7 +70,7 @@ use runlimit_core::attempts::{
     AttemptOutcome, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
 };
 use runlimit_postgres::{
-    CheckError, PostgresConfig, PostgresSchema,
+    CheckError, PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
     attempts::{PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
 };
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
@@ -193,7 +193,8 @@ impl<E: Error + 'static> Error for AttemptWriteError<E> {
 pub enum AttemptError<T, R, V, E> {
     /// Native admission denied; neither application factory ran.
     Denied(AttemptDenial),
-    /// Native reservation could not be acknowledged; inspect its certainty.
+    /// Reservation failed. Inspect [`CheckError::consumption`] for commit certainty.
+    /// [`CheckError::Overloaded`] skips both callbacks without requesting a pool connection.
     Admission(CheckError),
     /// Credential verification failed operationally. The reservation remains
     /// active until native expiry, which conservatively counts abandonment.
@@ -291,6 +292,13 @@ impl AttemptRunner {
     /// Select native storage budgets/capacity before execution.
     pub fn with_config(mut self, config: PostgresConfig) -> Self {
         self.limiter = self.limiter.with_config(config);
+        self
+    }
+
+    /// Caps concurrent reservations before pool acquisition. Verification and completion use no permit.
+    #[must_use]
+    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
+        self.limiter = self.limiter.with_admission_limit(limit);
         self
     }
 

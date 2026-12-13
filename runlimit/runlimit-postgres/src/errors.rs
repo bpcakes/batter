@@ -125,6 +125,10 @@ impl fmt::Display for CleanupPhase {
 /// failed operation may already have consumed quota.
 #[derive(Debug, Error)]
 pub enum CheckError {
+    /// The process-local admission limit was full before pool acquisition. No quota was consumed.
+    #[error("PostgreSQL admission limit reached")]
+    Overloaded,
+
     /// `PostgreSQL` did not commit the transaction, so no quota was consumed.
     #[error("PostgreSQL rate-limit check failed before commit; quota was not consumed")]
     DefinitelyNotConsumed(#[source] sqlx::Error),
@@ -181,7 +185,8 @@ impl CheckError {
             Self::CommitOutcomeUnknown(_) | Self::CommitTimedOut => {
                 ConsumptionStatus::PossiblyConsumed
             }
-            Self::DefinitelyNotConsumed(_)
+            Self::Overloaded
+            | Self::DefinitelyNotConsumed(_)
             | Self::TimedOutBeforeCommit { .. }
             | Self::StorageInvariant(_)
             | Self::InvalidSchema(_) => ConsumptionStatus::NotConsumed,
@@ -189,10 +194,8 @@ impl CheckError {
     }
 }
 
-/// Failure of an atomic batch check against `PostgreSQL`.
-///
-/// A batch can fail structural validation before any database work, or fail
-/// in the database like a single check.
+/// Failure of an atomic batch during validation, local admission, or database work.
+/// Validation precedes admission. Invalid batches and local overload consume no quota.
 #[derive(Debug, Error)]
 pub enum BatchCheckError {
     /// The atomic batch violated a backend-independent structural requirement.
@@ -200,7 +203,8 @@ pub enum BatchCheckError {
     #[error(transparent)]
     InvalidBatch(#[from] BatchError),
 
-    /// The database operation failed.
+    /// A valid batch hit the local admission limit or encountered a database error.
+    /// [`CheckError::Overloaded`] occurs before pool acquisition and consumes no quota.
     #[error(transparent)]
     Check(#[from] CheckError),
 }

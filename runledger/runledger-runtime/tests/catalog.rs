@@ -1515,15 +1515,6 @@ async fn supervisor_with_catalog_processes_enqueued_job_after_sync() {
 }
 
 #[test]
-fn legacy_try_job_rejects_handler_job_type_mismatch_before_database() {
-    #[allow(deprecated, reason = "regression coverage for the compatibility API")]
-    let error = JobCatalog::new()
-        .try_job("jobs.catalog.expected", HandlerReturningOtherType)
-        .expect_err("handler mismatch");
-    assert!(matches!(error, CatalogError::HandlerJobTypeMismatch { .. }));
-}
-
-#[test]
 fn enqueue_helper_forwards_all_input_fields() {
     let catalog = JobCatalog::new().handler(CountingHandler {
         runs: Arc::new(AtomicUsize::new(0)),

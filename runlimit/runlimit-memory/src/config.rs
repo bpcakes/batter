@@ -11,6 +11,11 @@ const DEFAULT_MAX_BATCH_SIZE: usize = 32;
 /// Only `max_keys` is required when deserializing; omitted bounds use the same
 /// defaults as the constructors.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename = "MemoryStoreConfigRef")
+)]
 pub struct MemoryStoreConfig {
     max_keys: usize,
     shard_count: usize,
@@ -129,15 +134,6 @@ impl MemoryStoreConfig {
 }
 
 #[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct MemoryStoreConfigRef {
-    max_keys: usize,
-    shard_count: usize,
-    max_expired_removals_per_check: usize,
-    max_batch_size: usize,
-}
-
-#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryStoreConfigWire {
@@ -163,24 +159,6 @@ const fn default_max_expired_removals() -> usize {
 #[cfg(feature = "serde")]
 const fn default_max_batch_size() -> usize {
     DEFAULT_MAX_BATCH_SIZE
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for MemoryStoreConfig {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &MemoryStoreConfigRef {
-                max_keys: self.max_keys(),
-                shard_count: self.shard_count(),
-                max_expired_removals_per_check: self.max_expired_removals_per_check(),
-                max_batch_size: self.max_batch_size(),
-            },
-            serializer,
-        )
-    }
 }
 
 #[cfg(feature = "serde")]
