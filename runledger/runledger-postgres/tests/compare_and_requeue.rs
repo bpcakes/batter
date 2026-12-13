@@ -3,9 +3,9 @@ use runledger_core::jobs::{
     WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueue, JobEnqueueDisposition,
-    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate,
-    JobRequeueStatePolicy, JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
+    CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueueDisposition, JobFailureUpdate,
+    JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRequeueStatePolicy,
+    JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
     compare_and_requeue_job_tx, complete_job_failure_with_outcome_for_lease,
     enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id, heartbeat_job,
     list_job_events, list_workflow_steps, update_job_ordinary_progress,
@@ -17,7 +17,7 @@ use sqlx::types::Uuid;
 use std::time::Duration;
 use tokio::time::timeout;
 
-mod support;
+use crate::support;
 
 use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
 
@@ -99,17 +99,11 @@ fn spawn_keyed_recovery_transaction(
 
         let existing = enqueue_job_with_outcome_tx(
             &mut tx,
-            &JobEnqueue {
-                job_type: JobType::new(JOB_TYPE),
-                organization_id: None,
-                payload: &payload,
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                idempotency_key: Some(KEYED_RECOVERY_IDEMPOTENCY_KEY),
-                stage: None,
-            },
+            &support::keyed_test_job(
+                JobType::new(JOB_TYPE),
+                &payload,
+                KEYED_RECOVERY_IDEMPOTENCY_KEY,
+            ),
         )
         .await
         .map_err(|error| format!("transaction B keyed enqueue: {error}"))?;
@@ -525,17 +519,11 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
     let mut seed_tx = pool.begin().await.expect("begin keyed enqueue seed");
     let seeded = enqueue_job_with_outcome_tx(
         &mut seed_tx,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some(KEYED_RECOVERY_IDEMPOTENCY_KEY),
-            stage: None,
-        },
+        &support::keyed_test_job(
+            JobType::new(JOB_TYPE),
+            &payload,
+            KEYED_RECOVERY_IDEMPOTENCY_KEY,
+        ),
     )
     .await
     .expect("seed keyed job");
@@ -569,17 +557,11 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
         .expect("load transaction A backend pid");
     let existing_a = enqueue_job_with_outcome_tx(
         &mut tx_a,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some(KEYED_RECOVERY_IDEMPOTENCY_KEY),
-            stage: None,
-        },
+        &support::keyed_test_job(
+            JobType::new(JOB_TYPE),
+            &payload,
+            KEYED_RECOVERY_IDEMPOTENCY_KEY,
+        ),
     )
     .await
     .expect("transaction A loads existing keyed job");

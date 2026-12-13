@@ -10,12 +10,10 @@ native test support, so the consumer's own dependency claim stays intact.
 """
 import argparse
 import json
-import os
 from pathlib import Path
-import tempfile
 
 from check_runledger_consumer import selected_cargo
-from runledger_source import copy_source, external_sources, run, validate_consumer
+from runledger_source import consumer_source, consumer_target, external_sources, run, validate_consumer
 
 ROOT = Path(__file__).resolve().parent.parent
 CONSUMER_SOURCE = "consumers/single_facade_consumer.rs"
@@ -164,10 +162,9 @@ def main():
                                "--all-features", "--locked"], ROOT))
     names = workspace_names(metadata)
     known = external_sources(metadata)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "single-facade"
-    with tempfile.TemporaryDirectory(prefix="batter-single-facade-") as directory:
-        parent = Path(directory)
-        source = copy_source(ROOT, parent / "source")
+    target = consumer_target(metadata)
+    with consumer_source(ROOT, "batter-single-facade") as source:
+        parent = source.parent
         if (source / ".git").exists():
             raise RuntimeError("source copy must not contain Git metadata")
         consumer, harness = parent / "consumer", parent / "harness"

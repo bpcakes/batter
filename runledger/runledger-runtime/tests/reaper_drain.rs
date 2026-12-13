@@ -1,8 +1,9 @@
-use std::future::Future;
+use crate::test_jobs::{queued_job, register_jobs};
+
 use std::time::Duration;
 
-use runledger_core::jobs::{JobStage, JobType};
-use runledger_postgres::jobs::{JobEnqueue, claim_jobs_for_types, enqueue_job};
+use runledger_core::jobs::JobType;
+use runledger_postgres::jobs::{claim_jobs_for_types, enqueue_job};
 use runledger_runtime::RuntimeLoopExit;
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::reaper::run_reaper_loop;
@@ -14,15 +15,11 @@ use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::sleep;
 
-use job_definition::register_job_definition;
-
-#[path = "support/job_definition.rs"]
-mod job_definition;
-
-#[path = "support/pass_gate.rs"]
-mod pass_gate;
+#[path = "support/loop_support.rs"]
+mod loop_support;
+use loop_support::{stop, wait_until};
 
 const JOB_TYPE: &str = "jobs.test.reaper.cadence";
 const QUIET_WINDOW: Duration = Duration::from_millis(1_500);
@@ -42,24 +39,11 @@ fn config(claim_batch_size: i64, reaper_retry_delay_ms: i32) -> JobsConfig {
 
 async fn expired_leases(pool: &PgPool, count: i64) {
     let job_type = JobType::new(JOB_TYPE);
-    register_job_definition(pool, job_type).await;
+    register_jobs(pool, &[job_type], 3, 60).await;
     for index in 0..count {
-        enqueue_job(
-            pool,
-            &JobEnqueue {
-                job_type,
-                organization_id: None,
-                payload: &json!({ "index": index }),
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                idempotency_key: None,
-                stage: Some(JobStage::Queued),
-            },
-        )
-        .await
-        .expect("enqueue job");
+        enqueue_job(pool, &queued_job(job_type, &json!({ "index": index })))
+            .await
+            .expect("enqueue job");
     }
     let mut claimed = 0;
     while claimed < count {
@@ -126,18 +110,6 @@ async fn lease_transition_attempts(pool: &PgPool) -> i64 {
     .expect("read attempt counter")
 }
 
-async fn wait_until<F, Fut>(what: &str, within: Duration, mut condition: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let deadline = Instant::now() + within;
-    while !condition().await {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        sleep(Duration::from_millis(10)).await;
-    }
-}
-
 fn start(pool: &PgPool, config: JobsConfig) -> (watch::Sender<bool>, JoinHandle<RuntimeLoopExit>) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(run_reaper_loop(
@@ -147,15 +119,6 @@ fn start(pool: &PgPool, config: JobsConfig) -> (watch::Sender<bool>, JoinHandle<
         shutdown_rx,
     ));
     (shutdown_tx, task)
-}
-
-async fn stop(shutdown_tx: watch::Sender<bool>, task: JoinHandle<RuntimeLoopExit>) {
-    shutdown_tx.send(true).expect("reaper receives shutdown");
-    let exit = timeout(Duration::from_secs(5), task)
-        .await
-        .expect("reaper returns within one pass of shutdown")
-        .expect("reaper task joins");
-    assert_eq!(exit, RuntimeLoopExit::Shutdown);
 }
 
 #[tokio::test]
@@ -214,7 +177,7 @@ async fn reaper_loop_observes_shutdown_between_back_to_back_full_batches() {
     const TOTAL: i64 = 8;
     let (pool, database) = setup_ephemeral_pool("runtime_reaper_drain_shutdown", 4).await;
     expired_leases(&pool, TOTAL).await;
-    let (gate, gate_pid) = pass_gate::install(
+    let (gate, gate_pid) = loop_support::install(
         &pool,
         "CREATE TRIGGER test_park_reaper_pass BEFORE UPDATE ON job_queue FOR EACH ROW
          WHEN (OLD.status = 'LEASED' AND NEW.status <> 'LEASED')
@@ -223,19 +186,9 @@ async fn reaper_loop_observes_shutdown_between_back_to_back_full_batches() {
     .await;
 
     let (shutdown_tx, task) = start(&pool, config(BATCH, 1_000));
-    pass_gate::wait(&pool, gate_pid).await;
+    loop_support::wait(&pool, gate_pid).await;
     assert_eq!(TOTAL - leased_jobs(&pool).await, 3);
-    shutdown_tx
-        .send(true)
-        .expect("request stop while pass four is held");
-    gate.rollback().await.expect("release pass four");
-    assert_eq!(
-        timeout(Duration::from_secs(5), task)
-            .await
-            .expect("reaper stops")
-            .expect("join"),
-        RuntimeLoopExit::Shutdown
-    );
+    loop_support::stop_at_gate(shutdown_tx, task, gate).await;
     let reaped_after_shutdown = TOTAL - leased_jobs(&pool).await;
     assert_eq!(
         reaped_after_shutdown, 4,

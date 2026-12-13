@@ -19,4 +19,16 @@ The experimental [flags adapter](crates/batter-flags/README.md) supports startup
 
 ## Development
 
-Run `bash scripts/verify.sh` for the workspace gate. [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [License](LICENSE)
+Use `python3 scripts/test.py -q` for local iteration. It runs the locked default Cargo tests and doctests with up to four concurrent Cargo invocations. Omit `-q` for full logs on success. Use `--jobs 1` for a serial run across binaries.
+
+| Scope | Command |
+| --- | --- |
+| One test | `cargo test --locked -p batter-core --test scheduling delayed_unjoined_start` |
+| One package | `python3 scripts/test.py -p batter-core` |
+| PostgreSQL integration tests and library tests | `python3 scripts/test.py -p runledger-postgres --tests` |
+| Workspace including examples and benches | `python3 scripts/test.py --workspace --all-features --all-targets` |
+| Complete verification including lint and consumers | `bash scripts/verify.sh` |
+
+Runledger database suites need Docker by default. Each suite shares a server, and each test gets its own database. With `RUNLEDGER_TEST_ADMIN_DATABASE_URL` set, parallel runs default to at most four test threads per process to limit connections to the shared server. Set `RUST_TEST_THREADS` or reduce `--jobs` to tune concurrency.
+
+[Architecture](docs/architecture.md) · [Security](SECURITY.md) · [License](LICENSE)

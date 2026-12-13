@@ -4,7 +4,7 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 const JOB_TYPE: &str = "jobs.test.legacy_reads";
 
@@ -20,15 +20,8 @@ async fn metrics_none_aggregates_global_and_tenant_rows_while_payload_keys_are_t
         let id = enqueue_job(
             &pool,
             &JobEnqueue {
-                job_type: JobType::new(JOB_TYPE),
                 organization_id,
-                payload: &payload,
-                idempotency_key: Some("same-key"),
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                stage: None,
+                ..support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "same-key")
             },
         )
         .await
@@ -127,15 +120,8 @@ async fn enqueue_payload(
     enqueue_job(
         pool,
         &JobEnqueue {
-            job_type: JobType::new(job_type),
             organization_id: scope.organization_id(),
-            payload,
-            idempotency_key: Some(key),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            stage: None,
+            ..support::keyed_test_job(JobType::new(job_type), payload, key)
         },
     )
     .await

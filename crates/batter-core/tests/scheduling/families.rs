@@ -42,6 +42,23 @@ pub async fn admission(case: Case, choices: &mut Choices) {
 
 pub async fn operations(case: Case, choices: &mut Choices) {
     operations::hierarchy_and_drop(case).await;
+    // The priority oracle must poll once before expiry, even if the OS
+    // deschedules it. The concurrent races use the corpus worker pool.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(branch_priorities(case));
+    })
+    .await
+    .unwrap();
+    operations::completion_race(Case { index: 5, ..case }, choices.next()).await;
+    operations::bulkhead_preflight(Case { index: 6, ..case }, choices.next()).await;
+}
+
+async fn branch_priorities(case: Case) {
     for (index, (cancel, expire)) in [(false, false), (true, false), (false, true), (true, true)]
         .into_iter()
         .enumerate()
@@ -64,8 +81,6 @@ pub async fn operations(case: Case, choices: &mut Choices) {
         )
         .await;
     }
-    operations::completion_race(Case { index: 5, ..case }, choices.next()).await;
-    operations::bulkhead_preflight(Case { index: 6, ..case }, choices.next()).await;
 }
 
 pub async fn readiness(case: Case, choices: &mut Choices) {

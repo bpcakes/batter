@@ -2,11 +2,15 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import test_matrix
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,7 +58,7 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
              "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["cargo", "clippy", "-p", "runlimit-core", "-p", "runlimit-memory", "-p",
              "runlimit-postgres", "-p", "runlimit-http", "-p", "runlimit-axum",
-             "--all-targets", "--locked", "--", "-D", "warnings"],
+             "--all-targets", "--locked", "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["cargo", "clippy", "-p", "batter-runlimit", "--all-targets",
              "--no-default-features", "--features", "memory,postgres", "--locked",
              "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
@@ -67,7 +71,7 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
                                         ("batter-flags", ["--features", "axum,runledger"])]],
             ["python3", "scripts/test_matrix.py", "workspace"],
             ["python3", "scripts/test_matrix.py", "no-default-features"],
-            ["python3", "scripts/test_matrix.py", "doctests", "consumers", "runlimit"],
+            ["python3", "scripts/test_matrix.py", "doctests", "features", "sources", "runlimit"],
             ["python3", "scripts/test_matrix.py", "flags"],
             ["python3", "scripts/test_matrix.py", "scripts"],
             ["cargo", "doc", "--workspace", "--all-features", "--no-deps", "--locked"],
@@ -76,9 +80,46 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
         self.assertFalse((self.repo / ".agent").exists())
         self.assertEqual((self.repo / "Cargo.lock").read_text(), "# retained fixture lock\n")
 
+    def test_ci_suites_cover_the_local_gate_exactly_once(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        suites = re.search(r"^ +suite: \[([^\]]+)\]", workflow, re.MULTILINE)
+        self.assertIsNotNone(suites)
+        self.assertIn('bash scripts/verify.sh --suite "${{ matrix.suite }}"', workflow)
+        complete, calls = self.run_verify()
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+        scheduled = []
+        for suite in suites[1].split(", "):
+            (self.repo / "calls.jsonl").unlink()
+            result, selected = self.run_verify("--suite", suite)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(selected[:2], calls[:2])
+            self.assertGreater(len(selected), 2)
+            scheduled.extend(selected[2:])
+
+        def expand_matrix(commands):
+            for command in commands:
+                if command[:2] == ["python3", "scripts/test_matrix.py"]:
+                    with mock.patch.object(sys, "argv", [*command[1:], "--jobs", "4"]), \
+                            mock.patch.object(test_matrix, "run_part", return_value=0) as run:
+                        self.assertEqual(test_matrix.main(), 0)
+                    for labels, batch in run.call_args.args[0]:
+                        for label, cmd in zip(labels, batch):
+                            yield [label, *cmd]
+                else:
+                    yield command
+
+        self.assertCountEqual(expand_matrix(scheduled), expand_matrix(calls[2:]))
+
+    def test_unknown_or_empty_suite_is_rejected(self):
+        for flags in (["--suite"], ["--suite", "typo"]):
+            result, calls = self.run_verify(*flags)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(calls, [])
+
     def test_check_failure_is_not_reported_as_success(self):
         for command in ["budget", "check_workspace_contracts.py", "clippy", "clippy -p batter-runlimit", "test_matrix.py workspace",
-                        "test_matrix.py doctests consumers runlimit", "test_matrix.py flags", "cargo doc", "check_http_smokes.py"]:
+                        "test_matrix.py doctests features sources runlimit", "test_matrix.py flags",
+                        "test_matrix.py scripts", "cargo doc", "check_http_smokes.py"]:
             with self.subTest(command=command):
                 result, calls = self.run_verify(FAIL_COMMAND=command)
                 self.assertEqual(result.returncode, 9, result.stdout + result.stderr)

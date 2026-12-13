@@ -1,11 +1,11 @@
 use chrono::{TimeZone, Utc};
 use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::jobs::*;
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::Value;
 use sqlx::{Connection, types::Uuid};
 
-mod support;
+use crate::support;
 
 fn has_cursor_index_condition(value: &Value, require_id: bool) -> bool {
     match value {
@@ -32,12 +32,7 @@ fn has_cursor_index_condition(value: &Value, require_id: bool) -> bool {
 #[tokio::test]
 async fn actual_summary_cursor_constrains_index_with_custom_and_generic_plans() {
     let (pool, database) = setup_ephemeral_pool("summary_plans", 1).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("version");
-    eprintln!("summary plans PostgreSQL {version}");
-    assert!(version.starts_with("18."));
+    assert_postgres_18(&pool, "summary plans").await;
     support::register_test_job_definition(&pool, "summary.job").await;
     support::register_test_job_definition(&pool, "summary.sparse").await;
     sqlx::raw_sql(

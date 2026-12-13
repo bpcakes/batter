@@ -7,8 +7,8 @@ use runledger_postgres::{
 };
 use sqlx::{AssertSqlSafe, PgPool};
 
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, index_catalog,
     raw_apply_through, sqlx_history,
@@ -31,8 +31,7 @@ async fn index_oids(pool: &PgPool, schema: &str) -> BTreeMap<String, i64> {
 
 #[tokio::test]
 async fn protected_runner_adopts_prepared_pending_indexes_without_rebuilding() {
-    let harness = Harness::fresh("online_pending_adoption").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_pending_adoption", LAST_VERSION_BEFORE_CUTOVER).await;
     let database = support::profiled_database(&harness.pool).await;
     let report = prepare_online_indexes_for_external_migrator(&database)
         .await

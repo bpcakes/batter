@@ -33,11 +33,13 @@ def python(code, **kwargs):
     )
 
 
-def executable(directory, code):
-    path = Path(directory) / "fixture"
-    path.write_text(f"#!{sys.executable}\n{code}\n")
-    path.chmod(0o755)
-    return path
+def stalled_after(marker, code, **kwargs):
+    # Allow a slow interpreter to start before timing the deliberately stuck pipe or child.
+    window = processes.AfterReady(marker, 0.25)
+    result = python(code, after_ready=window, **kwargs)
+    if result.observed_seconds is None or result.observed_seconds < window.timeout:
+        raise AssertionError(f"missing observation after {marker!r}: {result.metadata()}")
+    return result
 
 
 def background(command):
@@ -79,6 +81,21 @@ class ProcessTests(unittest.TestCase):
         # test suite was launched. Dedicated controls exercise inherited ignore.
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
+
+    def test_post_report_observation_requires_a_complete_line(self):
+        window = processes.AfterReady(b"report", 0.1)
+        for output in ("no marker\n", "report", "report pending\n"):
+            with self.subTest(output=output):
+                result = python(f"print({output!r}, end='')", after_ready=window)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.errors, ("exited-before-readiness",))
+                self.assertIsNone(result.observed_seconds)
+        result = python("import time; print('action=report', flush=True); time.sleep(30)",
+                        after_ready=window)
+        self.assertTrue(result.watchdog and result.reaped and result.output_eof)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.status, -signal.SIGKILL)
+        self.assertGreaterEqual(result.observed_seconds, window.timeout)
 
     def test_partial_capture_setup_closes_selector_and_reaps_child(self):
         for stage in ("set-blocking", "register"):
@@ -418,8 +435,8 @@ sys.exit(0 if result.ok else 1)
         self.assertLess(result.elapsed_seconds, CONTROL_BOUND)
 
     def test_stdout_eof_is_not_process_exit(self):
-        result = python("import os,time; print('checkpoint',flush=True); "
-                        "os.close(1); os.close(2); time.sleep(30)")
+        result = stalled_after(b"checkpoint", "import os,time; print('checkpoint',flush=True); "
+                              "os.close(1); os.close(2); time.sleep(30)")
         self.assertEqual(result.status, -signal.SIGKILL)
         self.assertTrue(result.watchdog and result.reaped and result.output_eof)
         self.assertIn("checkpoint", result.output)
@@ -440,9 +457,9 @@ sys.exit(0 if result.ok else 1)
 
         with mock.patch.object(processes.subprocess, "Popen", spawned), \
                 mock.patch.object(processes.os, "killpg", signal_owned_group):
-            result = python("import os,subprocess,sys; "
-                            "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
-                            "print('leader completed',flush=True); os._exit(0)")
+            result = stalled_after(b"leader completed", "import os,subprocess,sys; "
+                                   "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+                                   "print('leader completed',flush=True); os._exit(0)")
         # The leader's retained status proves it exited successfully; it must
         # remain unreaped until signalling its still-owned process group.
         self.assertEqual(status_at_signal, [None])
@@ -591,7 +608,7 @@ print(json.dumps({{'ok':r.ok,**r.metadata()}}))
 
         try:
             with mock.patch.object(processes.subprocess, "Popen", Unobserved):
-                result = python("print('completed')", reap_allowance=0.1)
+                result = stalled_after(b"completed", "print('completed')", reap_allowance=0.1)
             self.assertFalse(result.reaped or result.ok)
             self.assertIsNone(result.status)
             self.assertIn("completed", result.output)
@@ -602,8 +619,8 @@ print(json.dumps({{'ok':r.ok,**r.metadata()}}))
 
     def test_build_timeout_persists_partial_logs_and_classification(self):
         def timed_build(command, **kwargs):
-            return python("import sys,time; print('partial build output',flush=True); "
-                          "print('compiler checkpoint',file=sys.stderr,flush=True); time.sleep(30)")
+            return stalled_after(b"compiler checkpoint", "import sys,time; print('partial build output',flush=True); "
+                                 "print('compiler checkpoint',file=sys.stderr,flush=True); time.sleep(30)")
 
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "build.log"
@@ -617,13 +634,14 @@ print(json.dumps({{'ok':r.ok,**r.metadata()}}))
             self.assertEqual(metadata["command"][0], "cargo")
 
     def test_replay_timeout_is_retained_and_cannot_reject_a_mutant(self):
-        with tempfile.TemporaryDirectory() as directory:
-            binary = executable(directory, "import time; "
-                                "print('shared capacity violated: descendant must be Full',flush=True); "
-                                "time.sleep(30)")
-            with mock.patch.object(scheduling, "MAX_WATCHDOG", CONTROL_TIMEOUT):
-                with self.assertRaisesRegex(RuntimeError, "unexpected mutant oracle result"):
-                    mutation.check(Path(directory), binary, Path(directory), "mutant", 2, 0)
+        # macOS can spend the entire watchdog window checking a new executable.
+        code = ("import time; print('shared capacity violated: descendant must be Full',flush=True); "
+                "time.sleep(30)")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(scheduling, "CHILD_ARGS", ["-c", code]), \
+                mock.patch.object(scheduling, "MAX_WATCHDOG", CONTROL_TIMEOUT):
+            with self.assertRaisesRegex(RuntimeError, "unexpected mutant oracle result"):
+                mutation.check(Path(directory), Path(sys.executable), Path(directory), "mutant", 2, 0)
             self.assertIn("shared capacity violated", (Path(directory) / "mutant-2-0.log").read_text())
             record = json.loads((Path(directory) / "mutant-2-0.json").read_text())
             self.assertTrue(record["watchdog"] and record["reaped"])

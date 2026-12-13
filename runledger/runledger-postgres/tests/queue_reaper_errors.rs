@@ -1,3 +1,5 @@
+use crate::support;
+
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{
     JobEventType, JobStage, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
@@ -6,15 +8,20 @@ use runledger_core::jobs::{
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
-    ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job, enqueue_workflow_run, get_job_by_id,
-    heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
-    reap_expired_leases_with_diagnostics, update_job_ordinary_progress, upsert_job_definition_tx,
+    ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job, enqueue_workflow_run, heartbeat_job,
+    list_job_events, list_workflow_steps, mark_job_running, reap_expired_leases_with_diagnostics,
+    update_job_ordinary_progress,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Uuid;
 use tokio::time::{Duration, sleep};
+
+use support::{
+    enqueue_test_job, event_types, expire_lease, load_job, register_definition,
+    register_test_job_definition, test_job, test_job_definition,
+};
 
 const WORKFLOW_JOB_TYPE: &str = "jobs.test.reaper_deferred_error.workflow";
 const HEALTHY_JOB_TYPE: &str = "jobs.test.reaper_deferred_error.healthy";
@@ -28,24 +35,6 @@ fn workflow_run_release_lock_key(workflow_run_id: Uuid) -> i64 {
     let value = workflow_run_id.as_u128();
     let folded = (value >> 64) as u64 ^ value as u64 ^ WORKFLOW_RUN_RELEASE_LOCK_NAMESPACE;
     folded as i64
-}
-
-async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>, max_attempts: i32) {
-    let mut tx = pool.begin().await.expect("begin setup tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit setup tx");
 }
 
 async fn enqueue_workflow_job(pool: &DbPool) -> (Uuid, Uuid) {
@@ -78,22 +67,13 @@ async fn enqueue_workflow_job(pool: &DbPool) -> (Uuid, Uuid) {
 }
 
 async fn enqueue_healthy_job(pool: &DbPool) -> Uuid {
-    enqueue_job(
+    enqueue_test_job(
         pool,
-        &JobEnqueue {
-            job_type: JobType::new(HEALTHY_JOB_TYPE),
-            organization_id: None,
-            payload: &json!({ "case": "healthy-row" }),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
-        },
+        HEALTHY_JOB_TYPE,
+        None,
+        &json!({ "case": "healthy-row" }),
     )
     .await
-    .expect("enqueue healthy job")
 }
 
 async fn claim_one(pool: &DbPool, worker_id: &str, job_type: JobType<'static>) -> JobQueueRecord {
@@ -118,18 +98,6 @@ async fn expire_leases(pool: &DbPool, failed_job_id: Uuid, healthy_job_id: Uuid)
     .execute(pool)
     .await
     .expect("expire leases");
-}
-
-async fn expire_lease(pool: &DbPool, job_id: Uuid) {
-    sqlx::query(
-        "UPDATE job_queue
-         SET lease_expires_at = now() - interval '10 seconds'
-         WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(pool)
-    .await
-    .expect("expire lease");
 }
 
 async fn clear_execution_started_marker(pool: &DbPool, claim: &JobQueueRecord) {
@@ -199,27 +167,11 @@ async fn persist_running_with_equal_heartbeat_and_started_at(
     tx.commit().await.expect("commit equal heartbeat tx");
 }
 
-async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists")
-}
-
-async fn event_types(pool: &DbPool, job_id: Uuid) -> Vec<JobEventType> {
-    list_job_events(pool, None, job_id, 10, None)
-        .await
-        .expect("list job events")
-        .into_iter()
-        .map(|event| event.event_type)
-        .collect()
-}
-
 #[tokio::test]
 async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
     let (pool, database) = setup_ephemeral_pool("postgres_reaper_deferred_row_error", 2).await;
-    register_job_definition(&pool, JobType::new(WORKFLOW_JOB_TYPE), 3).await;
-    register_job_definition(&pool, JobType::new(HEALTHY_JOB_TYPE), 3).await;
+    register_test_job_definition(&pool, WORKFLOW_JOB_TYPE).await;
+    register_test_job_definition(&pool, HEALTHY_JOB_TYPE).await;
 
     let (workflow_run_id, failed_job_id) = enqueue_workflow_job(&pool).await;
     let healthy_job_id = enqueue_healthy_job(&pool).await;
@@ -319,20 +271,23 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
 #[tokio::test]
 async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
     let (pool, database) = setup_ephemeral_pool("postgres_reaper_direct_running", 4).await;
-    register_job_definition(&pool, JobType::new(DIRECT_RUNNING_JOB_TYPE), 1).await;
+    register_definition(
+        &pool,
+        &JobDefinitionUpsert {
+            max_attempts: 1,
+            ..test_job_definition(DIRECT_RUNNING_JOB_TYPE)
+        },
+    )
+    .await;
 
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(DIRECT_RUNNING_JOB_TYPE),
-            organization_id: None,
-            payload: &json!({ "case": "direct-running-no-renewal" }),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
             stage: Some(JobStage::Queued),
+            ..test_job(
+                JobType::new(DIRECT_RUNNING_JOB_TYPE),
+                &json!({ "case": "direct-running-no-renewal" }),
+            )
         },
     )
     .await
@@ -440,20 +395,23 @@ async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
 #[tokio::test]
 async fn reaper_treats_equal_heartbeat_and_execution_started_as_without_renewal() {
     let (pool, database) = setup_ephemeral_pool("postgres_reaper_equal_heartbeat", 4).await;
-    register_job_definition(&pool, JobType::new(EQUAL_HEARTBEAT_JOB_TYPE), 1).await;
+    register_definition(
+        &pool,
+        &JobDefinitionUpsert {
+            max_attempts: 1,
+            ..test_job_definition(EQUAL_HEARTBEAT_JOB_TYPE)
+        },
+    )
+    .await;
 
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(EQUAL_HEARTBEAT_JOB_TYPE),
-            organization_id: None,
-            payload: &json!({ "case": "equal-heartbeat-started" }),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
             stage: Some(JobStage::Queued),
+            ..test_job(
+                JobType::new(EQUAL_HEARTBEAT_JOB_TYPE),
+                &json!({ "case": "equal-heartbeat-started" }),
+            )
         },
     )
     .await
@@ -526,20 +484,23 @@ async fn reaper_treats_equal_heartbeat_and_execution_started_as_without_renewal(
 #[tokio::test]
 async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renewal() {
     let (pool, database) = setup_ephemeral_pool("postgres_reaper_heartbeat_progress", 4).await;
-    register_job_definition(&pool, JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE), 1).await;
+    register_definition(
+        &pool,
+        &JobDefinitionUpsert {
+            max_attempts: 1,
+            ..test_job_definition(HEARTBEAT_PROGRESS_JOB_TYPE)
+        },
+    )
+    .await;
 
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE),
-            organization_id: None,
-            payload: &json!({ "case": "heartbeat-then-progress" }),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
             stage: Some(JobStage::Queued),
+            ..test_job(
+                JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE),
+                &json!({ "case": "heartbeat-then-progress" }),
+            )
         },
     )
     .await

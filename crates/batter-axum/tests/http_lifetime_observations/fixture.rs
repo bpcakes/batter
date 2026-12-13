@@ -130,10 +130,7 @@ impl Fixture {
         );
         let cleanup_events = events.clone();
         let cleanup_failure = case == "dual_failure";
-        let delayed_report = matches!(
-            case,
-            "delayed_shutdown_report" | "delayed_missing_reconciliation_event"
-        );
+        let delayed_report = super::limits::delayed_report(case);
         let late_entry = case == "late_handler_entry";
         supervisor
             .on_cleanup("dependency", move || async move {

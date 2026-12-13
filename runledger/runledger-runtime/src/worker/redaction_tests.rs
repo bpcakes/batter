@@ -13,7 +13,7 @@ use super::{log_drained_job_task_result, log_finished_job_task_result};
 use crate::dead_letter_hook::DeadLetterHookOutcome;
 use crate::registry::{JobHandler, JobRegistry};
 use crate::test_logs::{
-    LogBuffer, PANIC_SENTINEL, SentinelPayload, capture_logs, panicked_join_error,
+    LogBuffer, PANIC_SENTINEL, SentinelPayload, capture_logs, classified_join_errors,
 };
 
 const JOB_TYPE: &str = "jobs.test.worker.redaction";
@@ -112,7 +112,8 @@ async fn dead_letter_hook_panic_logs_omit_the_payload() {
 
 #[tokio::test]
 async fn job_task_join_logs_omit_the_payload() {
-    for payload in SentinelPayload::ALL {
+    for error in classified_join_errors().await {
+        let error = Arc::new(error);
         for (log_result, message) in [
             (log_finished_job_task_result as fn(_), "job task crashed"),
             (
@@ -120,18 +121,12 @@ async fn job_task_join_logs_omit_the_payload() {
                 "job task crashed while draining in-flight jobs",
             ),
         ] {
-            let error = Arc::new(panicked_join_error(payload).await);
-            let task_id = error.id();
             let log = LogBuffer::default();
             let _capture = capture_logs(&log);
 
-            log_result(Err(error));
+            log_result(Err(error.clone()));
 
-            log.assert_redacted_event(message);
-            let text = log.text();
-            assert!(text.contains(&format!("task_id={task_id}")), "{text}");
-            assert!(text.contains("is_panic=true"), "{text}");
-            assert!(text.contains("is_cancelled=false"), "{text}");
+            log.assert_join_error(message, &error);
         }
     }
 }

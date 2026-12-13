@@ -24,70 +24,104 @@ pub struct TestDbConnectionBudgetPermit {
     _permit: OwnedSemaphorePermit,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum MigrationSet {
+    Tracked,
+    Through(i64),
+    Untracked,
+}
+
 /// Opens a separate writable database with the bundled SQLx migration history.
-/// A process-owned container clones its sealed, migrated template. An external
-/// cluster applies the migrations to the new database. Pass both returned
-/// values to [`teardown_ephemeral_pool`] to await removal.
+/// Pass both returned values to [`teardown_ephemeral_pool`] to await removal.
 pub async fn setup_ephemeral_pool(
     prefix: &str,
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
-    let mut permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
-    if let Some(cell) = migrated_template_cell().await {
-        let template = cell
-            .get_or_init(|| build_migrated_template(&mut permit))
-            .await;
-        return setup_reserved_pool(prefix, max_connections, permit, template).await;
-    }
-
-    let (pool, database) =
-        setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await;
-    migrate(&pool).await;
-    (pool, database)
+    setup_migrated_pool(prefix, max_connections, MigrationSet::Tracked).await
 }
 
-async fn migrate(pool: &PgPool) {
-    let migrations_dir = runledger_migrations_dir();
-    let migrator = sqlx::migrate::Migrator::new(migrations_dir.as_path())
-        .await
-        .expect("load migrations");
-    migrator.run(pool).await.expect("run migrations");
-}
-
-async fn build_migrated_template(reservation: &mut OwnedSemaphorePermit) -> String {
-    let permit = reservation
-        .split(1)
-        .expect("pool reservation includes an admin connection");
-    let (pool, database) =
-        setup_reserved_pool("runledger_template", 1, permit, DEFAULT_TEMPLATE).await;
-    migrate(&pool).await;
-    pool.close().await;
-    let admin = connect_admin_pool(
-        admin_database_url()
-            .await
-            .parse()
-            .expect("parse template admin"),
-    )
-    .await
-    .expect("connect template admin");
-    let seal = format!("ALTER DATABASE {} ALLOW_CONNECTIONS false", database.name());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(seal))
-        .execute(&admin)
-        .await
-        .expect("seal migrated template");
-    admin.close().await;
-    database.retain_in_owned_container(reservation)
+/// Opens a separate database with SQLx history through the given bundled migration.
+/// Only process-owned servers retain sealed templates between tests.
+pub async fn setup_ephemeral_pool_through(
+    prefix: &str,
+    max_connections: u32,
+    version: i64,
+) -> (PgPool, EphemeralDatabase) {
+    setup_migrated_pool(prefix, max_connections, MigrationSet::Through(version)).await
 }
 
 pub async fn setup_ephemeral_pool_with_untracked_migrations(
     prefix: &str,
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
-    let (pool, database) = setup_unmigrated_ephemeral_pool(prefix, max_connections).await;
-    apply_untracked_runledger_migrations(&pool)
-        .await
-        .expect("run migrations");
+    setup_migrated_pool(prefix, max_connections, MigrationSet::Untracked).await
+}
+
+async fn setup_migrated_pool(
+    prefix: &str,
+    max_connections: u32,
+    migrations: MigrationSet,
+) -> (PgPool, EphemeralDatabase) {
+    let mut permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
+    if let Some(cell) = migrated_template_cell(migrations).await {
+        let template = cell
+            .get_or_init(|| build_migrated_template(&mut permit, migrations))
+            .await;
+        return setup_reserved_pool(prefix, max_connections, permit, template).await;
+    }
+
+    let (pool, database) =
+        setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool, migrations).await;
     (pool, database)
+}
+
+async fn migrate(pool: &PgPool, migrations: MigrationSet) {
+    if migrations == MigrationSet::Untracked {
+        apply_untracked_runledger_migrations(pool)
+            .await
+            .expect("run migrations");
+        return;
+    }
+    let migrations_dir = runledger_migrations_dir();
+    let migrator = sqlx::migrate::Migrator::new(migrations_dir.as_path())
+        .await
+        .expect("load migrations");
+    if let MigrationSet::Through(version) = migrations {
+        assert!(
+            migrator.version_exists(version),
+            "unknown migration {version}"
+        );
+        migrator
+            .run_to(version, pool)
+            .await
+            .expect("run migrations");
+    } else {
+        migrator.run(pool).await.expect("run migrations");
+    }
+}
+
+async fn build_migrated_template(
+    reservation: &mut OwnedSemaphorePermit,
+    migrations: MigrationSet,
+) -> String {
+    let permit = reservation
+        .split(2)
+        .expect("template needs a migration connection and an admin connection");
+    let (pool, database) =
+        setup_reserved_pool("runledger_template", 1, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool, migrations).await;
+    pool.close().await;
+    let DatabaseCleanup::Armed { admin, .. } = &database.cleanup else {
+        unreachable!("a new template owns its admin connection")
+    };
+    let seal = format!("ALTER DATABASE {} ALLOW_CONNECTIONS false", database.name());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seal))
+        .execute(admin)
+        .await
+        .expect("seal migrated template");
+    admin.close().await;
+    database.retain_in_owned_container(reservation)
 }
 
 pub async fn setup_unmigrated_ephemeral_pool(
@@ -160,7 +194,7 @@ pub struct EphemeralDatabase {
 
 enum DatabaseCleanup {
     Armed {
-        admin: Arc<PgConnectOptions>,
+        admin: PgPool,
         permit: OwnedSemaphorePermit,
     },
     Complete,
@@ -256,16 +290,20 @@ async fn create_database_at(
         .execute(&pool)
         .await;
     // Arm cleanup at acknowledgement, before the next await can be cancelled.
-    let database = result.map(|_| EphemeralDatabase {
-        name,
-        url,
-        cleanup: DatabaseCleanup::Armed {
-            admin: pool.connect_options(),
-            permit,
-        },
-    });
-    pool.close().await;
-    database
+    match result {
+        Ok(_) => Ok(EphemeralDatabase {
+            name,
+            url,
+            cleanup: DatabaseCleanup::Armed {
+                admin: pool,
+                permit,
+            },
+        }),
+        Err(error) => {
+            pool.close().await;
+            Err(error)
+        }
+    }
 }
 
 pub async fn acquire_test_db_connection_budget(
@@ -309,27 +347,25 @@ fn ephemeral_db_connection_budget_size() -> usize {
 /// Migration: `drop_database("fixture__1")` now targets that exact name instead of collapsing underscores to `"fixture_1"`.
 pub async fn drop_database(database_name: &str) -> Result<(), sqlx::Error> {
     let admin: PgConnectOptions = admin_database_url().await.parse()?;
-    drop_database_at(&admin, &DatabaseName::from_input(database_name)).await
+    let pool = connect_admin_pool(admin).await?;
+    drop_database_at(&pool, &DatabaseName::from_input(database_name)).await
 }
 
-async fn drop_database_at(
-    admin: &PgConnectOptions,
-    name: &DatabaseName,
-) -> Result<(), sqlx::Error> {
-    let admin_pool = connect_admin_pool(admin.clone()).await?;
-    let result = terminate_and_drop(&admin_pool, name).await;
+async fn drop_database_at(admin_pool: &PgPool, name: &DatabaseName) -> Result<(), sqlx::Error> {
+    let result = terminate_and_drop(admin_pool, name).await;
     admin_pool.close().await;
     result
 }
 
 async fn terminate_and_drop(admin_pool: &PgPool, name: &DatabaseName) -> Result<(), sqlx::Error> {
+    let mut connection = admin_pool.acquire().await?;
     // Compare as text: casting the input to PostgreSQL's name type would
     // truncate it. Only a catalog-confirmed, quoted identifier reaches DDL.
     let identifier: Option<String> = sqlx::query_scalar(
         "SELECT pg_catalog.quote_ident(datname::text) FROM pg_catalog.pg_database WHERE datname::text = $1",
     )
     .bind(name.as_str())
-    .fetch_optional(admin_pool)
+    .fetch_optional(&mut *connection)
     .await?;
     let Some(identifier) = identifier else {
         return Ok(());
@@ -342,12 +378,12 @@ async fn terminate_and_drop(admin_pool: &PgPool, name: &DatabaseName) -> Result<
            AND pid <> pg_backend_pid()",
     )
     .bind(name.as_str())
-    .execute(admin_pool)
+    .execute(&mut *connection)
     .await?;
 
     let drop_sql = format!("DROP DATABASE IF EXISTS {identifier}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
-        .execute(admin_pool)
+        .execute(&mut *connection)
         .await?;
 
     Ok(())
@@ -430,13 +466,17 @@ mod tests {
         let (pool, database) = setup_unmigrated_ephemeral_pool("support_unmigrated", 1).await;
         assert!(!relation_exists(&pool, "job_queue").await);
         assert!(!relation_exists(&pool, "_sqlx_migrations").await);
+        apply_untracked_runledger_migrations(&pool)
+            .await
+            .expect("apply migrations to a fresh database");
+        let direct_attributes = database_attributes(&pool).await;
         teardown_ephemeral_pool(pool, database).await;
 
         let (pool, database) =
             setup_ephemeral_pool_with_untracked_migrations("support_untracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(!relation_exists(&pool, "_sqlx_migrations").await);
-        let direct_attributes = database_attributes(&pool).await;
+        assert_eq!(database_attributes(&pool).await, direct_attributes);
         teardown_ephemeral_pool(pool, database).await;
 
         let (pool, database) = setup_ephemeral_pool("support_tracked", 1).await;
@@ -490,7 +530,7 @@ mod tests {
                 .expect("read independent history"),
             expected
         );
-        if let Some(cell) = migrated_template_cell().await {
+        if let Some(cell) = migrated_template_cell(MigrationSet::Tracked).await {
             let name = cell.get().expect("owned template published");
             let sealed: bool =
                 sqlx::query_scalar("SELECT NOT datallowconn FROM pg_database WHERE datname = $1")
@@ -591,21 +631,10 @@ mod tests {
     }
 
     async fn record_postgres_version(pool: &PgPool) {
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "db lifecycle PostgreSQL server_version={server_version} server_version_num={server_version_num}"
-        );
+        let server_version_num = crate::record_postgres_server_version(pool, "db lifecycle").await;
         assert!(
             server_version_num >= 180_000,
-            "db lifecycle tests require PostgreSQL 18+, got {server_version} ({server_version_num})"
+            "db lifecycle tests require PostgreSQL 18+, got {server_version_num}"
         );
     }
 
@@ -698,8 +727,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ephemeral_database_debug_omits_url_and_query_password() {
+    #[tokio::test]
+    async fn ephemeral_database_debug_omits_url_and_query_password() {
         let permits = Arc::new(Semaphore::new(1));
         let permit = permits.try_acquire_owned().expect("permit");
         let admin = PgConnectOptions::new_without_pgpass()
@@ -712,7 +741,7 @@ mod tests {
             name: DatabaseName::from_input("ephemeral_42"),
             url: "postgres://user:authority-secret@db.example:5432/ephemeral_42?password=query-secret&hostaddr=192.0.2.1".to_owned(),
             cleanup: DatabaseCleanup::Armed {
-                admin: Arc::new(admin),
+                admin: PgPoolOptions::new().max_connections(1).connect_lazy_with(admin),
                 permit,
             },
         };
@@ -744,3 +773,6 @@ mod tests {
 
 #[cfg(test)]
 mod cleanup_tests;
+
+#[cfg(test)]
+mod template_tests;

@@ -71,7 +71,7 @@ fn assert_supervisor_build_rejects_config(config: JobsConfig, expected: JobsConf
 }
 
 #[tokio::test]
-async fn supervisor_build_rejects_any_invalid_config_field() {
+async fn direct_validation_and_supervisor_reject_each_invalid_config_field() {
     let cases = [
         {
             let mut config = test_config();
@@ -138,6 +138,7 @@ async fn supervisor_build_rejects_any_invalid_config_field() {
     ];
 
     for (config, expected) in cases {
+        assert_eq!(config.validate(), Err(expected));
         assert_supervisor_build_rejects_config(config, expected);
     }
 }

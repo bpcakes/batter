@@ -77,14 +77,13 @@ fn assert_watchdog_elapsed(elapsed: std::time::Duration, watchdog_seconds: u64, 
     );
 }
 
-fn reported_watchdog_elapsed(text: &str) -> std::time::Duration {
-    const FIELD: &str = "\"elapsed_seconds\": ";
+fn reported_duration(text: &str, field: &str) -> std::time::Duration {
     let value = text
-        .rsplit_once(FIELD)
+        .rsplit_once(&format!("\"{field}\": "))
         .and_then(|(_, value)| value.split([',', '}']).next())
-        .expect("WATCHDOG_RESULT must report elapsed_seconds")
+        .unwrap_or_else(|| panic!("missing {field} in {text}"))
         .parse::<f64>()
-        .expect("elapsed_seconds must be numeric");
+        .expect("watchdog timing must be numeric");
     std::time::Duration::from_secs_f64(value)
 }
 
@@ -242,7 +241,7 @@ fn external_watchdog_rejects_a_runtime_that_cannot_poll_timers() {
     assert!(!text.contains("PROFILE_OK"), "{text}");
     assert!(!text.contains("action=timer-finished"), "{text}");
     assert_watchdog_elapsed(
-        reported_watchdog_elapsed(&text),
+        reported_duration(&text, "elapsed_seconds"),
         FIXTURE_WATCHDOG_SECONDS,
         &text,
     );
@@ -281,13 +280,28 @@ fn assert_unjoined_watchdog(output: &Output) {
     assert!(text.contains("\"status\": -9"), "{text}");
     assert!(text.contains("\"watchdog\": true"), "{text}");
     assert!(!text.contains("PROFILE_OK"), "{text}");
-    assert_watchdog_elapsed(reported_watchdog_elapsed(&text), 12, &text);
+    assert!(text.contains("\"errors\": []"), "{text}");
+    assert_watchdog_elapsed(
+        reported_duration(&text, "observed_seconds"),
+        FIXTURE_WATCHDOG_SECONDS,
+        &text,
+    );
+    let limit = fixture_watchdog("unjoined").unwrap().as_secs();
+    let elapsed = reported_duration(&text, "elapsed_seconds");
+    assert!(
+        elapsed.as_secs() < limit + REAP_ALLOWANCE_SECONDS + PROCESS_STARTUP_SLACK_SECONDS,
+        "{text}"
+    );
 }
 
 #[test]
 #[should_panic(expected = "late watchdog kill/reap")]
 fn unjoined_elapsed_oracle_rejects_the_default_profile_deadline() {
-    assert_watchdog_elapsed(std::time::Duration::from_secs(140), 12, "late fixture");
+    assert_watchdog_elapsed(
+        std::time::Duration::from_secs(140),
+        FIXTURE_WATCHDOG_SECONDS,
+        "late fixture",
+    );
 }
 
 #[test]

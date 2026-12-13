@@ -7,7 +7,10 @@ use runledger_postgres::{
     DbPool, IntentReconciliation, PgSessionProfile, PgSessionTimeouts, RetainedIntent,
     RunledgerDatabase, run_atomic,
 };
-use runledger_test_support::{EphemeralDatabase, setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    EphemeralDatabase, record_postgres_server_version, setup_ephemeral_pool,
+    teardown_ephemeral_pool,
+};
 use sqlx::{AssertSqlSafe, types::Uuid};
 use std::time::Duration;
 
@@ -21,11 +24,7 @@ pub struct Fixture {
 impl Fixture {
     pub async fn new(name: &str) -> Self {
         let (pool, database) = setup_ephemeral_pool(name, 5).await;
-        let version: String = sqlx::query_scalar("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("complete fixture database operation");
-        eprintln!("intent reconciliation PostgreSQL {version}");
+        record_postgres_server_version(&pool, "intent reconciliation").await;
         crate::support::register_test_job_definition(&pool, TYPE).await;
         let role = format!("correlation_{}", Uuid::now_v7().simple());
         sqlx::raw_sql(AssertSqlSafe(format!(

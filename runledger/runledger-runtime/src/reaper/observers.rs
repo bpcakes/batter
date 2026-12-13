@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 
+use crate::join_error::log_join_error;
 use crate::settlement::TaskSet;
 use futures_util::FutureExt;
 use runledger_core::jobs::JobDeadLetterReason;
@@ -263,8 +264,14 @@ fn handle_reaped_observer_join_result(result: ReapedObserverJoinResult) {
             metadata,
             outcome: ReapedObserverTaskOutcome::Panicked(_),
         }) => log_reaped_observer_panic(&metadata),
-        Err(error) if error.is_cancelled() => log_reaped_observer_cancelled_join(&error),
-        Err(error) => log_reaped_observer_join_failure(&error),
+        Err(error) => {
+            let message = if error.is_cancelled() {
+                "reaped lease observer task was cancelled outside shutdown abort handling"
+            } else {
+                "reaped lease observer task join failed"
+            };
+            log_join_error!(warn, &error, "{message}");
+        }
     }
 }
 
@@ -278,26 +285,6 @@ fn log_reaped_observer_panic(metadata: &ReapedObserverMetadata) {
         max_attempts = metadata.max_attempts,
         worker_id = metadata.worker_id,
         "reaped lease observer task panicked after observer-level panic handling"
-    );
-}
-
-// `JoinError` Display and Debug include the panic payload, so these helpers log
-// only its task id and classification.
-fn log_reaped_observer_cancelled_join(error: &tokio::task::JoinError) {
-    warn!(
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "reaped lease observer task was cancelled outside shutdown abort handling"
-    );
-}
-
-fn log_reaped_observer_join_failure(error: &tokio::task::JoinError) {
-    warn!(
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "reaped lease observer task join failed"
     );
 }
 
@@ -509,38 +496,30 @@ mod tests {
 
     #[tokio::test]
     async fn reaped_observer_logs_omit_the_payload() {
-        use crate::test_logs::{
-            LogBuffer, PANIC_SENTINEL, SentinelPayload, capture_logs, panicked_join_error,
-        };
+        use crate::test_logs::{LogBuffer, PANIC_SENTINEL, capture_logs, classified_join_errors};
 
-        for payload in SentinelPayload::ALL {
-            let log = LogBuffer::default();
-            let capture = capture_logs(&log);
-            handle_reaped_observer_join_result(Ok(ReapedObserverTaskResult {
-                metadata: test_metadata(),
-                outcome: ReapedObserverTaskOutcome::Panicked(PANIC_SENTINEL.to_owned()),
-            }));
-            log.assert_redacted_event(
-                "reaped lease observer task panicked after observer-level panic handling",
-            );
-            drop(capture);
+        let log = LogBuffer::default();
+        let capture = capture_logs(&log);
+        handle_reaped_observer_join_result(Ok(ReapedObserverTaskResult {
+            metadata: test_metadata(),
+            outcome: ReapedObserverTaskOutcome::Panicked(PANIC_SENTINEL.to_owned()),
+        }));
+        log.assert_redacted_event(
+            "reaped lease observer task panicked after observer-level panic handling",
+        );
+        drop(capture);
 
-            let error = panicked_join_error(payload).await;
-            let log = LogBuffer::default();
-            let capture = capture_logs(&log);
-            log_reaped_observer_cancelled_join(&error);
-            log.assert_redacted_event(
-                "reaped lease observer task was cancelled outside shutdown abort handling",
-            );
-            drop(capture);
-
+        for error in classified_join_errors().await {
+            let error = std::sync::Arc::new(error);
             let log = LogBuffer::default();
             let _capture = capture_logs(&log);
-            handle_reaped_observer_join_result(Err(std::sync::Arc::new(error)));
-            log.assert_redacted_event("reaped lease observer task join failed");
-            let text = log.text();
-            assert!(text.contains("task_id="), "{text}");
-            assert!(text.contains("is_panic=true"), "{text}");
+            handle_reaped_observer_join_result(Err(error.clone()));
+            let message = if error.is_cancelled() {
+                "reaped lease observer task was cancelled outside shutdown abort handling"
+            } else {
+                "reaped lease observer task join failed"
+            };
+            log.assert_join_error(message, &error);
         }
     }
 }

@@ -5,6 +5,8 @@ mod database;
 mod format;
 mod scope;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod ui;
 
 use clap::Parser;

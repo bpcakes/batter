@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import sys
 
-from scheduling_process import run_process
+from scheduling_process import AfterReady, run_process
 
 OUTPUT_LIMIT = 1024 * 1024
 MAX_WATCHDOG = 140
 REAP_ALLOWANCE = 5
+UNJOINED_OBSERVATION = 3
 CHILD_ARGS = ["--exact", "scheduling_child", "--nocapture", "--test-threads=1"]
 SCHEDULES = ("corpus", "capacity-before-drain", "capacity-after-drain", "stuck",
              "unjoined", "unjoined-delayed-start", "early-exit", "overflow")
@@ -24,9 +25,15 @@ def run(binary, workers, seed, schedule, watchdog, *, cwd=None):
     # Environment variables do not authorize the fixture; argv and stdin do.
     env = {**os.environ, "RUST_BACKTRACE": "0"}
     env.pop("BATTER_SCHEDULING_CHILD", None)
+    # The startup allowance is a ceiling. A blocked runtime must still survive
+    # a full observation window after the report, even on a slow machine.
+    after_ready = None
+    if schedule in ("unjoined", "unjoined-delayed-start") and watchdog > UNJOINED_OBSERVATION:
+        watchdog -= UNJOINED_OBSERVATION
+        after_ready = AfterReady(b"action=runtime-drop-after-unjoined", UNJOINED_OBSERVATION)
     outcome = run_process(
         [str(binary), *CHILD_ARGS], timeout=watchdog, output_limit=OUTPUT_LIMIT,
-        env=env, cwd=cwd, reap_allowance=REAP_ALLOWANCE,
+        env=env, cwd=cwd, reap_allowance=REAP_ALLOWANCE, after_ready=after_ready,
         launch_record=lambda pid: (
             f"batter-scheduling-v1 {pid} {workers} "
             f"{seed if seed is not None else 'all'} {schedule}\n"
@@ -40,6 +47,8 @@ def run(binary, workers, seed, schedule, watchdog, *, cwd=None):
         "schedule": schedule,
         **outcome.metadata(),
     }
+    if outcome.observed_seconds is not None:
+        summary["observed_seconds"] = round(outcome.observed_seconds, 3)
     # A child must reach the profile oracle, not merely exit successfully.
     success = outcome.ok and any(line.startswith("PROFILE_OK ") for line in output.splitlines())
     return success, summary, output

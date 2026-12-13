@@ -1,4 +1,5 @@
-use super::{database, policy, receipt};
+use super::{database, policy};
+use crate::support::{admit, user};
 use runlimit_core::{
     BatchDecisionView, Check, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey,
     attempts::{AttemptCompletionResult, AttemptOutcome},
@@ -25,8 +26,8 @@ async fn pool_wait_holds_shared_admission_but_allows_completion_and_cleanup() {
         .with_admission_limit(limit.clone());
     let attempts = db.attempt_limiter().with_admission_limit(limit);
     let attempt_policy = policy();
-    let subject = super::user(&attempt_policy);
-    let reservation = receipt(attempts.admit(subject).await.unwrap());
+    let subject = user(&attempt_policy);
+    let reservation = admit(&attempts, subject).await;
     let quota = FixedWindowPolicy::new(
         PolicyId::new("quota").unwrap(),
         ScopeId::new("user").unwrap(),

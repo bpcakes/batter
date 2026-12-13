@@ -18,15 +18,19 @@ pub const INVALID_LAUNCH: i32 = 76;
 pub const EMERGENCY_LIMIT: Duration = Duration::from_secs(10);
 
 pub fn scenario() -> Option<String> {
+    scenario_with_deadline(CHILD_ARGS, EMERGENCY_LIMIT)
+}
+
+pub(super) fn scenario_with_deadline(args: &[&str], limit: Duration) -> Option<String> {
     // Ambient environment variables are never launch authority. Ordinary
     // Cargo discovery leaves this entry inert, even with a scenario exported.
-    if !std::env::args().skip(1).eq(CHILD_ARGS.iter().copied()) {
+    if !std::env::args().skip(1).eq(args.iter().copied()) {
         return None;
     }
     // Arm before any blocking input or application work. This is deliberately
     // an OS thread, independent of both Tokio and the parent test process.
-    thread::spawn(|| {
-        thread::sleep(EMERGENCY_LIMIT);
+    thread::spawn(move || {
+        thread::sleep(limit);
         process::exit(EMERGENCY_DEADLINE);
     });
     let (authorized, received) = mpsc::channel();

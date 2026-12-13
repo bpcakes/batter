@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::time::Duration;
 
 use runledger_core::jobs::JobType;
@@ -13,13 +12,12 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-use job_definition::register_job_definition;
-
 #[path = "support/job_definition.rs"]
 mod job_definition;
 
-#[path = "support/pass_gate.rs"]
-mod pass_gate;
+#[path = "support/loop_support.rs"]
+mod loop_support;
+use loop_support::{stop, wait_until};
 
 #[path = "scheduler_loop/hint_lock.rs"]
 mod hint_lock;
@@ -28,6 +26,10 @@ const JOB_TYPE: &str = "jobs.test.scheduler.cadence";
 const YEARLY_CRON: &str = "0 0 0 1 1 * *";
 const LONG_POLL: Duration = Duration::from_secs(3_600);
 const QUIET_WINDOW: Duration = Duration::from_millis(1_500);
+
+async fn register_scheduled_job(pool: &PgPool) {
+    job_definition::register_jobs(pool, &[JobType::new(JOB_TYPE)], 3, 60).await;
+}
 
 fn config(claim_batch_size: i64) -> JobsConfig {
     JobsConfig {
@@ -101,18 +103,6 @@ async fn scheduled_jobs(pool: &PgPool) -> i64 {
         .expect("count scheduled jobs")
 }
 
-async fn wait_until<F, Fut>(what: &str, within: Duration, mut condition: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let deadline = Instant::now() + within;
-    while !condition().await {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        sleep(Duration::from_millis(10)).await;
-    }
-}
-
 fn start(
     pool: &PgPool,
     claim_batch_size: i64,
@@ -126,21 +116,12 @@ fn start(
     (shutdown_tx, task)
 }
 
-async fn stop(shutdown_tx: watch::Sender<bool>, task: JoinHandle<RuntimeLoopExit>) {
-    shutdown_tx.send(true).expect("scheduler receives shutdown");
-    let exit = timeout(Duration::from_secs(5), task)
-        .await
-        .expect("scheduler returns within one pass of shutdown")
-        .expect("scheduler task joins");
-    assert_eq!(exit, RuntimeLoopExit::Shutdown);
-}
-
 #[tokio::test]
 async fn scheduler_loop_drains_full_batches_without_waiting_for_the_poll_interval() {
     const BATCH: i64 = 2;
     const TOTAL: i64 = 3 * BATCH + 1;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_backlog_drain", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "drain-", TOTAL, YEARLY_CRON).await;
 
     let (shutdown_tx, task) = start(&pool, BATCH);
@@ -173,7 +154,7 @@ async fn scheduler_loop_drains_full_batches_without_waiting_for_the_poll_interva
 #[tokio::test]
 async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_earliest_wake", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "wake-sentinel-", 1, YEARLY_CRON).await;
     sqlx::query(
         "INSERT INTO job_schedules (name, job_type, cron_expr, next_fire_at)
@@ -234,7 +215,7 @@ async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
 async fn scheduler_loop_does_not_repoll_a_full_batch_of_deferred_failures() {
     const BATCH: i64 = 3;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_deferred_batch", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "invalid-cron-", BATCH, "not a cron expression").await;
     count_schedule_updates(&pool, false).await;
 
@@ -268,7 +249,7 @@ async fn scheduler_loop_does_not_repoll_a_full_batch_of_deferred_failures() {
 async fn scheduler_loop_waits_the_poll_interval_after_a_failed_pass() {
     const BATCH: i64 = 3;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_failed_pass", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "poisoned-", BATCH, YEARLY_CRON).await;
     count_schedule_updates(&pool, true).await;
 
@@ -295,9 +276,9 @@ async fn scheduler_loop_observes_shutdown_between_back_to_back_full_batches() {
     const BATCH: i64 = 1;
     const TOTAL: i64 = 8;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_drain_shutdown", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "backlog-", TOTAL, YEARLY_CRON).await;
-    let (gate, gate_pid) = pass_gate::install(
+    let (gate, gate_pid) = loop_support::install(
         &pool,
         "CREATE TRIGGER test_park_schedule_pass AFTER UPDATE OF last_fired_at ON job_schedules
          FOR EACH ROW EXECUTE FUNCTION test_gate_pass()",
@@ -305,19 +286,9 @@ async fn scheduler_loop_observes_shutdown_between_back_to_back_full_batches() {
     .await;
 
     let (shutdown_tx, task) = start(&pool, BATCH);
-    pass_gate::wait(&pool, gate_pid).await;
+    loop_support::wait(&pool, gate_pid).await;
     assert_eq!(scheduled_jobs(&pool).await, 3);
-    shutdown_tx
-        .send(true)
-        .expect("request stop while pass four is held");
-    gate.rollback().await.expect("release pass four");
-    assert_eq!(
-        timeout(Duration::from_secs(5), task)
-            .await
-            .expect("scheduler stops")
-            .expect("join"),
-        RuntimeLoopExit::Shutdown
-    );
+    loop_support::stop_at_gate(shutdown_tx, task, gate).await;
     let after_shutdown = scheduled_jobs(&pool).await;
     assert_eq!(
         after_shutdown, 4,

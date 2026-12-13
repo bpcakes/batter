@@ -72,7 +72,7 @@ async fn admission_persists_a_fresh_database_clock_sample() {
     db.teardown().await;
 }
 
-async fn database_wall_time(db: &Database) -> i64 {
+pub(super) async fn database_wall_time(db: &Database) -> i64 {
     sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::BIGINT",
     )

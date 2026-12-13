@@ -11,13 +11,15 @@ use crate::scope::Scope;
 
 use super::Screen;
 
-pub(crate) enum FetchOutcome {
-    Dashboard(Result<Box<DashboardData>, String>),
-    Jobs(Result<Box<JobsData>, String>),
-    JobDetail(Result<Box<JobDetailData>, String>),
-    Workflows(Result<Box<WorkflowsData>, String>),
-    WorkflowDetail(Result<Box<WorkflowDetailData>, String>),
-    Definitions(Result<Box<DefinitionsData>, String>),
+pub(crate) type FetchOutcome = Result<FetchedData, String>;
+
+pub(crate) enum FetchedData {
+    Dashboard(Box<DashboardData>),
+    Jobs(Box<JobsData>),
+    JobDetail(Box<JobDetailData>),
+    Workflows(Box<WorkflowsData>),
+    WorkflowDetail(Box<WorkflowDetailData>),
+    Definitions(Box<DefinitionsData>),
 }
 
 pub(crate) struct FetchResult {
@@ -42,48 +44,45 @@ pub(crate) struct FetchRequest {
     pub limit: i64,
 }
 
+impl FetchRequest {
+    async fn fetch(self, pool: &DbPool) -> FetchOutcome {
+        Ok(match self.screen {
+            Screen::Dashboard => {
+                FetchedData::Dashboard(Box::new(fetch_dashboard(pool, self.scope).await?))
+            }
+            Screen::Queue => FetchedData::Jobs(Box::new(
+                fetch_jobs(
+                    pool,
+                    self.scope,
+                    self.queue_filter,
+                    self.job_type_filter,
+                    self.limit,
+                )
+                .await?,
+            )),
+            Screen::JobDetail { job_id } => FetchedData::JobDetail(Box::new(
+                fetch_job_detail(pool, self.scope, job_id, self.limit).await?,
+            )),
+            Screen::Workflows => FetchedData::Workflows(Box::new(
+                fetch_workflows(pool, self.scope, self.workflow_type_filter, self.limit).await?,
+            )),
+            Screen::WorkflowDetail { run_id } => FetchedData::WorkflowDetail(Box::new(
+                fetch_workflow_detail(pool, self.scope, run_id, self.limit).await?,
+            )),
+            Screen::Definitions => FetchedData::Definitions(Box::new(
+                fetch_definitions(pool, self.job_type_filter, self.limit).await?,
+            )),
+        })
+    }
+}
+
 pub(crate) async fn execute_fetch(
     pool: &DbPool,
     generation: u64,
     req: FetchRequest,
 ) -> FetchResult {
     let started_at = Instant::now();
-    let outcome = match req.screen {
-        Screen::Dashboard => {
-            FetchOutcome::Dashboard(fetch_dashboard(pool, req.scope).await.map(Box::new))
-        }
-        Screen::Queue => FetchOutcome::Jobs(
-            fetch_jobs(
-                pool,
-                req.scope,
-                req.queue_filter,
-                req.job_type_filter,
-                req.limit,
-            )
-            .await
-            .map(Box::new),
-        ),
-        Screen::JobDetail { job_id } => FetchOutcome::JobDetail(
-            fetch_job_detail(pool, req.scope, job_id, req.limit)
-                .await
-                .map(Box::new),
-        ),
-        Screen::Workflows => FetchOutcome::Workflows(
-            fetch_workflows(pool, req.scope, req.workflow_type_filter, req.limit)
-                .await
-                .map(Box::new),
-        ),
-        Screen::WorkflowDetail { run_id } => FetchOutcome::WorkflowDetail(
-            fetch_workflow_detail(pool, req.scope, run_id, req.limit)
-                .await
-                .map(Box::new),
-        ),
-        Screen::Definitions => FetchOutcome::Definitions(
-            fetch_definitions(pool, req.job_type_filter, req.limit)
-                .await
-                .map(Box::new),
-        ),
-    };
+    let outcome = req.fetch(pool).await;
     FetchResult {
         generation,
         outcome,

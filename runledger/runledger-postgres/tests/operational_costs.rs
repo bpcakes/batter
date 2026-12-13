@@ -7,7 +7,7 @@ use runledger_postgres::{DbPool, jobs::*};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 
-mod support;
+use crate::support;
 
 fn report(label: &str, mut samples: Vec<f64>) {
     samples.sort_by(f64::total_cmp);
@@ -212,17 +212,7 @@ async fn workflows(pool: &DbPool) {
 
 async fn direct_jobs(pool: &DbPool) {
     let payload = json!({"sample": true});
-    let request = JobEnqueue {
-        job_type: JobType::new("cost.job"),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
-        idempotency_key: None,
-        stage: None,
-    };
+    let request = support::test_job(JobType::new("cost.job"), &payload);
     for own_transaction in [true, false] {
         let mut samples = Vec::new();
         sqlx::query("SELECT pg_stat_statements_reset()")

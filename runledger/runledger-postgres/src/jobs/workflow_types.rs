@@ -220,14 +220,6 @@ impl WorkflowRunReadScope {
             Self::Global | Self::Admin => None,
         }
     }
-
-    pub(in crate::jobs) const fn visibility_predicate(self) -> (bool, Option<Uuid>) {
-        match self {
-            Self::Global => (false, None),
-            Self::Organization(organization_id) => (false, Some(organization_id)),
-            Self::Admin => (true, None),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

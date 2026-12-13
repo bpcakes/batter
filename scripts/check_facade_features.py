@@ -875,18 +875,21 @@ def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
         (("flags",), "flags-runledger", "batter::flags::jobs"),
         # Test flags serve `Source::Test` through every surface, so a
         # production `flags` dependency cannot reach them.
-        (("flags",), "flags-test-support", "batter::flags::test::TestFlags"),
+        (("flags",), "flags-test-support", "batter::flags::test"),
     ]
 
 
 def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Path, target: Path,
-                      selected: tuple[str, ...], disabled: str, symbol: str) -> None:
+                      selected: tuple[str, ...], imports: dict[str, str]) -> None:
     label = case_label(selected)
-    case = parent / f"negative-{label}-{disabled}"
-    (case / "src").mkdir(parents=True)
+    case = Path(tempfile.mkdtemp(prefix=f"negative-{label}-", dir=parent))
+    (case / "src/bin").mkdir(parents=True)
     (case / "Cargo.toml").write_text(manifest("facade-negative-consumer", [facade_dependency(selected)], selected))
     (case / "Cargo.lock").write_bytes(root_lock)
-    (case / "src/main.rs").write_text(f"use {symbol};\nfn main() {{}}\n")
+    # Share resolution only within an identical feature graph. Each import
+    # still gets its own rustc invocation and must fail independently.
+    for disabled, symbol in imports.items():
+        (case / f"src/bin/{disabled}.rs").write_text(f"use {symbol};\nfn main() {{}}\n")
     metadata = run_metadata(cargo, host, case)
     # A disabled facade bridge must not reach its adapter feature through another.
     adapter_features = {
@@ -901,24 +904,30 @@ def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Pat
         "flags-runledger": ("batter-flags", "runledger"),
         "flags-test-support": ("batter-flags", "test-support"),
     }
-    if disabled in adapter_features:
+    for disabled in imports.keys() & adapter_features.keys():
         package, feature = adapter_features[disabled]
         if package in normal_names(metadata) and feature in resolved_features(metadata, package):
             raise RuntimeError(
                 f"{selected}: disabled {disabled} activated {package}/{feature}"
             )
     outcome = execute_outcome(
-        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target),
+                 "--bins", "--keep-going", "--message-format=json"],
         case, timeout=600, output_limit=2 * 1024 * 1024,
     )
-    diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
-    expected_token = symbol.replace("::", "::")
-    if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
-            or not outcome.reaped or not outcome.output_eof
-            or "error[E0432]" not in diagnostics
-            or (expected_token not in diagnostics and symbol.rsplit("::", 1)[-1] not in diagnostics)):
-        render_outcomes([f"negative-{symbol}"], [outcome])
-        raise RuntimeError(f"{selected}: disabled {disabled} did not fail at the intended API")
+    missing = set(imports)
+    if (outcome.status == 101 and not outcome.watchdog and not outcome.overflow and not outcome.errors
+            and outcome.reaped and outcome.output_eof):
+        for record in map(json.loads, outcome.stdout.splitlines()):
+            if record.get("reason") != "compiler-message":
+                continue
+            name, diagnostic = record["target"]["name"], record["message"]
+            if (name in imports and (diagnostic.get("code") or {}).get("code") == "E0432"
+                    and f"`{imports[name]}`" in diagnostic["message"]):
+                missing.discard(name)
+    if missing:
+        render_outcomes([f"negative-{label}"], [outcome])
+        raise RuntimeError(f"{selected}: disabled {sorted(missing)} did not fail at the intended API")
 
 
 def declared_features(metadata: dict) -> None:
@@ -1112,9 +1121,16 @@ def main() -> int:
         for selected in feature_cases():
             run_positive_case(cargo, host, root_lock, known, parent, target, selected)
             print(f"facade features {','.join(selected) or 'none'}: graph and compilation passed", flush=True)
+        negatives: dict[tuple[str, ...], dict[str, str]] = {}
         for selected, disabled, symbol in negative_cases():
-            run_negative_case(cargo, host, root_lock, parent, target, selected, disabled, symbol)
-            print(f"facade negative {','.join(selected) or 'none'}: {symbol} gated as expected", flush=True)
+            imports = negatives.setdefault(selected, {})
+            if disabled in imports:
+                raise ValueError(f"{selected}: duplicate negative target {disabled}")
+            imports[disabled] = symbol
+        for selected, imports in negatives.items():
+            run_negative_case(cargo, host, root_lock, parent, target, selected, imports)
+            for symbol in imports.values():
+                print(f"facade negative {','.join(selected) or 'none'}: {symbol} gated as expected", flush=True)
         selected = tuple(sorted(EXPECTED_FEATURES))
         run_identity_case(cargo, host, root_lock, parent, target, selected)
         print("facade identity all-features: compatibility passed", flush=True)

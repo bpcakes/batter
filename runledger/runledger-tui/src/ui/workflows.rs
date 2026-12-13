@@ -9,27 +9,17 @@ use crate::format::{
     workflow_run_status_label, workflow_step_status_label,
 };
 use crate::ui::render::{
-    CellAlign, TableColumn, TableEnterAction, TableRow, TableSelection, draw_table,
-    draw_table_unselected, scope_banner, table_cell, workflow_run_status_style,
+    CellAlign, TableColumn, TableEnterAction, TableRow, TableSelection, draw_filtered_list_header,
+    draw_table, draw_table_unselected, scope_banner, table_cell, workflow_run_status_style,
     workflow_step_status_style,
 };
 
 pub fn draw_runs(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &WorkflowsData) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
-    f.render_widget(Paragraph::new(scope_banner(app.scope)), chunks[0]);
     let filter_line = format!(
         "workflow_type: {}",
         app.workflow_type_filter.as_deref().unwrap_or("(any)")
     );
-    f.render_widget(Paragraph::new(filter_line), chunks[1]);
+    let table = draw_filtered_list_header(f, area, app.scope, filter_line);
 
     let columns = [
         TableColumn::left("ID", Constraint::Length(15)),
@@ -54,7 +44,7 @@ pub fn draw_runs(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &W
 
     draw_table(
         f,
-        chunks[2],
+        table,
         " Workflow runs ",
         &columns,
         rows,

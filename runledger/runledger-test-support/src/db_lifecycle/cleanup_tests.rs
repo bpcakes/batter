@@ -78,6 +78,11 @@ async fn acquired_cleanup_child() {
         )
         .await
         .expect("create on admitted endpoint");
+        let DatabaseCleanup::Armed { admin, .. } = &db.cleanup else {
+            panic!("new database has no cleanup");
+        };
+        let retained = admin.clone();
+        assert_eq!(retained.size(), 1, "retain the CREATE connection");
         let name = db.name().to_owned();
         assert!(
             name.contains("__"),
@@ -92,6 +97,10 @@ async fn acquired_cleanup_child() {
             .await
             .expect("cleanup finished")
             .expect("permit released");
+        assert!(
+            retained.is_closed(),
+            "close admin before releasing its permit"
+        );
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_database WHERE datname = $1)")
                 .bind(name)
@@ -191,7 +200,9 @@ async fn failed_teardown_releases_permit_without_spawning_duplicate_drop() {
         name: DatabaseName::generate("failed_teardown"),
         url: format!("postgres://runledger@{address}/failed_teardown"),
         cleanup: DatabaseCleanup::Armed {
-            admin: Arc::new(admin),
+            admin: PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(admin),
             permit,
         },
     };

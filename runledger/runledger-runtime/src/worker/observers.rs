@@ -1,10 +1,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::join_error::{join_failure_description, log_join_error};
 use crate::settlement::{SharedJoin, TaskRegistry, TaskSet};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Duration, timeout};
-use tracing::{Instrument, error, info, warn};
+use tracing::{Instrument, info, warn};
 use uuid::Uuid;
 
 use crate::observer::{
@@ -146,17 +147,10 @@ impl TerminalObserverTasks {
     }
 }
 
-// Observer join failures log the task id and classification, never the
-// `JoinError`, whose Display and Debug include the panic payload.
 fn drain_finished_terminal_observer_tasks(tasks: &mut TaskSet<()>) {
     while let Some(result) = tasks.try_join_next() {
         if let Err(error) = result {
-            error!(
-                task_id = %error.id(),
-                is_panic = error.is_panic(),
-                is_cancelled = error.is_cancelled(),
-                "terminal observer task crashed"
-            );
+            log_join_error!(error, &error, "terminal observer task crashed");
         }
     }
 }
@@ -238,10 +232,9 @@ fn log_terminal_observer_abort_timeout(remaining_terminal_observer_tasks: usize)
 async fn drain_terminal_observer_tasks(tasks: &mut TaskSet<()>) {
     while let Some(result) = tasks.join_next().await {
         if let Err(error) = result {
-            error!(
-                task_id = %error.id(),
-                is_panic = error.is_panic(),
-                is_cancelled = error.is_cancelled(),
+            log_join_error!(
+                error,
+                &error,
                 "terminal observer task crashed while draining worker shutdown"
             );
         }
@@ -257,10 +250,9 @@ async fn drain_aborted_terminal_observer_tasks(tasks: &mut TaskSet<()>) -> usize
                 cancelled_count += 1;
             }
             Err(error) => {
-                error!(
-                    task_id = %error.id(),
-                    is_panic = error.is_panic(),
-                    is_cancelled = error.is_cancelled(),
+                log_join_error!(
+                    error,
+                    &error,
                     "terminal observer task failed after worker shutdown abort"
                 );
             }
@@ -420,7 +412,7 @@ impl RunningObserverHandle {
         guard.completed = true;
 
         if let Err(error) = result {
-            log_running_notification_join_error(&self.job, error);
+            log_running_notification_join_error(&self.job, &error);
         }
     }
 }
@@ -473,60 +465,19 @@ impl Drop for RunningObserverJoinGuard {
     }
 }
 
-// `JoinError` Display and Debug include the panic payload, so worker observer
-// diagnostics log only its task id and classification.
 fn log_running_notification_join_error(
-    job: &JobObserverLogContext,
-    error: std::sync::Arc<tokio::task::JoinError>,
-) {
-    if error.is_panic() {
-        log_running_notification_panic(job, &error);
-    } else if error.is_cancelled() {
-        log_running_notification_cancelled(job, &error);
-    } else {
-        log_running_notification_join_failure(job, &error);
-    }
-}
-
-fn log_running_notification_panic(job: &JobObserverLogContext, error: &tokio::task::JoinError) {
-    warn!(
-        job_id = %job.job_id,
-        job_type = %job.job_type,
-        run_number = job.run_number,
-        attempt = job.attempt,
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "job running observer task panicked; continuing worker job task"
-    );
-}
-
-fn log_running_notification_cancelled(job: &JobObserverLogContext, error: &tokio::task::JoinError) {
-    warn!(
-        job_id = %job.job_id,
-        job_type = %job.job_type,
-        run_number = job.run_number,
-        attempt = job.attempt,
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "job running observer task was cancelled; continuing worker job task"
-    );
-}
-
-fn log_running_notification_join_failure(
     job: &JobObserverLogContext,
     error: &tokio::task::JoinError,
 ) {
-    warn!(
+    log_join_error!(
+        warn,
+        error,
         job_id = %job.job_id,
         job_type = %job.job_type,
         run_number = job.run_number,
         attempt = job.attempt,
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "job running observer task join failed; continuing worker job task"
+        "job running observer task {}; continuing worker job task",
+        join_failure_description(error)
     );
 }
 

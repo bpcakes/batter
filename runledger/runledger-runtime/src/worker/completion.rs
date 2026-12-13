@@ -12,7 +12,9 @@ use runledger_postgres::jobs::{
 use tracing::{error, info, warn};
 
 use super::dead_letter::{notify_handler_of_dead_letter, worker_dead_letter_info};
-use super::execution::{is_lease_owner_mismatch_error, lease_owner_mismatch_failure};
+use super::execution::{
+    has_query_error_kind, is_lease_owner_mismatch_error, lease_owner_mismatch_failure,
+};
 use super::observers::{JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks};
 use crate::WorkerError;
 use crate::observer::{
@@ -216,7 +218,7 @@ async fn handle_completion_persist_failure(
     observation: CompletionObservation<'_>,
     operation: JobCompletionPersistenceOperation,
     error: runledger_postgres::Error,
-    log_error: impl FnOnce(runledger_postgres::Error, bool),
+    job: &jobs::JobQueueRecord,
 ) {
     let lease_owner_mismatch = is_lease_owner_mismatch_error(&error);
     let terminal_event = if observation.observers.is_empty() {
@@ -237,7 +239,7 @@ async fn handle_completion_persist_failure(
             },
         ))
     };
-    log_error(error, lease_owner_mismatch);
+    log_completion_persist_error(job, operation, error, lease_owner_mismatch);
 
     let Some(terminal_event) = terminal_event else {
         return;
@@ -305,19 +307,11 @@ async fn complete_job_success_after_handler(
                 return;
             }
 
-            let release_conflict = is_workflow_release_conflict_error(&error);
             handle_completion_persist_failure(
                 observation,
                 JobCompletionPersistenceOperation::Success,
                 error,
-                |error, lease_owner_mismatch| {
-                    log_completion_success_persist_error(
-                        completion_context.job,
-                        error,
-                        release_conflict,
-                        lease_owner_mismatch,
-                    );
-                },
+                completion_context.job,
             )
             .await;
         }
@@ -377,13 +371,7 @@ async fn complete_job_continuation_after_handler(
                 observation,
                 JobCompletionPersistenceOperation::Continuation,
                 error,
-                |error, lease_owner_mismatch| {
-                    log_continuation_persist_error(
-                        completion_context.job,
-                        error,
-                        lease_owner_mismatch,
-                    );
-                },
+                completion_context.job,
             )
             .await;
         }
@@ -456,7 +444,13 @@ pub(super) async fn complete_job_failure_after_handler(
                     continue;
                 }
 
-                persist_failure_completion_error(completion_context, observation, error).await;
+                handle_completion_persist_failure(
+                    observation,
+                    JobCompletionPersistenceOperation::Failure,
+                    error,
+                    completion_context.job,
+                )
+                .await;
                 return;
             }
         }
@@ -573,14 +567,6 @@ fn invalid_retry_timing_failure_from_error(
     ))
 }
 
-fn is_workflow_release_conflict_error(error: &runledger_postgres::Error) -> bool {
-    matches!(
-        error,
-        runledger_postgres::Error::QueryError(query_error)
-            if query_error.kind() == Some(QueryErrorKind::WorkflowReleaseConflict)
-    )
-}
-
 fn policy_retry_delay_ms_for_failure(
     registry: &JobRegistry,
     job: &jobs::JobQueueRecord,
@@ -591,84 +577,49 @@ fn policy_retry_delay_ms_for_failure(
         .unwrap_or_else(|| compute_retry_delay_ms(job.attempt, job.id))
 }
 
-fn log_completion_success_persist_error(
+fn log_completion_persist_error(
     job: &jobs::JobQueueRecord,
-    error: runledger_postgres::Error,
-    release_conflict: bool,
+    operation: JobCompletionPersistenceOperation,
+    source: runledger_postgres::Error,
     lease_owner_mismatch: bool,
 ) {
-    let error = WorkerError::CompleteSuccess {
-        job_id: job.id,
-        attempt: job.attempt,
-        source: error,
+    let release_conflict = has_query_error_kind(&source, QueryErrorKind::WorkflowReleaseConflict);
+    let job_id = job.id;
+    let attempt = job.attempt;
+    let (error, kind, lease_lost_message) = match operation {
+        JobCompletionPersistenceOperation::Success => (
+            WorkerError::CompleteSuccess {
+                job_id,
+                attempt,
+                source,
+            },
+            "success",
+            "successful handler completion lost lease ownership before persistence",
+        ),
+        JobCompletionPersistenceOperation::Failure => (
+            WorkerError::CompleteFailure {
+                job_id,
+                attempt,
+                source,
+            },
+            "failure",
+            "handler failure completion lost lease ownership before persistence",
+        ),
+        JobCompletionPersistenceOperation::Continuation => {
+            return log_continuation_persist_error(job, source, lease_owner_mismatch);
+        }
     };
-    if lease_owner_mismatch {
-        log_success_persist_lease_lost(job, &error);
+    let warning = if lease_owner_mismatch {
+        format_args!("{lease_lost_message}")
     } else if release_conflict {
-        log_success_persist_release_conflict(job, &error);
+        format_args!(
+            "job {kind} completion conflicted with workflow cancellation; leaving lease for reaper recovery"
+        )
     } else {
-        log_success_persist_failure(job, &error);
-    }
-}
-
-fn log_success_persist_lease_lost(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        "successful handler completion lost lease ownership before persistence"
-    );
-}
-
-fn log_success_persist_release_conflict(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        "job success completion conflicted with workflow cancellation; leaving lease for reaper recovery"
-    );
-}
-
-fn log_success_persist_failure(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    error!(%error, job_id = %job.id, "failed to mark job success");
-}
-
-fn log_completion_failure_persist_error(
-    job: &jobs::JobQueueRecord,
-    error: runledger_postgres::Error,
-    release_conflict: bool,
-    lease_owner_mismatch: bool,
-) {
-    let error = WorkerError::CompleteFailure {
-        job_id: job.id,
-        attempt: job.attempt,
-        source: error,
+        error!(%error, %job_id, "failed to mark job {kind}");
+        return;
     };
-    if lease_owner_mismatch {
-        log_failure_persist_lease_lost(job, &error);
-    } else if release_conflict {
-        log_failure_persist_release_conflict(job, &error);
-    } else {
-        log_failure_persist_failure(job, &error);
-    }
-}
-
-fn log_failure_persist_lease_lost(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        "handler failure completion lost lease ownership before persistence"
-    );
-}
-
-fn log_failure_persist_release_conflict(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        "job failure completion conflicted with workflow cancellation; leaving lease for reaper recovery"
-    );
-}
-
-fn log_failure_persist_failure(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    error!(%error, job_id = %job.id, "failed to mark job failure");
+    warn!(%error, %job_id, "{warning}");
 }
 
 fn log_invalid_continuation(job: &jobs::JobQueueRecord, failure: &JobFailure) {
@@ -692,30 +643,22 @@ fn log_continuation_persist_error(
         source: error,
     };
     if lease_owner_mismatch {
-        log_continuation_persist_lease_lost(job, &error);
+        warn!(
+            %error,
+            job_id = %job.id,
+            run_number = job.run_number,
+            attempt = job.attempt,
+            "successful handler continuation lost lease ownership before persistence"
+        );
     } else {
-        log_continuation_persist_failure(job, &error);
+        error!(
+            %error,
+            job_id = %job.id,
+            run_number = job.run_number,
+            attempt = job.attempt,
+            "failed to persist successful handler continuation; leaving job leased for recovery"
+        );
     }
-}
-
-fn log_continuation_persist_lease_lost(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        run_number = job.run_number,
-        attempt = job.attempt,
-        "successful handler continuation lost lease ownership before persistence"
-    );
-}
-
-fn log_continuation_persist_failure(job: &jobs::JobQueueRecord, error: &WorkerError) {
-    error!(
-        %error,
-        job_id = %job.id,
-        run_number = job.run_number,
-        attempt = job.attempt,
-        "failed to persist successful handler continuation; leaving job leased for recovery"
-    );
 }
 
 fn log_continuation_scheduled(outcome: &jobs::JobContinuationOutcome) {
@@ -789,26 +732,4 @@ async fn apply_failure_completion_outcome(
         .await;
         observers.record_hook("worker_terminal_hook", &outcome);
     }
-}
-
-async fn persist_failure_completion_error(
-    completion_context: CompletionContext<'_, '_>,
-    observation: CompletionObservation<'_>,
-    error: runledger_postgres::Error,
-) {
-    let release_conflict = is_workflow_release_conflict_error(&error);
-    handle_completion_persist_failure(
-        observation,
-        JobCompletionPersistenceOperation::Failure,
-        error,
-        |error, lease_owner_mismatch| {
-            log_completion_failure_persist_error(
-                completion_context.job,
-                error,
-                release_conflict,
-                lease_owner_mismatch,
-            );
-        },
-    )
-    .await;
 }

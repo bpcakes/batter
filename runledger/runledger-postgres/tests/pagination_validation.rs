@@ -1,3 +1,5 @@
+use crate::support;
+
 use std::collections::HashSet;
 
 use runledger_core::jobs::{
@@ -5,15 +7,15 @@ use runledger_core::jobs::{
     WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JOB_LIST_PAGE_LIMIT_MAX, JobDefinitionListFilter, JobDefinitionUpsert,
-    JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter, JobListFilter,
-    JobRuntimeConfigListFilter, WorkflowRunListFilter, WorkflowRunReadListFilter,
-    WorkflowRunReadScope, count_workflow_step_dependencies, count_workflow_steps,
-    enqueue_workflow_run, get_job_enqueue_intent_metrics, list_job_definitions,
-    list_job_enqueue_intents, list_job_events, list_job_logs, list_job_runtime_configs, list_jobs,
-    list_workflow_runs, list_workflow_runs_with_scope, list_workflow_step_dependencies_page,
+    JOB_LIST_PAGE_LIMIT_MAX, JobDefinitionListFilter, JobEnqueueIntentListFilter,
+    JobEnqueueIntentMetricsFilter, JobListFilter, JobRuntimeConfigListFilter,
+    WorkflowRunListFilter, WorkflowRunReadListFilter, WorkflowRunReadScope,
+    count_workflow_step_dependencies, count_workflow_steps, enqueue_workflow_run,
+    get_job_enqueue_intent_metrics, list_job_definitions, list_job_enqueue_intents,
+    list_job_events, list_job_logs, list_job_runtime_configs, list_jobs, list_workflow_runs,
+    list_workflow_runs_with_scope, list_workflow_step_dependencies_page,
     list_workflow_step_dependencies_page_with_scope, list_workflow_steps, list_workflow_steps_page,
-    list_workflow_steps_page_with_scope, upsert_job_definition_tx,
+    list_workflow_steps_page_with_scope,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -21,29 +23,13 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Uuid;
 
+use support::register_test_job_definition;
+
 fn disconnected_pool() -> DbPool {
     PgPoolOptions::new()
         .max_connections(1)
         .connect_lazy("postgres://runledger:runledger@127.0.0.1:1/runledger")
         .expect("create lazy pool")
-}
-
-async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
-    let mut tx = pool.begin().await.expect("begin setup tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit setup tx");
 }
 
 fn assert_invalid_pagination<T>(result: runledger_postgres::Result<T>) {
@@ -374,7 +360,7 @@ async fn valid_pagination_limits_still_execute_list_queries() {
 async fn workflow_detail_page_readers_decode_populated_rows() {
     let (pool, database) = setup_ephemeral_pool("postgres_workflow_detail_page_rows", 4).await;
     let job_type = JobType::new("jobs.test.workflow_detail_page");
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = json!({"case": "workflow-detail-page"});
     let root = WorkflowStepEnqueueBuilder::new(StepKey::new("root"), job_type, &payload)

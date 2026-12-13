@@ -3,6 +3,7 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
+use super::super::transaction_settings::{PostgresTimeout, cap_local_statement_timeout_tx};
 use super::super::types::JobScheduleRecord;
 use super::locking::lock_job_schedules_for_due_schedule_claim_tx;
 use super::row::{JobScheduleRow, job_schedule_from_row};
@@ -152,10 +153,9 @@ pub async fn earliest_active_schedule_fire_at(pool: &DbPool) -> Result<Option<Da
         Error::from_query_sqlx_with_context("begin earliest schedule fire read", error)
     })?;
     let read = async {
-        super::super::transaction_settings::cap_local_statement_timeout_tx(
+        cap_local_statement_timeout_tx(
             &mut tx,
-            "1s",
-            1_000,
+            PostgresTimeout::from_secs(1),
             "cap earliest schedule fire read",
         )
         .await?;

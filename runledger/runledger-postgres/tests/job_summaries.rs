@@ -5,7 +5,7 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 fn filter(scope: JobReadScope) -> JobSummaryFilter<'static> {
     JobSummaryFilter {

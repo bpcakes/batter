@@ -9,8 +9,12 @@ use std::{
 
 use sqlx::error::{DatabaseError, ErrorKind};
 
+#[path = "../../tests/support/sqlstate.rs"]
+mod sqlstate;
+
 use super::*;
 use crate::BatchCheckError;
+use sqlstate::source_sqlstate;
 
 #[derive(Debug)]
 struct FakeDbError(&'static str);
@@ -51,20 +55,6 @@ impl DatabaseError for FakeDbError {
 
 fn db_error(code: &'static str) -> future::Ready<Result<(), sqlx::Error>> {
     future::ready(Err(sqlx::Error::Database(Box::new(FakeDbError(code)))))
-}
-
-fn source_sqlstate(error: &(dyn StdError + 'static)) -> Option<String> {
-    let mut current = error.source();
-    while let Some(source) = current {
-        if let Some(sqlx_error) = source.downcast_ref::<sqlx::Error>() {
-            return sqlx_error
-                .as_database_error()
-                .and_then(DatabaseError::code)
-                .map(Cow::into_owned);
-        }
-        current = source.source();
-    }
-    None
 }
 
 fn rejected<T>() -> future::Ready<Result<T, sqlx::Error>> {

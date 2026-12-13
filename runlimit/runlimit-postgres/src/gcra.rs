@@ -1,6 +1,4 @@
-use std::future::Future;
-
-use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra};
+use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Observer, gcra};
 use sqlx::{
     Row,
     migrate::Migrator,
@@ -9,10 +7,10 @@ use sqlx::{
 };
 
 use crate::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
-    PostgresConfig,
+    BatchCheckError, CheckError, CheckPhase, MaintenanceError, MigrateError, PostgresConfig,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
+    maintenance::Maintenance,
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
     protocol::{
         CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD, capacity_shard, shard_admits_new_row,
@@ -75,7 +73,7 @@ pub struct PostgresGcraLimiter {
     base: PgLimiterBase<dyn Observer>,
 }
 
-crate::base::impl_limiter!(PostgresGcraLimiter, Observer);
+crate::base::impl_limiter!(PostgresGcraLimiter, Observer, GcraPolicy);
 
 impl PostgresGcraLimiter {
     /// Applies only the independent GCRA migrations.
@@ -145,28 +143,8 @@ impl PostgresGcraLimiter {
     /// Returns bounded maintenance failures; an uncertain commit may have deleted rows.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
         self.base
-            .observed_cleanup(maximum_rows, cleanup_transaction)
+            .observed_cleanup(maximum_rows, Maintenance::Gcra)
             .await
-    }
-}
-
-impl Limiter for PostgresGcraLimiter {
-    type Policy = GcraPolicy;
-    type CheckError = CheckError;
-    type CheckAllError = BatchCheckError;
-
-    fn check(
-        &self,
-        check: &Check<'_, GcraPolicy>,
-    ) -> impl Future<Output = Result<Decision, CheckError>> + Send {
-        Self::check(self, check)
-    }
-
-    fn check_all(
-        &self,
-        checks: &[Check<'_, GcraPolicy>],
-    ) -> impl Future<Output = Result<BatchDecision, BatchCheckError>> + Send {
-        Self::check_all(self, checks)
     }
 }
 
@@ -406,44 +384,4 @@ fn evaluate(
         },
         None => Pending::Allowed(pending),
     })
-}
-
-async fn cleanup_transaction(
-    connection: &mut BoundedConnection<transaction::Maintenance>,
-    maximum: u32,
-) -> Result<u64, ConnectionOutcome<MaintenanceError>> {
-    let mut transaction = connection.begin().await?;
-    let rows = transaction
-        .fetch_all(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_LOCKS.query(),
-        )
-        .await?;
-    let shards = rows
-        .iter()
-        .map(|row| row.try_get::<i16, _>("capacity_shard"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ConnectionOutcome::Reusable(MaintenanceError::Database(error)))?;
-    // Cleanup forgets theoretical arrival times, so its clock observation must
-    // survive the deleted rows. Keep that observation monotonic under the same
-    // shard locks as admission, and persist it in the deletion transaction.
-    // Use a separate statement: the deletion triggers also update ledger rows,
-    // and PostgreSQL does not support updating a row twice in one command.
-    transaction
-        .execute(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_ADVANCE_TIME.query().bind(&shards),
-        )
-        .await?;
-    let deleted = transaction
-        .execute(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_DELETE
-                .query()
-                .bind(&shards)
-                .bind(i64::from(maximum)),
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(deleted.rows_affected())
 }

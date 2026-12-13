@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::container_lifecycle::ProcessContainer;
 use crate::container_start::start_postgres;
+use crate::db_lifecycle::MigrationSet;
 use crate::docker::{DockerContainer, PostgresImage};
 
 const DEFAULT_POSTGRES_IMAGE: &str = "postgres:18";
@@ -26,7 +29,7 @@ struct SharedPostgres {
 
 struct OwnedPostgres {
     _container: ProcessContainer,
-    migrated_template: tokio::sync::OnceCell<String>,
+    templates: Mutex<BTreeMap<MigrationSet, Arc<tokio::sync::OnceCell<String>>>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -39,12 +42,12 @@ pub async fn admin_database_url() -> &'static str {
     &shared_postgres().await.admin_url
 }
 
-pub(super) async fn migrated_template_cell() -> Option<&'static tokio::sync::OnceCell<String>> {
-    shared_postgres()
-        .await
-        .owned
-        .as_ref()
-        .map(|owned| &owned.migrated_template)
+pub(super) async fn migrated_template_cell(
+    migrations: MigrationSet,
+) -> Option<Arc<tokio::sync::OnceCell<String>>> {
+    let owned = shared_postgres().await.owned.as_ref()?;
+    let mut templates = owned.templates.lock().expect("template map");
+    Some(Arc::clone(templates.entry(migrations).or_default()))
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +134,7 @@ async fn initialize_owned_postgres(image_ref: &str) -> SharedPostgres {
         admin_url,
         owned: Some(OwnedPostgres {
             _container: process_container,
-            migrated_template: tokio::sync::OnceCell::new(),
+            templates: Mutex::default(),
         }),
     }
 }
@@ -410,23 +413,11 @@ mod tests {
             .connect(&admin_url)
             .await
             .expect("connect to shared PostgreSQL for initializer test");
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
+        let server_version_num = crate::record_postgres_server_version(&pool, test_name).await;
         pool.close().await;
-
-        eprintln!(
-            "{test_name}: PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-        );
         assert!(
             server_version_num >= 180_000,
-            "initializer test requires PostgreSQL 18+, got {server_version} ({server_version_num})"
+            "initializer test requires PostgreSQL 18+, got {server_version_num}"
         );
         admin_url
     }

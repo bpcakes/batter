@@ -6,10 +6,8 @@ use ratatui::widgets::{Block, Borders, Cell, HighlightSpacing, Paragraph, Row, T
 use runledger_core::jobs::{JobStatus, WorkflowRunStatus, WorkflowStepStatus};
 
 use crate::app::fetch::FetchStatus;
-use crate::app::{App, Screen};
+use crate::app::{App, Screen, TopScreen};
 use crate::scope::Scope;
-
-pub const TAB_LABELS: [&str; 4] = ["Dashboard", "Queue", "Workflows", "Definitions"];
 
 const TABLE_COLUMN_SPACING: u16 = 1;
 const TABLE_HIGHLIGHT_SYMBOL: &str = "▶ ";
@@ -152,16 +150,7 @@ pub fn workflow_step_status_style(status: WorkflowStepStatus) -> Style {
     }
 }
 
-pub fn draw_top_chrome_underlay(f: &mut Frame, app: &App, fetch_status: FetchStatus) {
-    draw_tabs_and_status(f, app, fetch_status);
-}
-
-pub fn draw_top_chrome(f: &mut Frame, app: &mut App, fetch_status: FetchStatus) {
-    let content_area = draw_tabs_and_status(f, app, fetch_status);
-    draw_screen_content(f, content_area, app);
-}
-
-fn draw_tabs_and_status(f: &mut Frame, app: &App, fetch_status: FetchStatus) -> Rect {
+pub(super) fn draw_tabs_and_status(f: &mut Frame, app: &App, fetch_status: FetchStatus) -> Rect {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -173,7 +162,7 @@ fn draw_tabs_and_status(f: &mut Frame, app: &App, fetch_status: FetchStatus) -> 
         ])
         .split(area);
 
-    let tabs = Tabs::new(TAB_LABELS)
+    let tabs = Tabs::new(TopScreen::ALL.map(TopScreen::title))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -201,68 +190,54 @@ fn draw_tabs_and_status(f: &mut Frame, app: &App, fetch_status: FetchStatus) -> 
     chunks[1]
 }
 
-fn draw_screen_content(f: &mut Frame, area: Rect, app: &mut App) {
+pub(super) fn draw_cached_screen(f: &mut Frame, area: Rect, app: &mut App) -> Option<()> {
     match &app.current_frame.screen {
-        Screen::Dashboard => {
-            if let Some(data) = &app.dashboard {
-                super::dashboard::draw(f, area, app, data);
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
-        }
-        Screen::Queue => {
-            if let Some(data) = &app.jobs {
-                super::jobs::draw(f, area, app, data);
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
-        }
+        Screen::Dashboard => super::dashboard::draw(f, area, app, app.dashboard.as_ref()?),
+        Screen::Queue => super::jobs::draw(f, area, app, app.jobs.as_ref()?),
         Screen::JobDetail { job_id } => {
-            if let Some(data) = &app.job_detail {
-                if data.job.id == *job_id {
-                    app.current_frame.state.job_detail_viewport = super::job_detail::draw(
-                        f,
-                        area,
-                        app,
-                        data,
-                        app.current_frame.state.job_detail_viewport,
-                    );
-                } else {
-                    draw_loading(f, area, &app.last_error);
-                }
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
+            let data = app
+                .job_detail
+                .as_ref()
+                .filter(|data| data.job.id == *job_id)?;
+            app.current_frame.state.job_detail_viewport = super::job_detail::draw(
+                f,
+                area,
+                app,
+                data,
+                app.current_frame.state.job_detail_viewport,
+            );
         }
-        Screen::Workflows => {
-            if let Some(data) = &app.workflows {
-                super::workflows::draw_runs(f, area, app, data);
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
-        }
+        Screen::Workflows => super::workflows::draw_runs(f, area, app, app.workflows.as_ref()?),
         Screen::WorkflowDetail { run_id } => {
-            if let Some(data) = &app.workflow_detail {
-                if data.run.id == *run_id {
-                    super::workflows::draw_detail(f, area, app, data);
-                } else {
-                    draw_loading(f, area, &app.last_error);
-                }
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
+            let data = app
+                .workflow_detail
+                .as_ref()
+                .filter(|data| data.run.id == *run_id)?;
+            super::workflows::draw_detail(f, area, app, data);
         }
-        Screen::Definitions => {
-            if let Some(data) = &app.definitions {
-                super::definitions::draw(f, area, app, data);
-            } else {
-                draw_loading(f, area, &app.last_error);
-            }
-        }
+        Screen::Definitions => super::definitions::draw(f, area, app, app.definitions.as_ref()?),
     }
+    Some(())
 }
 
-pub fn draw_loading(f: &mut Frame, area: Rect, last_error: &Option<String>) {
+pub(super) fn draw_filtered_list_header(
+    f: &mut Frame,
+    area: Rect,
+    scope: Scope,
+    filter: String,
+) -> Rect {
+    let [banner, filters, table] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(scope_banner(scope)), banner);
+    f.render_widget(Paragraph::new(filter), filters);
+    table
+}
+
+pub(super) fn draw_loading(f: &mut Frame, area: Rect, last_error: &Option<String>) {
     match last_error {
         Some(error) => {
             let block = Paragraph::new(format!("{error}\n\nPress r to retry."))
@@ -498,6 +473,35 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+
+    use crate::test_support::{key, test_app};
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn each_input_replaces_the_content_but_keeps_the_tabs() {
+        let mut terminal = Terminal::new(TestBackend::new(132, 32)).expect("test terminal");
+        for (screen, shortcut, hint, prompt) in [
+            (TopScreen::Dashboard, 'o', "Organization UUID", "> x"),
+            (TopScreen::Queue, 't', "job_type substring", "> x"),
+            (TopScreen::Workflows, 't', "workflow_type substring", "> x"),
+            (TopScreen::Definitions, '/', "Search current table", "/ x"),
+            (TopScreen::Dashboard, ':', "Commands: filter status", ": x"),
+        ] {
+            let mut app = test_app();
+            app.navigate_top(screen);
+            app.last_error = Some("offline".to_owned());
+            app.handle_key(key(KeyCode::Char(shortcut)));
+            app.handle_key(key(KeyCode::Char('x')));
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app, FetchStatus::default()))
+                .expect("draw modal");
+            let text = buffer_text(terminal.backend());
+            assert!(text.contains("runledger-tui"));
+            assert!(text.contains(hint), "{hint}");
+            assert!(text.contains(prompt), "{prompt}");
+            assert!(!text.contains("Press r to retry."));
+        }
+    }
 
     #[test]
     fn narrow_tables_keep_only_required_columns() {

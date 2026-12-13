@@ -3,8 +3,8 @@ use std::time::Duration;
 use runledger_postgres::{OnlineIndexProblem, SchemaCompatibilityError};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{Harness, hold_writer_lock, index_catalog, sqlx_history, wait_for};
 use support::{migrate_profiled, verify_profiled};
 

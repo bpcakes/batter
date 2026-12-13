@@ -28,18 +28,3 @@ pub async fn inspect_intent(
         offset += 100;
     }
 }
-
-pub async fn record_postgres_server_version(pool: &sqlx::PgPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
-}

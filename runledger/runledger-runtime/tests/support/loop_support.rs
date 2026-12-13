@@ -1,7 +1,10 @@
+use runledger_runtime::RuntimeLoopExit;
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::time::{Duration, sleep, timeout};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant, sleep, timeout};
 
-pub async fn install(pool: &PgPool, trigger: &str) -> (Transaction<'static, Postgres>, i32) {
+pub(super) async fn install(pool: &PgPool, trigger: &str) -> (Transaction<'static, Postgres>, i32) {
     sqlx::raw_sql(
         "CREATE SEQUENCE test_pass_count;
          CREATE FUNCTION test_gate_pass() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -31,7 +34,7 @@ pub async fn install(pool: &PgPool, trigger: &str) -> (Transaction<'static, Post
     (gate, pid)
 }
 
-pub async fn wait(pool: &PgPool, blocker: i32) {
+pub(super) async fn wait(pool: &PgPool, blocker: i32) {
     timeout(Duration::from_secs(10), async {
         loop {
             let blocked: bool = sqlx::query_scalar(
@@ -51,4 +54,41 @@ pub async fn wait(pool: &PgPool, blocker: i32) {
     })
     .await
     .expect("fourth pass reaches its gate");
+}
+
+pub(super) async fn wait_until<F, Fut>(what: &str, within: Duration, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + within;
+    while !condition().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub(super) async fn stop(shutdown: watch::Sender<bool>, task: JoinHandle<RuntimeLoopExit>) {
+    shutdown.send(true).expect("loop receives shutdown");
+    assert_stopped(task).await;
+}
+
+pub(super) async fn stop_at_gate(
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<RuntimeLoopExit>,
+    gate: Transaction<'static, Postgres>,
+) {
+    shutdown
+        .send(true)
+        .expect("request stop while pass four is held");
+    gate.rollback().await.expect("release pass four");
+    assert_stopped(task).await;
+}
+
+async fn assert_stopped(task: JoinHandle<RuntimeLoopExit>) {
+    let exit = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("loop returns within one pass of shutdown")
+        .expect("loop task joins");
+    assert_eq!(exit, RuntimeLoopExit::Shutdown);
 }

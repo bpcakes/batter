@@ -29,7 +29,6 @@ impl Drop for SpannedError {
 struct SlowToAnswer {
     polls: u8,
     waits: bool,
-    blocks: Duration,
     late: Late,
 }
 
@@ -49,7 +48,7 @@ impl HttpBody for SlowToAnswer {
                 Poll::Pending
             }
             (2, false) | (3, true) => {
-                std::thread::sleep(self.blocks);
+                std::thread::sleep(crate::streaming::support::SLOW_POLL);
                 Poll::Ready(Some(match self.late {
                     Late::Pending => return Poll::Pending,
                     Late::Frame => Ok(Frame::data(Bytes::from_static(b"late;"))),
@@ -66,17 +65,23 @@ impl HttpBody for SlowToAnswer {
 
 #[test]
 fn a_frame_returned_by_a_poll_that_outlasted_a_bound_is_not_accepted() {
-    let blocks = Duration::from_millis(400);
+    assert_late_answer(Late::Frame);
+}
+
+#[test]
+fn an_error_returned_after_a_body_bound_does_not_override_the_timeout() {
+    assert_late_answer(Late::Error);
+}
+
+#[test]
+fn a_pending_poll_that_outlasted_a_body_bound_times_out() {
+    assert_late_answer(Late::Pending);
+}
+
+fn assert_late_answer(late: Late) {
     let cases = [(60_000, "idle_timeout"), (200, "deadline_exceeded")];
-    for (((total, outcome), late), waits) in cases
+    for ((total, outcome), waits) in cases
         .into_iter()
-        .flat_map(|case| {
-            [
-                (case, Late::Frame),
-                (case, Late::Error),
-                (case, Late::Pending),
-            ]
-        })
         .flat_map(|case| [(case, true), (case, false)])
     {
         let capture = Capture::new();
@@ -100,7 +105,6 @@ fn a_frame_returned_by_a_poll_that_outlasted_a_bound_is_not_accepted() {
                                 Body::new(SlowToAnswer {
                                     polls: 0,
                                     waits,
-                                    blocks,
                                     late,
                                 })
                             })
@@ -138,7 +142,6 @@ fn a_late_answer_is_destroyed_under_the_handlers_subscriber() {
                         Body::new(SlowToAnswer {
                             polls: 0,
                             waits: true,
-                            blocks: Duration::from_millis(400),
                             late: Late::Spanned,
                         })
                     })

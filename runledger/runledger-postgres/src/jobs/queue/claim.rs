@@ -42,17 +42,13 @@ pub async fn claim_jobs(
     lease_duration_seconds: i32,
     limit: i64,
 ) -> Result<Vec<JobQueueRecord>> {
-    validate_positive_lease_duration(lease_duration_seconds)?;
-
     claim_jobs_inner(
         pool,
-        ClaimRequest {
-            worker_id,
-            lease_duration_seconds,
-            limit,
-            allowed_job_types: None,
-            claim_origin: AttemptClaimOrigin::Direct,
-        },
+        worker_id,
+        lease_duration_seconds,
+        limit,
+        None,
+        AttemptClaimOrigin::Direct,
     )
     .await
 }
@@ -64,21 +60,13 @@ pub async fn claim_jobs_for_types(
     limit: i64,
     allowed_job_types: &[JobType<'_>],
 ) -> Result<Vec<JobQueueRecord>> {
-    validate_positive_lease_duration(lease_duration_seconds)?;
-
-    if allowed_job_types.is_empty() {
-        return Ok(Vec::new());
-    }
-
     claim_jobs_inner(
         pool,
-        ClaimRequest {
-            worker_id,
-            lease_duration_seconds,
-            limit,
-            allowed_job_types: Some(allowed_job_types),
-            claim_origin: AttemptClaimOrigin::Direct,
-        },
+        worker_id,
+        lease_duration_seconds,
+        limit,
+        Some(allowed_job_types),
+        AttemptClaimOrigin::Direct,
     )
     .await
 }
@@ -89,17 +77,13 @@ pub async fn claim_prestart_jobs(
     lease_duration_seconds: i32,
     limit: i64,
 ) -> Result<Vec<JobQueueRecord>> {
-    validate_positive_lease_duration(lease_duration_seconds)?;
-
     claim_jobs_inner(
         pool,
-        ClaimRequest {
-            worker_id,
-            lease_duration_seconds,
-            limit,
-            allowed_job_types: None,
-            claim_origin: AttemptClaimOrigin::WorkerPrestart,
-        },
+        worker_id,
+        lease_duration_seconds,
+        limit,
+        None,
+        AttemptClaimOrigin::WorkerPrestart,
     )
     .await
 }
@@ -111,40 +95,46 @@ pub async fn claim_prestart_jobs_for_types(
     limit: i64,
     allowed_job_types: &[JobType<'_>],
 ) -> Result<Vec<JobQueueRecord>> {
-    validate_positive_lease_duration(lease_duration_seconds)?;
-
-    if allowed_job_types.is_empty() {
-        return Ok(Vec::new());
-    }
-
     claim_jobs_inner(
         pool,
-        ClaimRequest {
-            worker_id,
-            lease_duration_seconds,
-            limit,
-            allowed_job_types: Some(allowed_job_types),
-            claim_origin: AttemptClaimOrigin::WorkerPrestart,
-        },
+        worker_id,
+        lease_duration_seconds,
+        limit,
+        Some(allowed_job_types),
+        AttemptClaimOrigin::WorkerPrestart,
     )
     .await
 }
 
-async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<JobQueueRecord>> {
+async fn claim_jobs_inner(
+    pool: &DbPool,
+    worker_id: &str,
+    lease_duration_seconds: i32,
+    limit: i64,
+    allowed_job_types: Option<&[JobType<'_>]>,
+    claim_origin: AttemptClaimOrigin,
+) -> Result<Vec<JobQueueRecord>> {
+    validate_positive_lease_duration(lease_duration_seconds)?;
+    if matches!(allowed_job_types, Some([])) {
+        return Ok(Vec::new());
+    }
+
+    let request = ClaimRequest {
+        worker_id,
+        lease_duration_seconds,
+        limit,
+        allowed_job_types,
+        claim_origin,
+    };
     let mut tx = pool
         .begin()
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
 
     let claimed = lease_claimed_rows_tx(&mut tx, &request).await?;
-    if claimed.is_empty() {
-        tx.commit()
-            .await
-            .map_err(|error| Error::commit_unconfirmed("commit job claim", error))?;
-        return Ok(claimed);
+    if !claimed.is_empty() {
+        record_claim_side_effects_tx(&mut tx, &claimed, &request).await?;
     }
-
-    record_claim_side_effects_tx(&mut tx, &claimed, &request).await?;
 
     tx.commit()
         .await
@@ -282,12 +272,7 @@ async fn record_claim_side_effects_tx(
 )]
 async fn fetch_claim_ids(tx: &mut DbTx<'_>, request: &ClaimRequest<'_>) -> Result<Vec<Uuid>> {
     let resource_head_window = resource_head_window_limit(request.limit);
-    let allowed_job_types = request.allowed_job_types.map(|allowed_job_types| {
-        allowed_job_types
-            .iter()
-            .map(|job_type| job_type.as_str().to_owned())
-            .collect::<Vec<_>>()
-    });
+    let allowed_job_types = request.allowed_job_types.map(super::job_type_strings);
     let query_result = sqlx::query_file_scalar!(
         "src/jobs/queue/claim_ids.sql",
         request.limit,

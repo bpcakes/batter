@@ -1,7 +1,7 @@
 use runledger_core::jobs::JobType;
-use runledger_postgres::jobs::{JobEnqueue, JobEnqueueIntent};
+use runledger_postgres::jobs::JobEnqueueIntent;
 use runledger_postgres::{PgAtomicError, run_atomic};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 
 #[path = "atomic_runner/policy.rs"]
 mod policy;
@@ -9,23 +9,13 @@ mod policy;
 mod query_recorder;
 #[path = "atomic_runner/statement_budget.rs"]
 mod statement_budget;
-mod support;
+use crate::support;
 
 #[tokio::test]
 async fn intent_then_queue_runner_commits_or_rejects_as_one_unit() {
     let (pool, database) = setup_ephemeral_pool("atomic_runner", 4).await;
     let profiled = support::profiled_database(&pool).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server version");
-    let major: i32 =
-        sqlx::query_scalar("SELECT current_setting('server_version_num')::int / 10000")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL major version");
-    assert_eq!(major, 18);
-    eprintln!("phase-scoped atomic runner PostgreSQL {version}");
+    assert_postgres_18(&pool, "phase-scoped atomic runner").await;
     support::register_test_job_definition(&pool, "test.atomic.runner").await;
     sqlx::query("CREATE TABLE atomic_audit (id integer)")
         .execute(&pool)
@@ -34,17 +24,7 @@ async fn intent_then_queue_runner_commits_or_rejects_as_one_unit() {
     for (id, commit) in [(1, true), (2, false)] {
         let payload = serde_json::json!({"id": id});
         let key = format!("runner-{id}");
-        let request = JobEnqueue {
-            job_type: JobType::new("test.atomic.runner"),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some(&key),
-            stage: None,
-        };
+        let request = support::keyed_test_job(JobType::new("test.atomic.runner"), &payload, &key);
         let intent = JobEnqueueIntent::new(JobType::new("test.atomic.runner"), &payload, &key);
         let result = run_atomic(&profiled, async |mut scope| {
             scope

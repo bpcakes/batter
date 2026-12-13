@@ -24,6 +24,7 @@ class ProcessOutcome:
     reaped: bool
     output_eof: bool
     errors: tuple[str, ...]
+    observed_seconds: float | None = None
 
     @property
     def ok(self):
@@ -52,17 +53,17 @@ class ProcessOutcome:
 
 
 @dataclass(frozen=True)
-class SignalAfterReady:
-    """Send one signal after a complete output line ends with the marker."""
+class AfterReady:
+    """Start a separate observation window after a complete line ends with the marker."""
 
     marker: bytes
-    signum: int
-    shutdown_timeout: float
+    timeout: float
+    signum: int | None = None
 
     def __post_init__(self):
         if (not self.marker or b"\n" in self.marker or b"\r" in self.marker
-                or self.signum not in (signal.SIGINT, signal.SIGTERM)
-                or not 0 < self.shutdown_timeout < float("inf")):
+                or self.signum not in (None, signal.SIGINT, signal.SIGTERM)
+                or not 0 < self.timeout < float("inf")):
             raise ValueError("invalid readiness/signal policy")
 
 
@@ -159,7 +160,7 @@ class Capture:
                 continue
             self.retain(key.data, data)
 
-    def signal_when_ready(self, child, deadline, policy, stop):
+    def wait_for_ready(self, child, deadline, policy, stop):
         while True:
             if stop.requested:
                 return "interrupted"
@@ -176,7 +177,8 @@ class Capture:
                 # identity until EOF or group cleanup, even if the leader exits
                 # while a descendant still holds a pipe. A signal request alone
                 # is not proof of application cleanup; callers check its output.
-                os.kill(child.pid, policy.signum)
+                if policy.signum is not None:
+                    os.kill(child.pid, policy.signum)
                 return None
             self.read_available(min(0.02, remaining))
 
@@ -228,7 +230,7 @@ def _unstarted(error):
 
 def run_process(command, *, timeout, output_limit, cwd=None, env=None,
                 launch_record=None, keep_stdin=False, reap_allowance=5,
-                ready_signal=None):
+                after_ready=None):
     """Observe a child with scoped SIGINT ownership and bounded cleanup.
 
     Requires the main thread, default SIGCHLD, and Python-default, SIG_DFL or
@@ -239,8 +241,8 @@ def run_process(command, *, timeout, output_limit, cwd=None, env=None,
     A launch_record(pid) callback may provide at most 256 bytes. The stdin writer
     stays open until observation ends so a fixture can detect parent death.
     Process creation and OS scheduling cannot be preempted by a Python deadline.
-    With SignalAfterReady, timeout bounds startup; a separate shutdown timeout
-    starts after the selected signal. Capture and kill/reap ownership are shared
+    With AfterReady, timeout bounds startup. The observation window starts
+    after readiness and any requested signal. Capture and kill/reap ownership are shared
     with ordinary runs. Output overflow or missing readiness cannot pass.
     """
     if timeout <= 0 or reap_allowance <= 0 or output_limit <= 0:
@@ -264,7 +266,7 @@ def run_process(command, *, timeout, output_limit, cwd=None, env=None,
             command, timeout=timeout, output_limit=output_limit, cwd=cwd, env=env,
             launch_record=launch_record, keep_stdin=keep_stdin,
             reap_allowance=reap_allowance, interrupt=interrupt,
-            ready_signal=ready_signal,
+            after_ready=after_ready,
         )
     finally:
         signal.signal(signal.SIGINT, previous)
@@ -291,7 +293,7 @@ def _close_resources(child, capture, errors):
 
 def _run_owned_process(command, *, timeout, output_limit, cwd, env,
                        launch_record, keep_stdin, reap_allowance, interrupt,
-                       ready_signal):
+                       after_ready):
     if interrupt.requested:
         return _unstarted("interrupted")
     started = time.monotonic()
@@ -300,6 +302,7 @@ def _run_owned_process(command, *, timeout, output_limit, cwd, env,
     child = None
     watchdog = False
     output_eof = False
+    observed_seconds = None
     try:
         child = subprocess.Popen(
             command, cwd=cwd, env=env, start_new_session=True, bufsize=0,
@@ -316,13 +319,15 @@ def _run_owned_process(command, *, timeout, output_limit, cwd, env,
                 raise OSError("incomplete launch record")
         deadline = started + timeout
         failure = None
-        if ready_signal is not None:
-            failure = capture.signal_when_ready(child, deadline, ready_signal, interrupt)
+        if after_ready is not None:
+            failure = capture.wait_for_ready(child, deadline, after_ready, interrupt)
             if failure:
                 errors.append(failure)
             else:
-                deadline = time.monotonic() + ready_signal.shutdown_timeout
+                ready = time.monotonic()
+                deadline = ready + after_ready.timeout
                 capture.observe_until(child, deadline, stop=interrupt)
+                observed_seconds = time.monotonic() - ready
         else:
             capture.observe_until(child, deadline, stop=interrupt)
         watchdog = (failure == "readiness-timeout" if failure else
@@ -353,4 +358,5 @@ def _run_owned_process(command, *, timeout, output_limit, cwd, env,
         reaped=child is not None and status is not None,
         output_eof=output_eof,
         errors=tuple(errors),
+        observed_seconds=observed_seconds,
     )

@@ -6,7 +6,11 @@ use crate::{DbTx, Error, Result};
 pub(in crate::jobs) struct PostgresTimeout(Duration);
 
 impl PostgresTimeout {
-    pub(in crate::jobs) const fn new(duration: Duration) -> Self {
+    pub(in crate::jobs) const fn from_secs(seconds: u64) -> Self {
+        Self::new(Duration::from_secs(seconds))
+    }
+
+    const fn new(duration: Duration) -> Self {
         assert!(
             duration.subsec_nanos().is_multiple_of(1_000_000),
             "PostgreSQL timeout duration must use whole milliseconds"
@@ -44,58 +48,23 @@ impl OperationTimeoutSetting {
 
 pub(in crate::jobs) async fn cap_local_lock_timeout_tx(
     tx: &mut DbTx<'_>,
-    lock_timeout: &str,
-    lock_timeout_ms: i64,
-    context: &'static str,
-) -> Result<String> {
-    cap_local_operation_timeout_tx(
-        tx,
-        OperationTimeoutSetting::Lock,
-        lock_timeout,
-        lock_timeout_ms,
-        context,
-    )
-    .await
-}
-
-pub(in crate::jobs) async fn cap_local_lock_timeout_duration_tx(
-    tx: &mut DbTx<'_>,
     timeout: PostgresTimeout,
     context: &'static str,
 ) -> Result<String> {
-    let setting_value = timeout.setting_value();
-    cap_local_lock_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
+    cap_local_operation_timeout_tx(tx, OperationTimeoutSetting::Lock, timeout, context).await
 }
 
 pub(in crate::jobs) async fn cap_local_statement_timeout_tx(
     tx: &mut DbTx<'_>,
-    statement_timeout: &str,
-    statement_timeout_ms: i64,
-    context: &'static str,
-) -> Result<String> {
-    cap_local_operation_timeout_tx(
-        tx,
-        OperationTimeoutSetting::Statement,
-        statement_timeout,
-        statement_timeout_ms,
-        context,
-    )
-    .await
-}
-
-pub(in crate::jobs) async fn cap_local_statement_timeout_duration_tx(
-    tx: &mut DbTx<'_>,
     timeout: PostgresTimeout,
     context: &'static str,
 ) -> Result<String> {
-    let setting_value = timeout.setting_value();
-    cap_local_statement_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
+    cap_local_operation_timeout_tx(tx, OperationTimeoutSetting::Statement, timeout, context).await
 }
 
 pub(in crate::jobs) async fn cap_local_transaction_timeout_tx(
     tx: &mut DbTx<'_>,
-    transaction_timeout: &str,
-    transaction_timeout_ms: i64,
+    timeout: PostgresTimeout,
     context: &'static str,
 ) -> Result<String> {
     // PostgreSQL arms transaction_timeout when a transaction begins. Merely
@@ -139,31 +108,19 @@ pub(in crate::jobs) async fn cap_local_transaction_timeout_tx(
          FROM previous
          CROSS JOIN applied",
     )
-    .bind(transaction_timeout)
-    .bind(transaction_timeout_ms)
+    .bind(timeout.setting_value())
+    .bind(timeout.milliseconds())
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context(context, error))
 }
 
-pub(in crate::jobs) async fn cap_local_transaction_timeout_duration_tx(
-    tx: &mut DbTx<'_>,
-    timeout: PostgresTimeout,
-    context: &'static str,
-) -> Result<String> {
-    let setting_value = timeout.setting_value();
-    cap_local_transaction_timeout_tx(tx, &setting_value, timeout.milliseconds(), context).await
-}
-
-pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_duration_tx(
+pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_tx(
     tx: &mut DbTx<'_>,
     lock_timeout: PostgresTimeout,
     transaction_timeout: PostgresTimeout,
     context: &'static str,
 ) -> Result<(String, String)> {
-    let lock_timeout_value = lock_timeout.setting_value();
-    let transaction_timeout_value = transaction_timeout.setting_value();
-
     // `previous` captures both settings before either is changed. The ordered
     // MATERIALIZED CTEs are load-bearing: a looser active transaction timer
     // must be disarmed and rearmed without a cancellation point, and the lock
@@ -221,9 +178,9 @@ pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_duration_tx
          FROM previous
          CROSS JOIN lock_applied",
     )
-    .bind(lock_timeout_value)
+    .bind(lock_timeout.setting_value())
     .bind(lock_timeout.milliseconds())
-    .bind(transaction_timeout_value)
+    .bind(transaction_timeout.setting_value())
     .bind(transaction_timeout.milliseconds())
     .fetch_one(&mut **tx)
     .await
@@ -235,8 +192,7 @@ pub(in crate::jobs) async fn cap_local_lock_and_transaction_timeouts_duration_tx
 async fn cap_local_operation_timeout_tx(
     tx: &mut DbTx<'_>,
     setting: OperationTimeoutSetting,
-    timeout: &str,
-    timeout_ms: i64,
+    timeout: PostgresTimeout,
     context: &'static str,
 ) -> Result<String> {
     let setting_name = setting.as_str();
@@ -268,8 +224,8 @@ async fn cap_local_operation_timeout_tx(
               ) AS applied",
     )
     .bind(setting_name)
-    .bind(timeout)
-    .bind(timeout_ms)
+    .bind(timeout.setting_value())
+    .bind(timeout.milliseconds())
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context(context, error))
@@ -317,12 +273,14 @@ async fn set_local_operation_timeout_tx(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+    use runledger_test_support::{
+        record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+    };
     use tokio::time::timeout;
 
     use super::{
-        PostgresTimeout, cap_local_lock_and_transaction_timeouts_duration_tx,
-        cap_local_lock_timeout_duration_tx, cap_local_transaction_timeout_duration_tx,
+        PostgresTimeout, cap_local_lock_and_transaction_timeouts_tx, cap_local_lock_timeout_tx,
+        cap_local_transaction_timeout_tx,
     };
 
     #[test]
@@ -350,19 +308,7 @@ mod tests {
     #[tokio::test]
     async fn lock_timeout_cap_preserves_ordering_at_millisecond_boundaries() {
         let (pool, database) = setup_ephemeral_pool("postgres_lock_timeout_boundaries", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "lock timeout boundary PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "lock timeout boundary").await;
 
         let cap = PostgresTimeout::new(Duration::from_millis(1_000));
         let mut tx = pool.begin().await.expect("begin timeout boundary tx");
@@ -376,13 +322,9 @@ mod tests {
                 .await
                 .expect("set caller lock timeout");
 
-            cap_local_lock_timeout_duration_tx(
-                &mut tx,
-                cap,
-                "cap lock timeout at ordering boundary",
-            )
-            .await
-            .expect("cap lock timeout");
+            cap_local_lock_timeout_tx(&mut tx, cap, "cap lock timeout at ordering boundary")
+                .await
+                .expect("cap lock timeout");
 
             assert_eq!(
                 sqlx::query_scalar::<_, String>("SHOW lock_timeout")
@@ -400,26 +342,14 @@ mod tests {
     #[tokio::test]
     async fn transaction_timeout_cap_rearms_a_looser_active_timer() {
         let (pool, database) = setup_ephemeral_pool("postgres_transaction_timeout_rearm", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "transaction timeout rearm PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "transaction timeout rearm").await;
 
         sqlx::query("SET SESSION transaction_timeout = '5s'")
             .execute(&pool)
             .await
             .expect("set loose session transaction timeout");
         let mut tx = pool.begin().await.expect("begin capped transaction");
-        let previous = cap_local_transaction_timeout_duration_tx(
+        let previous = cap_local_transaction_timeout_tx(
             &mut tx,
             PostgresTimeout::new(Duration::from_millis(300)),
             "cap transaction timeout in regression test",
@@ -461,19 +391,7 @@ mod tests {
     async fn combined_timeout_cap_rearms_a_looser_active_transaction_timer() {
         let (pool, database) =
             setup_ephemeral_pool("postgres_combined_transaction_timeout_rearm", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "combined transaction timeout rearm PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "combined transaction timeout rearm").await;
 
         sqlx::query("SET SESSION transaction_timeout = '5s'")
             .execute(&pool)
@@ -483,9 +401,9 @@ mod tests {
             .begin()
             .await
             .expect("begin combined capped transaction");
-        let previous = cap_local_lock_and_transaction_timeouts_duration_tx(
+        let previous = cap_local_lock_and_transaction_timeouts_tx(
             &mut tx,
-            PostgresTimeout::new(Duration::from_secs(1)),
+            PostgresTimeout::from_secs(1),
             PostgresTimeout::new(Duration::from_millis(300)),
             "cap combined timeouts in regression test",
         )

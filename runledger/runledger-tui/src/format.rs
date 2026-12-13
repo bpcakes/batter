@@ -84,31 +84,30 @@ pub fn truncate_str(value: &str, max_chars: usize) -> String {
 }
 
 #[must_use]
-pub fn job_payload_lines(payload: &Value) -> Vec<String> {
-    let pretty = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned());
-    let raw: Vec<String> = pretty.lines().map(ToOwned::to_owned).collect();
-    truncate_lines(&raw, JOB_PAYLOAD_MAX_LINES).0
-}
+pub fn job_payload_lines(payload: &Value, raw: bool) -> Vec<String> {
+    let json = if raw {
+        serde_json::to_string(payload)
+    } else {
+        serde_json::to_string_pretty(payload)
+    }
+    .unwrap_or_else(|_| "{}".to_owned());
 
-#[must_use]
-pub fn job_payload_raw_lines(payload: &Value) -> Vec<String> {
-    let raw = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-    truncate_lines(&[raw], JOB_PAYLOAD_MAX_LINES).0
+    let mut lines = json.lines();
+    let mut visible = lines
+        .by_ref()
+        .take(JOB_PAYLOAD_MAX_LINES)
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    let remaining = lines.count();
+    if remaining > 0 {
+        visible.push(format!("… ({remaining} more lines)"));
+    }
+    visible
 }
 
 #[must_use]
 pub fn job_payload_scroll_max(line_count: usize, visible_rows: usize) -> usize {
     line_count.saturating_sub(visible_rows.max(1))
-}
-
-#[must_use]
-pub fn truncate_lines(lines: &[String], max_lines: usize) -> (Vec<String>, bool) {
-    if lines.len() <= max_lines {
-        return (lines.to_vec(), false);
-    }
-    let mut out = lines[..max_lines].to_vec();
-    out.push(format!("… ({} more lines)", lines.len() - max_lines));
-    (out, true)
 }
 
 #[cfg(test)]
@@ -157,7 +156,7 @@ mod tests {
     #[test]
     fn job_payload_lines_respects_max() {
         let payload = serde_json::json!({"a": 0});
-        let lines = job_payload_lines(&payload);
+        let lines = job_payload_lines(&payload, false);
         assert!(!lines.is_empty());
         assert!(lines.len() <= JOB_PAYLOAD_MAX_LINES);
     }
@@ -165,17 +164,25 @@ mod tests {
     #[test]
     fn job_payload_raw_lines_uses_compact_json() {
         let payload = serde_json::json!({"a": 0, "b": [1, 2]});
-        let lines = job_payload_raw_lines(&payload);
+        let lines = job_payload_lines(&payload, true);
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains('\n'));
     }
 
     #[test]
-    fn truncate_lines_adds_footer() {
-        let lines: Vec<String> = (0..5).map(|i| i.to_string()).collect();
-        let (out, truncated) = truncate_lines(&lines, 3);
-        assert!(truncated);
-        assert_eq!(out.len(), 4);
-        assert!(out[3].contains("more lines"));
+    fn job_payload_footer_counts_only_hidden_lines() {
+        for extra in [0, 1, 3] {
+            let payload = serde_json::json!(vec![0; JOB_PAYLOAD_MAX_LINES - 2 + extra]);
+            let lines = job_payload_lines(&payload, false);
+            assert_eq!(lines.len(), JOB_PAYLOAD_MAX_LINES + usize::from(extra > 0));
+            if extra == 0 {
+                assert_eq!(lines[JOB_PAYLOAD_MAX_LINES - 1], "]");
+            } else {
+                assert_eq!(
+                    lines[JOB_PAYLOAD_MAX_LINES],
+                    format!("… ({extra} more lines)")
+                );
+            }
+        }
     }
 }

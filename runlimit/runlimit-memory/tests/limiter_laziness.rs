@@ -1,27 +1,27 @@
 //! The async trait must defer consumption until its future is polled.
 
 use std::{
-    future::Future,
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use runlimit_core::{
-    BatchDecisionView, Check, DecisionView, FixedWindowPolicy, GcraPolicy, Limiter, PolicyId,
-    ScopeId, SubjectKey,
+    Check, FixedWindowPolicy, GcraPolicy, Limiter, Observer, PolicyId, ScopeId, SubjectKey,
 };
 use runlimit_memory::{Clock, GcraStore, MemoryStore, MemoryStoreConfig};
+
+#[path = "support/quota.rs"]
+mod quota;
+use quota::{consume_last_allowance, poll_ready};
 
 struct FrozenClock(Arc<AtomicUsize>);
 
 struct PanickingObserver;
 
-impl runlimit_core::Observer for PanickingObserver {
+impl Observer for PanickingObserver {
     fn observe(&self, _: &runlimit_core::Observation<'_>) {
         panic!("observer failure");
     }
@@ -31,13 +31,6 @@ impl Clock for FrozenClock {
     fn now(&self) -> Duration {
         self.0.fetch_add(1, Ordering::Relaxed);
         Duration::ZERO
-    }
-}
-
-fn poll_ready<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("memory checks complete on their first poll"),
     }
 }
 
@@ -58,78 +51,63 @@ fn assert_lazy<L: Limiter>(
     assert!(poll_ready(limiter.check_all(&[])).is_err());
     assert_eq!(clock_reads.load(Ordering::Relaxed), 0);
 
-    let first_allowance = if batch {
-        match poll_ready(limiter.check_all(checks)).unwrap().view() {
-            BatchDecisionView::Allowed {
-                allowances: [allowance],
-            } => *allowance,
-            other => panic!("the first one-check batch is allowed: {other:?}"),
-        }
-    } else {
-        match poll_ready(limiter.check(check)).unwrap().view() {
-            DecisionView::Allowed { allowance } => allowance,
-            other => panic!("the first check is allowed: {other:?}"),
-        }
-    };
-    assert_eq!(first_allowance.available(), 0);
+    consume_last_allowance(limiter, check, batch);
     assert_eq!(clock_reads.load(Ordering::Relaxed), 1);
     assert!(!poll_ready(limiter.check(check)).unwrap().permits_request());
     assert_eq!(clock_reads.load(Ordering::Relaxed), 2);
 }
 
-fn fixed_window(batch: bool) {
+fn exercise_lazy_checks<L: Limiter>(
+    batch: bool,
+    policy: &L::Policy,
+    build: impl Fn(MemoryStoreConfig, FrozenClock) -> L,
+    with_observer: fn(L, Arc<dyn Observer>) -> L,
+) {
+    let check = Check::new(SubjectKey::from_digest([1; 32]).bind(policy));
     for observed in [false, true] {
-        let clock_reads = Arc::new(AtomicUsize::new(0));
-        let store = MemoryStore::builder(MemoryStoreConfig::new(1).unwrap())
-            .with_clock(FrozenClock(clock_reads.clone()))
-            .build();
-        let store = if observed {
-            store.with_observer(Arc::new(PanickingObserver))
-        } else {
-            store
-        };
-        let policy = FixedWindowPolicy::new(
-            PolicyId::new("lazy").unwrap(),
-            ScopeId::new("client").unwrap(),
-            1,
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        assert_lazy(
-            &store,
-            &Check::new(SubjectKey::from_digest([1; 32]).bind(&policy)),
-            batch,
-            &clock_reads,
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut store = build(
+            MemoryStoreConfig::new(1).unwrap(),
+            FrozenClock(Arc::clone(&reads)),
         );
+        if observed {
+            store = with_observer(store, Arc::new(PanickingObserver));
+        }
+        assert_lazy(&store, &check, batch, &reads);
     }
 }
 
+fn fixed_window(batch: bool) {
+    let policy = FixedWindowPolicy::new(
+        PolicyId::new("lazy").unwrap(),
+        ScopeId::new("client").unwrap(),
+        1,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    exercise_lazy_checks(
+        batch,
+        &policy,
+        |config, clock| MemoryStore::builder(config).with_clock(clock).build(),
+        MemoryStore::with_observer,
+    );
+}
+
 fn gcra(batch: bool) {
-    for observed in [false, true] {
-        let clock_reads = Arc::new(AtomicUsize::new(0));
-        let store = GcraStore::builder(MemoryStoreConfig::new(1).unwrap())
-            .with_clock(FrozenClock(clock_reads.clone()))
-            .build();
-        let store = if observed {
-            store.with_observer(Arc::new(PanickingObserver))
-        } else {
-            store
-        };
-        let policy = GcraPolicy::new(
-            PolicyId::new("lazy").unwrap(),
-            ScopeId::new("client").unwrap(),
-            1,
-            Duration::from_secs(60),
-            1,
-        )
-        .unwrap();
-        assert_lazy(
-            &store,
-            &Check::new(SubjectKey::from_digest([1; 32]).bind(&policy)),
-            batch,
-            &clock_reads,
-        );
-    }
+    let policy = GcraPolicy::new(
+        PolicyId::new("lazy").unwrap(),
+        ScopeId::new("client").unwrap(),
+        1,
+        Duration::from_secs(60),
+        1,
+    )
+    .unwrap();
+    exercise_lazy_checks(
+        batch,
+        &policy,
+        |config, clock| GcraStore::builder(config).with_clock(clock).build(),
+        GcraStore::with_observer,
+    );
 }
 
 #[test]

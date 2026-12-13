@@ -1,3 +1,5 @@
+include!("../../../../test-support/process/spawn.rs");
+
 use crate::{
     capture::Capture,
     child::{SECRET, SECRET_CORE},
@@ -35,9 +37,9 @@ pub(crate) struct Finished {
 }
 
 pub(crate) fn run(scenario: &'static str, launch: Launch) -> Finished {
-    let (input, mut authority) = io::pipe().expect("launch pipe");
-    let (stdout, stdout_writer) = io::pipe().expect("stdout pipe");
-    let (stderr, stderr_writer) = io::pipe().expect("stderr pipe");
+    let (input, mut authority) = with_spawn_lock(io::pipe).expect("launch pipe");
+    let (stdout, stdout_writer) = with_spawn_lock(io::pipe).expect("stdout pipe");
+    let (stderr, stderr_writer) = with_spawn_lock(io::pipe).expect("stderr pipe");
     let test_binary = std::env::current_exe().expect("test binary path");
     let mut command = match launch.descriptor_limit {
         None => Command::new(test_binary),
@@ -59,7 +61,7 @@ pub(crate) fn run(scenario: &'static str, launch: Launch) -> Finished {
         .stderr(stderr_writer);
     let stdout = Capture::start(stdout).expect("stdout capture");
     let stderr = Capture::start(stderr).expect("stderr capture");
-    let spawned = command.spawn();
+    let spawned = with_spawn_lock(|| command.spawn());
     // Command retains its pipe ends after spawn; drop them so each capture
     // thread observes EOF once the child is reaped.
     drop(command);

@@ -8,7 +8,37 @@ import tempfile
 import unittest
 import zipfile
 
+from check_package import files, rust_delimiters
+
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class StaticCheckTests(unittest.TestCase):
+    def test_rust_delimiters_ignore_literals_and_comments_but_follow_lifetimes(self):
+        source = r"""
+fn tokens<'a>(value: &'a str) {
+    let _ = ('}', '\u{7d}', '\x5d', "\\\"(", br##"]"#)"##, r"(");
+    /* ( /* [ */ } */ // [
+}
+"""
+        self.assertIsNone(rust_delimiters(source))
+        for text, error in [
+            ("&'static str\n]", "unmatched ']' at line 2"),
+            ('r#"a\nb"#\n{', "unclosed delimiter ('{', 3)"),
+            ('br##"text"#', "unterminated raw string"),
+            ('"text', "unterminated string"),
+            ('/* /* */', "unterminated block comment"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(rust_delimiters(text), error)
+
+    def test_static_scan_prunes_generated_directories_but_keeps_source_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('nested/target', '.git', '__pycache__', '.agent/tmp', 'src/tmp'):
+                (root / name).mkdir(parents=True)
+                (root / name / 'file.rs').touch()
+            self.assertEqual(files(root, '.rs'), [root / 'src/tmp/file.rs'])
 
 
 class ArchiveTests(unittest.TestCase):

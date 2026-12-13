@@ -1,3 +1,5 @@
+use crate::support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,10 +8,10 @@ use runledger_core::jobs::{
     WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobDefinitionUpsert,
-    JobQueueRecord, WorkflowRunReadScope, claim_jobs_for_types, complete_external_workflow_step,
+    CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobQueueRecord,
+    WorkflowRunReadScope, claim_jobs_for_types, complete_external_workflow_step,
     complete_job_success, enqueue_workflow_run, get_workflow_run_by_id_with_scope,
-    list_workflow_steps, upsert_job_definition_tx,
+    list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -18,30 +20,14 @@ use sqlx::types::Uuid;
 use tokio::sync::Barrier;
 use tokio::task::JoinHandle;
 
+use support::{register_test_job_definition, test_job};
+
 const DEADLOCK_DETECTED: &str = "40P01";
 
 #[path = "workflow_lock_order/preparation.rs"]
 mod preparation;
 #[path = "workflow_lock_order/reaper.rs"]
 mod reaper;
-
-async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
-    let mut tx = pool.begin().await.expect("begin job definition setup");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert workflow job definition");
-    tx.commit().await.expect("commit job definition setup");
-}
 
 fn workflow_run_release_lock_key(workflow_run_id: Uuid) -> i64 {
     const NAMESPACE: u64 = 0x7275_6e6c_9e37_79b9;
@@ -108,7 +94,7 @@ async fn step_status(pool: &DbPool, run_id: Uuid, key: &str) -> WorkflowStepStat
 async fn disjoint_branch_completions_do_not_deadlock_on_the_run_row() {
     let (pool, database) = setup_ephemeral_pool("workflow_lock_order_disjoint", 8).await;
     let job_type = JobType::new("jobs.test.workflow_lock_order_disjoint");
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
     let payload = json!({});
     let metadata = json!({});
     let roots = [StepKey::new("root-a"), StepKey::new("root-b")];
@@ -190,7 +176,7 @@ async fn disjoint_branch_completions_do_not_deadlock_on_the_run_row() {
 async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first() {
     let (pool, database) = setup_ephemeral_pool("workflow_lock_order_inverted", 8).await;
     let job_type = JobType::new("jobs.test.workflow_lock_order_inverted");
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
     let payload = json!({});
     let metadata = json!({});
     let workflow = WorkflowRunEnqueueBuilder::new(
@@ -307,7 +293,7 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
     let external_result = external_result.expect("external completion joins");
     assert!(
         job_reached_gate && synchronized && job_still_parked,
-        "interleaving must be observed before opening the gate"
+        "before opening the gate: job reached gate={job_reached_gate}, synchronized={synchronized}, job parked={job_still_parked}"
     );
     if returned_under_gate {
         assert!(matches!(&external_result, Err(Error::QueryError(error))

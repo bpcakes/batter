@@ -85,7 +85,7 @@ async fn session_settings(pool: &PgPool) -> (i32, String, String) {
 #[tokio::test]
 async fn scheduler_shutdown_finishes_while_post_commit_hint_is_table_blocked() {
     let (pool, database) = setup_ephemeral_pool("scheduler_hint_lock_shutdown", 5).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "hint-lock-", 1, YEARLY_CRON).await;
     let (gate, gate_pid) = materialization_gate(&pool).await;
     let scheduler_pool = PgPoolOptions::new()
@@ -189,7 +189,7 @@ async fn earliest_fire_preserves_stricter_timeout_and_restores_pooled_settings()
 async fn failed_hint_waits_the_poll_interval_before_another_materialization() {
     const POLL: Duration = Duration::from_secs(37);
     let (pool, database) = setup_ephemeral_pool("scheduler_hint_error_cadence", 5).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "first-pass-", 1, YEARLY_CRON).await;
     let (gate, gate_pid) = materialization_gate(&pool).await;
     let scheduler_pool = PgPoolOptions::new()
