@@ -8,6 +8,7 @@ mod container_start;
 mod db_lifecycle;
 mod docker;
 mod env;
+mod locks;
 mod postgres_container;
 mod version;
 
@@ -18,4 +19,5 @@ pub use db_lifecycle::{
     teardown_ephemeral_pool,
 };
 pub use env::ScopedEnv;
+pub use locks::assert_waits_for_lock;
 pub use version::{assert_postgres_18, record_postgres_server_version};
