@@ -95,6 +95,21 @@ impl Fixture {
     fn subject(&self) -> AttemptSubject<'_> {
         self.hasher.hash_attempt_for(&self.policy, &self.subject)
     }
+
+    async fn expire_lease<'e>(&self, executor: impl sqlx::PgExecutor<'e>) {
+        let key = self.subject().counter_key();
+        let expired = sqlx::query(
+            "UPDATE runlimit_attempts SET lease_until_ms = 0
+             WHERE config_fingerprint = $1 AND subject_key = $2 AND lease_token IS NOT NULL",
+        )
+        .bind(key.fingerprint().as_bytes().as_slice())
+        .bind(key.subject().as_bytes().as_slice())
+        .execute(executor)
+        .await
+        .unwrap();
+        assert_eq!(expired.rows_affected(), 1);
+    }
+
     async fn event_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM batter_attempt_events WHERE subject=$1")
             .bind(&self.subject)
@@ -217,15 +232,15 @@ async fn native_busy_denial_invokes_neither_factory() {
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn stale_claim_prevents_application_factory_and_session_writes() {
-    let f = Fixture::new("stale", 20).await;
+    let f = Fixture::new("stale", 10000).await;
     let calls = AtomicUsize::new(0);
     let result = f
         .runner
         .run(
-            &context(1000),
+            &context(5000),
             f.subject(),
             |_| async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                f.expire_lease(&f.pool).await;
                 Ok::<_, Infallible>(())
             },
             async |_, ()| {
@@ -241,6 +256,7 @@ async fn stale_claim_prevents_application_factory_and_session_writes() {
         )))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.event_count().await, 0);
     f.pool.close().await;
 }
 
@@ -308,15 +324,21 @@ async fn final_replay_rejection_after_password_verification_counts_as_failure() 
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn verification_and_transaction_share_one_parent_deadline() {
-    let f = Fixture::new("budget", 2000).await;
+    let f = Fixture::new("budget", 20000).await;
+    let parent = context(10000);
+    let deadline = parent.deadline();
+    let after_deadline = deadline + Duration::from_secs(1);
     let result = f
         .runner
         .run(
-            &context(100),
+            &parent,
             f.subject(),
             |scope| async move {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                assert!(scope.remaining() < Duration::from_millis(70));
+                assert_eq!(scope.deadline(), deadline);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(4)).await;
+                tokio::time::resume();
+                assert!(scope.remaining() <= Duration::from_secs(6));
                 Ok::<_, Infallible>(())
             },
             async |sql, ()| {
@@ -324,9 +346,9 @@ async fn verification_and_transaction_share_one_parent_deadline() {
                     .bind(&f.subject)
                     .execute(sql.executor())
                     .await?;
-                sqlx::query("SELECT pg_sleep(0.2)")
-                    .execute(sql.executor())
-                    .await?;
+                // Pause only after the insert so real PostgreSQL I/O cannot advance the clock.
+                tokio::time::pause();
+                tokio::time::sleep_until(after_deadline).await;
                 Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
             },
         )
@@ -338,6 +360,8 @@ async fn verification_and_transaction_share_one_parent_deadline() {
             ..
         })
     ));
+    assert!(tokio::time::Instant::now() < after_deadline);
+    tokio::time::resume();
     assert_eq!(f.event_count().await, 0);
     f.pool.close().await;
 }
@@ -438,17 +462,15 @@ async fn acknowledged_commit_survives_observer_cancellation_at_publication() {
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn claim_before_expiry_holds_authority_through_slow_transaction() {
-    let f = Fixture::new("claim-expiry", 100).await;
+    let f = Fixture::new("claim-expiry", 10000).await;
     let output = f
         .runner
         .run(
-            &context(1000),
+            &context(5000),
             f.subject(),
             |_| async { Ok::<_, Infallible>(()) },
             async |sql, ()| {
-                sqlx::query("SELECT pg_sleep(0.15)")
-                    .execute(sql.executor())
-                    .await?;
+                f.expire_lease(sql.executor()).await;
                 sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'after-lease-time')")
                     .bind(&f.subject)
                     .execute(sql.executor())
