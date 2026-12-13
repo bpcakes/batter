@@ -10,6 +10,22 @@ from parallel_process import render_outcomes, run_parallel
 MARKER = "CONTROL_RESULT "
 # Scheduling hints only; these never alter a test's deadline or assertions.
 SLOW_CONTROLS = {
+    "test_cargo_runs_each_selected_target_once_and_retains_a_failing_shard": 10,
+    "test_default_selection_includes_doctests_but_not_benches": 7,
+    "test_event_comparisons_detect_budget_violations_without_local_master": 7,
+    "test_check_failure_is_not_reported_as_success": 6,
+    "test_executable_only_restore_in_checkout_and_linked_worktree": 5,
+    "test_ci_suites_cover_the_local_gate_exactly_once": 4,
+    "test_warm_cache_preserves_disabled_imports_and_rejects_false_negatives": 3,
+    "test_cached_package_build_rejects_broken_replacement_with_old_mtime": 3,
+    "test_complete_verification_runs_checks_without_work_state": 3,
+    "test_import_ceiling_still_blocks_growth": 3,
+    "test_inherited_overage_cannot_grow": 3,
+    "test_missing_event_bases_do_not_fall_back_to_a_passing_comparison": 2,
+    "test_new_branch_push_accepts_zero_before": 2,
+    "test_new_untracked_source_cannot_exceed_budget": 2,
+    "test_checksum_mismatch_does_not_build_or_publish": 2,
+    "test_absent_or_partial_readiness_times_out_without_signal": 2,
     "test_missing_record_has_a_native_startup_deadline": 5,
     "test_escaped_pipe_deadline_keeps_checkpoints": 3.2,
     "test_unobserved_exit_is_reported_without_an_unbounded_wait": 0.4,
@@ -55,10 +71,10 @@ class RecordedResult(unittest.TextTestResult):
         super().startTest(test)
 
 
-def run_shard(tests):
+def run_shard(tests, *, allow_skips=False):
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordedResult).run(
         unittest.TestSuite(tests))
-    success = result.wasSuccessful() and not result.skipped
+    success = result.wasSuccessful() and (allow_skips or not result.skipped)
     print(MARKER + json.dumps({"tests": sorted(result.executed), "successful": success}),
           flush=True)
     return 0 if success else 1
@@ -82,15 +98,21 @@ def run_shards(suite, *, binary, count, shard=None):
     if shard is not None:
         return run_shard(shards[shard])
     script = Path(__file__).with_name("test_scheduling_process.py")
-    commands = [[sys.executable, str(script), "--jobs", str(count), "--shard", str(index),
-                 *(["--binary", str(binary)] if binary is not None else [])]
-                for index in range(count)]
+    command = [sys.executable, str(script)]
+    if binary is not None:
+        command.extend(["--binary", str(binary)])
     # Keep bounded settlement below the existing independent 60-second backstop.
-    outcomes = run_parallel(commands, timeout=45, output_limit=128 * 1024,
+    return execute_shards(command, shards, timeout=45, output_limit=128 * 1024)
+
+
+def execute_shards(command, shards, *, timeout, output_limit):
+    count = len(shards)
+    commands = [[*command, "--jobs", str(count), "--shard", str(index)] for index in range(count)]
+    outcomes = run_parallel(commands, timeout=timeout, output_limit=output_limit,
                             grace=5, reap_allowance=1)
     render_outcomes([f"controls-{index}" for index in range(count)], outcomes)
     valid = len(outcomes) == len(shards) and all(
         completed(outcome, tests) for outcome, tests in zip(outcomes, shards))
     if not valid:
-        print("Scheduling controls failed or returned incomplete shard evidence.", file=sys.stderr)
+        print("Controls failed or returned incomplete shard evidence.", file=sys.stderr)
     return 0 if valid else 1
