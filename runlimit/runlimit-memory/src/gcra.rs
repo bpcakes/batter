@@ -1,8 +1,4 @@
-use std::{fmt, sync::Arc};
-
-use runlimit_core::{
-    BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra::ArithmeticOverflow,
-};
+use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, gcra::ArithmeticOverflow};
 use thiserror::Error;
 
 use crate::{
@@ -170,60 +166,13 @@ pub struct GcraStoreBuilder<C = SystemClock> {
     shell: ShellBuilder<C>,
 }
 
-impl<C> fmt::Debug for GcraStore<C> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.shell.fmt_debug("GcraStore", formatter)
-    }
-}
-
-impl GcraStore<SystemClock> {
-    /// Creates a store using the system monotonic clock.
-    pub fn new(config: MemoryStoreConfig) -> Self {
-        Self::builder(config).build()
-    }
-
-    /// Begins constructing an empty store.
-    ///
-    /// Use [`GcraStoreBuilder::with_clock`] before [`GcraStoreBuilder::build`]
-    /// when deterministic time is required. Once built, the store's clock
-    /// cannot be replaced because its counters contain timestamps in that
-    /// clock's coordinate system.
-    pub fn builder(config: MemoryStoreConfig) -> GcraStoreBuilder<SystemClock> {
-        GcraStoreBuilder {
-            shell: ShellBuilder::new(config),
-        }
-    }
-}
-
-impl<C> GcraStoreBuilder<C> {
-    /// Returns this builder with a caller-supplied monotonic clock.
-    pub fn with_clock<D: Clock>(self, clock: D) -> GcraStoreBuilder<D> {
-        GcraStoreBuilder {
-            shell: self.shell.with_clock(clock),
-        }
-    }
-}
-
-impl<C: Clock> GcraStoreBuilder<C> {
-    /// Builds an empty store whose timestamps use the selected clock.
-    pub fn build(self) -> GcraStore<C> {
-        GcraStore {
-            shell: self.shell.build(),
-        }
-    }
-}
-
-impl<C> GcraStore<C> {
-    /// Returns this store with an operational observer.
-    ///
-    /// Observer callbacks run after internal locks are released. A callback
-    /// panic is isolated and cannot change the admission result.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.shell.set_observer(observer);
-        self
-    }
-}
+crate::shell::impl_store!(
+    GcraStore,
+    GcraStoreBuilder,
+    GcraPolicy,
+    GcraCheckError,
+    GcraBatchError
+);
 
 impl<C: Clock> GcraStore<C> {
     /// Evaluates and, when allowed, consumes one GCRA check.
@@ -250,68 +199,6 @@ impl<C: Clock> GcraStore<C> {
         checks: &[Check<'_, GcraPolicy>],
     ) -> Result<BatchDecision, GcraBatchError> {
         self.shell.check_all(checks)
-    }
-
-    /// Returns current storage usage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
-        self.shell.stats()
-    }
-
-    /// Removes every stored counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn clear(&self) -> Result<(), PoisonedShardError> {
-        self.shell.clear()
-    }
-
-    /// Rebuilds every poisoned shard and returns the number recovered.
-    ///
-    /// A poisoned shard's internal consistency is unknown, so recovery
-    /// discards all counters in that shard before clearing its mutex poison
-    /// flag. This can admit requests that the discarded counters would have
-    /// denied. Healthy shards and their active counters are left unchanged.
-    ///
-    /// Until this method is called, operations touching a poisoned shard
-    /// continue to fail closed with [`PoisonedShardError`].
-    /// Recovery is safe to invoke through an [`std::sync::Arc`]. It locks every
-    /// shard in index order before changing any of them, so concurrent checks
-    /// observe either the pre-recovery poisoned store or the complete recovered
-    /// state, never a partially reopened multi-shard store.
-    pub fn recover_poisoned(&self) -> usize {
-        self.shell.recover_poisoned()
-    }
-}
-
-impl<C: Clock> Limiter for GcraStore<C> {
-    type Policy = GcraPolicy;
-    type CheckError = GcraCheckError;
-    type CheckAllError = GcraBatchError;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check(&self, check: &Check<'_, Self::Policy>) -> Result<Decision, Self::CheckError> {
-        GcraStore::check(self, check)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check_all(
-        &self,
-        checks: &[Check<'_, Self::Policy>],
-    ) -> Result<BatchDecision, Self::CheckAllError> {
-        GcraStore::check_all(self, checks)
     }
 }
 

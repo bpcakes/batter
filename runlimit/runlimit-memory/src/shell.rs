@@ -113,6 +113,116 @@ impl fmt::Debug for Redacted {
     }
 }
 
+macro_rules! impl_store {
+    ($store:ident, $builder:ident, $policy:ty, $check_error:ty, $batch_error:ty) => {
+        impl<C> std::fmt::Debug for $store<C> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.shell.fmt_debug(stringify!($store), formatter)
+            }
+        }
+
+        impl $store<SystemClock> {
+            /// Creates a store using the system monotonic clock.
+            pub fn new(config: MemoryStoreConfig) -> Self {
+                Self::builder(config).build()
+            }
+
+            /// Starts an empty store. Choose its clock before building it.
+            pub fn builder(config: MemoryStoreConfig) -> $builder<SystemClock> {
+                $builder {
+                    shell: ShellBuilder::new(config),
+                }
+            }
+        }
+
+        impl<C> $builder<C> {
+            /// Selects the monotonic clock for the lifetime of the store.
+            pub fn with_clock<D: Clock>(self, clock: D) -> $builder<D> {
+                $builder {
+                    shell: self.shell.with_clock(clock),
+                }
+            }
+        }
+
+        impl<C: Clock> $builder<C> {
+            /// Builds an empty store whose timestamps use the selected clock.
+            pub fn build(self) -> $store<C> {
+                $store {
+                    shell: self.shell.build(),
+                }
+            }
+        }
+
+        impl<C> $store<C> {
+            /// Installs an observer that runs after shard locks are released.
+            /// Callback panics cannot change the admission result.
+            #[must_use]
+            pub fn with_observer(
+                mut self,
+                observer: std::sync::Arc<dyn runlimit_core::Observer>,
+            ) -> Self {
+                self.shell.set_observer(observer);
+                self
+            }
+        }
+
+        impl<C: Clock> $store<C> {
+            /// Returns current storage usage.
+            ///
+            /// # Errors
+            /// Returns an error if a shard is poisoned.
+            pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
+                self.shell.stats()
+            }
+
+            /// Removes every stored counter.
+            ///
+            /// # Errors
+            /// Returns an error if a shard is poisoned.
+            pub fn clear(&self) -> Result<(), PoisonedShardError> {
+                self.shell.clear()
+            }
+
+            /// Reopens all poisoned shards atomically and returns their count.
+            /// Discarding their counters can admit previously denied requests.
+            /// Healthy shards keep their counters. Safe to call through an `Arc`.
+            pub fn recover_poisoned(&self) -> usize {
+                self.shell.recover_poisoned()
+            }
+        }
+
+        impl<C: Clock> runlimit_core::Limiter for $store<C> {
+            type Policy = $policy;
+            type CheckError = $check_error;
+            type CheckAllError = $batch_error;
+
+            #[expect(
+                clippy::unused_async_trait_impl,
+                reason = "Limiter requires deferring the synchronous check until first poll"
+            )]
+            async fn check(
+                &self,
+                check: &Check<'_, Self::Policy>,
+            ) -> Result<Decision, Self::CheckError> {
+                $store::check(self, check)
+            }
+
+            #[expect(
+                clippy::unused_async_trait_impl,
+                reason = "Limiter requires deferring the synchronous batch until first poll"
+            )]
+            async fn check_all(
+                &self,
+                checks: &[Check<'_, Self::Policy>],
+            ) -> Result<BatchDecision, Self::CheckAllError> {
+                $store::check_all(self, checks)
+            }
+        }
+    };
+}
+
+pub(crate) use impl_store;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

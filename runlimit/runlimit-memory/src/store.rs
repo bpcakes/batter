@@ -1,6 +1,4 @@
-use std::{fmt, sync::Arc};
-
-use runlimit_core::{Allowance, BatchDecision, Check, Decision, Limiter, Observer, QuotaDenial};
+use runlimit_core::{Allowance, BatchDecision, Check, Decision, QuotaDenial};
 
 use crate::{
     Clock, MemoryBatchError, MemoryStoreConfig, MemoryStoreStats, PoisonedShardError, SystemClock,
@@ -179,60 +177,13 @@ pub struct MemoryStoreBuilder<C = SystemClock> {
     shell: ShellBuilder<C>,
 }
 
-impl<C> fmt::Debug for MemoryStore<C> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.shell.fmt_debug("MemoryStore", formatter)
-    }
-}
-
-impl MemoryStore<SystemClock> {
-    /// Creates a store using the system monotonic clock.
-    pub fn new(config: MemoryStoreConfig) -> Self {
-        Self::builder(config).build()
-    }
-
-    /// Begins constructing an empty store.
-    ///
-    /// Use [`MemoryStoreBuilder::with_clock`] before [`MemoryStoreBuilder::build`]
-    /// when deterministic time is required. Once built, the store's clock
-    /// cannot be replaced because its counters contain timestamps in that
-    /// clock's coordinate system.
-    pub fn builder(config: MemoryStoreConfig) -> MemoryStoreBuilder<SystemClock> {
-        MemoryStoreBuilder {
-            shell: ShellBuilder::new(config),
-        }
-    }
-}
-
-impl<C> MemoryStoreBuilder<C> {
-    /// Returns this builder with a caller-supplied monotonic clock.
-    pub fn with_clock<D: Clock>(self, clock: D) -> MemoryStoreBuilder<D> {
-        MemoryStoreBuilder {
-            shell: self.shell.with_clock(clock),
-        }
-    }
-}
-
-impl<C: Clock> MemoryStoreBuilder<C> {
-    /// Builds an empty store whose timestamps use the selected clock.
-    pub fn build(self) -> MemoryStore<C> {
-        MemoryStore {
-            shell: self.shell.build(),
-        }
-    }
-}
-
-impl<C> MemoryStore<C> {
-    /// Returns this store with an operational observer.
-    ///
-    /// Observer callbacks run after internal locks are released. A callback
-    /// panic is isolated and cannot change the admission result.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.shell.set_observer(observer);
-        self
-    }
-}
+crate::shell::impl_store!(
+    MemoryStore,
+    MemoryStoreBuilder,
+    runlimit_core::FixedWindowPolicy,
+    PoisonedShardError,
+    MemoryBatchError
+);
 
 impl<C: Clock> MemoryStore<C> {
     /// Evaluates and, when allowed, consumes one check.
@@ -258,65 +209,6 @@ impl<C: Clock> MemoryStore<C> {
     /// store, or a touched shard is poisoned.
     pub fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, MemoryBatchError> {
         self.shell.check_all(checks)
-    }
-
-    /// Returns current storage usage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
-        self.shell.stats()
-    }
-
-    /// Removes every stored counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn clear(&self) -> Result<(), PoisonedShardError> {
-        self.shell.clear()
-    }
-
-    /// Rebuilds every poisoned shard and returns the number recovered.
-    ///
-    /// A poisoned shard's internal consistency is unknown, so recovery
-    /// discards all counters in that shard before clearing its mutex poison
-    /// flag. This can admit requests that the discarded counters would have
-    /// denied. Healthy shards and their active counters are left unchanged.
-    ///
-    /// Until this method is called, operations touching a poisoned shard
-    /// continue to fail closed with [`PoisonedShardError`].
-    /// Recovery is safe to invoke through an [`std::sync::Arc`]. It locks every
-    /// shard in index order before changing any of them, so concurrent checks
-    /// observe either the pre-recovery poisoned store or the complete recovered
-    /// state, never a partially reopened multi-shard store.
-    pub fn recover_poisoned(&self) -> usize {
-        self.shell.recover_poisoned()
-    }
-}
-
-impl<C: Clock> Limiter for MemoryStore<C> {
-    type Policy = runlimit_core::FixedWindowPolicy;
-    type CheckError = PoisonedShardError;
-    type CheckAllError = MemoryBatchError;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check(&self, check: &Check<'_>) -> Result<Decision, Self::CheckError> {
-        MemoryStore::check(self, check)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, Self::CheckAllError> {
-        MemoryStore::check_all(self, checks)
     }
 }
 
