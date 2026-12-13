@@ -93,9 +93,7 @@
 //! cargo test -p runlimit-postgres --tests -- --ignored --test-threads=1
 //! ```
 
-use std::future::Future;
-
-use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, Observer};
+use runlimit_core::{BatchDecision, Check, Decision, FixedWindowPolicy, Observer};
 use sqlx::migrate::Migrator;
 
 mod admission;
@@ -127,7 +125,7 @@ pub use schema::{PostgresSchema, PostgresSchemaError, SchemaPolicyError};
 
 use admission::{Admission, BatchSqlInput, batch_decision, run_check_transaction, single_decision};
 use base::{BundledHistory, PgLimiterBase};
-use maintenance::run_cleanup_transaction;
+use maintenance::Maintenance;
 
 /// SQL for the immutable `20260723000000_create_runlimit_fixed_windows`
 /// migration.
@@ -194,7 +192,7 @@ pub struct PostgresLimiter {
     base: PgLimiterBase<dyn Observer>,
 }
 
-crate::base::impl_limiter!(PostgresLimiter, Observer);
+crate::base::impl_limiter!(PostgresLimiter, Observer, FixedWindowPolicy);
 
 impl PostgresLimiter {
     /// Applies the bundled Runlimit database migrations.
@@ -312,28 +310,8 @@ impl PostgresLimiter {
     /// already-expired rows and never consumes quota.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
         self.base
-            .observed_cleanup(maximum_rows, run_cleanup_transaction)
+            .observed_cleanup(maximum_rows, Maintenance::FixedWindow)
             .await
-    }
-}
-
-impl Limiter for PostgresLimiter {
-    type Policy = FixedWindowPolicy;
-    type CheckError = CheckError;
-    type CheckAllError = BatchCheckError;
-
-    fn check(
-        &self,
-        check: &Check<'_>,
-    ) -> impl Future<Output = Result<Decision, Self::CheckError>> + Send {
-        PostgresLimiter::check(self, check)
-    }
-
-    fn check_all(
-        &self,
-        checks: &[Check<'_>],
-    ) -> impl Future<Output = Result<BatchDecision, Self::CheckAllError>> + Send {
-        PostgresLimiter::check_all(self, checks)
     }
 }
 
