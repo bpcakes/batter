@@ -38,8 +38,7 @@ async fn gcra_shard_lock_timeout_55p03_is_distinguished_from_57014_and_client_ti
     .await
     .expect("install slow insert trigger");
 
-    let stmt_error = limiter
-        .check(&check)
+    let stmt_error = TimeoutProbe::server_response(limiter.check(&check))
         .await
         .expect_err("slow insert must trigger 57014");
     probe

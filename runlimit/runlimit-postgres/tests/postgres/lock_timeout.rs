@@ -59,8 +59,7 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
     .await
     .expect("install slow update trigger");
 
-    let stmt_error = limiter
-        .check(&check)
+    let stmt_error = TimeoutProbe::server_response(limiter.check(&check))
         .await
         .expect_err("slow update must trigger 57014");
     probe
@@ -121,8 +120,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
         .await
         .expect("hold table lock");
 
-    let lock_error = limiter
-        .cleanup_expired(1)
+    let lock_error = TimeoutProbe::server_response(limiter.cleanup_expired(1))
         .await
         .expect_err("held table lock must trigger 55P03");
     assert!(matches!(lock_error, MaintenanceError::Database(_)));
@@ -141,8 +139,7 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
     .await
     .expect("install slow delete trigger");
 
-    let stmt_error = limiter
-        .cleanup_expired(1)
+    let stmt_error = TimeoutProbe::server_response(limiter.cleanup_expired(1))
         .await
         .expect_err("slow delete must trigger 57014");
     assert!(!stmt_error.may_have_removed_rows());
