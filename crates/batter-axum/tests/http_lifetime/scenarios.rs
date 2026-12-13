@@ -49,6 +49,10 @@ pub fn run(scenario: &str) {
                 state.snapshot(), capture.text()
             )
         });
+        if scenario == "http-startup-stuck" {
+            // This task withholds readiness forever and never accepts a socket.
+            tokio::time::pause();
+        }
         let startup = tokio::time::timeout_at(deadline, server.access.handle.status().wait_ready()).await;
         let access = server.access.clone();
         let name = scenario.to_owned();
@@ -66,6 +70,10 @@ pub fn run(scenario: &str) {
         };
         if matches!(exercise, Some(Ok(Ok(Ok(()))))) {
             server.access.state.record("exercise-complete");
+        }
+        if matches!(scenario, "http-teardown-stuck" | "http-delayed-report") {
+            // No more socket progress is needed. Only the pending task or cleanup timer remains.
+            tokio::time::pause();
         }
         let teardown = tokio::time::timeout(limits::TEARDOWN, server.teardown()).await;
         assert!(

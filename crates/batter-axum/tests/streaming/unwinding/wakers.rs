@@ -235,6 +235,15 @@ fn a_pending_bodys_wait_is_released_under_the_hand_over_subscriber() {
 
 #[test]
 fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
+    assert_slow_release(200, "deadline_exceeded");
+}
+
+#[test]
+fn releasing_the_previous_waker_counts_against_the_idle_timeout() {
+    assert_slow_release(60_000, "idle_timeout");
+}
+
+fn assert_slow_release(total: u64, outcome: &str) {
     use std::time::Duration;
     struct SlowRelease;
     #[allow(
@@ -246,7 +255,7 @@ fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
     }
     impl Drop for SlowRelease {
         fn drop(&mut self) {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(crate::streaming::support::SLOW_POLL);
         }
     }
     type SourcePoll = Poll<Option<Result<Frame<Bytes>, std::io::Error>>>;
@@ -310,29 +319,26 @@ fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
             )
         },
     ];
-    for (total, outcome) in [(200, "deadline_exceeded"), (60_000, "idle_timeout")] {
-        for source in sources {
-            let capture = Capture::new();
-            capture.block_on(async {
-                let limits = batter_axum::BodyBudget::new(
-                    Duration::from_millis(total),
-                    Duration::from_millis(150),
-                )
-                .unwrap();
-                let (mut response, _) = served_with_budget(source, limits).await;
-                let body = response.body_mut();
-                assert!(poll_with(body, &Arc::new(SlowRelease).into()).is_pending());
-                let Poll::Ready(Some(Err(error))) = poll_with(body, std::task::Waker::noop())
-                else {
-                    panic!("expected {outcome}");
-                };
-                assert_eq!(error.to_string(), format!("response body ended: {outcome}"));
-                assert!(matches!(
-                    poll_with(body, std::task::Waker::noop()),
-                    Poll::Ready(None)
-                ));
-            });
-            assert!(assert_finished(&capture, "WARN", outcome).contains("bytes=0"));
-        }
+    for source in sources {
+        let capture = Capture::new();
+        capture.block_on(async {
+            let limits = batter_axum::BodyBudget::new(
+                Duration::from_millis(total),
+                Duration::from_millis(150),
+            )
+            .unwrap();
+            let (mut response, _) = served_with_budget(source, limits).await;
+            let body = response.body_mut();
+            assert!(poll_with(body, &Arc::new(SlowRelease).into()).is_pending());
+            let Poll::Ready(Some(Err(error))) = poll_with(body, std::task::Waker::noop()) else {
+                panic!("expected {outcome}");
+            };
+            assert_eq!(error.to_string(), format!("response body ended: {outcome}"));
+            assert!(matches!(
+                poll_with(body, std::task::Waker::noop()),
+                Poll::Ready(None)
+            ));
+        });
+        assert!(assert_finished(&capture, "WARN", outcome).contains("bytes=0"));
     }
 }
