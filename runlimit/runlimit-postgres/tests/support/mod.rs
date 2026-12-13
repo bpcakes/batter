@@ -4,7 +4,6 @@
 )]
 
 use std::{
-    borrow::Cow,
     error::Error as StdError,
     process,
     str::FromStr as _,
@@ -22,9 +21,11 @@ use runlimit_postgres::{
 };
 use sqlx::{
     AssertSqlSafe, PgPool,
-    error::DatabaseError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+
+mod sqlstate;
+pub mod timeout;
 
 pub const TEST_DATABASE_URL: &str = "RUNLIMIT_POSTGRES_TEST_DATABASE_URL";
 
@@ -221,20 +222,6 @@ pub fn assert_decode_invariant(error: &CheckError, detail: &str) {
         .source()
         .expect("missing decode error");
     assert!(source.is::<sqlx::Error>());
-}
-
-pub fn source_sqlstate(error: &(dyn StdError + 'static)) -> Option<String> {
-    let mut current = error.source();
-    while let Some(source) = current {
-        if let Some(sqlx_error) = source.downcast_ref::<sqlx::Error>() {
-            return sqlx_error
-                .as_database_error()
-                .and_then(DatabaseError::code)
-                .map(Cow::into_owned);
-        }
-        current = source.source();
-    }
-    None
 }
 
 pub async fn backend_pid(pool: &PgPool) -> i32 {
