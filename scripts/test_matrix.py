@@ -182,8 +182,22 @@ def selected_batches(planned, selected, jobs):
 
 # Only these broad test runs are split. Each build and all its shards settle
 # before the next batch can replace an executable or start outbound wire tests.
-SHARDED = {"workspace-tests", "core-tests"}
+SHARDED = {"workspace-tests", "core-tests", "local-tests"}
 BATCH_TIMEOUT = 1500
+
+
+def default_jobs():
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return min(4, max(1, cpus or 1))
+
+
+def limit_shared_postgres(commands):
+    # Each test binary owns a connection budget. On an external server all
+    # those budgets compete for the same PostgreSQL connection slots.
+    if (len(commands) < 2 or not os.environ.get("RUNLEDGER_TEST_ADMIN_DATABASE_URL")
+            or "RUST_TEST_THREADS" in os.environ):
+        return commands
+    return [["env", f"RUST_TEST_THREADS={default_jobs()}", *command] for command in commands]
 
 
 def run_batch(labels, commands, timeout):
@@ -192,7 +206,8 @@ def run_batch(labels, commands, timeout):
                         cwd=ROOT, retain_tail=True)
 
 
-def run_part(batches, jobs):
+def run_part(batches, jobs, *, report=None):
+    report = report or render_outcomes
     for labels, commands in batches:
         timeout = BATCH_TIMEOUT
         split = next((i for i, label in enumerate(labels) if label in SHARDED), None)
@@ -204,17 +219,17 @@ def run_part(batches, jobs):
             build_labels[split] += "-build"
             outcomes = run_batch(build_labels, build_commands, timeout)
             build = outcomes[split]
-            render_outcomes(build_labels, outcomes, hide_success_stdout=(build_labels[split],))
+            report(build_labels, outcomes, hide_success_stdout=(build_labels[split],))
             if not all(outcome.ok for outcome in outcomes):
                 return 1
-            commands = test_shards(commands[split], build.stdout, jobs)
+            commands = limit_shared_postgres(test_shards(commands[split], build.stdout, jobs))
             labels = [f"{labels[split]}-{i + 1}" for i in range(len(commands))]
             timeout = deadline - monotonic()
             if timeout <= 0:
                 print("Test budget expired before Cargo shards could start", file=sys.stderr)
                 return 1
         outcomes = run_batch(labels, commands, timeout)
-        render_outcomes(labels, outcomes)
+        report(labels, outcomes)
         if not all(outcome.ok for outcome in outcomes):
             return 1
     return 0
@@ -224,9 +239,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     planned = parts()
     parser.add_argument("part", nargs="+", choices=sorted(planned))
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     parser.add_argument("--jobs", type=int, choices=range(1, 5),
-                        default=min(4, max(1, (cpus or 1) // 2)),
+                        default=default_jobs(),
                         help="workspace/core test shards (1 also runs selected parts in their original order)")
     args = parser.parse_args()
     if len(set(args.part)) != len(args.part):
