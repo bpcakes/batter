@@ -2,15 +2,14 @@ use crate::support;
 
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{
-    JobEventType, JobStage, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
-    WorkflowStepEnqueueBuilder, WorkflowType,
+    JobEventType, JobStage, JobStatus, JobType, StepKey, WorkflowStepEnqueueBuilder,
 };
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
-    ReapedLeaseDisposition, ReapedLeaseRecord, claim_jobs_for_types, enqueue_job,
-    enqueue_workflow_run, heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
-    reap_expired_leases_with_diagnostics, update_job_ordinary_progress,
+    ReapedLeaseDisposition, ReapedLeaseRecord, claim_jobs_for_types, enqueue_job, heartbeat_job,
+    list_job_events, mark_job_running, reap_expired_leases_with_diagnostics,
+    update_job_ordinary_progress,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
@@ -19,8 +18,8 @@ use sqlx::types::Uuid;
 use tokio::time::{Duration, sleep};
 
 use support::{
-    enqueue_test_job, event_types, expire_lease, load_job, register_definition,
-    register_test_job_definition, test_job, test_job_definition,
+    enqueue_single_step_workflow, enqueue_test_job, event_types, expire_lease, load_job,
+    register_definition, register_test_job_definition, test_job, test_job_definition,
 };
 
 const WORKFLOW_JOB_TYPE: &str = "jobs.test.reaper_deferred_error.workflow";
@@ -45,25 +44,9 @@ async fn enqueue_workflow_job(pool: &DbPool) -> (Uuid, Uuid) {
         JobType::new(WORKFLOW_JOB_TYPE),
         &payload,
     )
-    .max_attempts(1)
-    .try_build()
-    .expect("build root step");
-    let workflow = WorkflowRunEnqueueBuilder::new(WorkflowType::new(WORKFLOW_TYPE), &metadata)
-        .step(root)
-        .try_build()
-        .expect("build workflow");
-    let run = enqueue_workflow_run(pool, &workflow)
-        .await
-        .expect("enqueue workflow");
-    let root_job_id = list_workflow_steps(pool, None, run.id)
-        .await
-        .expect("list workflow steps")
-        .into_iter()
-        .find(|step| step.step_key.as_str() == "root")
-        .and_then(|step| step.job_id)
-        .expect("root job should be released");
-
-    (run.id, root_job_id)
+    .max_attempts(1);
+    let (step, job_id) = enqueue_single_step_workflow(pool, WORKFLOW_TYPE, &metadata, root).await;
+    (step.workflow_run_id, job_id)
 }
 
 async fn enqueue_healthy_job(pool: &DbPool) -> Uuid {

@@ -1,14 +1,13 @@
 use runledger_core::jobs::{
-    JobEventType, JobStage, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
-    WorkflowStepEnqueueBuilder, WorkflowType,
+    JobEventType, JobStage, JobStatus, JobType, StepKey, WorkflowStepEnqueueBuilder,
 };
 use runledger_postgres::jobs::{
     CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome, DecodedJobEventPayload,
     JobCompletionUpdate, JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome,
     JobPayloadUuidArrayFieldUpdate, JobScope, claim_jobs, compare_and_replay_succeeded_job,
     compare_and_replay_succeeded_job_tx, complete_job_success_for_lease, enqueue_job,
-    enqueue_job_with_execution_resource, enqueue_workflow_run, get_job_by_id, list_job_events,
-    list_workflow_steps, update_job_payload_uuid_array_field,
+    enqueue_job_with_execution_resource, get_job_by_id, list_job_events,
+    update_job_payload_uuid_array_field,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -16,7 +15,10 @@ use serde_json::{Value, json};
 use sqlx::{Row, types::Uuid};
 use tokio::sync::Barrier;
 
-use crate::support::{claim_one_job, claimed_lease, register_test_job_definition, test_job};
+use crate::support::{
+    claim_one_job, claimed_lease, enqueue_single_step_workflow, register_test_job_definition,
+    test_job,
+};
 
 const JOB_TYPE: &str = "jobs.test.succeeded_replay";
 const EXECUTION_RESOURCE: &str = "provider-account:successful-replay";
@@ -650,26 +652,10 @@ async fn workflow_managed_success_cannot_be_replayed_as_a_direct_job() {
     let payload = json!({"kind": "workflow-step"});
     let metadata = json!({"test": "workflow-successful-replay"});
     let step =
-        WorkflowStepEnqueueBuilder::new(StepKey::new("source"), JobType::new(JOB_TYPE), &payload)
-            .try_build()
-            .expect("build workflow step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.successful-replay"),
-        &metadata,
-    )
-    .step(step)
-    .try_build()
-    .expect("build workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue workflow");
-    let source_job_id = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list workflow steps")
-        .into_iter()
-        .next()
-        .and_then(|step| step.job_id)
-        .expect("workflow job was released");
+        WorkflowStepEnqueueBuilder::new(StepKey::new("source"), JobType::new(JOB_TYPE), &payload);
+    let (_, source_job_id) =
+        enqueue_single_step_workflow(&pool, "workflow.test.successful-replay", &metadata, step)
+            .await;
     let claim = claim_one_job(&pool, "worker-workflow-successful-replay").await;
     assert_eq!(claim.id, source_job_id);
     complete_job_success_for_lease(&pool, claimed_lease(&claim), None)

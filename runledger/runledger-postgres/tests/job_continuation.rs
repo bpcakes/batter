@@ -19,7 +19,9 @@ use sqlx::{Row, types::Uuid};
 
 use crate::support;
 
-use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
+use support::{
+    claim_one_job, enqueue_single_step_workflow, enqueue_test_job, register_test_job_definition,
+};
 
 const JOB_TYPE: &str = "jobs.test.handler_continuation";
 
@@ -592,26 +594,14 @@ async fn handler_continuation_rejects_workflow_managed_jobs_without_mutation() {
     let payload = json!({"target": "workflow-continuation"});
     let metadata = json!({"test": "workflow-continuation-rejected"});
     let step =
-        WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload)
-            .try_build()
-            .expect("build workflow step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.continuation-rejected"),
+        WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload);
+    let (initial_step, job_id) = enqueue_single_step_workflow(
+        &pool,
+        "workflow.test.continuation-rejected",
         &metadata,
+        step,
     )
-    .step(step)
-    .try_build()
-    .expect("build workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue workflow");
-    let job_id = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list workflow steps")
-        .into_iter()
-        .next()
-        .and_then(|step| step.job_id)
-        .expect("workflow step job should be released");
+    .await;
     let claim = claim_one_job(&pool, "worker-workflow-continuation").await;
     assert_eq!(claim.id, job_id);
     let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
@@ -659,7 +649,7 @@ async fn handler_continuation_rejects_workflow_managed_jobs_without_mutation() {
     assert_eq!(unchanged.attempt, 1);
     assert!(unchanged.progress_done.is_none());
     assert!(unchanged.checkpoint.is_none());
-    let steps = list_workflow_steps(&pool, None, run.id)
+    let steps = list_workflow_steps(&pool, None, initial_step.workflow_run_id)
         .await
         .expect("list unchanged workflow steps");
     assert_eq!(steps[0].status, WorkflowStepStatus::Running);
@@ -682,29 +672,11 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
     let metadata = json!({"test": "workflow-continuation-enabled"});
     let step =
         WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload)
-            .allow_handler_continuation()
-            .try_build()
-            .expect("build continuation-enabled workflow step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.continuation-enabled"),
-        &metadata,
-    )
-    .step(step)
-    .try_build()
-    .expect("build workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue workflow");
-    let initial_step = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list initial workflow steps")
-        .into_iter()
-        .next()
-        .expect("workflow step exists");
+            .allow_handler_continuation();
+    let (initial_step, job_id) =
+        enqueue_single_step_workflow(&pool, "workflow.test.continuation-enabled", &metadata, step)
+            .await;
     assert!(initial_step.allow_handler_continuation);
-    let job_id = initial_step
-        .job_id
-        .expect("root step job should be released");
     let claim = claim_one_job(&pool, "worker-workflow-continuation-enabled").await;
     assert_eq!(claim.id, job_id);
     let checkpoint = json!({"cursor": 1});
@@ -739,7 +711,7 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
     assert_eq!(continued.progress_total, Some(2));
     assert_eq!(continued.checkpoint, Some(checkpoint));
 
-    let continued_steps = list_workflow_steps(&pool, None, run.id)
+    let continued_steps = list_workflow_steps(&pool, None, initial_step.workflow_run_id)
         .await
         .expect("list continued workflow steps");
     assert_eq!(continued_steps.len(), 1);
@@ -769,7 +741,7 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
     )
     .await
     .expect("complete continued workflow step");
-    let terminal_steps = list_workflow_steps(&pool, None, run.id)
+    let terminal_steps = list_workflow_steps(&pool, None, initial_step.workflow_run_id)
         .await
         .expect("list terminal workflow steps");
     assert_eq!(terminal_steps[0].status, WorkflowStepStatus::Succeeded);
@@ -785,25 +757,12 @@ async fn delayed_workflow_step_continuation_stays_active_and_unclaimable() {
     let metadata = json!({"test": "delayed-workflow-continuation"});
     let step =
         WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload)
-            .allow_handler_continuation()
-            .try_build()
-            .expect("build delayed continuation step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.continuation-delayed"),
-        &metadata,
-    )
-    .step(step)
-    .try_build()
-    .expect("build delayed continuation workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue delayed continuation workflow");
-    let job_id = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list delayed workflow steps")[0]
-        .job_id
-        .expect("root job should be released");
+            .allow_handler_continuation();
+    let (initial_step, job_id) =
+        enqueue_single_step_workflow(&pool, "workflow.test.continuation-delayed", &metadata, step)
+            .await;
     let claim = claim_one_job(&pool, "worker-delayed-workflow-continuation").await;
+    assert_eq!(claim.id, job_id);
     let database_time_before =
         sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT clock_timestamp()")
             .fetch_one(&pool)
@@ -833,14 +792,18 @@ async fn delayed_workflow_step_continuation_stays_active_and_unclaimable() {
             .is_empty()
     );
     assert_eq!(
-        get_workflow_run_by_id_with_scope(&pool, WorkflowRunReadScope::Global, run.id)
-            .await
-            .expect("load active delayed workflow")
-            .expect("workflow exists")
-            .status,
+        get_workflow_run_by_id_with_scope(
+            &pool,
+            WorkflowRunReadScope::Global,
+            initial_step.workflow_run_id
+        )
+        .await
+        .expect("load active delayed workflow")
+        .expect("workflow exists")
+        .status,
         runledger_core::jobs::WorkflowRunStatus::Running
     );
-    let steps = list_workflow_steps(&pool, None, run.id)
+    let steps = list_workflow_steps(&pool, None, initial_step.workflow_run_id)
         .await
         .expect("list delayed workflow steps");
     assert_eq!(steps[0].status, WorkflowStepStatus::Enqueued);
@@ -864,27 +827,16 @@ async fn workflow_step_continuation_event_failure_rolls_back_job_step_and_checkp
     let metadata = json!({"test": "workflow-continuation-rollback"});
     let step =
         WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload)
-            .allow_handler_continuation()
-            .try_build()
-            .expect("build continuation rollback step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.continuation-rollback"),
+            .allow_handler_continuation();
+    let (initial_step, job_id) = enqueue_single_step_workflow(
+        &pool,
+        "workflow.test.continuation-rollback",
         &metadata,
+        step,
     )
-    .step(step)
-    .try_build()
-    .expect("build continuation rollback workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue continuation rollback workflow");
-    let initial_step = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list rollback workflow steps")
-        .into_iter()
-        .next()
-        .expect("rollback workflow step exists");
-    let job_id = initial_step.job_id.expect("root job should be released");
+    .await;
     let claim = claim_one_job(&pool, "worker-workflow-continuation-rollback").await;
+    assert_eq!(claim.id, job_id);
     sqlx::query(
         "CREATE FUNCTION fail_handler_continuation_event()
          RETURNS trigger
@@ -938,7 +890,7 @@ async fn workflow_step_continuation_event_failure_rolls_back_job_step_and_checkp
     assert!(unchanged_job.progress_done.is_none());
     assert!(unchanged_job.progress_total.is_none());
     assert!(unchanged_job.checkpoint.is_none());
-    let unchanged_steps = list_workflow_steps(&pool, None, run.id)
+    let unchanged_steps = list_workflow_steps(&pool, None, initial_step.workflow_run_id)
         .await
         .expect("list rolled-back steps");
     assert_eq!(unchanged_steps[0].id, initial_step.id);
