@@ -1,11 +1,98 @@
+use std::sync::LazyLock;
+
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{
-    WorkflowBuildError, WorkflowDagBuilder, WorkflowDependencyReleaseMode,
-    WorkflowRunEnqueueBuilder, WorkflowStepDependencySpec, WorkflowStepEnqueueBuilder,
-    WorkflowStepExecution, WorkflowStepExecutionKind,
+    WorkflowBuildError, WorkflowDagBuilder,
+    WorkflowDependencyReleaseMode::{self, OnSuccess, OnTerminal},
+    WorkflowRunEnqueueBuilder, WorkflowStepDependencySpec, WorkflowStepEnqueue,
+    WorkflowStepEnqueueBuilder, WorkflowStepExecution, WorkflowStepExecutionKind,
 };
 use crate::jobs::{JobType, StepKey, WorkflowType};
+
+static PAYLOAD: LazyLock<Value> = LazyLock::new(|| json!({"test": true}));
+static RUN_METADATA: LazyLock<Value> = LazyLock::new(|| json!({"source": "builder-test"}));
+static DAG_METADATA: LazyLock<Value> = LazyLock::new(|| json!({"source": "dag-builder-test"}));
+
+fn run_builder() -> WorkflowRunEnqueueBuilder<'static> {
+    WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &RUN_METADATA)
+}
+
+fn step_a() -> WorkflowStepEnqueueBuilder<'static> {
+    WorkflowStepEnqueueBuilder::new(
+        StepKey::new("step.a"),
+        JobType::new("jobs.test.a"),
+        &PAYLOAD,
+    )
+}
+
+fn built_step_a() -> WorkflowStepEnqueue<'static> {
+    step_a().try_build().expect("valid job step")
+}
+
+fn three_steps() -> [WorkflowStepEnqueue<'static>; 3] {
+    [
+        ("step.a", "jobs.test.a"),
+        ("step.b", "jobs.test.b"),
+        ("step.c", "jobs.test.c"),
+    ]
+    .map(|(key, job_type)| {
+        WorkflowStepEnqueueBuilder::new(StepKey::new(key), JobType::new(job_type), &PAYLOAD)
+            .try_build()
+            .expect("valid job step")
+    })
+}
+
+fn external_step() -> WorkflowStepEnqueueBuilder<'static> {
+    WorkflowStepEnqueueBuilder::new_external(StepKey::new("step.external"), &PAYLOAD)
+}
+
+#[track_caller]
+fn assert_rejected_external_setting(builder: WorkflowStepEnqueueBuilder<'_>) {
+    assert_eq!(
+        builder
+            .try_build()
+            .expect_err("external steps disallow queue settings"),
+        WorkflowBuildError::ExternalStepQueueSettingsNotAllowed {
+            step_key: "step.external".to_owned(),
+        }
+    );
+}
+
+#[track_caller]
+fn assert_dependencies(
+    step: &WorkflowStepEnqueue<'_>,
+    expected: &[(&str, WorkflowDependencyReleaseMode)],
+) {
+    assert_eq!(step.dependencies().len(), expected.len());
+    for (edge, &(key, mode)) in step.dependencies().iter().zip(expected) {
+        assert_eq!(edge.prerequisite_step_key, StepKey::new(key));
+        assert_eq!(edge.release_mode, Some(mode), "prerequisite {key}");
+    }
+}
+
+fn dag() -> WorkflowDagBuilder<'static> {
+    WorkflowDagBuilder::new("workflow.test", &DAG_METADATA)
+}
+
+fn dag_with_step_a() -> WorkflowDagBuilder<'static> {
+    dag()
+        .job("step.a", "jobs.test.a", &PAYLOAD)
+        .expect("valid step.a")
+}
+
+fn dag_with_two_steps() -> WorkflowDagBuilder<'static> {
+    dag_with_step_a()
+        .job("step.b", "jobs.test.b", &PAYLOAD)
+        .expect("valid step.b")
+}
+
+fn dag_with_crawl() -> WorkflowDagBuilder<'static> {
+    dag()
+        .job("crawl", "jobs.test.crawl", &PAYLOAD)
+        .expect("valid crawl step")
+}
 
 #[test]
 fn parse_workflow_dependency_release_mode_from_str_rejects_invalid_value() {
@@ -18,21 +105,11 @@ fn parse_workflow_dependency_release_mode_from_str_rejects_invalid_value() {
 
 #[test]
 fn workflow_run_enqueue_builder_sets_scope_and_idempotency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
     let organization_id = Uuid::now_v7();
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-
-    let enqueue = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let enqueue = run_builder()
         .organization_id(organization_id)
         .idempotency_key("idempotency-key")
-        .step(step)
+        .step(built_step_a())
         .try_build()
         .expect("workflow payload should be valid");
 
@@ -44,56 +121,35 @@ fn workflow_run_enqueue_builder_sets_scope_and_idempotency() {
 
 #[test]
 fn workflow_run_enqueue_builder_rejects_blank_idempotency_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-
-    let result = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let error = run_builder()
         .idempotency_key("   ")
-        .step(step)
-        .try_build();
+        .step(built_step_a())
+        .try_build()
+        .expect_err("blank idempotency key should be rejected before storage");
 
-    assert!(
-        result.is_err(),
-        "blank idempotency key should be rejected before storage"
-    );
+    assert_eq!(error, WorkflowBuildError::BlankIdempotencyKey);
 }
 
 #[test]
 fn workflow_run_enqueue_builder_sets_and_validates_active_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("build active-key step");
-    let enqueue = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let enqueue = run_builder()
         .active_key("daily-cycle")
-        .step(step.clone())
+        .step(built_step_a())
         .try_build()
         .expect("build active-key workflow");
     assert_eq!(enqueue.active_key(), Some("daily-cycle"));
 
-    let error = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let error = run_builder()
         .active_key("  ")
-        .step(step.clone())
+        .step(built_step_a())
         .try_build()
         .expect_err("blank active key should be rejected");
     assert_eq!(error, WorkflowBuildError::BlankActiveKey);
 
     let oversized_active_key = "x".repeat(513);
-    let error = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let error = run_builder()
         .active_key(&oversized_active_key)
-        .step(step)
+        .step(built_step_a())
         .try_build()
         .expect_err("oversized active key should be rejected");
     assert_eq!(error, WorkflowBuildError::ActiveKeyTooLong);
@@ -101,17 +157,9 @@ fn workflow_run_enqueue_builder_sets_and_validates_active_key() {
 
 #[test]
 fn workflow_step_enqueue_builder_defaults_stage_to_queued() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
+    let step = built_step_a();
 
     assert_eq!(step.stage(), Some(crate::jobs::JobStage::Queued));
-    assert_eq!(step.organization_id(), None);
     assert_eq!(step.execution_kind(), WorkflowStepExecutionKind::Job);
     assert_eq!(step.job_type(), Some(JobType::new("jobs.test.a")));
     assert!(!step.allows_handler_continuation());
@@ -120,11 +168,10 @@ fn workflow_step_enqueue_builder_defaults_stage_to_queued() {
 
 #[test]
 fn workflow_step_enqueue_builder_exposes_validated_execution_variants() {
-    let payload = serde_json::json!({"test": true});
     let job = WorkflowStepEnqueueBuilder::new(
         StepKey::new("step.job"),
         JobType::new("jobs.test.job"),
-        &payload,
+        &PAYLOAD,
     )
     .priority(10)
     .max_attempts(3)
@@ -151,10 +198,9 @@ fn workflow_step_enqueue_builder_exposes_validated_execution_variants() {
         WorkflowStepExecution::External => panic!("job builder must produce a job execution"),
     }
 
-    let external =
-        WorkflowStepEnqueueBuilder::new_external(StepKey::new("step.external"), &payload)
-            .try_build()
-            .expect("external step should build");
+    let external = external_step()
+        .try_build()
+        .expect("external step should build");
     assert!(matches!(
         external.execution(),
         WorkflowStepExecution::External
@@ -170,17 +216,15 @@ fn workflow_step_enqueue_builder_exposes_validated_execution_variants() {
 
 #[test]
 fn workflow_step_enqueue_builder_preserves_raw_validation_precedence() {
-    let payload = serde_json::json!({"test": true});
-
     assert_eq!(
-        WorkflowStepEnqueueBuilder::new(StepKey::new(" "), JobType::new(" "), &payload,)
+        WorkflowStepEnqueueBuilder::new(StepKey::new(" "), JobType::new(" "), &PAYLOAD,)
             .max_attempts(0)
             .try_build()
             .expect_err("blank step key must win over other invalid job fields"),
         WorkflowBuildError::BlankStepKey { step_index: None }
     );
     assert_eq!(
-        WorkflowStepEnqueueBuilder::new(StepKey::new("step.invalid"), JobType::new(" "), &payload,)
+        WorkflowStepEnqueueBuilder::new(StepKey::new("step.invalid"), JobType::new(" "), &PAYLOAD,)
             .max_attempts(0)
             .try_build()
             .expect_err("blank job type must win over an invalid retry limit"),
@@ -192,7 +236,7 @@ fn workflow_step_enqueue_builder_preserves_raw_validation_precedence() {
         WorkflowStepEnqueueBuilder::new(
             StepKey::new("step.dependency"),
             JobType::new("jobs.test.dependency"),
-            &payload,
+            &PAYLOAD,
         )
         .dependency(WorkflowStepDependencySpec {
             prerequisite_step_key: StepKey::new(" "),
@@ -208,11 +252,10 @@ fn workflow_step_enqueue_builder_preserves_raw_validation_precedence() {
 
 #[test]
 fn workflow_step_enqueue_debug_preserves_legacy_field_shape() {
-    let payload = serde_json::json!({"test": true});
     let step = WorkflowStepEnqueueBuilder::new(
         StepKey::new("step.debug"),
         JobType::new("jobs.test.debug"),
-        &payload,
+        &PAYLOAD,
     )
     .try_build()
     .expect("step should build");
@@ -225,96 +268,58 @@ fn workflow_step_enqueue_debug_preserves_legacy_field_shape() {
 
 #[test]
 fn workflow_step_enqueue_builder_explicitly_opts_job_step_into_handler_continuation() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .allow_handler_continuation()
-    .try_build()
-    .expect("continuation-enabled job step should be valid");
+    let step = step_a()
+        .allow_handler_continuation()
+        .try_build()
+        .expect("continuation-enabled job step should be valid");
 
     assert!(step.allows_handler_continuation());
 }
 
 #[test]
 fn workflow_step_enqueue_builder_sets_and_validates_execution_resource() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .execution_resource("provider-account:123")
-    .try_build()
-    .expect("resource-constrained job step should be valid");
+    let step = step_a()
+        .execution_resource("provider-account:123")
+        .try_build()
+        .expect("resource-constrained job step should be valid");
     assert_eq!(step.execution_resource_key(), Some("provider-account:123"));
 
-    assert_eq!(
-        WorkflowStepEnqueueBuilder::new(
-            StepKey::new("step.a"),
-            JobType::new("jobs.test.a"),
-            &payload,
-        )
-        .execution_resource(" ")
-        .try_build()
-        .expect_err("blank execution resource should be rejected"),
-        WorkflowBuildError::InvalidStepExecutionResourceKey {
-            step_key: "step.a".to_owned(),
-        }
-    );
-
-    let oversized_resource_key = "x".repeat(513);
-    assert_eq!(
-        WorkflowStepEnqueueBuilder::new(
-            StepKey::new("step.a"),
-            JobType::new("jobs.test.a"),
-            &payload,
-        )
-        .execution_resource(&oversized_resource_key)
-        .try_build()
-        .expect_err("oversized execution resource should be rejected"),
-        WorkflowBuildError::InvalidStepExecutionResourceKey {
-            step_key: "step.a".to_owned(),
-        }
-    );
+    for key in [" ", &"x".repeat(513)] {
+        assert_eq!(
+            step_a()
+                .execution_resource(key)
+                .try_build()
+                .expect_err("blank or oversized execution resource should be rejected"),
+            WorkflowBuildError::InvalidStepExecutionResourceKey {
+                step_key: "step.a".to_owned(),
+            },
+            "execution resource length {}",
+            key.len()
+        );
+    }
 }
 
 #[test]
 fn workflow_step_enqueue_builder_sets_organization_override() {
-    let payload = serde_json::json!({"test": true});
     let organization_id = Uuid::now_v7();
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .organization_id(organization_id)
-    .try_build()
-    .expect("step payload should be valid");
+    let step = step_a()
+        .organization_id(organization_id)
+        .try_build()
+        .expect("step payload should be valid");
 
     assert_eq!(step.organization_id(), Some(organization_id));
 }
 
 #[test]
 fn workflow_step_enqueue_builder_defaults_organization_scope_to_none() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
+    let step = built_step_a();
 
     assert_eq!(step.organization_id(), None);
 }
 
 #[test]
 fn workflow_run_enqueue_builder_rejects_empty_steps() {
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let error = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let error = run_builder()
         .try_build()
         .expect_err("empty workflow should be rejected");
 
@@ -323,8 +328,7 @@ fn workflow_run_enqueue_builder_rejects_empty_steps() {
 
 #[test]
 fn workflow_step_enqueue_builder_try_new_rejects_blank_step_key() {
-    let payload = serde_json::json!({"test": true});
-    let error = WorkflowStepEnqueueBuilder::try_new("", "jobs.test.a", &payload)
+    let error = WorkflowStepEnqueueBuilder::try_new("", "jobs.test.a", &PAYLOAD)
         .expect_err("blank step key should be rejected");
 
     assert_eq!(error, WorkflowBuildError::BlankStepKey { step_index: None });
@@ -332,8 +336,7 @@ fn workflow_step_enqueue_builder_try_new_rejects_blank_step_key() {
 
 #[test]
 fn workflow_step_enqueue_builder_try_new_rejects_blank_job_type() {
-    let payload = serde_json::json!({"test": true});
-    let error = WorkflowStepEnqueueBuilder::try_new("step.a", "   ", &payload)
+    let error = WorkflowStepEnqueueBuilder::try_new("step.a", "   ", &PAYLOAD)
         .expect_err("blank job type should be rejected");
 
     assert_eq!(
@@ -346,8 +349,7 @@ fn workflow_step_enqueue_builder_try_new_rejects_blank_job_type() {
 
 #[test]
 fn workflow_run_enqueue_builder_try_new_rejects_blank_workflow_type() {
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let error = WorkflowRunEnqueueBuilder::try_new(" ", &metadata)
+    let error = WorkflowRunEnqueueBuilder::try_new(" ", &RUN_METADATA)
         .expect_err("blank workflow type should be rejected");
 
     assert_eq!(error, WorkflowBuildError::BlankWorkflowType);
@@ -355,15 +357,12 @@ fn workflow_run_enqueue_builder_try_new_rejects_blank_workflow_type() {
 
 #[test]
 fn workflow_builders_try_new_accept_valid_identifiers() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
-
-    let step = WorkflowStepEnqueueBuilder::try_new("step.a", "jobs.test.a", &payload)
+    let step = WorkflowStepEnqueueBuilder::try_new("step.a", "jobs.test.a", &PAYLOAD)
         .expect("valid step identifiers should build")
         .try_build()
         .expect("valid step payload should build");
 
-    let enqueue = WorkflowRunEnqueueBuilder::try_new("workflow.test", &metadata)
+    let enqueue = WorkflowRunEnqueueBuilder::try_new("workflow.test", &RUN_METADATA)
         .expect("valid workflow identifier should build")
         .step(step)
         .try_build()
@@ -375,9 +374,7 @@ fn workflow_builders_try_new_accept_valid_identifiers() {
 
 #[test]
 fn workflow_step_enqueue_builder_supports_external_steps() {
-    let payload = serde_json::json!({"test": true});
-
-    let step = WorkflowStepEnqueueBuilder::try_new_external("step.external", &payload)
+    let step = WorkflowStepEnqueueBuilder::try_new_external("step.external", &PAYLOAD)
         .expect("valid external step identifier should build")
         .try_build()
         .expect("external step payload should be valid");
@@ -389,95 +386,51 @@ fn workflow_step_enqueue_builder_supports_external_steps() {
 
 #[test]
 fn workflow_step_enqueue_builder_rejects_queue_settings_on_external_steps() {
-    let payload = serde_json::json!({"test": true});
-
-    let error = WorkflowStepEnqueueBuilder::new_external(StepKey::new("step.external"), &payload)
-        .priority(10)
-        .try_build()
-        .expect_err("external step queue settings should be rejected");
-
-    assert_eq!(
-        error,
-        WorkflowBuildError::ExternalStepQueueSettingsNotAllowed {
-            step_key: "step.external".to_owned(),
-        }
-    );
+    assert_rejected_external_setting(external_step().priority(10));
 }
 
 #[test]
 fn workflow_step_enqueue_builder_rejects_execution_resources_on_external_steps() {
-    let payload = serde_json::json!({"test": true});
-
-    let error = WorkflowStepEnqueueBuilder::new_external(StepKey::new("step.external"), &payload)
-        .execution_resource("provider-account:123")
-        .try_build()
-        .expect_err("external step execution resources should be rejected");
-
-    assert_eq!(
-        error,
-        WorkflowBuildError::ExternalStepQueueSettingsNotAllowed {
-            step_key: "step.external".to_owned(),
-        }
-    );
+    assert_rejected_external_setting(external_step().execution_resource("provider-account:123"));
 }
 
 #[test]
 fn workflow_step_enqueue_builder_rejects_handler_continuation_on_external_steps() {
-    let payload = serde_json::json!({"test": true});
-
-    let error = WorkflowStepEnqueueBuilder::new_external(StepKey::new("step.external"), &payload)
-        .allow_handler_continuation()
-        .try_build()
-        .expect_err("external step continuation opt-in should be rejected");
-
-    assert_eq!(
-        error,
-        WorkflowBuildError::ExternalStepQueueSettingsNotAllowed {
-            step_key: "step.external".to_owned(),
-        }
-    );
+    assert_rejected_external_setting(external_step().allow_handler_continuation());
 }
 
 #[test]
 fn workflow_step_enqueue_builder_rejects_non_positive_execution_limits() {
-    let payload = serde_json::json!({"test": true});
-
-    assert!(
-        WorkflowStepEnqueueBuilder::new(
-            StepKey::new("step.zero_attempts"),
-            JobType::new("jobs.test.a"),
-            &payload,
-        )
-        .max_attempts(0)
-        .try_build()
-        .is_err(),
-        "max_attempts must match the positive persisted workflow constraint"
-    );
-
-    assert!(
-        WorkflowStepEnqueueBuilder::new(
-            StepKey::new("step.zero_timeout"),
-            JobType::new("jobs.test.a"),
-            &payload,
-        )
-        .timeout_seconds(0)
-        .try_build()
-        .is_err(),
-        "timeout_seconds must match the positive persisted workflow constraint"
-    );
+    for limit in [0, -1] {
+        assert_eq!(
+            step_a()
+                .max_attempts(limit)
+                .try_build()
+                .expect_err("non-positive max attempts"),
+            WorkflowBuildError::NonPositiveStepMaxAttempts {
+                step_key: "step.a".to_owned(),
+                max_attempts: limit,
+            }
+        );
+        assert_eq!(
+            step_a()
+                .timeout_seconds(limit)
+                .try_build()
+                .expect_err("non-positive timeout"),
+            WorkflowBuildError::NonPositiveStepTimeoutSeconds {
+                step_key: "step.a".to_owned(),
+                timeout_seconds: limit,
+            }
+        );
+    }
 }
 
 #[test]
 fn workflow_step_enqueue_builder_rejects_self_dependency() {
-    let payload = serde_json::json!({"test": true});
-    let error = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .depends_on_terminal(&[StepKey::new("step.a")])
-    .try_build()
-    .expect_err("self dependency should be rejected");
+    let error = step_a()
+        .depends_on_terminal(&[StepKey::new("step.a")])
+        .try_build()
+        .expect_err("self dependency should be rejected");
 
     assert_eq!(
         error,
@@ -489,134 +442,55 @@ fn workflow_step_enqueue_builder_rejects_self_dependency() {
 
 #[test]
 fn workflow_step_enqueue_builder_wires_dependency_release_modes() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .depends_on_terminal(&[StepKey::new("step.b")])
-    .depends_on_success(&[StepKey::new("step.c")])
-    .try_build()
-    .expect("step payload should be valid");
+    let step = step_a()
+        .depends_on_terminal(&[StepKey::new("step.b")])
+        .depends_on_success(&[StepKey::new("step.c")])
+        .try_build()
+        .expect("step payload should be valid");
 
-    assert_eq!(step.dependencies().len(), 2);
-    assert_eq!(
-        step.dependencies()[0].release_mode,
-        Some(WorkflowDependencyReleaseMode::OnTerminal)
-    );
-    assert_eq!(
-        step.dependencies()[1].release_mode,
-        Some(WorkflowDependencyReleaseMode::OnSuccess)
-    );
+    assert_dependencies(&step, &[("step.b", OnTerminal), ("step.c", OnSuccess)]);
 }
 
 #[test]
 fn workflow_dependency_effective_release_mode_defaults_only_when_omitted() {
-    let omitted = WorkflowStepDependencySpec {
-        prerequisite_step_key: StepKey::new("step.omitted"),
-        release_mode: None,
-    };
-    let terminal = WorkflowStepDependencySpec {
-        prerequisite_step_key: StepKey::new("step.terminal"),
-        release_mode: Some(WorkflowDependencyReleaseMode::OnTerminal),
-    };
-    let success = WorkflowStepDependencySpec {
-        prerequisite_step_key: StepKey::new("step.success"),
-        release_mode: Some(WorkflowDependencyReleaseMode::OnSuccess),
-    };
-
-    assert_eq!(omitted.release_mode, None);
-    assert_eq!(
-        omitted.effective_release_mode(),
-        WorkflowDependencyReleaseMode::OnTerminal
-    );
-    assert_eq!(
-        terminal.effective_release_mode(),
-        WorkflowDependencyReleaseMode::OnTerminal
-    );
-    assert_eq!(
-        success.effective_release_mode(),
-        WorkflowDependencyReleaseMode::OnSuccess
-    );
+    for (release_mode, expected) in [
+        (None, OnTerminal),
+        (Some(OnTerminal), OnTerminal),
+        (Some(OnSuccess), OnSuccess),
+    ] {
+        let edge = WorkflowStepDependencySpec {
+            prerequisite_step_key: StepKey::new("step.a"),
+            release_mode,
+        };
+        assert_eq!(edge.effective_release_mode(), expected, "{release_mode:?}");
+    }
 }
 
 #[test]
 fn workflow_step_enqueue_builder_preserves_dependency_append_order() {
-    let payload = serde_json::json!({"test": true});
-    let step = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .depends_on_terminal(&[StepKey::new("step.b"), StepKey::new("step.c")])
-    .depends_on_success(&[StepKey::new("step.d")])
-    .depends_on_terminal(&[StepKey::new("step.e")])
-    .try_build()
-    .expect("step payload should be valid");
+    let step = step_a()
+        .depends_on_terminal(&[StepKey::new("step.b"), StepKey::new("step.c")])
+        .depends_on_success(&[StepKey::new("step.d")])
+        .depends_on_terminal(&[StepKey::new("step.e")])
+        .try_build()
+        .expect("step payload should be valid");
 
-    let dependency_pairs: Vec<(StepKey<'_>, WorkflowDependencyReleaseMode)> = step
-        .dependencies()
-        .iter()
-        .map(|dependency| {
-            (
-                dependency.prerequisite_step_key,
-                dependency
-                    .release_mode
-                    .expect("builder always sets dependency release mode"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        dependency_pairs,
-        vec![
-            (
-                StepKey::new("step.b"),
-                WorkflowDependencyReleaseMode::OnTerminal
-            ),
-            (
-                StepKey::new("step.c"),
-                WorkflowDependencyReleaseMode::OnTerminal
-            ),
-            (
-                StepKey::new("step.d"),
-                WorkflowDependencyReleaseMode::OnSuccess
-            ),
-            (
-                StepKey::new("step.e"),
-                WorkflowDependencyReleaseMode::OnTerminal
-            ),
-        ]
+    assert_dependencies(
+        &step,
+        &[
+            ("step.b", OnTerminal),
+            ("step.c", OnTerminal),
+            ("step.d", OnSuccess),
+            ("step.e", OnTerminal),
+        ],
     );
 }
 
 #[test]
 fn workflow_run_enqueue_builder_set_steps_replaces_existing_steps() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let step_a = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-    let step_b = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.b"),
-        JobType::new("jobs.test.b"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-    let step_c = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.c"),
-        JobType::new("jobs.test.c"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
+    let [step_a, step_b, step_c] = three_steps();
 
-    let enqueue = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let enqueue = run_builder()
         .step(step_a)
         .set_steps(vec![step_b, step_c])
         .try_build()
@@ -629,31 +503,9 @@ fn workflow_run_enqueue_builder_set_steps_replaces_existing_steps() {
 
 #[test]
 fn workflow_run_enqueue_builder_extend_steps_appends_steps() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "builder-test"});
-    let step_a = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.a"),
-        JobType::new("jobs.test.a"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-    let step_b = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.b"),
-        JobType::new("jobs.test.b"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
-    let step_c = WorkflowStepEnqueueBuilder::new(
-        StepKey::new("step.c"),
-        JobType::new("jobs.test.c"),
-        &payload,
-    )
-    .try_build()
-    .expect("step payload should be valid");
+    let [step_a, step_b, step_c] = three_steps();
 
-    let enqueue = WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test"), &metadata)
+    let enqueue = run_builder()
         .step(step_a)
         .extend_steps(vec![step_b, step_c])
         .try_build()
@@ -667,9 +519,7 @@ fn workflow_run_enqueue_builder_extend_steps_appends_steps() {
 
 #[test]
 fn workflow_dag_builder_try_new_rejects_blank_workflow_type() {
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::try_new("   ", &metadata)
+    let error = WorkflowDagBuilder::try_new("   ", &DAG_METADATA)
         .expect_err("blank workflow type should be rejected");
 
     assert_eq!(error, WorkflowBuildError::BlankWorkflowType);
@@ -677,11 +527,8 @@ fn workflow_dag_builder_try_new_rejects_blank_workflow_type() {
 
 #[test]
 fn workflow_dag_builder_job_rejects_blank_step_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("   ", "jobs.test.a", &payload)
+    let error = dag()
+        .job("   ", "jobs.test.a", &PAYLOAD)
         .expect_err("blank step key should be rejected");
 
     assert_eq!(error, WorkflowBuildError::BlankStepKey { step_index: None });
@@ -689,11 +536,8 @@ fn workflow_dag_builder_job_rejects_blank_step_key() {
 
 #[test]
 fn workflow_dag_builder_job_rejects_blank_job_type() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.a", "   ", &payload)
+    let error = dag()
+        .job("step.a", "   ", &PAYLOAD)
         .expect_err("blank job type should be rejected");
 
     assert_eq!(
@@ -706,9 +550,7 @@ fn workflow_dag_builder_job_rejects_blank_job_type() {
 
 #[test]
 fn workflow_dag_builder_try_build_rejects_empty_steps() {
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
+    let error = dag()
         .try_build()
         .expect_err("empty workflow should be rejected at build");
 
@@ -717,11 +559,8 @@ fn workflow_dag_builder_try_build_rejects_empty_steps() {
 
 #[test]
 fn workflow_dag_builder_try_build_rejects_blank_workflow_type_from_new() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("   ", &metadata)
-        .job("step.a", "jobs.test.a", &payload)
+    let error = WorkflowDagBuilder::new("   ", &DAG_METADATA)
+        .job("step.a", "jobs.test.a", &PAYLOAD)
         .expect("step.a should be added")
         .try_build()
         .expect_err("blank workflow type should be rejected at build");
@@ -731,12 +570,9 @@ fn workflow_dag_builder_try_build_rejects_blank_workflow_type_from_new() {
 
 #[test]
 fn workflow_dag_builder_try_build_rejects_blank_idempotency_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
+    let error = dag()
         .idempotency_key("   ")
-        .job("step.a", "jobs.test.a", &payload)
+        .job("step.a", "jobs.test.a", &PAYLOAD)
         .expect("step.a should be added")
         .try_build()
         .expect_err("blank idempotency key should be rejected at build");
@@ -746,12 +582,7 @@ fn workflow_dag_builder_try_build_rejects_blank_idempotency_key() {
 
 #[test]
 fn workflow_dag_builder_try_build_rejects_self_dependency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.a", "jobs.test.a", &payload)
-        .expect("step.a should be added")
+    let error = dag_with_step_a()
         .after_success("step.a", ["step.a"])
         .expect("self dependency should attach before build validation")
         .try_build()
@@ -767,14 +598,7 @@ fn workflow_dag_builder_try_build_rejects_self_dependency() {
 
 #[test]
 fn workflow_dag_builder_try_build_rejects_duplicate_dependency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.a", "jobs.test.a", &payload)
-        .expect("step.a should be added")
-        .job("step.b", "jobs.test.b", &payload)
-        .expect("step.b should be added")
+    let error = dag_with_two_steps()
         .after_success("step.b", ["step.a", "step.a"])
         .expect("duplicate dependency should attach before build validation")
         .try_build()
@@ -791,13 +615,8 @@ fn workflow_dag_builder_try_build_rejects_duplicate_dependency() {
 
 #[test]
 fn workflow_dag_builder_builds_success_dependency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let run = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("crawl", "jobs.test.crawl", &payload)
-        .expect("crawl step should be added")
-        .job("classify", "jobs.test.classify", &payload)
+    let run = dag_with_crawl()
+        .job("classify", "jobs.test.classify", &PAYLOAD)
         .expect("classify step should be added")
         .after_success("classify", ["crawl"])
         .expect("success dependency should attach")
@@ -807,48 +626,30 @@ fn workflow_dag_builder_builds_success_dependency() {
     assert_eq!(run.workflow_type(), WorkflowType::new("workflow.test"));
     assert_eq!(run.steps().len(), 2);
     assert_eq!(run.steps()[1].step_key(), StepKey::new("classify"));
-    assert_eq!(run.steps()[1].dependencies().len(), 1);
-    assert_eq!(
-        run.steps()[1].dependencies()[0].release_mode,
-        Some(WorkflowDependencyReleaseMode::OnSuccess)
-    );
-    assert_eq!(
-        run.steps()[1].dependencies()[0].prerequisite_step_key,
-        StepKey::new("crawl")
-    );
+    assert_dependencies(&run.steps()[1], &[("crawl", OnSuccess)]);
 }
 
 #[test]
 fn workflow_dag_builder_builds_terminal_dependency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let run = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.a", "jobs.test.a", &payload)
-        .expect("step.a should be added")
-        .job("step.b", "jobs.test.b", &payload)
-        .expect("step.b should be added")
+    let run = dag_with_two_steps()
         .after_terminal("step.b", ["step.a"])
         .expect("terminal dependency should attach")
         .try_build()
         .expect("workflow payload should be valid");
 
-    assert_eq!(
-        run.steps()[1].dependencies()[0].release_mode,
-        Some(WorkflowDependencyReleaseMode::OnTerminal)
-    );
+    assert_eq!(run.steps().len(), 2);
+    assert_eq!(run.steps()[1].step_key(), StepKey::new("step.b"));
+    assert_dependencies(&run.steps()[1], &[("step.a", OnTerminal)]);
 }
 
 #[test]
 fn workflow_dag_builder_preserves_scope_and_idempotency() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
     let organization_id = Uuid::now_v7();
 
-    let run = WorkflowDagBuilder::new("workflow.test", &metadata)
+    let run = dag()
         .organization_id(organization_id)
         .idempotency_key("idempotency-key")
-        .job("step.a", "jobs.test.a", &payload)
+        .job("step.a", "jobs.test.a", &PAYLOAD)
         .expect("step.a should be added")
         .try_build()
         .expect("workflow payload should be valid");
@@ -859,13 +660,8 @@ fn workflow_dag_builder_preserves_scope_and_idempotency() {
 
 #[test]
 fn workflow_dag_builder_rejects_duplicate_step_keys() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.a", "jobs.test.a", &payload)
-        .expect("first step.a should be added")
-        .job("step.a", "jobs.test.b", &payload)
+    let error = dag_with_step_a()
+        .job("step.a", "jobs.test.b", &PAYLOAD)
         .expect_err("duplicate step key should be rejected");
 
     assert_eq!(
@@ -878,12 +674,7 @@ fn workflow_dag_builder_rejects_duplicate_step_keys() {
 
 #[test]
 fn workflow_dag_builder_rejects_unknown_dependency_target() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("crawl", "jobs.test.crawl", &payload)
-        .expect("crawl step should be added")
+    let error = dag_with_crawl()
         .after_success("classify", ["crawl"])
         .expect_err("unknown target step should be rejected");
 
@@ -897,12 +688,7 @@ fn workflow_dag_builder_rejects_unknown_dependency_target() {
 
 #[test]
 fn workflow_dag_builder_rejects_blank_target_step_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("crawl", "jobs.test.crawl", &payload)
-        .expect("crawl step should be added")
+    let error = dag_with_crawl()
         .after_success("   ", ["crawl"])
         .expect_err("blank target step key should be rejected");
 
@@ -911,11 +697,8 @@ fn workflow_dag_builder_rejects_blank_target_step_key() {
 
 #[test]
 fn workflow_dag_builder_rejects_blank_prerequisite_step_key() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("classify", "jobs.test.classify", &payload)
+    let error = dag()
+        .job("classify", "jobs.test.classify", &PAYLOAD)
         .expect("classify step should be added")
         .after_success("classify", ["   "])
         .expect_err("blank prerequisite step key should be rejected");
@@ -930,11 +713,8 @@ fn workflow_dag_builder_rejects_blank_prerequisite_step_key() {
 
 #[test]
 fn workflow_dag_builder_rejects_missing_prerequisite_on_build() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("step.b", "jobs.test.b", &payload)
+    let error = dag()
+        .job("step.b", "jobs.test.b", &PAYLOAD)
         .expect("step.b should be added")
         .after_success("step.b", ["missing"])
         .expect("dependency edge should attach")
@@ -952,15 +732,12 @@ fn workflow_dag_builder_rejects_missing_prerequisite_on_build() {
 
 #[test]
 fn workflow_dag_builder_detects_cycles_on_build() {
-    let payload = serde_json::json!({"test": true});
-    let metadata = serde_json::json!({"source": "dag-builder-test"});
-
-    let error = WorkflowDagBuilder::new("workflow.test", &metadata)
-        .job("a", "jobs.test.a", &payload)
+    let error = dag()
+        .job("a", "jobs.test.a", &PAYLOAD)
         .expect("step a should be added")
-        .job("b", "jobs.test.b", &payload)
+        .job("b", "jobs.test.b", &PAYLOAD)
         .expect("step b should be added")
-        .job("c", "jobs.test.c", &payload)
+        .job("c", "jobs.test.c", &PAYLOAD)
         .expect("step c should be added")
         .after_success("a", ["c"])
         .expect("a -> c dependency should attach")
