@@ -13,7 +13,6 @@ exclude = [
   "runlimit/runlimit-postgres/tests/postgres.rs",
   "runledger/runledger-core/src/jobs/workflow_enqueue/tests/builders.rs",
   "runledger/runledger-postgres/src/error.rs",
-  "runledger/runledger-postgres/src/jobs/queue/enqueue.rs",
   "runledger/runledger-postgres/src/jobs/queue/failure_transition.rs",
   "runledger/runledger-postgres/src/jobs/queue/intents.rs",
   "runledger/runledger-postgres/src/jobs/types/enqueue.rs",
@@ -65,15 +64,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 915
-
-[[rules]]
-id = "runledger-import-03"
-category = "source"
-include = ["runledger/runledger-postgres/src/jobs/queue/enqueue.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 903
 
 [[rules]]
 id = "runledger-import-04"
