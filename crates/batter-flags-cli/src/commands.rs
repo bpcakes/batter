@@ -5,7 +5,7 @@ use batter_flags_postgres::{
     Reference, RevisionGuard, SnapshotReport, StoreError, Stored, WriteInterrupt, WritePolicy,
 };
 use serde_json::{Value, json};
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 
 use crate::{
     exit::Exit,
@@ -29,20 +29,38 @@ pub(crate) enum Command {
         #[command(flatten)]
         guard: Guard,
     },
-    #[command(about = "Engages or releases a kill switch")]
+    #[command(
+        about = "Engages or releases a kill switch",
+        mut_arg("accept_invariant_hold", |arg| arg.help(
+            "Has no effect on kill. A switch change can cause new holds without this option"
+        ))
+    )]
     Kill {
         switch: String,
         state: KillState,
         #[command(flatten)]
         guard: Guard,
     },
-    #[command(about = "Archives a key no Live or Silent process declares")]
+    #[command(
+        about = "Archives a key no Live or Silent process declares",
+        mut_arg("accept_rolling_flip", |arg| arg.help(
+            "Has no effect on archive. Archiving skips the coordinated flip check"
+        )),
+        mut_arg("accept_invariant_hold", |arg| arg.help(
+            "Has no effect on archive. Archiving skips invariant checks"
+        ))
+    )]
     Archive {
         key: String,
         #[command(flatten)]
         guard: Guard,
     },
-    #[command(about = "Restores an archived key")]
+    #[command(
+        about = "Restores an archived key",
+        mut_arg("accept_invariant_hold", |arg| arg.help(
+            "For flags, allow new holds, a continuing hold on the restored flag or unjudged catalogs. Restored switches can cause holds without this option"
+        ))
+    )]
     Restore {
         key: String,
         #[command(flatten)]
@@ -57,12 +75,12 @@ pub(crate) enum Command {
         )]
         after: Option<u64>,
     },
-    #[command(about = "Shows the fleet, or whether a version reached every Live process")]
+    #[command(about = "Shows the fleet or checks publication progress for a write")]
     Fleet {
         #[arg(
             long,
             conflicts_with = "flag",
-            help = "Check the VERSION/UUID from a write report or audit history"
+            help = "Check the VERSION/UUID from a write report or audit history. Later confirmed versions count even if the process skipped this version"
         )]
         write: Option<batter_flags_postgres::WriteId>,
         #[arg(long)]
@@ -114,7 +132,7 @@ pub(crate) struct Guard {
     accept_rolling_flip: bool,
     #[arg(
         long,
-        help = "Accept a write that leaves a cross-flag invariant unmet: processes hold a flag of the pair at its declared base until it is met"
+        help = "Allow new cross-flag holds, a continuing hold on this flag or unjudged catalogs. A held flag serves its declared base"
     )]
     accept_invariant_hold: bool,
 }
@@ -138,25 +156,28 @@ pub(crate) async fn run(
     plan: Plan,
     store: &PooledStore,
     deadline: Instant,
-    interrupt: oneshot::Receiver<()>,
+    interrupt: &mut WriteInterrupt,
 ) -> Report {
-    let mut interrupt = WriteInterrupt::new(interrupt);
     let name = plan.name();
     let preflight = async { Ok(store.preflight(deadline).await?) };
-    let outcome = match interruptible(&mut interrupt, preflight).await {
-        Ok(()) => execute(plan, store, deadline, &mut interrupt).await,
+    let outcome = match interruptible(interrupt, preflight).await {
+        Ok(()) => execute(plan, store, deadline, interrupt).await,
         Err(failure) => Err(failure),
     };
     match outcome {
         Ok(report) => report,
         Err(Failure::Store(error)) => crate::writes::failed(name, &error),
-        Err(Failure::Interrupted) => Report::new(
-            name,
-            Exit::Failed,
-            "interrupted",
-            "interrupted before any write; nothing written",
-        ),
+        Err(Failure::Interrupted) => interrupted(name),
     }
+}
+
+pub(crate) fn interrupted(name: &'static str) -> Report {
+    Report::new(
+        name,
+        Exit::Failed,
+        "interrupted",
+        "interrupted before any write; nothing written",
+    )
 }
 
 pub(crate) enum Failure {
@@ -216,16 +237,16 @@ async fn execute(
             policy,
             after,
         } => {
-            let report =
-                crate::writes::write(name, store, deadline, interrupt, policy, &key, request)
-                    .await?;
-            Ok(match (after, report.outcome) {
-                // An unchanged release says nothing about the floors: a switch
-                // already released in the store can still be held engaged.
-                (AfterWrite::FloorWarning, "written" | "written_undeclared" | "unchanged") => {
+            let outcome = store
+                .submit_with_interrupt(request, policy, deadline, interrupt)
+                .await?;
+            let follow_up = after.for_outcome(&outcome);
+            let report = crate::writes::outcome_report(name, &key, outcome);
+            Ok(match follow_up {
+                AfterWrite::FloorWarning => {
                     crate::fleet::floor_warning(store, deadline, &key, report, interrupt).await
                 }
-                _ => report,
+                AfterWrite::Nothing => report,
             })
         }
     }

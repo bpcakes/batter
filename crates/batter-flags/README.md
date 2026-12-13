@@ -49,24 +49,34 @@ declared base, the persisted file, or a control-plane version and its
 freshness) and `latest_read` (none yet, loaded, schema behind, or refused with
 core's `Refusal`). `status.satisfies(gate)` and
 `readiness_condition(Gate::Published | Gate::Fresh)`, which returns the
-`flags.snapshot` condition, judge one such status. `grants::grant_fragment` lists the
+`flags.snapshot` condition, judge one such status. A heartbeat checks schema
+compatibility independently of the loader. After migration, a failed load
+can leave the last judged read at `SchemaBehind` while the heartbeat reports
+the declared base or a saved file. The readiness gate still requires a new
+judged read to clear that verdict.
+
+`grants::grant_fragment` lists the
 exact privileges of a `FlagsGrant`: a `FlagsRole` (`ServingProcess`, exactly what
 `register_in` runs, or `OperatorCli`) or at least one `FlagsOperation`. `LoadPolicy::with_last_good(SnapshotDirectory)`
-keeps the last control-plane publication in a `BFSN` v1 file
-([format](docs/snapshot-file-v1.md)): registration publishes a usable file
+keeps the last control-plane publication in a [`BFSN` v1 file](docs/snapshot-file-v1.md).
+Startup requires read, write and search access to the directory.
+Registration publishes a usable file
 before the driver starts, as `Source::PersistedFile`, so a restart during an
 outage serves its engaged kill switches; a missing, damaged or foreign file
-publishes nothing, and `startup_file()` says which (`Disabled`, `Missing`,
-`Published`, `Unusable`); each control-plane
-publication is persisted under a directory lock, and `last_good()` reports
+publishes nothing. A version above `i64::MAX` makes the file unusable because
+the process could never report it in a heartbeat. `startup_file()` reports
+`Disabled`, `Missing`, `Published` or `Unusable`. Each control-plane
+publication is persisted under a directory lock. Each attempt checks and
+replaces the file through the same locked directory descriptor, even if the
+configured path changes during the attempt. `last_good()` reports
 the persister's state (up to date, a publication waiting and why its last
 write failed, a write in flight, or too large); a persist failure never
-changes a run's outcome. The file is a
-cache: deleting it is always safe. A committed audited write notifies nobody: every
-process sees it at the first refresh that starts after the commit. Runs are
-serial and may overrun the poll interval, so that takes at most the longer of
-the poll interval and the refresh run budget, plus one more run budget
-(derived from the serial schedule; no test measures it).
+changes a run's outcome. The cache can be deleted.
+
+Processes poll the current state and may skip intermediate writes. With
+successful reads, the serial schedule allows the longer of the poll interval
+and the refresh run budget, plus one more run budget, for a refresh that
+starts after a commit to finish. This estimate has no measured timing test.
 The catalog grammar and evaluation live in
 [`batter-flags-core`](../batter-flags-core/README.md), the store in
 [`batter-flags-postgres`](../batter-flags-postgres/README.md) and the operator
@@ -105,6 +115,10 @@ payloads. Direct legacy `execute` is refused with
 `LoadPolicy::unready_until_loaded` it defers an invocation made before the first
 publication with its `awaiting: Recheck`, as the gate constructors do;
 `start_on_defaults`, declared mode and test flags run every invocation.
+Before publication under `start_on_defaults`, a compatible pin in an ungated
+job still follows its governing switch. An engaged safe state overrides the
+pin with the flag's code default. A released safe state allows replay unless
+the settings floor or staleness rule engages the switch.
 
 Both gate constructors require `GatePolicy { when_tripped, awaiting }`.
 `Recheck::after` accepts 30 seconds through one hour; deterministic per-job spread

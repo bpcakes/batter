@@ -35,7 +35,7 @@ sqlx = { workspace = true, features = [
     "runtime-tokio",
     "uuid",
 ] }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 uuid = { version = "1.29.0", features = ["serde", "v7"] }
 
 [dev-dependencies]

@@ -112,11 +112,11 @@ struct Logins {
 async fn in_database(fixture: &mut Fixture, database: &str) -> Result {
     let mut logins = provision(fixture, database).await?;
     let process = serve(&logins.serving).await?;
-    judge(&logins.writer).await?;
+    judge(&logins.writer, &mut logins.admin).await?;
     operate(&logins, process).await?;
     read_alone(fixture, &mut logins.admin, database).await?;
     deny(&logins).await?;
-    prune_needs_its_lock_columns(fixture, &mut logins.admin, database).await?;
+    prune_needs_its_lock_and_heartbeat_columns(fixture, &mut logins.admin, database).await?;
     step(
         "load after revoke",
         PooledStore::new(logins.serving.clone(), timing()?)
@@ -212,7 +212,18 @@ async fn serve(pool: &PgPool) -> Result<ProcessPresence> {
     Ok(process)
 }
 
-async fn judge(writer: &PgPool) -> Result {
+async fn revoke_heartbeat_read(admin: &mut sqlx::PgConnection, login: &str) -> Result {
+    exec(
+        admin,
+        format!(
+            "REVOKE SELECT (last_seen_at) ON flags.flag_processes FROM {}",
+            quote(login)
+        ),
+    )
+    .await
+}
+
+async fn judge(writer: &PgPool, admin: &mut sqlx::PgConnection) -> Result {
     let store = PooledStore::new(writer.clone(), timing()?);
     let strict = async |name: &str| {
         let (_keep, interrupt) = tokio::sync::oneshot::channel();
@@ -242,6 +253,16 @@ async fn judge(writer: &PgPool) -> Result {
             "the requirement, then the dependent"
         )?;
     }
+    let login: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(writer)
+        .await?;
+    revoke_heartbeat_read(admin, &login).await?;
+    let write = Write::kill(FlagKey::new("halt")?, SwitchState::Engaged, change()?);
+    let denied = store.write(write, deadline()).await;
+    require!(
+        denied.err().and_then(|error| error.sqlstate()).as_deref() == Some("42501"),
+        "the writer cannot rank declarations without last_seen_at"
+    )?;
     Ok(())
 }
 
@@ -346,6 +367,12 @@ async fn read_alone(
                     "catalog read alone lists the keys"
                 )?;
                 step(&format!("{label} key"), store.key(&halt, deadline()).await)?;
+                revoke_heartbeat_read(admin, &login).await?;
+                let denied = store.keys(deadline()).await;
+                require!(
+                    denied.err().and_then(|error| error.sqlstate()).as_deref() == Some("42501"),
+                    "the listing cannot rank declarations without last_seen_at"
+                )?;
             }
             FlagsOperation::HistoryRead => {
                 let page = step(
@@ -390,20 +417,30 @@ async fn deny(logins: &Logins) -> Result {
 }
 
 // The serving role’s heartbeat privileges would mask the missing locking grant.
-async fn prune_needs_its_lock_columns(
+async fn prune_needs_its_lock_and_heartbeat_columns(
     fixture: &mut Fixture,
     admin: &mut sqlx::PgConnection,
     database: &str,
 ) -> Result {
-    for (table, revoked) in [
-        ("flag_processes", "(expires_at)"),
-        ("flag_catalogs", "(last_referenced_at)"),
+    for (label, table, privilege, column) in [
+        ("prune_expiry", "flag_processes", "UPDATE", "expires_at"),
+        (
+            "prune_catalog",
+            "flag_catalogs",
+            "UPDATE",
+            "last_referenced_at",
+        ),
+        (
+            "prune_heartbeat",
+            "flag_processes",
+            "SELECT",
+            "last_seen_at",
+        ),
     ] {
         let role = Composition::new(PublicPolicy::Deny)
             .with_flags(&[FlagsOperation::PresencePrune])
             .compile()?;
-        let label = format!("flags_prune_{}", table.trim_start_matches("flag_"));
-        let pruner = fixture.login_on(&label, &role, admin, database).await?;
+        let pruner = fixture.login_on(label, &role, admin, database).await?;
         let store = PooledStore::new(fixture.pool_on(&pruner, database).await?, timing()?);
         step(
             "prune with every column",
@@ -412,7 +449,7 @@ async fn prune_needs_its_lock_columns(
         exec(
             admin,
             format!(
-                "REVOKE UPDATE {revoked} ON flags.{table} FROM {}",
+                "REVOKE {privilege} ({column}) ON flags.{table} FROM {}",
                 quote(&pruner)
             ),
         )
@@ -425,7 +462,7 @@ async fn prune_needs_its_lock_columns(
                 .and_then(batter::flags::postgres::StoreError::sqlstate)
                 .as_deref()
                 == Some("42501"),
-            &format!("prune without UPDATE{revoked} on {table} fails with 42501"),
+            &format!("prune without {privilege}({column}) on {table} fails with 42501"),
         )?;
     }
     Ok(())

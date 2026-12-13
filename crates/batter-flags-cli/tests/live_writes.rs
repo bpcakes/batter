@@ -10,6 +10,138 @@ use support::*;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
+async fn unjudged_catalogs_report_what_the_writer_could_not_decode() {
+    let db = Database::seeded().await;
+    db.seed_unjudged_catalogs().await;
+    let mut args = vec![
+        "set",
+        "governed_0",
+        "on",
+        "--actor",
+        "ops",
+        "--reason",
+        "rollout",
+        "--yes",
+    ];
+    let refused = db.cli_args(&args);
+    assert_eq!(refused.code, 3, "{refused:?}");
+    let refusal = refused.json();
+    assert_eq!(refusal["data"]["refusal"], "invariants_unjudged");
+    let counts = serde_json::json!({"catalogs": 2, "undecodable": 1, "held_governors": 1});
+    for key in ["catalogs", "undecodable", "held_governors"] {
+        assert_eq!(refusal["data"][key], counts[key]);
+    }
+    let warning = "this writer could not check all invariants for Live or Silent declarers. It could not decode 1 manifest. In 1 catalog, more than four governing switches have rows this writer cannot decode.";
+    assert!(
+        refusal["message"].as_str().unwrap().contains(warning),
+        "{refusal}"
+    );
+    let text = finish(db.spawn(&args));
+    assert_eq!(text.code, 3, "{text:?}");
+    assert!(text.stderr.contains(warning), "{text:?}");
+    assert_eq!(db.head().await, 5);
+
+    args.push("--accept-invariant-hold");
+    let written = db.cli_args(&args);
+    assert_eq!(written.code, 0, "{written:?}");
+    let report = written.json();
+    assert_eq!(report["data"]["deferral"]["unjudged"], counts);
+    assert_eq!(report["warnings"][0], warning);
+    let direct = db.cli_args(&[
+        "kill", "halt_a", "release", "--actor", "ops", "--reason", "resume", "--yes",
+    ]);
+    assert_eq!(direct.code, 3, "{direct:?}");
+    assert_eq!(direct.json()["data"]["refusal"], "unknown_row_encoding");
+    assert_eq!(
+        direct.json()["message"],
+        "nothing written: this writer cannot decode the stored row"
+    );
+    assert_eq!(db.head().await, 6);
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn a_held_governor_may_override_a_flag_or_hold_its_dependent() {
+    let db = Database::seeded().await;
+    db.live(&["governed_by_pause"], "worker").await;
+    db.live(&["governed", "pause"], "independent").await;
+    let released = db.cli_args(&[
+        "kill", "pause", "release", "--actor", "ops", "--reason", "resume", "--yes",
+    ]);
+    assert_eq!(released.json()["data"]["version"], 1, "{released:?}");
+    sqlx::raw_sql(
+        r#"
+        BEGIN;
+        SELECT set_config('batter_flags.actor','fixture',true),
+               set_config('batter_flags.reason','newer encoding',true),
+               set_config('batter_flags.guard','unconditional',true);
+        UPDATE flags.flag_control SET version = 2;
+        UPDATE flags.flag_state SET state = '{"encoding":2,"switch":"engaged"}',
+            updated_version = 2 WHERE name = 'pause';
+        UPDATE flags.flag_processes SET held_keys = ARRAY['pause'], snapshot_version = 2
+            WHERE build = 'worker';
+        COMMIT;
+    "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let written = db.cli_args(&[
+        "set", "governed", "on", "--actor", "ops", "--reason", "rollout", "--yes",
+    ]);
+    assert_eq!(written.code, 0, "{written:?}");
+    let report = written.json();
+    assert_eq!(report["data"]["live_declaring"], 2);
+    assert_eq!(
+        report["data"]["deferral"]["overridden_by"],
+        serde_json::json!(["pause"])
+    );
+    assert_eq!(
+        report["warnings"][0],
+        "pause may override governed. The code default applies when the build declares this relationship and pause is engaged"
+    );
+    // A worker retaining Released satisfies the requirement. Only Engaged holds the dependent.
+    let mut args = vec![
+        "set", "summary", "on", "--actor", "ops", "--reason", "rollout", "--yes",
+    ];
+    let refused = db.cli_args(&args);
+    assert_eq!(refused.code, 3, "{refused:?}");
+    let refusal = refused.json();
+    assert_eq!(refusal["data"]["refusal"], "invariant_unmet");
+    let possible =
+        "summary may be held at its declared base because summary on requires governed on";
+    assert!(
+        refusal["message"].as_str().unwrap().contains(possible),
+        "{refusal}"
+    );
+    let text = finish(db.spawn(&args));
+    assert_eq!(text.code, 3, "{text:?}");
+    assert!(text.stderr.contains(possible), "{text:?}");
+    assert_eq!(db.head().await, 3);
+
+    args.push("--accept-invariant-hold");
+    let accepted = db.cli_args(&args);
+    assert_eq!(accepted.code, 0, "{accepted:?}");
+    let report = accepted.json();
+    let deferral = &report["data"]["deferral"];
+    assert_eq!(deferral["overridden_by"], serde_json::json!([]));
+    assert_eq!(deferral["unmet"], refusal["data"]["unmet"]);
+    assert_eq!(deferral["unmet"][0]["held"], "summary");
+    assert_eq!(deferral["unmet"][0]["basis"], "code_default");
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with(possible),
+        "{report}"
+    );
+    assert_eq!(db.head().await, 4);
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
 async fn an_interrupt_before_commit_rolls_back_and_one_during_commit_is_deferred() {
     let db = Database::seeded().await;
     let mut holder = db.pool.begin().await.unwrap();
@@ -187,7 +319,7 @@ async fn a_lost_commit_acknowledgement_exits_4_with_re_run_guidance() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
-async fn archive_and_restore_follow_the_declaration_gate_and_silent_blocks_name_prune() {
+async fn archive_and_restore_follow_the_declaration_gate_and_a_stop_clears_a_silent_block() {
     let db = Database::seeded().await;
     db.cli_args(&[
         "set",
@@ -226,12 +358,12 @@ async fn archive_and_restore_follow_the_declaration_gate_and_silent_blocks_name_
         .execute(&db.pool)
         .await
         .unwrap();
-    db.silent("build-silent").await;
+    let silent = db.silent("build-silent").await;
     sqlx::query("UPDATE flags.flag_catalog_entries SET kind = 'mode' WHERE key = 'fast_path'")
         .execute(&db.pool)
         .await
         .unwrap();
-    let blocked = db.cli_args(&[
+    let request = [
         "set",
         "fast_path",
         "off",
@@ -240,18 +372,20 @@ async fn archive_and_restore_follow_the_declaration_gate_and_silent_blocks_name_
         "--reason",
         "x",
         "--yes",
-    ]);
+    ];
+    let blocked = db.cli_args(&request);
     assert_eq!(blocked.code, 3, "{blocked:?}");
     let report = blocked.json();
     assert_eq!(report["data"]["refusal"], "undecodable_by_live_declaration");
     assert_eq!(report["data"]["builds"][0]["presence"], "silent");
-    assert!(
-        report["message"]
-            .as_str()
-            .unwrap()
-            .contains("fleet --flag fast_path")
-    );
-    assert!(report["message"].as_str().unwrap().contains("prune"));
+    let message = report["message"].as_str().unwrap();
+    for hint in ["fleet --flag fast_path", "stop", "prune", "eligible"] {
+        assert!(message.contains(hint), "{message}");
+    }
+    silent.stop(deadline()).await.unwrap();
+    let written = db.cli_args(&request);
+    assert_eq!(written.code, 0, "{written:?}");
+    assert_eq!(written.json()["outcome"], "written_undeclared");
     db.close().await;
 }
 
@@ -305,9 +439,29 @@ async fn a_write_leaving_an_invariant_unmet_is_refused_until_the_hold_is_accepte
     assert_eq!(report["data"]["deferral"]["unmet"][0]["flag"], "ledger_v2");
     assert!(
         report["warnings"][0].as_str().unwrap().starts_with(
-            "held until met: ledger_v2 held, as ledger_v2 on requires ledger_audit on"
+            "ledger_v2 may be held at its declared base because ledger_v2 on requires ledger_audit on"
         ),
         "{report}"
+    );
+
+    let cascade = set("stage_three", &[]);
+    assert_eq!(cascade.code, 3, "{cascade:?}");
+    let refusal = cascade.json();
+    assert_eq!(refusal["data"]["unmet"][0]["basis"], "code_default");
+    let explanation = "stage_three on requires ledger_v2 on (judged against a code default)";
+    assert!(refusal["message"].as_str().unwrap().contains(explanation));
+    let accepted = set("stage_three", &["--accept-invariant-hold"]);
+    assert_eq!(accepted.code, 0, "{accepted:?}");
+    let accepted = accepted.json();
+    assert_eq!(
+        accepted["data"]["deferral"]["unmet"],
+        refusal["data"]["unmet"]
+    );
+    assert!(
+        accepted["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains(explanation)
     );
 
     let met = set("ledger_audit", &[]);

@@ -111,6 +111,23 @@ fn the_encoder_and_parser_match_the_documented_layout() {
 }
 
 #[test]
+fn every_published_file_version_fits_a_presence_report() {
+    let base = base();
+    let mut saved = file(&base, vec![]);
+    let last = i64::MAX as u64;
+    saved.version = last;
+    let accepted = load(&base, &by_hand(&saved)).unwrap();
+    assert_eq!(accepted.version().get(), last);
+    for version in [last + 1, u64::MAX] {
+        saved.version = version;
+        assert_eq!(
+            load(&base, &by_hand(&saved)).unwrap_err(),
+            FileProblem::Malformed
+        );
+    }
+}
+
+#[test]
 fn damage_of_every_kind_is_refused_by_name() {
     let base = base();
     let bytes = encode(&file(&base, vec![halt(&base, "engaged")])).unwrap();
@@ -180,6 +197,37 @@ fn a_usable_file_loads_as_persisted_and_is_matched_entry_by_entry() {
         0
     );
     assert_eq!(snapshot.unknown() + snapshot.not_owned(), 0);
+}
+
+#[test]
+fn an_environment_restriction_precedes_a_file_fingerprint_mismatch() {
+    let (mut catalog, serving, hosted) =
+        CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
+    catalog
+        .mode_flag("preview", batter_flags_core::Toggle::Off)
+        .only_in(&hosted)
+        .declare()
+        .unwrap();
+    let base = BaseBuilder::new(catalog.build(), serving).unwrap().finish();
+    let declaration = base.catalog().declaration("preview").unwrap();
+    let mut fingerprint = *declaration.fingerprint().as_bytes();
+    fingerprint[0] ^= 1;
+    let changed = FileEntry {
+        key: "preview".into(),
+        kind: "mode".into(),
+        value_type: "toggle".into(),
+        fingerprint,
+        updated_version: 7,
+        value: EntryValue::State(r#"{"encoding":1,"variant":"on"}"#.into()),
+    };
+    let snapshot = load(&base, &encode(&file(&base, vec![changed])).unwrap()).unwrap();
+    assert_eq!(snapshot.provenance(), Provenance::LastGoodFile);
+    assert_eq!(
+        snapshot
+            .held(batter_flags_core::Freshness::Fresh)
+            .collect::<Vec<_>>(),
+        [(declaration.key(), HoldCause::EnvironmentRestricted)]
+    );
 }
 
 #[test]

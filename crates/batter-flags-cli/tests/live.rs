@@ -79,7 +79,7 @@ async fn refused_writes_exit_3_and_write_nothing() {
         warnings
             .iter()
             .any(|warning| warning.as_str().unwrap().starts_with(
-                "rollout is declared coordinated: processes apply this write poll by poll"
+                "rollout is declared coordinated. Processes poll independently and may skip intermediate versions"
             )),
         "{warnings:?}"
     );
@@ -142,6 +142,67 @@ async fn releasing_a_switch_a_settings_floor_holds_warns_with_the_count() {
         "{warnings}"
     );
     assert_eq!(warnings.as_array().unwrap().len(), 1, "{warnings}");
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn a_future_row_does_not_hide_unrelated_keys_or_its_audit_event() {
+    let deep = format!("{}0{}", "[".repeat(150), "]".repeat(150));
+    inspect_future_row(&deep).await;
+    inspect_future_row("18446744073709551617").await;
+}
+
+async fn inspect_future_row(payload: &str) {
+    let db = Database::seeded().await;
+    db.audited_writes("fast_path", 1).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "SELECT set_config('batter_flags.actor','fixture',true),
+                set_config('batter_flags.reason','future format',true),
+                set_config('batter_flags.guard','unconditional',true);
+         UPDATE flags.flag_control SET version = 2",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO flags.flag_state(name, kind, value_type, state, created_version, updated_version)
+         VALUES ('future','mode','toggle',jsonb_build_object('encoding',2,'payload',$1::text::jsonb),2,2)")
+        .bind(payload).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let raw: (String, String) = sqlx::query_as(
+        "SELECT s.state::text, a.after_state::text FROM flags.flag_state s
+         JOIN flags.flag_audit a ON a.version = s.updated_version WHERE s.name = 'future'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let read = |args: &[&str]| {
+        let run = db.cli_args(args);
+        assert_eq!(run.code, 0, "{run:?}");
+        run.json()["data"].take()
+    };
+    let filtered = read(&["list", "--expired"]);
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["key"], "old_path");
+    let all = read(&["list"]);
+    let get = |key| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == key)
+            .unwrap()
+    };
+    assert_eq!(get("fast_path")["state"]["variant"], "on");
+    let future = read(&["show", "future"]);
+    assert_eq!(*get("future"), future);
+    assert_eq!(future["stored"], "active");
+    assert_eq!(future["state"], raw.0);
+    assert_eq!(future["revision"], 2);
+    let events = read(&["history", "future"]);
+    assert_eq!(events, read(&["history", "future", "--after", "0"]));
+    assert_eq!(events[0]["write_id"], future["revision_guard"]);
+    assert_eq!(events[0]["after"], raw.1);
     db.close().await;
 }
 

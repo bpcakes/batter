@@ -13,7 +13,7 @@ pub(crate) enum Output {
 pub(crate) struct Report {
     pub(crate) command: &'static str,
     pub(crate) exit: u8,
-    pub(crate) outcome: &'static str,
+    outcome: &'static str,
     pub(crate) message: String,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub(crate) data: Value,

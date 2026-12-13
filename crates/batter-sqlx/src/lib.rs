@@ -83,8 +83,8 @@ pub mod managed;
 pub mod verification;
 
 pub use atomic::{
-    CommitUnconfirmed, PgCommitConfirmed, PgCommitError, PgRollbackConfirmed, PgScopeError,
-    PgScopeFailure, PgScopeLoss, PgScopedSql, PgTransactionError,
+    CommitUnconfirmed, PgCommitConfirmed, PgCommitError, PgOperationError, PgRollbackConfirmed,
+    PgScopeError, PgScopeFailure, PgScopeLoss, PgScopedSql, PgTransactionError,
 };
 pub use atomic_context::{run_atomic_in, run_atomic_profiled_in};
 pub use atomic_policy::{

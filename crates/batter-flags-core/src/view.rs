@@ -16,10 +16,10 @@ use crate::{
     value::FlagValue,
 };
 
-/// Why a view could not be built from a snapshot.
+/// Why a view could not be built from a record or snapshot.
 #[derive(Clone, Copy, Debug, Eq, thiserror::Error, PartialEq)]
 pub enum ViewError {
-    /// The snapshot was validated for another base.
+    /// The record or snapshot belongs to another base.
     #[error("the snapshot was validated for another base")]
     ForeignSnapshot,
     /// The snapshot was read from the other source: a view names the source of

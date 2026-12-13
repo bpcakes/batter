@@ -163,8 +163,13 @@ state, else its safe state. A published flag that would leave a `requires`,
 held as well (`HoldCause::InvariantUnmet`), judged with a governed flag at its
 code default while its switch is engaged and separately for a stale view.
 `PooledStore::submit` with `WritePolicy::STRICT`, the operator command's
-default, refuses a flag write that would newly hold a flag unless the hold is
-accepted; `PooledStore::write` and `restore` accept it, and a kill switch is
+default, refuses a flag change if it could newly hold any flag or leave
+the written flag held. Existing holds on other flags can remain. Strict
+flag changes also require the writer to judge every Live or Silent
+declarer's catalog. For a governing switch whose row is unreadable the
+writer considers both retained states, so a reported hold can depend
+on the state a process retained.
+`PooledStore::write` and `restore` accept the hold, and a kill switch is
 never refused for what engaging it holds. Staleness counts
 from registration until the first publication, and a file-served snapshot ages
 from registration, because the file carries no clock.
@@ -230,19 +235,17 @@ error it does not recognize.
   value is a non-Unicode setting, reachable through `source()`.
 - The LISTEN/NOTIFY wake was withdrawn before merge: it bought at most one poll
   interval and made a full notification queue fail every audited write, kill
-  switches included. A committed write notifies nobody: a process sees it at the
-  first refresh that starts after the commit, at most the longer of the poll
-  interval and the refresh run budget, plus one more run budget
-  (derived from the serial schedule; no test measures it).
-- A write after a restore or a failover to an older head is numbered above the
-  highest version a Live control-plane process reports, instead of refused:
-  running processes apply it at their next refresh without a restart, and
-  versions skip from the restored head to above the fleet. The store learns
-  the fleet's versions from heartbeats, so the write must follow one heartbeat
-  interval against the restored database; the runbook says so. One write moves
-  the counter by at most `MAX_VERSION_JUMP`, enforced by the counter guard, and
-  a report at or beyond that window is ignored, so a serving login can neither
-  refuse a write nor exhaust the counter.
+  switches included. Processes poll the latest state and can skip intermediate
+  versions. With successful reads, the serial schedule allows the longer of
+  the poll interval and the refresh run budget plus one more run budget to
+  finish a refresh started after a commit. No test measures this estimate.
+- After a restore, a write advances one past the head or the highest eligible
+  Live control-plane report, whichever is greater. The counter guard caps
+  the step at `MAX_VERSION_JUMP`. Reports at or beyond that distance above
+  the head are ignored. Heartbeats may still reflect the restore point.
+  Readers refuse lower versions and confirm equal versions only when the
+  snapshot digest matches. Check history and fresh reports as described in
+  the [recovery procedure](../../crates/batter-flags-postgres/docs/operations.md#restore-or-fail-over-the-flags-database).
 
 ## Overrides
 

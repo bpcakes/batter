@@ -13,8 +13,8 @@ use batter_flags_core::{
     low_level::{Base, Provenance, Record, ResolutionSource},
 };
 use batter_flags_postgres::{
-    Cadence, HeartbeatSnapshot, KeySample, ProcessId, ProcessLabel, ProcessLabels, ProcessPresence,
-    PruneLimit, ServingStore, SnapshotReport, StopFailure, StoreError,
+    Cadence, ErrorClass, HeartbeatSnapshot, KeySample, ProcessId, ProcessLabel, ProcessLabels,
+    ProcessPresence, PruneLimit, ServingStore, SnapshotReport, StopFailure, StoreError,
 };
 use tokio::{sync::Mutex, time::Instant};
 
@@ -173,28 +173,21 @@ impl<'a> Reserved<'a> {
                 let shared = shared.clone();
                 let floor = floor.clone();
                 async move {
-                    if shared.schema_is_behind() {
-                        // Unknown columns would fail the heartbeat; the process
-                        // stays out of the fleet view until the migration runs.
-                        tracing::event!(
-                            name: "flags.presence",
-                            target: "batter::flags",
-                            tracing::Level::DEBUG,
-                            batter.flags.presence.cause = "schema_behind",
-                            "flags heartbeat skipped",
-                        );
-                        return Ok(PeriodicOutcome::Skipped);
-                    }
                     let (snapshot, held) = report(&shared);
                     let deadline = work_deadline(context.deadline());
                     let mut slot = slot.lock().await;
-                    match &mut *slot {
-                        Slot::Active(presence) => presence
-                            .heartbeat_observed(snapshot, &held, &floor, deadline)
-                            .await
-                            .map(|()| PeriodicOutcome::Ran)
-                            .map_err(|error| PeriodicFailure::recoverable(PresenceFailure(error))),
-                        Slot::Stopped => Ok(PeriodicOutcome::Skipped),
+                    let Slot::Active(presence) = &mut *slot else {
+                        return Ok(PeriodicOutcome::Skipped);
+                    };
+                    match presence
+                        .heartbeat_observed(snapshot, &held, &floor, deadline)
+                        .await
+                    {
+                        Ok(()) => Ok(PeriodicOutcome::Ran),
+                        Err(error) if error.class() == ErrorClass::SchemaRevision => {
+                            Ok(schema_behind())
+                        }
+                        Err(error) => Err(PeriodicFailure::recoverable(PresenceFailure(error))),
                     }
                 }
             })?;
@@ -290,6 +283,17 @@ async fn stop(slot: &Mutex<Slot>, budget: Duration) -> Result<(), BoxError> {
         }
         Err(failure @ StopFailure::Unknown { .. }) => Err(Box::new(failure)),
     }
+}
+
+fn schema_behind() -> PeriodicOutcome {
+    tracing::event!(
+        name: "flags.presence",
+        target: "batter::flags",
+        tracing::Level::DEBUG,
+        batter.flags.presence.cause = "schema_behind",
+        "flags heartbeat skipped",
+    );
+    PeriodicOutcome::Skipped
 }
 
 fn report(shared: &Shared) -> (HeartbeatSnapshot, KeySample) {

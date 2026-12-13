@@ -66,6 +66,19 @@ targets and `fsync` elsewhere. On macOS 27.2 arm64 (APFS) a directory's
 `File::sync_all` returned `Ok` in a probe on 2026-11-08 (`batter-jkw6.28`);
 power-loss durability and `flock` on tmpfs or overlayfs remain unverified.
 
+The flags adapter uses rustix 1.1.5
+[`openat`](https://docs.rs/rustix/1.1.5/rustix/fs/fn.openat.html),
+[`unlinkat`](https://docs.rs/rustix/1.1.5/rustix/fs/fn.unlinkat.html) and
+[`renameat`](https://docs.rs/rustix/1.1.5/rustix/fs/fn.renameat.html)
+with single-component relative names. Linux
+[`openat(2)`](https://man7.org/linux/man-pages/man2/open.2.html)
+describes the directory descriptor's stable reference across renames.
+[`unlinkat(2)`](https://man7.org/linux/man-pages/man2/unlink.2.html)
+uses that descriptor for removal and
+[`renameat(2)`](https://man7.org/linux/man-pages/man2/rename.2.html)
+takes a descriptor for each name. Both names in a snapshot replacement
+use the same locked directory.
+
 OpenTelemetry semantic conventions v1.45.0
 ([`feature-flags-events.md`](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/feature-flags/feature-flags-events.md)):
 the evaluation event is named `feature_flag.evaluation` and is a release
@@ -143,3 +156,51 @@ pg_catalog, pg_temp` after `DISCARD ALL`, so the check sets the session default
 from `pg_settings.reset_val` for one fully qualified statement and restores the
 hardened path. A local run under a temporary role named `flags` (dropped after)
 was refused on the first migration, after it ran, and on the second, before.
+
+## Flags command and pruning, 2026-12-12
+
+The locked `sqlx-postgres` 0.9.1 implementation of
+`PgConnectOptions::new_without_pgpass` in `src/options/mod.rs` calls
+`whoami::username` without `PGUSER`. The Unix implementation in `whoami`
+2.1.3 (`src/os/unix.rs`) calls `getpwuid_r` synchronously. The command
+offloads construction alone. Tokio 1.54.1 documents that
+[`shutdown_background`](https://docs.rs/tokio/1.54.1/tokio/runtime/struct.Runtime.html#method.shutdown_background)
+can return while a blocking task continues.
+
+PostgreSQL 18 documents [per-table locking and skipping locked rows](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE)
+and [row lock compatibility](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS).
+Pruning locks due processes for deletion and takes `FOR NO KEY UPDATE` on
+their catalogs, compatible with the heartbeat's key-share read. The
+[data-modifying CTE](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING)
+updates the catalog once per batch from the same locked rows the delete uses.
+PostgreSQL 18 [`GREATEST`](https://www.postgresql.org/docs/18/functions-conditional.html#FUNCTIONS-GREATEST-LEAST)
+ignores a null argument. The declaration queries therefore retain a catalog's
+recorded time when the last process row disappears and the maximum remaining
+heartbeat is null.
+PostgreSQL 18 [unique index checks](https://www.postgresql.org/docs/18/index-unique-checks.html)
+wait for an uncommitted deletion and then check again. A
+[`SELECT FOR UPDATE` at READ COMMITTED](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED)
+can wait for that deletion before the insert computes its timestamps. The
+live presence test holds the deletion across a full liveness interval and
+checks the renewed times against the database clock.
+
+The locked `sqlx-core` 0.9.1 `src/migrate/migrator.rs` checks missing versions
+in `validate_applied_migrations` and compares known checksums separately in
+`run_direct`. The flags migrator accepts newer ledger entries and still
+rejects a known version with a different checksum.
+
+PostgreSQL 18 [JSON input and output](https://www.postgresql.org/docs/18/datatype-json.html#JSON-INPUT-OUTPUT)
+describes the normalized text of a `jsonb` value. The locked `sqlx-postgres`
+0.9.1 decoder in `src/types/json.rs` calls `serde_json::from_slice`.
+`serde_json` 1.0.154 applies a nesting limit in `src/de.rs`. The live
+operator tests store a payload nested 150 levels deep. Listings and audit
+pages preserve the database text for images the decoder rejects.
+
+The pinned `sqlx-core` 0.9.1 enables `serde_json`'s `raw_value` feature.
+In `serde_json` 1.0.154, `src/value/de.rs` interprets a reserved member as
+an embedded JSON value, and `src/de.rs` can parse oversized integers through
+`f64`. Both conversions can succeed while changing a stored image. Live
+tests bind JSON text directly in PostgreSQL and check a nested object in a
+scalar field and the integer `18446744073709551617`. The store uses the
+publication grammar for writes and preserves the original JSONB text when
+operator inspection cannot guarantee an exact representation.

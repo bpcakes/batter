@@ -8,9 +8,12 @@
 mod fixture;
 #[path = "support/presence.rs"]
 mod support;
+#[path = "relations/transitions.rs"]
+mod transitions;
 use batter_flags_core::{
     CatalogBuilder, CivilDate, Expiry, InvariantRule, SafeState, SettingsPrefix, StaleRule,
-    SwitchState, Toggle, low_level::BaseBuilder,
+    SwitchState, Toggle,
+    low_level::{Base, BaseBuilder},
 };
 use batter_flags_postgres::*;
 use fixture::*;
@@ -80,13 +83,17 @@ async fn declarer_with(f: &Fixture, liveness: u64) -> ProcessPresence {
         .requires(&serving_side, Toggle::On, &worker_side, Toggle::On)
         .unwrap();
     let base = BaseBuilder::new(catalog.build(), serving).unwrap().finish();
+    publish(f, &base, "relations", liveness).await
+}
+
+async fn publish(f: &Fixture, base: &Base, build: &str, liveness: u64) -> ProcessPresence {
     let labels = ProcessLabels {
         application: ProcessLabel::new("service").unwrap(),
         environment: ProcessLabel::new("hosted").unwrap(),
-        build: ProcessLabel::new("relations").unwrap(),
+        build: ProcessLabel::new(build).unwrap(),
     };
     let cadence = Cadence::new(Duration::from_secs(liveness), Duration::from_secs(600)).unwrap();
-    let mut process = ProcessPresence::new(&f.store, labels, &base, cadence);
+    let mut process = ProcessPresence::new(&f.store, labels, base, cadence);
     process
         .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
         .await
@@ -201,16 +208,14 @@ async fn a_hold_that_cascades_is_refused_where_it_would_newly_hold() {
     .await;
     assert_eq!(deferral(&first).unmet, [ledger(Basis::CodeDefault)]);
     let cascaded = strict(&f, "stage_three", "on").await;
-    assert_eq!(
-        refused_for(&cascaded),
-        [unmet(
-            "stage_three",
-            InvariantRule::Requires,
-            ("stage_three", "on"),
-            ("ledger_v2", "on"),
-            Basis::StoredRows,
-        )]
+    let stage = unmet(
+        "stage_three",
+        InvariantRule::Requires,
+        ("stage_three", "on"),
+        ("ledger_v2", "on"),
+        Basis::CodeDefault,
     );
+    assert_eq!(refused_for(&cascaded), std::slice::from_ref(&stage));
     assert_eq!(
         *deferral(&strict(&f, "ledger_audit", "on").await),
         Deferral::default()
@@ -218,6 +223,16 @@ async fn a_hold_that_cascades_is_refused_where_it_would_newly_hold() {
     assert_eq!(
         *deferral(&strict(&f, "stage_three", "on").await),
         Deferral::default()
+    );
+    let withdrawn = submit(
+        &f,
+        set("ledger_audit", "off", None),
+        InvariantPolicy::AcceptHeld,
+    )
+    .await;
+    assert_eq!(
+        deferral(&withdrawn).unmet,
+        [ledger(Basis::StoredRows), stage]
     );
     f.close().await;
 }
@@ -400,6 +415,12 @@ async fn a_governed_flag_reports_its_engaged_switch_and_a_kill_switch_is_never_r
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn a_governor_readers_hold_is_judged_both_engaged_and_released() {
+    held_governor(r#"{"encoding":2,"switch":"engaged"}"#).await;
+    held_governor(r#"{"encoding":1,"switch":{"$serde_json::private::RawValue":"\"released\""} }"#)
+        .await;
+}
+
+async fn held_governor(state: &str) {
     let f = Fixture::migrated().await;
     let _process = declarer(&f).await;
     assert_eq!(
@@ -409,8 +430,8 @@ async fn a_governor_readers_hold_is_judged_both_engaged_and_released() {
     let mut tx = f.pool.begin().await.unwrap();
     sqlx::raw_sql("SELECT set_config('batter_flags.actor','fixture',true),set_config('batter_flags.reason','newer encoding',true),set_config('batter_flags.guard','unconditional',true); UPDATE flags.flag_control SET version=version+1;")
         .execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) SELECT 'checkout_halt','switch','switch','{\"encoding\":2,\"switch\":\"engaged\"}',version,version FROM flags.flag_control")
-        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) SELECT 'checkout_halt','switch','switch',$1::text::jsonb,version,version FROM flags.flag_control")
+        .bind(state).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let refused = strict(&f, "checkout_report", "on").await;
     assert_eq!(
@@ -452,17 +473,7 @@ async fn independently_held_governors_are_judged_in_every_combination() {
     let pair_y = governed("pair_y", "halt_y");
     catalog.both_or_none(&pair_x, &pair_y).unwrap();
     let base = BaseBuilder::new(catalog.build(), serving).unwrap().finish();
-    let labels = ProcessLabels {
-        application: ProcessLabel::new("service").unwrap(),
-        environment: ProcessLabel::new("hosted").unwrap(),
-        build: ProcessLabel::new("pairs").unwrap(),
-    };
-    let cadence = Cadence::new(Duration::from_secs(60), Duration::from_secs(600)).unwrap();
-    let mut process = ProcessPresence::new(&f.store, labels, &base, cadence);
-    process
-        .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
-        .await
-        .unwrap();
+    let _process = publish(&f, &base, "pairs", 60).await;
     let _ = submit(&f, set("pair_x", "on", None), InvariantPolicy::AcceptHeld).await;
     f.unreadable_switch("halt_x").await;
     f.unreadable_switch("halt_y").await;

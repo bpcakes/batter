@@ -26,6 +26,13 @@ a SQLSTATE at most.
 | `history <key> [--after V]` | the key's newest page of audited events in one bounded read, with a warning when older events are retained; `--after V` reads the page after version V instead (`0` starts from the first event) and warns with the next `--after` when more follow; each event carries `recorded_at`, the database's time of the write |
 | `fleet [--write VERSION/UUID \| --flag KEY]` | the fleet, a rollout check, or a key's declarers |
 
+`list` and `show` report the current `state` as an object, or `null` for
+an absent row. Each `history` event carries the full `after` image. When an
+image contains decimals, integers outside the signed and unsigned 64-bit
+ranges, decoder-reserved markers or data beyond the decoder's limits, its
+field carries the complete PostgreSQL JSONB text as a string. This preserves
+numeric precision and keeps other keys and events readable.
+
 Pass the `revision_guard` string from `show` or `list` to `--if-revision`.
 An absent key has guard `0`. A stored key has guard `VERSION/UUID`, naming the
 audit event that last changed it. A changing write requires that event in
@@ -44,58 +51,83 @@ batter-flags kill outbound_halt engage --if-revision "$guard" --actor ops --reas
 ```
 
 Writes require `--actor`, `--reason` and exactly one of `--if-revision GUARD` or
-`--yes`; every argument is validated before the command connects. `set` and
-`kill` write only keys a retained catalog declares. `archive` and `restore`
-also act on a key no retained catalog declares any more, because archiving a
-key whose declarations were all pruned is the cleanup archive exists for. A
-flip a retained catalog marks coordinated, by `set`, `kill` or `restore`, is
+`--yes`. Every argument is validated before the command connects. Changing
+a stored value with `set` or `kill` requires a retained declaration.
+`archive` and `restore` still work after the last declaration is pruned.
+In that case `data.basis = "never_declared"` means no retained catalog
+declares the key at write time. It says nothing about earlier declarations.
+
+A flip a retained catalog marks coordinated, by `set`, `kill` or `restore`, is
 refused, inside the write's own transaction, unless `--accept-rolling-flip` is
-given, because processes apply it poll by poll. A flag write after which processes of a running declarer
-would newly hold a flag for an unmet `requires`, `conflicts` or
-`both_or_none` invariant is refused the same way (`invariant_unmet`, each held
-flag and its invariant under `data.unmet`), and so is one a running
-declarer's catalog from a newer build cannot be judged for
-(`invariants_unjudged`), unless `--accept-invariant-hold` is given. The
-judgement replays the processes' own over the stored rows, the write applied,
-and the code defaults (`basis`); it cannot see a process's settings or
-staleness, and each process judges again when it loads. Change a
+given, because each process polls independently.
+
+A strict `set` or flag `restore` refuses a possible new hold or a continuing
+hold on the written flag (`invariant_unmet`). `data.unmet` lists each such
+hold and its `requires`, `conflicts` or `both_or_none` invariant. A Live or
+Silent declarer's catalog the writer cannot judge also causes a refusal
+(`invariants_unjudged`). Use `--accept-invariant-hold` to accept both risks.
+A `kill` or switch `restore` can cause new holds regardless of this option.
+Neither acceptance option has any effect on `archive`.
+
+The writer compares the stored rows before and after the proposed change,
+using code defaults where needed (`basis`). It cannot see a process's settings
+or staleness. Each process judges again when it loads. If an earlier hold
+substituted the code default for either flag, the later judgement reports
+`basis = "code_default"` even when both stored rows exist. Change a
 `both_or_none` pair, or two flags that require each other, with the hold
-accepted on the first write. Kill switches are never refused for what
-engaging one holds. A write reports each accepted hold, each engaged kill
-switch governing the written flag and each unjudged catalog under
-`data.deferral` and as a warning. `data.deferral.flip` is `rolling` or
+accepted on the first write.
+
+An accepted write reports possible holds, overrides and unjudged catalog
+counts under `data.deferral` and as warnings. Both `data.deferral.unmet` and
+`data.unmet` omit continuing holds on other flags. A switch in
+`data.deferral.overridden_by` may override the flag with its code default
+in builds where the catalog declares that relationship.
+When processes cannot decode the switch row, some may retain a released state.
+The same uncertainty applies to `data.unmet` and `data.deferral.unmet`.
+A dependency may satisfy an invariant only when its switch is released.
+`data.deferral.flip` is `rolling` or
 `coordinated`; a coordinated flip written with `--accept-rolling-flip` also
-warns that processes apply the write poll by poll, not together. Releasing a kill switch, even one
+warns that processes can skip intermediate versions. Releasing a kill switch, even one
 already released (`unchanged`), warns with the number of Live declarers whose
 settings floor keeps it engaged, and separately with the number whose floor
 sample overflowed without listing it, which may.
-`invariants_unjudged` names each cause apart (`data.undecodable`,
-`data.held_governors`) and suggests an upgrade only for the first. `fleet
+`invariants_unjudged` counts manifests the writer cannot decode
+(`data.undecodable`) and decoded catalogs where more than four governing
+switches have rows the writer cannot decode (`data.held_governors`).
+Neither count establishes what processes have read or held. `fleet
 --write VERSION/UUID` groups Live processes by build, `snapshot_source`,
 `snapshot_version` and declared revision, so a version restored from the
 last-good file never merges with one the control plane applied.
 
 Copy `data.write_id` from the write or history report. A missing or replaced audit event yields `data.rollout.write_absent = true` and `reached = false`.
+`reached = true` means every Live process reports a confirmed control-plane
+publication in this history at or above the requested version. On a pending
+rollout, `data.rollout.applied` counts those reports. A process can skip the
+requested version or hold a flag. Check the actual decisions separately.
+With no Live processes, `data.rollout.live = 0` and `reached = false` leave
+rollout unconfirmed. A Stopped process may already have applied the write.
+A Silent process can still serve a key with no Live declarer.
 
 There is one end-to-end `--timeout` (1 to 60 s) and no operation is ever
 retried. The pool holds at most one connection at a time, but each store
 operation retires its connection when it ends, so a command that reads before
 it writes opens one connection per operation, and connection establishment
 follows SQLx's own retry within the timeout. Every command first refuses a
-standby and a schema older than it requires. SIGINT or SIGTERM during that
-check or a standalone read ends the command at once with `interrupted` (exit 1). During a
-write, a signal before COMMIT is sent, including during the continuity check
-just before it, rolls the write back; once COMMIT is sent the signal waits and
-the real outcome is reported. On release, a signal that arrives during COMMIT or during the subsequent fleet read returns the settled write report with a warning that the settings floor count was unavailable.
+standby and a schema older than it requires. The deadline and SIGINT or SIGTERM
+cover the Unix account lookup during connection setup, the preflight and all
+reads. A signal in these phases returns `interrupted` (exit 1). During a write,
+a signal before COMMIT, including while awaiting rollback or checking continuity,
+retires the connection with nothing written. Once COMMIT is sent the command
+waits for its outcome. On release, a signal that arrives during COMMIT or during the subsequent fleet read returns the settled write report with a warning that the settings floor count was unavailable.
 
 After the command settles and closes its pool, runtime shutdown does not wait
-for blocking work. A stalled hostname lookup therefore cannot delay delivery
+for blocking work. A stalled account or hostname lookup therefore cannot delay delivery
 of that report or process exit. This does not prove the lookup stopped before
 exit. An unwinding command also releases the runtime before resuming its panic;
 it claims no settlement and produces no ordinary report. The ordinary unit
-suite exercises panic exit and deadline, SIGINT and SIGTERM settlement
-with a blocked task on the command's runtime, inside an external Unix watchdog;
-it does not stall the operating system's resolver itself.
+suite uses an external Unix watchdog to check panic exit and settlement under
+deadline, SIGINT and SIGTERM. It stalls the options builder and a blocking task
+on the command's runtime without stalling the operating system's resolver.
 
 Exit codes: 0 ok, 1 failed with nothing written (a database rejection of
 COMMIT included), 2 usage, 3 precondition not met (a revision mismatch, every

@@ -20,8 +20,8 @@ impl PruneLimit {
 pub struct Pruned {
     /// Process rows whose expiry is older than their own retention.
     pub processes: u64,
-    /// Catalogs unreferenced for 30 days that no process row references;
-    /// their entries go with them.
+    /// Catalogs with no process rows and no heartbeat for 30 days.
+    /// Their entries go with them.
     pub catalogs: u64,
 }
 
@@ -30,8 +30,28 @@ impl ServingStore {
     /// transaction. Skips locked rows and honors each row’s retention period after expiry.
     pub async fn prune(&self, limit: PruneLimit, deadline: Instant) -> Result<Pruned, StoreError> {
         self.atomically(deadline, async |sql| {
-            let processes = sqlx::query("DELETE FROM flags.flag_processes WHERE process_id IN (SELECT process_id FROM flags.flag_processes WHERE expires_at < clock_timestamp() - retention_seconds * interval '1 second' ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)")
-                .bind(limit.0).execute(sql.executor()).await?.rows_affected();
+            // The daily catalog sample can predate the final heartbeat. Each batch must
+            // preserve that evidence even if another batch retires an older process later.
+            let processes = sqlx::query(
+                "WITH due AS MATERIALIZED (
+                    SELECT p.process_id, p.manifest_digest, p.last_seen_at
+                    FROM flags.flag_processes p
+                    JOIN flags.flag_catalogs c ON c.manifest_digest = p.manifest_digest
+                    WHERE p.expires_at < clock_timestamp() - p.retention_seconds * interval '1 second'
+                    ORDER BY p.expires_at, p.process_id LIMIT $1
+                    FOR UPDATE OF p SKIP LOCKED FOR NO KEY UPDATE OF c SKIP LOCKED
+                ), remembered AS (
+                    UPDATE flags.flag_catalogs c SET last_referenced_at = d.latest
+                    FROM (SELECT manifest_digest, max(last_seen_at) AS latest
+                          FROM due GROUP BY manifest_digest) d
+                    WHERE c.manifest_digest = d.manifest_digest AND c.last_referenced_at < d.latest
+                )
+                DELETE FROM flags.flag_processes p USING due WHERE p.process_id = due.process_id",
+            )
+            .bind(limit.0)
+            .execute(sql.executor())
+            .await?
+            .rows_affected();
             let catalogs = sqlx::query("DELETE FROM flags.flag_catalogs WHERE manifest_digest IN (SELECT c.manifest_digest FROM flags.flag_catalogs c WHERE c.last_referenced_at < clock_timestamp() - interval '30 days' AND NOT EXISTS (SELECT FROM flags.flag_processes p WHERE p.manifest_digest = c.manifest_digest) ORDER BY c.last_referenced_at LIMIT $1 FOR UPDATE SKIP LOCKED)")
                 .bind(limit.0).execute(sql.executor()).await?.rows_affected();
             Ok(Pruned { processes, catalogs })

@@ -90,6 +90,7 @@ TARGETS = {
         "swallowed_sql_error_and_application_error_are_terminal",
         "deferred_and_transport_commit_failures_are_unconfirmed",
         "unpolled_consuming_scopes_retire_the_owner",
+        "operation_interrupt_retires_and_keeps_any_observed_rejection",
         "cancelled_application_operation_and_snapshot_retire",
         "panicking_scope_retires_the_owner",
         "snapshot_is_coherent_read_only_and_normalized",

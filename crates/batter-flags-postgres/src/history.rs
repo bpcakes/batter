@@ -8,7 +8,7 @@ macro_rules! audit {
     ($tail:literal) => {
         concat!(
             "SELECT version, publication_id, flag_name, operation, actor, reason, guard, recorded_by::text, \
-             recorded_at, before_state, after_state FROM flags.flag_audit ",
+             recorded_at, before_state::text AS before_state, after_state::text AS after_state FROM flags.flag_audit ",
             $tail
         )
     };
@@ -97,9 +97,9 @@ impl HistoryEntry {
             recorded_by: r.try_get("recorded_by")?,
             recorded_at: r.try_get("recorded_at")?,
             before: r
-                .try_get::<Option<serde_json::Value>, _>("before_state")?
-                .map(StoredState),
-            after: StoredState(r.try_get("after_state")?),
+                .try_get::<Option<&str>, _>("before_state")?
+                .map(StoredState::from_jsonb),
+            after: StoredState::from_jsonb(r.try_get("after_state")?),
         })
     }
 }

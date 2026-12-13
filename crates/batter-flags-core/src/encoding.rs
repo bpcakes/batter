@@ -1,25 +1,45 @@
 use std::borrow::Cow;
 
-use crate::decision::SwitchState;
+use crate::{Kind, SwitchState};
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Decoded<'a> {
+/// A syntactically valid row payload, before checking the catalog or settings.
+#[derive(Eq, PartialEq)]
+pub enum DecodedState<'a> {
+    /// The variant of a release or mode flag, possibly undeclared.
     Flag(Cow<'a, str>),
+    /// The recorded switch state.
     Switch(SwitchState),
 }
 
+/// Decode the original row text with the publication grammar. Returns `None`
+/// for an unknown encoding, a malformed row or the wrong payload kind.
+///
+/// ```
+/// use batter_flags_core::{Kind, SwitchState, low_level::{DecodedState, decode_state}};
+/// let row = r#"{"encoding":1,"switch":"engaged"}"#;
+/// assert!(matches!(decode_state(Kind::Switch, row), Some(DecodedState::Switch(SwitchState::Engaged))));
+/// assert!(decode_state(Kind::Release, row).is_none());
+/// ```
+pub fn decode_state(kind: Kind, text: &str) -> Option<DecodedState<'_>> {
+    let expect = match kind {
+        Kind::Switch => Expect::Switch,
+        Kind::Release | Kind::Mode => Expect::Flag,
+    };
+    decode(text, expect).ok()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Expect {
+enum Expect {
     Flag,
     Switch,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct Undecodable;
+struct Undecodable;
 
 // JSONB normalizes whitespace and member order. Encoding v1 still rejects duplicate members
 // that a map decoder could silently overwrite.
-pub(crate) fn decode(text: &str, expect: Expect) -> Result<Decoded<'_>, Undecodable> {
+fn decode(text: &str, expect: Expect) -> Result<DecodedState<'_>, Undecodable> {
     Scanner { text, at: 0 }.state(expect)
 }
 
@@ -87,7 +107,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn state(mut self, expect: Expect) -> Result<Decoded<'a>, Undecodable> {
+    fn state(mut self, expect: Expect) -> Result<DecodedState<'a>, Undecodable> {
         let payload_name = match expect {
             Expect::Flag => "variant",
             Expect::Switch => "switch",
@@ -123,10 +143,10 @@ impl<'a> Scanner<'a> {
         }
         let payload = members.finish()?;
         match expect {
-            Expect::Flag => Ok(Decoded::Flag(payload)),
+            Expect::Flag => Ok(DecodedState::Flag(payload)),
             Expect::Switch => match &*payload {
-                "engaged" => Ok(Decoded::Switch(SwitchState::Engaged)),
-                "released" => Ok(Decoded::Switch(SwitchState::Released)),
+                "engaged" => Ok(DecodedState::Switch(SwitchState::Engaged)),
+                "released" => Ok(DecodedState::Switch(SwitchState::Released)),
                 _ => Err(Undecodable),
             },
         }
@@ -238,15 +258,15 @@ mod tests {
 
     fn flag(text: &str) -> Result<String, Undecodable> {
         match decode(text, Expect::Flag)? {
-            Decoded::Flag(variant) => Ok(variant.into_owned()),
-            Decoded::Switch(_) => unreachable!("a flag decode yields a flag"),
+            DecodedState::Flag(variant) => Ok(variant.into_owned()),
+            DecodedState::Switch(_) => unreachable!("a flag decode yields a flag"),
         }
     }
 
     fn switch(text: &str) -> Result<SwitchState, Undecodable> {
         match decode(text, Expect::Switch)? {
-            Decoded::Switch(state) => Ok(state),
-            Decoded::Flag(_) => unreachable!("a switch decode yields a switch"),
+            DecodedState::Switch(state) => Ok(state),
+            DecodedState::Flag(_) => unreachable!("a switch decode yields a switch"),
         }
     }
 

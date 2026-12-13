@@ -52,6 +52,17 @@ events are retained. To reconcile a proposed identity directly, pass it to
 their own snapshot. A `ProcessPresence` heartbeats and stops only through the
 store that issued it. Only explicit fields expose actor, reason and row images. Default diagnostics do not print them.
 
+Listings and history read each state and audit image separately.
+`StoredState::value()` returns an object for a decoded image. For decimals,
+integers outside the `i64` and `u64` ranges, decoder-reserved markers or
+images beyond the decoder's limits it returns the complete PostgreSQL JSONB
+text as a string. An absent before-image remains `None`.
+The row's presence, revision guard, write ID and history position survive
+either representation. Writes and invariant checks use the same
+[`low_level::decode_state`](../batter-flags-core/src/encoding.rs) on the
+original row text as publication. An unreadable target is refused even for
+a no-op. A governor with an unreadable row can retain either switch state.
+
 ## Presence, prune and the fleet view (T-13)
 
 A `ProcessPresence` holds what does not change between heartbeats: a process id
@@ -59,9 +70,13 @@ minted for it, its application, environment and build labels, its catalog as a
 `CatalogPublication`, the revisions it resolved and its `Cadence` (liveness and
 retention, whole seconds from 1 s to 24 h). It is made from the store that
 heartbeats it (`ProcessPresence::new(&store, ...)`), and
-`presence.heartbeat(&report, deadline)` runs one READ COMMITTED transaction: it takes a key-share lock on the stored
-catalog, inserting the catalog and its entries only when none is stored, refreshes
-the catalog's reference at most once a day, and upserts the process row with a
+`presence.heartbeat(&report, deadline)` runs one READ COMMITTED transaction.
+It checks the schema revision before using the publication column and locks
+any previous process row. If a prune is deleting that row, renewal waits for
+the deletion to settle before sampling the server clock, even when it must
+insert the row again. It takes a key-share lock on the stored catalog and inserts the catalog and its entries
+only when none is stored. Heartbeats refresh the catalog's reference at most
+once a day and upsert the process row with a
 server-clock expiry and the row's own cadence. A heartbeat never clears a stop;
 `presence.stop(deadline)` consumes the presence, records the stop and leaves the
 expiry alone. Neither is audited or retried, so
@@ -69,15 +84,18 @@ an unknown commit is `ErrorClass::CommitUnknown` and the next heartbeat restates
 presence.
 
 `prune(PruneLimit, deadline)` deletes, with `FOR UPDATE SKIP LOCKED`, process rows
-whose expiry is older than the server clock minus their own retention, then
-catalogs unreferenced for 30 days that no process row references. A heartbeat
+whose expiry is older than the server clock minus their own retention. Each
+batch preserves the latest `last_seen_at` of the rows it removes when that
+heartbeat is newer than the catalog's daily sample. Catalog deletion requires
+both 30 days since the last heartbeat and no remaining process rows. A heartbeat
 waiting on a prune's lock publishes its catalog again once the delete commits.
 
 `fleet` and `fleet_declaring(&key)` read every process row (or every declarer of
 a key) with the head in one read-only snapshot, each as `ProcessState::{Live,
 Silent, Stopped}`. `PooledStore::rollout(write_id, deadline)` checks the requested audit event in that same snapshot and returns `WriteAbsent` if it was lost or replaced. For each Live process, its control-plane counter must fall between the requested
 version and the current head, and its publication identity must match the
-immutable event at that counter in this database. A version reused after a
+immutable event at that counter in this database. A reader can skip the target
+version and confirm a later publication. A version reused after a
 restore can describe a different write. Version-only reports, including those
 from older processes, remain pending. `heartbeat_observed` accepts the
 `Publication` from an accepted primary read through `HeartbeatSnapshot::Published`.
@@ -106,43 +124,62 @@ start, before its first statement takes the REPEATABLE READ snapshot, and a
 write reads its key's declarations, declarers and their catalogs in one
 statement at that statement's `statement_timestamp()`. A heartbeat renewed
 after the snapshot therefore never makes a continuously Live process read
-Silent, and a build published mid-write is judged by every check or none. Both block incompatible writes and archive; only Live
-counts for `Written`. Stopped declarers yield `NoLiveDeclarer`, unreferenced
-retained catalogs yield `Orphaned`, and explicit writes without any retained
-catalog yield `NeverDeclared`.
+Silent, and a build published mid-write is judged by every check or none.
+Live and Silent declarers block incompatible writes and archive. A recorded
+stop or pruning the row clears that process's block. Expiry plus retention
+only makes a row eligible for pruning. Only Live
+counts for `Written`. With no Live declarer, a Silent or Stopped declarer
+yields `NoLiveDeclarer`. If only unreferenced catalogs declare the key, the
+basis is `Orphaned`. `NeverDeclared` means no retained catalog declares the
+key at the time of the mutation. It also covers archiving or restoring a
+row after pruning its last declaration. A changing `Write::set` or
+`Write::kill` still requires a retained declaration even for an existing row.
+
+For an unstored key, listings take the kind and value type of the declaring
+catalog with the latest heartbeat, breaking ties by manifest digest. First
+writes prefer a Live or Silent declarer and otherwise use that same ordering.
+Both queries compare each catalog's recorded timestamp with the latest
+heartbeat still in its process rows. Pruning a batch preserves that order.
 
 The bump takes the counter to one above the larger of the head and the highest
 version any Live process reports from the control plane; a persisted-file or
 not-loaded heartbeat does not count, and neither does a report at or beyond
 `MAX_VERSION_JUMP` (1,000,000) above the head, which is the widest step the
-counter guard accepts from any writer. After a point-in-time restore or a
-failover to an older head, a write made once the running processes have
-heartbeated against the restored database is therefore numbered above the
-fleet, and those processes, which refuse the lower head and keep serving what
-they had, apply it at their next refresh without a restart. The restored
-presence rows hold restore-point versions until then, so an earlier write is
-numbered one above the head and running processes refuse it as `Regressed`.
-No write is refused for a store behind its fleet, and state lost between the
-restored head and the fleet's version is not recovered.
+counter guard accepts from any writer. After a restore the write may see only
+some of the current heartbeats. Each reader compares the result with its own
+last control-plane publication. A lower version is `Regressed`, a higher one
+applies and an equal one confirms the current history only if its row digest
+matches. A different digest gives `DigestDrift`. Lost writes stay lost.
 
-Recovering a fleet ahead of a restored store, in short (the
-[operations runbook](docs/operations.md#restore-or-fail-over-the-flags-database)
-has the full procedure):
+Check history, fresh heartbeats and `fleet --write VERSION/UUID` before
+making another change. A reader that already confirmed the restored state
+needs no additional write. See the
+[recovery procedure](docs/operations.md#restore-or-fail-over-the-flags-database)
+for readers still ahead or reporting drift.
 
-1. Wait at least one heartbeat interval, then confirm with `batter-flags fleet`
-   that Live processes report `control_plane` versions above the restored head.
-2. Make an audited write. If it answers `unchanged`, the restored store already
-   holds that state and nothing was written: make a change that does write.
-3. Check the rollout with the write ID from the acknowledged recovery write.
-4. A fleet at or beyond `MAX_VERSION_JUMP` above the restored head does not
-   converge by writing; restart its processes.
+The writer compares holds before and after each change for each catalog,
+process kind and combination of retained switch states. `Deferral.unmet`
+and `Refusal::InvariantUnmet` list possible new holds and a continuing hold
+on the written flag. Both omit continuing holds on other flags. `Deferral`
+also reports possible overrides and counts unjudged catalogs.
 
-A written outcome's `Deferral` names what processes will not serve as written
-yet: each hold the write accepted, each engaged governing kill switch, each
-catalog it could not judge, and `flip`, `Coordinated` when a retained catalog
-declares the key's flips coordinated. Such a flip, a write or a restore, is
-written only under a policy that accepts a rolling flip; `WritePolicy::STRICT`
-refuses it.
+For an unreadable governing switch, the
+writer checks both states a process could retain. If more than four
+governing switches in a catalog have rows the writer cannot decode, the
+writer leaves that catalog unjudged. A process may still be serving a
+snapshot from before those writes. `overridden_by` combines possible overrides
+from the judged catalogs. Builds can disagree about which switch governs a
+flag, and some or all processes may have retained a released state. The same
+uncertainty applies to `unmet` when an invariant depends on a governed flag.
+The writer records the basis at each judgement. If an earlier hold substituted
+a code default for either flag, the later basis is `CodeDefault` even when
+both stored rows exist.
+
+For a flag write or restore, `WritePolicy::STRICT` refuses those holds and
+unjudged catalogs. Changing or restoring a switch can report new holds
+without triggering either refusal. For both flags and switches, strict
+policy refuses a flip that a retained catalog marks `Coordinated`. Archive
+skips both checks.
 
 The counter and audit versions follow commit order. They have no allocation gaps
 except the one a write after such a restore leaves below itself.
@@ -151,7 +188,7 @@ not increase,
 unpaired counter advances at COMMIT, state deletion, audit mutation and table
 truncation. Trigger functions are SECURITY DEFINER with a fixed safe search path,
 qualified table resolution and no PUBLIC execute grant. Their errors are static.
-A write notifies nobody: processes see it at their next refresh. The application's
+Readers poll the current state and can skip intermediate writes. The application's
 declared settings floor remains the outage containment mechanism.
 
 `Uncertain` retains native `batter-sqlx::CommitUnconfirmed` or a commit-phase
@@ -165,9 +202,18 @@ body; local retirement is not acknowledgement of server-session termination.
 
 `PooledStore::submit` and `submit_with_interrupt` accept an interrupt that
 ends the write with `ErrorClass::Interrupted` until COMMIT is sent and never
-after. `submit_with_interrupt` borrows a `WriteInterrupt`, so one signal can
+after. This includes the wait for rollback of a no-op, refusal or failed
+preparation. An interrupt retires the connection without claiming rollback
+acknowledgement. `RollbackFailure` retains both a preparation error and an
+interrupted cleanup, including an interruption during savepoint recovery.
+`submit_with_interrupt` borrows a `WriteInterrupt`, so one signal can
 also stop the command's later reads: a request is retained once seen, and a
 dropped sender disables every later wait. `submit` wraps a one-shot receiver.
+
+While the write holds the counter lock, invariant replay yields between
+catalogs and between the before and after judgments for each process kind.
+Interrupts and deadlines are cooperative. Parsing one manifest and running
+one judgment are synchronous, so neither has a hard latency bound.
 
 The current Batter atomic/snapshot owners retire even after acknowledged success
 or rollback. This store retains that policy instead of adding a second pooling
@@ -237,7 +283,9 @@ migration login, stay the application's to configure: do not name such a role
 The migrator owns tables and functions. Serving writer logins must be non-owner,
 non-superuser and unable to set `session_replication_role`. They need schema
 USAGE, SELECT on control/state/catalog/entry/process tables, UPDATE(version) on
-control and INSERT/UPDATE on state; history readers additionally need SELECT on
+control and INSERT/UPDATE on state. Writers also need
+`SELECT (version, publication_id) ON flags.flag_audit` to validate revision
+guards and return the new write ID. History readers need broader SELECT on
 audit. Every operator read first reads control's `schema_revision` (with
 `singleton`) for its guard; `batter_flags::grants` lists each operation's exact
 privileges. They receive **no** INSERT/UPDATE/DELETE on audit, no schema CREATE, and
@@ -245,6 +293,13 @@ no ownership membership. Database owners/superusers/replica-mode sessions are
 outside the guard claims. Schema creation does not grant application roles;
 fixture setup does, and the later adapter grants inventory owns production
 selection. No new process-registration API is introduced here.
+
+Before upgrading an existing serving login, reapply the serving grant fragment.
+Pruning, audited writes and catalog reads need
+`SELECT (last_seen_at) ON flags.flag_processes`. The combined CLI role
+already reads this column for fleet reports. A standalone
+presence login also needs `SELECT (singleton, schema_revision) ON flags.flag_control`,
+which the registered loader already has.
 
 ## Verification
 

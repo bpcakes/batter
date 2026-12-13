@@ -135,13 +135,12 @@ async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks(
             _ => panic!("unexpected shared vector shape"),
         };
         f.seed(key_name, kind, value_type, "live").await;
-        let state: serde_json::Value =
-            serde_json::from_str(vector["text"].as_str().unwrap()).unwrap();
+        let state = vector["text"].as_str().unwrap();
         let mut tx = f.pool.begin().await.unwrap();
         sqlx::raw_sql("SELECT set_config('batter_flags.actor','fixture',true),set_config('batter_flags.reason','reader vector',true),set_config('batter_flags.guard','unconditional',true); UPDATE flags.flag_control SET version=version+1;")
             .execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) VALUES ($1,$2,$3,$4,1,1)")
-            .bind(key_name).bind(kind).bind(value_type).bind(&state).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version) VALUES ($1,$2,$3,$4::text::jsonb,1,1)")
+            .bind(key_name).bind(kind).bind(value_type).bind(state).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         assert_held(&f).await;
         for phase in [RowPhase::Active, RowPhase::Archived] {
@@ -182,20 +181,87 @@ async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks(
                     .unwrap(),
                 audit
             );
-            assert_eq!(
-                sqlx::query_scalar::<_, serde_json::Value>(
-                    "SELECT state FROM flags.flag_state WHERE name=$1"
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT state = $2::text::jsonb FROM flags.flag_state WHERE name=$1"
                 )
                 .bind(key_name)
+                .bind(state)
                 .fetch_one(&f.pool)
                 .await
-                .unwrap(),
-                state
+                .unwrap()
             );
         }
         f.close().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn object_payloads_cannot_satisfy_scalar_writes_or_be_archived() {
+    for (name, kind, value_type, member, payload, request) in [
+        (
+            "checkout_halt",
+            "switch",
+            "switch",
+            "switch",
+            "engaged",
+            Write::kill(key("checkout_halt"), SwitchState::Engaged, change(None)),
+        ),
+        (
+            "fast_path",
+            "release",
+            "toggle",
+            "variant",
+            "on",
+            set("fast_path", "on", None),
+        ),
+    ] {
+        let f = Fixture::migrated().await;
+        f.seed(name, kind, value_type, "live").await;
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "SELECT set_config('batter_flags.actor','fixture',true),
+                    set_config('batter_flags.reason','object payload',true),
+                    set_config('batter_flags.guard','unconditional',true);
+             UPDATE flags.flag_control SET version = 1",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version)
+            VALUES ($1,$2,$3,jsonb_build_object('encoding',1,$4::text,
+                jsonb_build_object('$serde_json::private::RawValue',to_jsonb($5::text)::text)),1,1)")
+            .bind(name).bind(kind).bind(value_type).bind(member).bind(payload)
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_held(&f).await;
+        for outcome in [
+            f.store.write(request, deadline()).await.unwrap(),
+            f.store
+                .archive(Archive::new(key(name), change(None)), deadline())
+                .await
+                .unwrap(),
+        ] {
+            assert!(
+                matches!(outcome, WriteOutcome::Refused(Refusal::UnknownRowEncoding)),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(f.head().await, 1);
+        let Stored::Active(image) = f.store.key(&key(name), deadline()).await.unwrap().stored
+        else {
+            panic!("expected original row");
+        };
+        let raw: String = sqlx::query_scalar("SELECT state::text FROM flags.flag_state")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(image.value().as_str(), Some(raw.as_str()));
+        f.close().await;
+    }
+}
+
 enum RowPhase {
     Active,
     Archived,

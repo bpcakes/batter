@@ -2,30 +2,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use batter_flags_core::{
     FlagKey, FlagStanding, InvariantHold, InvariantRule, Manifest, ManifestEntry, SafeState,
-    SwitchState,
+    SwitchState, low_level::DecodedState,
 };
 use batter_sqlx::PgScopedSql;
 use sqlx::Row;
 
-use crate::StoreError;
+use crate::{StoreError, state::Shape};
 
 /// What the flags of an unmet invariant were judged by.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Basis {
     /// Both flags by their stored rows or the write itself.
     StoredRows,
-    /// At least one flag by its code default: no stored row of it is
-    /// served, or an engaged governing switch overrides it. A process serves
-    /// its declared base there, which its settings can set otherwise.
+    /// The writer used a code default for at least one flag because of a missing
+    /// or unusable row, an engaged governor or an earlier invariant hold.
+    /// A process's settings or retained switch state can give it a different value.
     CodeDefault,
 }
 
-/// A flag the write would newly hold in processes whose kind owns both flags
-/// of an invariant the write leaves unmet; the held flag serves its declared
-/// base until the invariant is met.
+/// A possible invariant hold in a process kind that owns both flags.
+/// A process that finds the invariant unmet serves the held flag's
+/// declared base until the invariant is met.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct UnmetInvariant {
-    /// The flag held.
+    /// The flag that may be held.
     pub held: FlagKey,
     /// The relation.
     pub rule: InvariantRule,
@@ -41,28 +41,27 @@ pub struct UnmetInvariant {
     pub basis: Basis,
 }
 
-/// Why processes will not serve a write as written for now, judged in the
-/// write's transaction. Empty when nothing stored stands in its way.
+/// What may delay or override a write, judged in its transaction across the
+/// possible states of switches that processes hold.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Deferral {
-    /// The flags the write would newly hold, sorted. The written flag is
-    /// listed whenever it would be held, even if it already was.
+    /// Possible new holds, sorted. The written flag is also listed if it
+    /// could remain held. A hold may depend on a retained switch state.
     pub unmet: Vec<UnmetInvariant>,
-    /// The kill switches that govern the written flag and are engaged by
-    /// their stored row or their safe state, sorted: processes serve the
-    /// flag's code default until each is released.
+    /// Sorted switches that may override the flag in at least one declaring catalog.
+    /// A process that cannot read a switch's row may retain a released state
+    /// even when another process retains an engaged one.
     pub overridden_by: Vec<FlagKey>,
     /// Catalogs of Live or Silent declarers nothing of which was judged, by
     /// cause; `None` when every such catalog was judged.
     pub unjudged: Option<UnjudgedCatalogs>,
-    /// Whether a retained catalog requires coordination. A write that accepts this flip reaches
-    /// processes poll by poll, even for a coordinated key.
+    /// Whether a retained catalog requires coordination. Processes poll independently
+    /// even when the writer accepts a coordinated flip.
     pub flip: crate::Coordination,
 }
 
-/// Counts running catalogs the writer could not evaluate. A newer writer may decode a newer
-/// manifest. More than four held governors require compatible switch writes to reduce the
-/// combinations.
+/// Counts catalogs of Live or Silent declarers whose invariants the writer could not evaluate.
+/// Neither count tells which switches a process has read or held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnjudgedCatalogs {
     undecodable: usize,
@@ -82,7 +81,8 @@ impl UnjudgedCatalogs {
         self.undecodable
     }
 
-    /// Decoded catalogs with more than four held governing switches.
+    /// Decoded catalogs where more than four governing switches have stored rows
+    /// this writer cannot decode against their declarations.
     pub fn held_governors(self) -> usize {
         self.held_governors
     }
@@ -101,6 +101,13 @@ pub(crate) enum Written<'a> {
 }
 
 const MAX_HELD_GOVERNORS: usize = 4;
+const REPLAY_BATCH: usize = 256;
+
+#[derive(Default)]
+struct Predictions {
+    unmet: BTreeSet<UnmetInvariant>,
+    overridden_by: BTreeSet<FlagKey>,
+}
 
 pub(crate) async fn judge(
     sql: &mut PgScopedSql<'_>,
@@ -108,24 +115,22 @@ pub(crate) async fn judge(
     written: Written<'_>,
     manifests: &[String],
 ) -> Result<Deferral, StoreError> {
-    let mut deferral = Deferral::default();
+    let mut predictions = Predictions::default();
     let (mut undecodable, mut held_governors) = (0, 0);
-    let manifests: Vec<Manifest> = manifests
-        .iter()
-        .filter_map(|manifest| {
-            let decoded = serde_json::from_str(manifest).ok();
-            if decoded.is_none() {
-                undecodable += 1;
-            }
-            decoded
-        })
-        .collect();
-    let names: BTreeSet<String> = manifests
-        .iter()
-        .flat_map(|manifest| manifest.flags().iter().map(|e| e.key().as_str().to_owned()))
-        .collect();
+    let mut decoded = Vec::new();
+    let mut names = BTreeSet::new();
+    for manifest in manifests {
+        tokio::task::yield_now().await;
+        let Ok(manifest) = serde_json::from_str::<Manifest>(manifest) else {
+            undecodable += 1;
+            continue;
+        };
+        names.extend(manifest.flags().iter().map(|e| e.key().as_str().to_owned()));
+        decoded.push(manifest);
+    }
     let rows = Rows(stored(sql, names.into_iter().collect()).await?);
-    for manifest in &manifests {
+    for manifest in &decoded {
+        tokio::task::yield_now().await;
         // Each process can retain a different last state for each held governor. Check every
         // possible combination.
         let held: BTreeSet<&FlagKey> = manifest
@@ -150,24 +155,24 @@ pub(crate) async fn judge(
                 .filter(|(bit, _)| subset & (1 << bit) != 0)
                 .map(|(_, switch)| *switch)
                 .collect();
-            judge_catalog(manifest, &rows, key, written, &engaged, &mut deferral);
+            judge_catalog(manifest, &rows, key, written, &engaged, &mut predictions).await;
         }
     }
-    deferral.unjudged = UnjudgedCatalogs::new(undecodable, held_governors);
-    deferral.unmet.sort();
-    deferral.unmet.dedup();
-    deferral.overridden_by.sort();
-    deferral.overridden_by.dedup();
-    Ok(deferral)
+    Ok(Deferral {
+        unjudged: UnjudgedCatalogs::new(undecodable, held_governors),
+        unmet: predictions.unmet.into_iter().collect(),
+        overridden_by: predictions.overridden_by.into_iter().collect(),
+        ..Deferral::default()
+    })
 }
 
-fn judge_catalog(
+async fn judge_catalog(
     manifest: &Manifest,
     rows: &Rows,
     key: &FlagKey,
     written: Written<'_>,
     engaged: &BTreeSet<&FlagKey>,
-    deferral: &mut Deferral,
+    predictions: &mut Predictions,
 ) {
     for kind in manifest.process_kinds() {
         let before = Judged::new(manifest, rows, None, engaged);
@@ -177,61 +182,86 @@ fn judge_catalog(
             .into_iter()
             .map(|hold| hold.held)
             .collect();
+        // The transaction owner can observe interruption or expiry only between polls.
+        tokio::task::yield_now().await;
         let after = Judged::new(manifest, rows, Some((key, written)), engaged);
-        for hold in manifest
-            .invariant_holds(kind, |entry| after.standing(entry))
-            .holds
-        {
+        let mut published = BTreeSet::new();
+        let judgement = manifest.invariant_holds(kind, |entry| {
+            let standing = after.standing(entry)?;
+            if matches!(standing, FlagStanding::Published { .. }) {
+                published.insert(entry.key());
+            }
+            Some(standing)
+        });
+        for (index, hold) in judgement.holds.into_iter().enumerate() {
+            if index > 0 && index.is_multiple_of(REPLAY_BATCH) {
+                tokio::task::yield_now().await;
+            }
+            let basis =
+                if published.contains(&hold.flag) && published.contains(hold.invariant.other()) {
+                    Basis::StoredRows
+                } else {
+                    Basis::CodeDefault
+                };
+            // Even a pre-existing hold substitutes the default for all later judgements.
+            published.remove(&hold.held);
             if hold.held == *key || !held_before.contains(&hold.held) {
-                deferral.unmet.push(after.unmet(hold));
+                predictions
+                    .unmet
+                    .insert(UnmetInvariant::from_hold(hold, basis));
             }
         }
+        tokio::task::yield_now().await;
     }
     if let (Written::Flag(variant), Some(entry)) = (written, manifest.flag(key.as_str()))
         && let Some(switch) = entry.governed_by()
         && entry.default_variant() != Some(variant)
         && Judged::new(manifest, rows, None, engaged).engaged(switch)
     {
-        deferral.overridden_by.push(switch.clone());
+        predictions.overridden_by.insert(switch.clone());
     }
 }
 
 struct Rows(BTreeMap<String, StoredValue>);
 
-struct StoredValue {
-    kind: String,
-    value_type: String,
-    state: Option<serde_json::Value>,
+enum StoredValue {
+    Flag { shape: Shape, variant: String },
+    Switch(SwitchState),
+    Undecodable,
+}
+
+impl StoredValue {
+    fn decode(kind: &str, value_type: &str, text: &str) -> Self {
+        let Ok(shape) = Shape::from_tags(kind, value_type) else {
+            return Self::Undecodable;
+        };
+        match shape.decode(text) {
+            Some(DecodedState::Flag(variant)) => Self::Flag {
+                shape,
+                variant: variant.into_owned(),
+            },
+            Some(DecodedState::Switch(state)) => Self::Switch(state),
+            None => Self::Undecodable,
+        }
+    }
 }
 
 impl Rows {
     fn read(&self, entry: &ManifestEntry) -> Read<'_> {
-        let Some(row) = self.0.get(entry.key().as_str()) else {
-            return Read::Absent;
-        };
-        Self::decode(row, entry).unwrap_or(Read::Undecodable)
-    }
-
-    fn decode<'r>(row: &'r StoredValue, entry: &ManifestEntry) -> Option<Read<'r>> {
-        if row.kind != entry.kind().as_str() || row.value_type != entry.value_type().as_str() {
-            return None;
-        }
-        let fields = row.state.as_ref()?.as_object()?;
-        if fields.len() != 2 || fields.get("encoding")?.as_u64() != Some(1) {
-            return None;
-        }
-        if let Some(variant) = fields.get("variant") {
-            let variant = variant.as_str()?;
-            return entry
-                .variants()
-                .iter()
-                .any(|declared| declared == variant)
-                .then_some(Read::Flag(variant));
-        }
-        match fields.get("switch")?.as_str()? {
-            "engaged" => Some(Read::Switch(SwitchState::Engaged)),
-            "released" => Some(Read::Switch(SwitchState::Released)),
-            _ => None,
+        let tags = (entry.kind().as_str(), entry.value_type().as_str());
+        match self.0.get(entry.key().as_str()) {
+            None => Read::Absent,
+            Some(StoredValue::Flag { shape, variant })
+                if shape.tags() == tags && entry.variants().binary_search(variant).is_ok() =>
+            {
+                Read::Flag(variant)
+            }
+            Some(StoredValue::Switch(state)) if Shape::Switch.tags() == tags => {
+                Read::Switch(*state)
+            }
+            Some(StoredValue::Flag { .. } | StoredValue::Switch(_) | StoredValue::Undecodable) => {
+                Read::Undecodable
+            }
         }
     }
 }
@@ -265,12 +295,12 @@ impl<'a> Judged<'a> {
         }
     }
 
-    fn judged(&self, entry: &'a ManifestEntry) -> Option<(FlagStanding<'a>, Basis)> {
+    fn standing(&self, entry: &'a ManifestEntry) -> Option<FlagStanding<'a>> {
         let default = entry.default_variant()?;
         if let Some(switch) = entry.governed_by()
             && self.engaged(switch)
         {
-            return Some((FlagStanding::Fixed(default), Basis::CodeDefault));
+            return Some(FlagStanding::Fixed(default));
         }
         let served = match self.written {
             Some((key, Written::Flag(variant))) if key == entry.key() => Some(variant),
@@ -281,22 +311,19 @@ impl<'a> Judged<'a> {
             },
         };
         let served = served.filter(|variant| {
-            entry.only_in().is_none() && entry.variants().iter().any(|declared| declared == variant)
+            entry.only_in().is_none()
+                && entry
+                    .variants()
+                    .binary_search_by(|declared| declared.as_str().cmp(variant))
+                    .is_ok()
         });
         Some(match served {
-            Some(variant) => (
-                FlagStanding::Published {
-                    variant,
-                    base: default,
-                },
-                Basis::StoredRows,
-            ),
-            None => (FlagStanding::Fixed(default), Basis::CodeDefault),
+            Some(variant) => FlagStanding::Published {
+                variant,
+                base: default,
+            },
+            None => FlagStanding::Fixed(default),
         })
-    }
-
-    fn standing(&self, entry: &'a ManifestEntry) -> Option<FlagStanding<'a>> {
-        self.judged(entry).map(|(standing, _)| standing)
     }
 
     fn engaged(&self, key: &FlagKey) -> bool {
@@ -314,15 +341,11 @@ impl<'a> Judged<'a> {
             Read::Flag(_) | Read::Absent => entry.safe_state() == Some(SafeState::Engaged),
         }
     }
+}
 
-    fn unmet(&self, hold: InvariantHold) -> UnmetInvariant {
-        let basis = [&hold.flag, hold.invariant.other()]
-            .into_iter()
-            .filter_map(|key| self.manifest.flag(key.as_str()))
-            .filter_map(|entry| self.judged(entry).map(|(_, basis)| basis))
-            .max()
-            .unwrap_or(Basis::CodeDefault);
-        UnmetInvariant {
+impl UnmetInvariant {
+    fn from_hold(hold: InvariantHold, basis: Basis) -> Self {
+        Self {
             held: hold.held,
             rule: hold.invariant.rule(),
             flag: hold.flag,
@@ -349,15 +372,16 @@ async fn stored(
     .fetch_all(sql.executor())
     .await?;
     let mut stored = BTreeMap::new();
-    for row in rows {
-        stored.insert(
-            row.try_get("name")?,
-            StoredValue {
-                kind: row.try_get("kind")?,
-                value_type: row.try_get("value_type")?,
-                state: serde_json::from_str(row.try_get("state")?).ok(),
-            },
+    for (index, row) in rows.into_iter().enumerate() {
+        if index.is_multiple_of(REPLAY_BATCH) {
+            tokio::task::yield_now().await;
+        }
+        let value = StoredValue::decode(
+            row.try_get("kind")?,
+            row.try_get("value_type")?,
+            row.try_get("state")?,
         );
+        stored.insert(row.try_get("name")?, value);
     }
     Ok(stored)
 }
@@ -370,5 +394,94 @@ pub(crate) fn written(state: &serde_json::Value) -> Option<Written<'_>> {
         "engaged" => Some(Written::Switch(SwitchState::Engaged)),
         "released" => Some(Written::Switch(SwitchState::Released)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WriteInterrupt;
+    use batter_flags_core::{CatalogBuilder, SettingsPrefix, Toggle};
+
+    #[tokio::test]
+    async fn a_write_can_be_interrupted_between_process_kinds() {
+        let (mut builder, serving, _) = CatalogBuilder::new(
+            SettingsPrefix::new("FLAG_").expect("prefix"),
+            "serving",
+            "hosted",
+        )
+        .expect("catalog");
+        let worker = builder.process_kind("worker").expect("second kind");
+        let required = builder
+            .mode_flag("required", Toggle::Off)
+            .declare()
+            .expect("required");
+        let mut rows = Rows(BTreeMap::new());
+        for (name, kind) in [("frontend", &serving), ("background", &worker)] {
+            let flag = builder
+                .mode_flag(name, Toggle::Off)
+                .owned_only_by(kind)
+                .declare()
+                .expect("dependent");
+            builder
+                .requires(&flag, Toggle::On, &required, Toggle::On)
+                .expect("relation");
+        }
+        for name in ["required", "frontend", "background"] {
+            rows.0.insert(
+                name.into(),
+                StoredValue::Flag {
+                    shape: Shape::ModeToggle,
+                    variant: "on".into(),
+                },
+            );
+        }
+        let manifest = builder.build().manifest();
+        let key = FlagKey::new("required").expect("key");
+        let engaged = BTreeSet::new();
+        let mut predictions = Predictions::default();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut interrupt = WriteInterrupt::new(receive);
+        {
+            let replay = judge_catalog(
+                &manifest,
+                &rows,
+                &key,
+                Written::Flag("off"),
+                &engaged,
+                &mut predictions,
+            );
+            tokio::pin!(replay);
+            for _ in 0..2 {
+                tokio::select! {
+                    biased;
+                    () = &mut replay => panic!("replay did not yield after each judgement"),
+                    () = std::future::ready(()) => {}
+                }
+            }
+            send.send(()).expect("interrupt still armed");
+            tokio::select! {
+                biased;
+                () = interrupt.wait() => {}
+                () = &mut replay => panic!("second kind ran before interrupt"),
+            }
+        }
+        let held: Vec<_> = predictions
+            .unmet
+            .iter()
+            .map(|hold| hold.held.as_str())
+            .collect();
+        assert_eq!(held, ["frontend"], "only the first kind was judged");
+        let mut complete = Predictions::default();
+        judge_catalog(
+            &manifest,
+            &rows,
+            &key,
+            Written::Flag("off"),
+            &engaged,
+            &mut complete,
+        )
+        .await;
+        assert_eq!(complete.unmet.len(), 2, "each kind has its own new hold");
     }
 }

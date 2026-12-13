@@ -1,6 +1,6 @@
 use super::{Published, Record};
 use crate::{
-    decision::{Freshness, PrePublication},
+    decision::PrePublication,
     snapshot::Provenance,
     view::{SnapshotView, ViewError},
 };
@@ -35,14 +35,12 @@ impl crate::base::Base {
         recent: impl FnOnce(&C) -> bool,
     ) -> Result<SnapshotView, ViewError> {
         match record {
-            Record::Unpublished(unpublished) => Ok(self.not_loaded_view(
-                pre_publication,
-                if recent(&unpublished.registered) {
-                    Freshness::Fresh
-                } else {
-                    Freshness::Stale
-                },
-            )),
+            Record::Unpublished(_) if !record.belongs_to(&self.inner) => {
+                Err(ViewError::ForeignSnapshot)
+            }
+            Record::Unpublished(_) => {
+                Ok(self.not_loaded_view(pre_publication, record.freshness(recent)))
+            }
             Record::Published(published) => self.published_view(published, recent),
         }
     }

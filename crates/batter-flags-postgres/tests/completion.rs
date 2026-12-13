@@ -165,6 +165,8 @@ async fn deadline_during_commit_is_uncertain_and_retires() {
 }
 enum WireGate {
     DropCommitAck,
+    AwaitSavepointRelease(tokio::sync::oneshot::Sender<()>),
+    InterruptRollback(tokio::sync::oneshot::Sender<()>),
     AwaitRelease(ValidationResponse),
     AwaitRow(ValidationResponse),
     ForwardValidation(tokio::sync::oneshot::Sender<()>),
@@ -202,6 +204,15 @@ async fn withholding_proxy(
             server_read.read_exact(&mut payload).await.unwrap();
             gate = match (gate, header[0], payload.as_slice()) {
                 (WireGate::DropCommitAck, b'C', b"COMMIT\0") => break,
+                // Session normalization and savepoint recovery also send ROLLBACK.
+                (WireGate::AwaitSavepointRelease(sender), b'C', b"RELEASE\0") => {
+                    WireGate::InterruptRollback(sender)
+                }
+                (WireGate::InterruptRollback(sender), b'C', b"ROLLBACK\0") => {
+                    sender.send(()).unwrap();
+                    let _ = outgoing.await;
+                    return;
+                }
                 (WireGate::AwaitRelease(response), b'C', b"RELEASE\0") => {
                     WireGate::AwaitRow(response)
                 }
@@ -235,6 +246,72 @@ async fn withholding_proxy(
         .await
         .unwrap();
     (pool, proxy)
+}
+
+async fn interrupt_during_rollback(f: &Fixture) -> StoreError {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (pool, proxy) = withholding_proxy(
+        f.lease.database_url(),
+        WireGate::AwaitSavepointRelease(sender),
+    )
+    .await;
+    let store = PooledStore::new(pool.clone(), timing());
+    let result = store.submit(
+        Request::Write(write()),
+        WritePolicy::STRICT,
+        deadline(),
+        receiver,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(3), result)
+        .await
+        .expect("interruption must not wait for rollback acknowledgement")
+        .unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Interrupted);
+    tokio::time::timeout(Duration::from_secs(2), proxy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.size(), 0);
+    pool.close().await;
+    error
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn interrupt_during_noop_rollback_retires_without_reporting_an_acknowledged_noop() {
+    let f = Fixture::migrated().await;
+    assert!(matches!(
+        f.store.write(write(), deadline()).await.unwrap(),
+        WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version().get() == 1
+    ));
+    let error = interrupt_during_rollback(&f).await;
+    assert!(error.source().is_none());
+    assert_eq!(f.head().await, 1);
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn interrupt_during_error_rollback_retains_the_preparation_failure() {
+    let f = Fixture::new().await;
+    sqlx::query("CREATE SCHEMA flags")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(CREATE_FLAGS_SQL)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let error = interrupt_during_rollback(&f).await;
+    let failure = error
+        .source()
+        .unwrap()
+        .downcast_ref::<RollbackFailure>()
+        .unwrap();
+    assert_eq!(failure.operation().installed_schema_revision(), Some(1));
+    assert_eq!(failure.cleanup().class(), ErrorClass::Interrupted);
+    assert_eq!(f.head().await, 0);
+    f.close().await;
 }
 
 #[tokio::test]

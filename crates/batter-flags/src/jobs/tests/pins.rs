@@ -1,5 +1,7 @@
 use super::*;
-use batter_flags_core::{CivilDate, Expiry, PinRejection, Pinned, PinnedResolution, Toggle};
+use batter_flags_core::{
+    CivilDate, Expiry, Flag, PinOrigin, PinRejection, Pinned, PinnedResolution, Source, Toggle,
+};
 struct Check<F>(F);
 #[async_trait]
 impl<F: Fn(&JobFlags) + Send + Sync> FlagAwareHandler for Check<F> {
@@ -16,7 +18,9 @@ impl<F: Fn(&JobFlags) + Send + Sync> FlagAwareHandler for Check<F> {
         Ok(JobCompletion::success())
     }
 }
-fn pin_world() -> (
+fn pin_world(
+    safe: SafeState,
+) -> (
     Catalog,
     ProcessKind,
     ProcessKind,
@@ -30,7 +34,7 @@ fn pin_world() -> (
     let worker = b.process_kind("worker").unwrap();
     let other = b.process_kind("other").unwrap();
     let halt = b
-        .kill_switch("halt", SafeState::Released, StaleRule::HoldLastKnown)
+        .kill_switch("halt", safe, StaleRule::HoldLastKnown)
         .declare()
         .unwrap();
     let mode = b.mode_flag("mode", Toggle::Off).declare().unwrap();
@@ -49,8 +53,52 @@ fn pin_world() -> (
 }
 
 #[tokio::test]
+async fn an_ungated_job_replays_a_declared_pin_under_the_unpublished_governor() {
+    let (catalog, serving, _, _, _, _, release) = pin_world(SafeState::Released);
+    let mut source = BaseBuilder::new(catalog, serving).unwrap();
+    source.flag(release.key(), "on").unwrap();
+    let pin = source.finish().declared_view().pin(&release).unwrap();
+    assert!(matches!(pin.origin(), Some(PinOrigin::Declared { .. })));
+    assert_eq!(pin.variant(), Some("on"));
+
+    for safe in [SafeState::Engaged, SafeState::Released] {
+        let (catalog, _, worker, _, halt, _, release) = pin_world(safe);
+        let base = BaseBuilder::new(catalog, worker).unwrap().finish();
+        let (_writer, reader) = Reader::live(
+            base,
+            PrePublication::ServeDefaults,
+            Duration::from_secs(100),
+            Instant::now(),
+        );
+        let calls = AtomicUsize::new(0);
+        let check = Check(|flags: &JobFlags| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(matches!(
+                flags.switch(&halt).source(),
+                Source::NotLoaded { .. }
+            ));
+            let result = flags.resolve_pinned(&release, &pin);
+            match safe {
+                SafeState::Engaged => assert!(matches!(
+                    result, PinnedResolution::Overridden { decision, by }
+                        if decision.value() == Toggle::Off && by.as_str() == "halt"
+                )),
+                SafeState::Released => assert!(matches!(
+                    result, PinnedResolution::Honoured(decision)
+                        if decision.value() == Toggle::On && matches!(decision.source(), Source::Pinned { .. })
+                )),
+            }
+        });
+        invoke(&Flags::new(reader).flagged(check, recheck()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn pins_round_trip_cross_kind_override_refusal_and_explicit_fallback() {
-    let (catalog, serving, _, _, _, mode, release) = pin_world();
+    let (catalog, serving, _, _, _, mode, release) = pin_world(SafeState::Released);
     let source = TestFlags::builder(catalog, serving)
         .unwrap()
         .set(&mode, Toggle::On)
@@ -61,7 +109,7 @@ async fn pins_round_trip_cross_kind_override_refusal_and_explicit_fallback() {
         serde_json::from_value(serde_json::to_value(source.view().pin(&mode).unwrap()).unwrap())
             .unwrap();
     let pin = source.view().pin(&release).unwrap();
-    let (catalog, _, worker, _, _, mode, release) = pin_world();
+    let (catalog, _, worker, _, _, mode, release) = pin_world(SafeState::Released);
     let worker_flags = TestFlags::builder(catalog, worker)
         .unwrap()
         .build()
@@ -80,7 +128,7 @@ async fn pins_round_trip_cross_kind_override_refusal_and_explicit_fallback() {
             _ => panic!("wrong key honoured"),
         }
     }), recheck())).await.unwrap();
-    let (catalog, _, worker, _, halt, _, release) = pin_world();
+    let (catalog, _, worker, _, halt, _, release) = pin_world(SafeState::Released);
     let tripped = TestFlags::builder(catalog, worker)
         .unwrap()
         .engage(&halt)
@@ -89,7 +137,7 @@ async fn pins_round_trip_cross_kind_override_refusal_and_explicit_fallback() {
     invoke(&tripped.flags().flagged(Check(|flags: &JobFlags| {
         assert!(matches!(flags.resolve_pinned(&release, &pin), PinnedResolution::Overridden {decision, by} if decision.value() == Toggle::Off && by.as_str() == "halt"));
     }), recheck())).await.unwrap();
-    let (catalog, _, _, other, _, _, release) = pin_world();
+    let (catalog, _, _, other, _, _, release) = pin_world(SafeState::Released);
     let foreign_kind = TestFlags::builder(catalog, other).unwrap().build().unwrap();
     invoke(&foreign_kind.flags().flagged(
         Check(|flags: &JobFlags| {
@@ -102,7 +150,7 @@ async fn pins_round_trip_cross_kind_override_refusal_and_explicit_fallback() {
     ))
     .await
     .unwrap();
-    let (catalog, _, worker, _, _, mode, _) = pin_world();
+    let (catalog, _, worker, _, _, mode, _) = pin_world(SafeState::Released);
     let base = BaseBuilder::new(catalog, worker).unwrap().finish();
     let declared = Flags::new(Reader::declared(base));
     invoke(&declared.flagged(

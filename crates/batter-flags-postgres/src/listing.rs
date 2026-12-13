@@ -1,6 +1,5 @@
 use crate::{
-    ErrorClass, PooledStore, REQUIRED_SCHEMA_REVISION, RevisionGuard, StoreError, StoredState,
-    WriteId,
+    ErrorClass, PooledStore, RevisionGuard, StoreError, StoredState, WriteId,
     load::{snapshot_error, version},
 };
 use batter_flags_core::FlagKey;
@@ -65,7 +64,8 @@ pub enum Reference {
     Orphaned,
 }
 
-/// One key as an operator sees it.
+/// One key as an operator sees it. Catalog recency includes the latest
+/// heartbeat across remaining and pruned process rows, with ties by digest.
 #[derive(Clone, Debug)]
 pub struct KeyListing {
     /// The key.
@@ -107,15 +107,7 @@ impl PooledStore {
         sqlx::query("SELECT set_config('statement_timeout',$1,true), set_config('lock_timeout',$2,true), set_config('idle_in_transaction_session_timeout',$3,true)")
             .bind(statement).bind(lock).bind(idle).execute(sql.executor()).await?;
         self.refuse_standby(sql).await?;
-        let found: i32 =
-            sqlx::query_scalar("SELECT schema_revision FROM flags.flag_control WHERE singleton")
-                .fetch_one(sql.executor())
-                .await
-                .map_err(crate::errors::missing_schema)?;
-        if found < REQUIRED_SCHEMA_REVISION {
-            return Err(StoreError::schema_behind(found));
-        }
-        Ok(())
+        crate::store::require_schema(sql.executor()).await
     }
 
     /// Every key the store holds or a retained catalog declares, in key
@@ -145,17 +137,23 @@ impl PooledStore {
         let deadline = deadline.min(Instant::now() + self.timing.acquire);
         PgReadOnlySnapshot::inspect_until(&self.pool, deadline, async |sql| {
             self.read_guard(sql, deadline).await?;
-            sqlx::query("WITH declared AS ( \
+            // Prune moves heartbeat evidence from process rows to the catalog in batches.
+            // Rank by the same latest reference as the writer on either side of that move.
+            sqlx::query("WITH presence AS ( \
+                    SELECT manifest_digest, max(last_seen_at) AS latest \
+                    FROM flags.flag_processes GROUP BY manifest_digest \
+                ), declared AS ( \
                     SELECT e.key, \
                       bool_or(e.flip_discipline = 'coordinated') AS coordinated, \
                       min(e.expiry) AS expiry, \
-                      bool_or(EXISTS (SELECT FROM flags.flag_processes p WHERE p.manifest_digest = e.manifest_digest)) AS referenced, \
-                      (array_agg(e.kind ORDER BY c.last_referenced_at DESC, e.manifest_digest))[1] AS kind, \
-                      (array_agg(e.value_type ORDER BY c.last_referenced_at DESC, e.manifest_digest))[1] AS value_type \
+                      bool_or(p.manifest_digest IS NOT NULL) AS referenced, \
+                      (array_agg(e.kind ORDER BY greatest(c.last_referenced_at, p.latest) DESC, e.manifest_digest))[1] AS kind, \
+                      (array_agg(e.value_type ORDER BY greatest(c.last_referenced_at, p.latest) DESC, e.manifest_digest))[1] AS value_type \
                     FROM flags.flag_catalog_entries e JOIN flags.flag_catalogs c USING (manifest_digest) \
+                    LEFT JOIN presence p USING (manifest_digest) \
                     WHERE $1::text IS NULL OR e.key = $1 GROUP BY e.key) \
                 SELECT coalesce(s.name, d.key) AS key, coalesce(s.kind, d.kind) AS kind, coalesce(s.value_type, d.value_type) AS value_type, \
-                  s.state, s.updated_version, a.publication_id, s.archived_version IS NOT NULL AS archived, s.name IS NOT NULL AS stored, \
+                  s.state::text AS state, s.updated_version, a.publication_id, s.archived_version IS NOT NULL AS archived, s.name IS NOT NULL AS stored, \
                   d.key IS NOT NULL AS declared, coalesce(d.coordinated, false) AS coordinated, d.expiry::text AS expiry, \
                   coalesce(d.expiry < current_date, false) AS expired, coalesce(d.referenced, false) AS referenced \
                 FROM (SELECT * FROM flags.flag_state WHERE $1::text IS NULL OR name = $1) s FULL OUTER JOIN declared d ON d.key = s.name \
@@ -180,8 +178,8 @@ fn listing(row: &PgRow) -> Result<KeyListing, StoreError> {
         row.try_get::<bool, _>("archived")?,
     ) {
         (false, _) => Stored::Absent,
-        (true, false) => Stored::Active(StoredState(row.try_get("state")?)),
-        (true, true) => Stored::Archived(StoredState(row.try_get("state")?)),
+        (true, false) => Stored::Active(StoredState::from_jsonb(row.try_get("state")?)),
+        (true, true) => Stored::Archived(StoredState::from_jsonb(row.try_get("state")?)),
     };
     let declaration = if row.try_get::<bool, _>("declared")? {
         let expiry = match (

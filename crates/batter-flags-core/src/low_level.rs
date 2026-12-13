@@ -34,6 +34,7 @@ pub use crate::{
     base::{Base, BaseBuilder, BaseError, Resolution, ResolutionSource},
     candidate::{Candidate, CandidateRow},
     check::HandleRefusal,
+    encoding::{DecodedState, decode_state},
     published::{Disposition, Judged, Published, Publisher, Record, Restored, Unpublished},
     snapshot::{
         CarriedSwitch, ForeignSnapshot, HoldCause, Provenance, Snapshot, SnapshotRejection,

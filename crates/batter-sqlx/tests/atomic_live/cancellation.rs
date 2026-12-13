@@ -1,5 +1,57 @@
 use super::*;
-use batter_sqlx::PgReadOnlySnapshot;
+use batter_sqlx::{PgOperationError, PgReadOnlySnapshot};
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn operation_interrupt_retires_and_keeps_any_observed_rejection() -> Result {
+    let mut fixture = fixture().await?;
+    let body = async {
+        let deadline = || tokio::time::Instant::now() + support::LOCAL;
+        let (tx, previous) = transaction(&fixture.pool).await?;
+        let stopped = tx
+            .operation_until_or_interrupt::<(), sqlx::Error, _>(
+                deadline(),
+                std::future::ready("private signal"),
+                async |_| panic!("a ready interrupt must prevent the operation"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stopped,
+            PgOperationError::Interrupted("private signal")
+        ));
+        assert!(!format!("{stopped:?}").contains("private"));
+        fixture.retired.push(previous);
+        replacement(&fixture.pool, previous).await?;
+
+        let (tx, previous) = transaction(&fixture.pool).await?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let stopped = tx
+            .operation_until_or_interrupt(
+                deadline(),
+                async { receive.await.unwrap() },
+                async |_| {
+                    send.send("private signal").unwrap();
+                    Err::<(), _>(std::io::Error::other("private rejection"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!format!("{stopped} {stopped:?}").contains("private"));
+        assert_eq!(
+            std::error::Error::source(&stopped).unwrap().to_string(),
+            "private rejection"
+        );
+        assert!(matches!(stopped, PgOperationError::RecoveryInterrupted {
+            application, interrupt: "private signal",
+        } if application.to_string() == "private rejection"));
+        fixture.retired.push(previous);
+        replacement(&fixture.pool, previous).await?;
+        Ok(())
+    }
+    .await;
+    fixture.finish(body).await
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]

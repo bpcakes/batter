@@ -15,7 +15,7 @@ use tokio::time::Instant;
 pub enum ProcessState {
     /// Not stopped, and its heartbeat has not expired.
     Live,
-    /// Not stopped, but its heartbeat expired; kept until prune removes it.
+    /// Its heartbeat expired and there is no recorded stop.
     Silent,
     /// The process recorded its stop.
     Stopped,
@@ -147,19 +147,20 @@ pub enum Rollout {
     /// The requested audit event is absent from this history.
     /// Migration: exhaustive `Rollout` matches must handle `WriteAbsent`.
     WriteAbsent,
-    /// Every Live process applied the version.
+    /// Every Live process reports a confirmed publication at or above the target.
+    /// A process may have skipped the target version.
     Reached {
         /// How many Live processes there are.
         live: NonZeroUsize,
     },
-    /// At least one Live process lacks confirmation for this version.
+    /// At least one Live process lacks confirmation at or above the target.
     Pending {
-        /// Live processes that applied it.
+        /// Live processes reporting a confirmed publication at or above the target.
         reached: usize,
         /// Live processes without confirmation in this history, in build then process order.
         behind: Vec<ProcessId>,
     },
-    /// No process is Live, so nothing can be said to have applied it.
+    /// No process is Live to confirm rollout. Earlier application is possible.
     NoLiveProcess,
 }
 

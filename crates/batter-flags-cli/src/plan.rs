@@ -1,5 +1,5 @@
 use batter_flags_core::{FlagKey, SwitchState, Version};
-use batter_flags_postgres::{Archive, Request, Variant, Write, WritePolicy};
+use batter_flags_postgres::{Archive, Request, Variant, Write, WriteOutcome, WritePolicy};
 
 use crate::commands::{Command, Guard, KillState, ListFilter};
 
@@ -33,6 +33,20 @@ pub(crate) enum HistoryWindow {
 pub(crate) enum AfterWrite {
     Nothing,
     FloorWarning,
+}
+
+impl AfterWrite {
+    pub(crate) fn for_outcome(self, outcome: &WriteOutcome) -> Self {
+        match outcome {
+            // A process floor can keep a switch engaged even if the store already says released.
+            WriteOutcome::Written { .. }
+            | WriteOutcome::WrittenUndeclared { .. }
+            | WriteOutcome::Unchanged { .. } => self,
+            WriteOutcome::RevisionMismatch { .. }
+            | WriteOutcome::Refused(_)
+            | WriteOutcome::Uncertain { .. } => Self::Nothing,
+        }
+    }
 }
 
 impl Plan {

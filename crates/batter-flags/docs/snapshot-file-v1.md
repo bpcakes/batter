@@ -21,7 +21,7 @@ UTF-8.
 | scope label | 2-byte length + text | MUST be the settings prefix, `:`, and the writing process kind, e.g. `FLAG_:serving` |
 | catalog digest | 32 | the writer's `CatalogDigest` |
 | manifest digest | 32 | the writer's `ManifestDigest` |
-| snapshot version | 8 | the control-plane version the entries were published at |
+| snapshot version | 8 | the control-plane version at publication, from 0 through 2⁶³ − 1 inclusive |
 | entry count | 4 | the number of entries that follow |
 | entries | variable | `entry count` entries, as below |
 | trailer | 32 | SHA-256 of every preceding byte |
@@ -56,6 +56,7 @@ A reader MUST refuse, publishing nothing from the file:
 - a file whose structure ends before its fields do (`Truncated`);
 - bytes after the trailer (`TrailingBytes`);
 - a trailer that is not the SHA-256 of the preceding bytes (`Tampered`);
+- a snapshot version above 2⁶³ − 1, which cannot fit a presence report (`Malformed`);
 - another magic or non-UTF-8 text (`Malformed`), or another format version
   (`UnsupportedVersion`);
 - a scope label other than its own (`Foreign`);
@@ -72,16 +73,18 @@ base for it.
 A reader MUST NOT refuse a file because its catalog or manifest digest
 differs from its own: entries are matched one by one. An entry whose key the
 reader does not declare, or whose declaration its process kind does not own,
-MUST be ignored. A declared, owned entry whose fingerprint equals the running
-declaration's MUST apply as `Source::PersistedFile`, subject to the same
-judgement as a control-plane row; one whose fingerprint differs MUST be held
-with cause `entry_type_mismatch`.
+MUST be ignored. A declared, owned entry with a value MUST be held with
+`environment_restricted` if the running declaration has `only_in`, even if
+the fingerprint differs. Otherwise, a fingerprint mismatch MUST hold the
+entry with `entry_type_mismatch`. A matching entry MUST be judged like a
+control-plane row and served from `Source::PersistedFile`.
 
 None of these refusals is a startup failure. A reader reports the outcome
 through `RegisteredFlags::startup_file()`: `Disabled`, `Missing`,
-`Published { version }` or `Unusable(problem)`. Opening the directory, by
-contrast, fails startup when the directory is missing, is not a directory or
-does not let this process create and remove a file.
+`Published { version }` or `Unusable(problem)`. Startup MUST open the
+directory for reading and prove that the process can create and remove a
+probe there. An absent, unreadable or unusable directory fails startup. The
+probe and initial read use the same open directory descriptor.
 
 ## Writing
 
@@ -108,7 +111,10 @@ unconfirmed durability (`NotDurable`), and the write is retried.
 
 A writer MUST hold an exclusive lock on the directory (`flock` through
 `File::try_lock`) for the whole write and MUST fail without writing when the
-lock is held (`Busy`). Under the lock it removes residue at the fixed
+lock is held (`Busy`). Each attempt opens the configured directory anew.
+The version check, temporary file operations, rename and directory sync MUST
+use the locked descriptor so that a parent path change cannot redirect an
+in-flight replacement. Under the lock the writer removes residue at the fixed
 temporary name `<file>.tmp`, creates it with `O_EXCL` and mode `0600`, writes
 the whole file, syncs it, renames it over the final name and syncs the
 directory.

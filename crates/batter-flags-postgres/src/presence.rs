@@ -291,6 +291,7 @@ impl ProcessPresence {
     }
 
     /// Send this snapshot evidence and the held keys of that same publication.
+    /// Checks the schema revision in the heartbeat transaction before publishing the catalog.
     ///
     /// ```no_run
     /// # use batter_flags_postgres::{HeartbeatSnapshot, KeySample, ProcessPresence, Publication};
@@ -318,7 +319,14 @@ impl ProcessPresence {
         let store = self.store.clone();
         let presence = self;
         store.atomically(deadline, async |sql| {
+            crate::store::require_schema(sql.executor()).await?;
             identity_lock(sql, presence.process).await?;
+            // An INSERT waiting for a prune to commit would keep its pre-wait VALUES
+            // timestamps. Settle the prior row here while the identity lock excludes
+            // another publisher, so either branch of the upsert samples the clock later.
+            sqlx::query("SELECT process_id FROM flags.flag_processes WHERE process_id = $1 FOR UPDATE")
+                .bind(presence.process.0)
+                .execute(sql.executor()).await?;
             let digest = &presence.catalog.manifest_digest()[..];
             // A concurrent prune may delete the catalog between an insert that
             // found it and the read that locks it; publishing again settles it.

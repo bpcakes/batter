@@ -92,6 +92,11 @@ COMMIT submission and distinguishes a missed acknowledgement. Replace
 the earlier experimental `tx.commit_unless(interrupt)` and `PgCommitStop`
 with `tx.commit_until(deadline, interrupt)` and `PgCommitError`.
 
+**Added:** `PgAtomicTransaction::operation_until_or_interrupt` retains a
+rejection and the signal in `PgOperationError::RecoveryInterrupted` when a
+signal interrupts savepoint recovery. Flags writes expose the rejection
+and interrupted cleanup through `RollbackFailure`.
+
 **Breaking:** The SQLx 0.9.1 migration policy also covers bounded migrations.
 Replace `lease.migrate_until(&no_tx_bundle, limits, deadline).await?` with
 `lease.migrate_until(&transactional_bundle, limits, deadline).await?` after
@@ -103,6 +108,135 @@ which leaves timeout management to the caller. The bounded refusal displays
 as the configuration cause.
 
 ### Upgrading earlier flags builds
+
+- Breaking: writers now check the original stored row with the publication
+  decoder, exposed as `batter_flags_core::low_level::decode_state`. A nested
+  object that previously decoded as a string now gives
+  `WriteOutcome::Refused(Refusal::UnknownRowEncoding)`, even for a no-op.
+  This applies to `write` (including explicit values), `archive`, `restore`,
+  `submit` and `submit_with_interrupt`. The CLI exits 3 with
+  `nothing written: this writer cannot decode the stored row`. Inspect the
+  row with a writer that understands its encoding. For producers of v1 rows,
+  use the scalar form for both active and archived state.
+
+  | Operation | Before | After |
+  | --- | --- | --- |
+  | `set`, flag `archive` or `restore` | `{"encoding":1,"variant":{"$serde_json::private::RawValue":"\"on\""}}` | `{"encoding":1,"variant":"on"}` |
+  | `kill`, switch `archive` or `restore` | `{"encoding":1,"switch":{"$serde_json::private::RawValue":"\"engaged\""}}` | `{"encoding":1,"switch":"engaged"}` |
+
+  Strict writes also consider both possible states of an unreadable
+  governor. A previously accepted flag change may return `invariant_unmet`
+  or `invariants_unjudged` (exit 3). Before treating a successful call to
+  `store.submit(request, policy, deadline, receiver).await?` or
+  `store.submit_with_interrupt(request, policy, deadline, &mut interrupt).await?`
+  as an acknowledgement, inspect its outcome.
+
+  ```rust
+  // Before
+  let outcome = store.submit(request, policy, deadline, receiver).await?;
+  // After, also for the result of submit_with_interrupt
+  match store.submit(request, policy, deadline, receiver).await? {
+      WriteOutcome::Refused(reason) => review_refusal(reason),
+      other => report(other),
+  }
+  ```
+
+- Breaking: `SnapshotDirectory::open` now requires read access to the
+  directory as well as write and search access. The writer needs a readable
+  directory descriptor to lock. A write/search-only directory fails startup
+  with `DirectoryError::Missing` and displays
+  `the last-good directory does not exist or cannot be read`.
+  Grant the service account read access before restarting.
+
+  ```rust
+  // Before, with a service-owned directory at mode 0300
+  let directory = SnapshotDirectory::open(path)?;
+  // After, with the same permissions
+  assert_eq!(SnapshotDirectory::open(path.clone()).unwrap_err(), DirectoryError::Missing);
+  // After granting read access, for example with mode 0700
+  let directory = SnapshotDirectory::open(path)?;
+  ```
+
+- Breaking: a last-good file version above `i64::MAX` cannot be reported
+  to PostgreSQL. `register_in` now rejects that file and uses the configured
+  startup policy. A malformed file displays `the last-good file is malformed`.
+  Discard the unusable cache and let the next valid publication replace it.
+
+  ```rust
+  // Before, with file version 2^63
+  assert_eq!(flags.startup_file(), StartupFile::Published { version: Version::new(1_u64 << 63) });
+  // After, with the same file
+  assert_eq!(flags.startup_file(), StartupFile::Unusable(FileProblem::Malformed));
+  ```
+
+- Listings and audit images preserve JSONB text as a string when decoding
+  could change a number, a reserved object member or a deeply nested image.
+  Handle that representation before accessing object fields. Rollout
+  messages now describe confirmations at or above the requested version.
+  The existing JSON keys remain available.
+
+- Breaking: `Base::record_view` now rejects another base's unpublished
+  record, including after a refused read or rejected file restore. Use the
+  publisher registered with the intended base. A mismatch returns
+  `ViewError::ForeignSnapshot` and displays `the snapshot was validated for another base`.
+
+  ```rust
+  // Before
+  let view = base.record_view(other_publisher.record(), policy, recent)?;
+  // After
+  let view = base.record_view(base_publisher.record(), policy, recent)?;
+  ```
+
+- Breaking: before upgrading processes, regenerate and apply the
+  `FlagsRole::ServingProcess` grants. Existing roles running
+  `store.prune(limit, deadline).await`, standalone writers and standalone
+  catalog readers need one more process column.
+  Presence-only roles running `presence.heartbeat(&report, deadline).await`
+  or `presence.heartbeat_observed(snapshot, &held, &floor, deadline).await`
+  need the schema check. Without the additional read the operation can
+  return `flags store failed (Database)` with SQLSTATE `42501`.
+  For hand-written grants, keep all other privileges and update these reads.
+
+  | Operation | Before | After |
+  | --- | --- | --- |
+  | `PresencePrune` | `SELECT (expires_at, manifest_digest, process_id, retention_seconds) ON flags.flag_processes` | `SELECT (expires_at, last_seen_at, manifest_digest, process_id, retention_seconds) ON flags.flag_processes` |
+  | `AuditedWrite` | `SELECT (build, expires_at, manifest_digest, process_id, row_encoding, snapshot_source, snapshot_version, stopped_at) ON flags.flag_processes` | `SELECT (build, expires_at, last_seen_at, manifest_digest, process_id, row_encoding, snapshot_source, snapshot_version, stopped_at) ON flags.flag_processes` |
+  | `CatalogRead` | `SELECT (manifest_digest) ON flags.flag_processes` | `SELECT (last_seen_at, manifest_digest) ON flags.flag_processes` |
+  | `Presence` | No control table read | `SELECT (singleton, schema_revision) ON flags.flag_control` |
+
+  The combined serving role already reads the two control columns.
+  `FlagsRole::OperatorCli` already reads the full process table. Each
+  prune retains the latest heartbeat when deleting process rows. Listings
+  and first writes without a running declarer use the latest heartbeat
+  across both remaining rows and retained catalogs to choose a declaration.
+  A registered heartbeat on an older schema records a skip even before the
+  first refresh completes.
+
+- Breaking: a signal while awaiting rollback of a no-op or refusal now
+  returns `flags store failed (Interrupted)`. Code that previously received
+  a successful decision after the signal should handle interruption for
+  either call shape. For `submit`, change
+  `let outcome = store.submit(request, policy, deadline, receiver).await?;`
+  to `let result = store.submit(request, policy, deadline, receiver).await;`.
+  For a shared interrupt, change
+  `let outcome = store.submit_with_interrupt(request, policy, deadline, &mut interrupt).await?;`
+  to `let result = store.submit_with_interrupt(request, policy, deadline, &mut interrupt).await;`.
+  Handle either result the same way.
+
+  ```rust
+  match result {
+      Err(error) if error.class() == ErrorClass::Interrupted => interrupted(),
+      other => report(other?),
+  }
+  ```
+
+  The CLI reports `interrupted before COMMIT; nothing written` with exit 1.
+  Once COMMIT is submitted the command still waits for settlement. The
+  command deadline and signals also cover Unix account lookup. A timeout
+  there reports `the timeout passed while preparing the connection`.
+
+- Operator warnings now describe possible switch overrides and leave rollout
+  unconfirmed when no process is Live. The JSON keys and write IDs are unchanged.
 
 - Breaking: guarded flags writes now require the identity of an observed
   audit event. Replace `Precondition::UnchangedSince(version)` with

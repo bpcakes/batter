@@ -14,8 +14,6 @@ use batter_flags_core::{
 
 use self::format::EntryValue;
 pub(crate) use self::path::Initial;
-#[cfg(test)]
-pub(crate) use self::path::read_bounded;
 pub use self::path::{SnapshotDirectory, SnapshotFilePath};
 pub(crate) use self::persist::{Persister, StatusReader};
 

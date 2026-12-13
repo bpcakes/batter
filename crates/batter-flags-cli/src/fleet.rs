@@ -98,18 +98,20 @@ pub(crate) async fn report<F: From<batter_flags_postgres::StoreError>>(
             json!({"reached":false,"write_absent":true}),
         ),
         Rollout::Reached { live } => (
-            format!("version {version} reached all {live} Live processes"),
+            format!(
+                "all {live} Live processes report a confirmed publication at or above version {version}"
+            ),
             json!({"reached": true, "live": live.get()}),
         ),
         Rollout::Pending { reached, behind } => (
             format!(
-                "version {version} reached {reached} Live processes, {} remain unconfirmed",
+                "{reached} Live processes report a confirmed publication at or above version {version}, {} remain unconfirmed",
                 behind.len()
             ),
             json!({"reached": false, "applied": reached, "behind": behind.iter().map(|p| p.as_uuid().to_string()).collect::<Vec<_>>()}),
         ),
         Rollout::NoLiveProcess => (
-            format!("no process is Live, so no process applied version {version}"),
+            format!("no process is Live to confirm rollout of version {version}"),
             json!({"reached": false, "live": 0}),
         ),
     };

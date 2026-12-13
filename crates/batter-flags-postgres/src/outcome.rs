@@ -33,7 +33,8 @@ pub enum UndeclaredBasis {
     NoLiveDeclarer,
     /// Only unreferenced retained catalogs declare the key.
     Orphaned,
-    /// An explicit request supplied the first declaration.
+    /// No retained catalog declares the key. An older declaration may have
+    /// been pruned, including when archiving or restoring a stored row.
     NeverDeclared,
 }
 /// Certain, non-mutating policy refusal. No arm authorizes replay.
@@ -61,7 +62,8 @@ pub enum Refusal {
     },
     /// A retained declaration is restricted to declared mode.
     EnvironmentRestricted,
-    /// No retained catalog or stored row supplies the requested key.
+    /// No retained catalog declares the key for a changing `set` or `kill`
+    /// request. An existing row alone cannot authorize the change.
     Undeclared,
     /// A Live or Silent declaration cannot decode the requested state.
     UndecodableByLiveDeclaration {
@@ -80,19 +82,18 @@ pub enum Refusal {
         head: Version,
     },
     /// A retained catalog declares the flip coordinated, and the request
-    /// refused coordinated flips: processes apply a change poll by poll,
-    /// never all at once.
+    /// refused coordinated flips because processes poll independently.
     CoordinatedFlip,
-    /// The written flag would newly hold flags in a Live or Silent
-    /// declarer's processes, for cross-flag invariants it leaves unmet, and
-    /// the request refused that.
+    /// A Live or Silent declarer's catalog predicts a possible new hold
+    /// or a continuing hold on the written flag. A retained switch state
+    /// can change the prediction.
     InvariantUnmet {
-        /// The flags it would newly hold, sorted; never empty.
+        /// Sorted, nonempty. Excludes continuing holds on other flags.
         unmet: Vec<UnmetInvariant>,
     },
-    /// A Live or Silent declarer's catalog could not be judged, because
-    /// this writer cannot decode its manifest or because it holds more than
-    /// four governing switches, and the request refused that.
+    /// The request required a judgement for every Live or Silent declarer.
+    /// This writer could not decode a manifest or, within a decoded catalog,
+    /// the stored rows of more than four governing switches.
     InvariantsUnjudged {
         /// The catalogs that could not be judged, by cause.
         catalogs: crate::UnjudgedCatalogs,
@@ -188,7 +189,8 @@ pub enum WriteOutcome {
         previous: Option<StoredState>,
         /// Number of live declaring processes.
         live_declaring: usize,
-        /// Why processes will not serve the state as written for now.
+        /// Possible holds, overrides and rollout delays. A process may
+        /// serve the written state even when a deferral is listed.
         deferral: Deferral,
     },
     /// Acknowledged write without a live declaring process.
@@ -198,8 +200,8 @@ pub enum WriteOutcome {
         write_id: WriteId,
         /// Why there was no live declaration.
         basis: UndeclaredBasis,
-        /// Why a Silent declarer's processes will not serve the state as
-        /// written, should they still run.
+        /// Possible holds, overrides and rollout delays for any Silent
+        /// declarer that is still running.
         deferral: Deferral,
     },
     /// Identical state; no counter or audit change.
@@ -229,9 +231,43 @@ pub enum WriteOutcome {
 #[derive(Clone, PartialEq)]
 pub struct StoredState(pub(crate) serde_json::Value);
 impl StoredState {
-    /// Explicitly inspect the stored encoding and value.
+    pub(crate) fn from_jsonb(text: &str) -> Self {
+        // SQLx enables serde_json's raw_value feature. A reserved object member
+        // can change the decoded JSON type even when deserialization succeeds.
+        if !text.contains("$serde_json::private::")
+            && let Ok(value) = serde_json::from_str(text)
+            && exact_numbers(&value)
+        {
+            return Self(value);
+        }
+        Self(serde_json::Value::String(text.to_owned()))
+    }
+
+    /// Returns a JSON object, or the complete PostgreSQL JSONB text as a JSON
+    /// string for decimals, integers outside i64 and u64, decoder-reserved
+    /// markers or images the decoder cannot read.
+    ///
+    /// ```
+    /// # fn inspect(state: &batter_flags_postgres::StoredState) {
+    /// let image = state.value();
+    /// if let Some(text) = image.as_str() {
+    ///     assert!(!text.is_empty());
+    /// } else {
+    ///     assert!(image.is_object());
+    /// }
+    /// # }
+    /// ```
     pub fn value(&self) -> &serde_json::Value {
         &self.0
+    }
+}
+fn exact_numbers(image: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match image {
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        Value::Array(values) => values.iter().all(exact_numbers),
+        Value::Object(fields) => fields.values().all(exact_numbers),
+        Value::Bool(_) | Value::String(_) | Value::Null => true,
     }
 }
 impl fmt::Debug for StoredState {

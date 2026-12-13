@@ -148,6 +148,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<FileSnapshot, FileProblem> {
     if Sha256::digest(&bytes[..body]).as_slice() != &bytes[body..] {
         return Err(FileProblem::Tampered);
     }
+    // Every published file must fit the PostgreSQL bigint in its presence report.
+    if i64::try_from(version).is_err() {
+        return Err(FileProblem::Malformed);
+    }
     Ok(FileSnapshot {
         scope,
         catalog_digest,

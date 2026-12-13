@@ -37,6 +37,7 @@ fn prune_deletes_by_its_predicate_columns_and_locks_one_column_each() {
             "GRANT SELECT (\"last_referenced_at\"), UPDATE (\"last_referenced_at\") ON TABLE \"flags\".\"flag_catalogs\" TO \"flags_service\";\n",
             "GRANT SELECT (\"manifest_digest\") ON TABLE \"flags\".\"flag_catalogs\" TO \"flags_service\";\n",
             "GRANT SELECT (\"expires_at\"), UPDATE (\"expires_at\") ON TABLE \"flags\".\"flag_processes\" TO \"flags_service\";\n",
+            "GRANT SELECT (\"last_seen_at\") ON TABLE \"flags\".\"flag_processes\" TO \"flags_service\";\n",
             "GRANT SELECT (\"manifest_digest\") ON TABLE \"flags\".\"flag_processes\" TO \"flags_service\";\n",
             "GRANT SELECT (\"process_id\") ON TABLE \"flags\".\"flag_processes\" TO \"flags_service\";\n",
             "GRANT SELECT (\"retention_seconds\") ON TABLE \"flags\".\"flag_processes\" TO \"flags_service\";\n",
@@ -108,8 +109,9 @@ fn the_operator_cli_is_the_union_of_its_parts() {
 }
 
 #[test]
-fn every_operator_read_can_run_the_schema_guard() {
+fn every_operator_read_and_heartbeat_can_run_the_schema_guard() {
     for operation in [
+        FlagsOperation::Presence,
         FlagsOperation::CatalogRead,
         FlagsOperation::HistoryRead,
         FlagsOperation::FleetRead,

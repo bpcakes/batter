@@ -22,9 +22,9 @@ use std::{
     time::Duration,
 };
 
-use batter_flags_postgres::{PooledStore, StoreTiming};
+use batter_flags_postgres::{PooledStore, StoreTiming, WriteInterrupt};
 use clap::Parser;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::oneshot,
@@ -90,13 +90,18 @@ fn run(cli: Cli) -> Report {
         Ok(runtime) => runtime,
         Err(_) => return Report::new(name, Exit::Failed, "failed", "the runtime could not start"),
     };
-    run_prepared(runtime, plan, endpoint, Duration::from_secs(cli.timeout))
+    run_prepared(
+        runtime,
+        plan,
+        move || endpoint.options(),
+        Duration::from_secs(cli.timeout),
+    )
 }
 
 fn run_prepared(
     runtime: tokio::runtime::Runtime,
     plan: plan::Plan,
-    endpoint: Endpoint,
+    build_options: impl FnOnce() -> PgConnectOptions + Send + 'static,
     timeout: Duration,
 ) -> Report {
     let name = plan.name();
@@ -105,11 +110,6 @@ fn run_prepared(
         let Ok(timing) = StoreTiming::new(timeout, timeout, timeout, timeout) else {
             return Report::new(name, Exit::Usage, "usage", "the timeout is out of range");
         };
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(timeout)
-            .connect_lazy_with(endpoint.options());
-        let store = PooledStore::new(pool.clone(), timing);
         let (interrupt, interrupted) = oneshot::channel();
         let (Ok(mut terminate), Ok(mut int)) = (
             signal(SignalKind::terminate()),
@@ -129,14 +129,35 @@ fn run_prepared(
             }
             let _ = interrupt.send(());
         });
-        let report = commands::run(plan, &store, deadline, interrupted).await;
+        // SQLx can look up the Unix account even with an explicit username. Only the
+        // options builder may outlive this wait, so it cannot start a late connection.
+        let mut interrupt = WriteInterrupt::new(interrupted);
+        let options = tokio::select! {
+            biased;
+            () = interrupt.wait() => return commands::interrupted(name),
+            () = tokio::time::sleep_until(deadline) => return Report::new(
+                name, Exit::Failed, "failed", "the timeout passed while preparing the connection",
+            ),
+            result = tokio::task::spawn_blocking(build_options) => match result {
+                Ok(options) => options,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => return Report::new(
+                    name, Exit::Failed, "failed", "the connection could not be prepared",
+                ),
+            },
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(timeout)
+            .connect_lazy_with(options);
+        let store = PooledStore::new(pool.clone(), timing);
+        let report = commands::run(plan, &store, deadline, &mut interrupt).await;
         pool.close().await;
         report
     })
 }
 
-// Dropping the runtime can block on DNS even during unwind. Release it before returning or
-// resuming the panic.
+// Runtime drop can wait for account or DNS lookups, even during unwind.
 fn on_runtime(runtime: tokio::runtime::Runtime, work: impl Future<Output = Report>) -> Report {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(work)));
     runtime.shutdown_background();

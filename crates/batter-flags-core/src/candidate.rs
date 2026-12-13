@@ -54,8 +54,8 @@ impl CandidateRow {
         }
     }
 
-    /// Attaches the original declaration fingerprint from a last-good file. A mismatch holds
-    /// the row with `entry_type_mismatch` even if its kind and value type still match.
+    /// Attaches a last-good file's declaration fingerprint. A mismatch holds an owned row
+    /// with `entry_type_mismatch` unless `environment_restricted` takes precedence.
     ///
     /// ```
     /// use batter_flags_core::{

@@ -71,9 +71,16 @@ fn an_unusable_directory_fails_startup_and_names_are_reserved() {
     );
     std::fs::set_permissions(
         &directory.0,
+        std::os::unix::fs::PermissionsExt::from_mode(0o300),
+    )
+    .unwrap();
+    let unreadable = SnapshotDirectory::open(directory.path());
+    std::fs::set_permissions(
+        &directory.0,
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();
+    assert_eq!(unreadable.unwrap_err(), DirectoryError::Missing);
     let status = std::process::Command::new("mkfifo")
         .arg(directory.0.join("last-good.bfsn"))
         .status()
@@ -127,11 +134,15 @@ fn reading_a_fifo_returns_at_once_without_a_writer() {
     // The descriptor is opened before its type is judged, so the open itself
     // must not wait for a writer that never comes.
     let (sent, received) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sent.send(crate::last_good::read_bounded(&fifo)));
-    let initial = received
+    let path = directory.path();
+    std::thread::spawn(move || sent.send(SnapshotDirectory::open(path).unwrap()));
+    let opened = received
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the read waited on the FIFO");
-    assert!(matches!(initial, crate::last_good::Initial::Unreadable));
+    assert!(matches!(
+        opened.initial(),
+        crate::last_good::Initial::Unreadable
+    ));
 }
 
 #[tokio::test(start_paused = true)]

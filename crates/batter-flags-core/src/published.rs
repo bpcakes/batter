@@ -2,6 +2,7 @@ use std::{fmt, sync::Arc};
 
 use crate::{
     authority::{Authority, Refusal, Standing, Transition},
+    base::BaseInner,
     candidate::{Candidate, CandidateRow},
     decision::Freshness,
     snapshot::{Provenance, Snapshot, SnapshotRejection, ValidationScope},
@@ -57,7 +58,6 @@ mod views;
 /// # }
 /// ```
 pub struct Publisher<C> {
-    scope: ValidationScope,
     record: Record<C>,
 }
 
@@ -74,6 +74,7 @@ pub enum Record<C> {
 /// A record before its first publication.
 #[derive(Clone, Debug)]
 pub struct Unpublished<C> {
+    scope: ValidationScope,
     registered: C,
     refusal: Option<Refusal>,
 }
@@ -129,8 +130,8 @@ impl<C: Clone> Publisher<C> {
     /// publication, including while serving a restored file.
     pub fn new(scope: &ValidationScope, registered: C) -> Self {
         Self {
-            scope: scope.clone(),
             record: Record::Unpublished(Unpublished {
+                scope: scope.clone(),
                 registered,
                 refusal: None,
             }),
@@ -153,25 +154,20 @@ impl<C: Clone> Publisher<C> {
             ),
             Err(rejection) => (
                 Record::Unpublished(Unpublished {
+                    scope: scope.clone(),
                     registered,
                     refusal: Some(Refusal::Rejected(rejection)),
                 }),
                 Restored::Rejected(rejection),
             ),
         };
-        (
-            Self {
-                scope: scope.clone(),
-                record,
-            },
-            restored,
-        )
+        (Self { record }, restored)
     }
 
     /// Checks scope, provenance and version against the served record, carrying the current
     /// switch states into validation. Only [`Judged::publish`] changes the record.
     pub fn judge(&mut self, mut candidate: Candidate) -> Judged<'_, C> {
-        let verdict = if !Arc::ptr_eq(&candidate.base, &self.scope.base) {
+        let verdict = if !self.record.belongs_to(&candidate.base) {
             Verdict::Refuse(Refusal::Rejected(SnapshotRejection::ForeignScope))
         } else if candidate.provenance == Provenance::LastGoodFile {
             Verdict::Refuse(Refusal::FileAfterPublication)
@@ -235,8 +231,8 @@ impl<C: Clone> Judged<'_, C> {
         let (record, disposition) = match (&publisher.record, verdict) {
             (Record::Unpublished(unpublished), Verdict::Refuse(refusal)) => (
                 Record::Unpublished(Unpublished {
-                    registered: unpublished.registered.clone(),
                     refusal: Some(refusal),
+                    ..unpublished.clone()
                 }),
                 Disposition::Refused(refusal),
             ),
@@ -268,6 +264,14 @@ impl<C: Clone> Judged<'_, C> {
 }
 
 impl<C> Record<C> {
+    fn belongs_to(&self, base: &Arc<BaseInner>) -> bool {
+        let owner = match self {
+            Self::Unpublished(unpublished) => &unpublished.scope.base,
+            Self::Published(published) => &published.snapshot.base,
+        };
+        Arc::ptr_eq(owner, base)
+    }
+
     /// What the record stands on.
     pub fn standing(&self) -> Standing {
         match self {

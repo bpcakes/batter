@@ -68,6 +68,75 @@ async fn an_unknown_key_lists_no_kind_or_value_type() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
+async fn future_row_images_preserve_the_listing_and_both_sides_of_the_audit() {
+    let f = Fixture::migrated().await;
+    sqlx::raw_sql(
+        "SELECT set_config('batter_flags.actor','fixture',true),
+                set_config('batter_flags.reason','future format',true),
+                set_config('batter_flags.guard','unconditional',true);
+         UPDATE flags.flag_control SET version = 1;
+         INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version)
+         VALUES ('future','mode','toggle',jsonb_build_object('encoding',2,'payload',
+                 (repeat('[',150) || '0' || repeat(']',150))::jsonb),1,1)",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let raw: String = sqlx::query_scalar("SELECT state::text FROM flags.flag_state")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&raw).is_err());
+    let listing = f.store.key(&key("future"), deadline()).await.unwrap();
+    let Stored::Active(state) = &listing.stored else {
+        panic!("expected an active state");
+    };
+    assert_eq!(state.value().as_str(), Some(raw.as_str()));
+    assert!(!format!("{listing:?}").contains("payload"));
+    assert!(matches!(
+        f.store
+            .write(set("future", "on", None), deadline())
+            .await
+            .unwrap(),
+        WriteOutcome::Refused(Refusal::UnknownRowEncoding)
+    ));
+
+    sqlx::raw_sql(
+        r#"SELECT set_config('batter_flags.actor','fixture',true),
+                  set_config('batter_flags.reason','restore',true),
+                  set_config('batter_flags.guard','unconditional',true);
+           UPDATE flags.flag_control SET version = 2;
+           UPDATE flags.flag_state SET state = '{"encoding":1,"variant":"off"}', updated_version = 2"#,
+    ).execute(&f.pool).await.unwrap();
+    let image: String =
+        sqlx::query_scalar("SELECT after_state::text FROM flags.flag_audit WHERE version = 1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let page = f
+        .store
+        .history(None, Version::new(0), deadline())
+        .await
+        .unwrap();
+    assert_eq!(page.next, Continuation::Complete);
+    let recent = f
+        .store
+        .recent_history(&key("future"), deadline())
+        .await
+        .unwrap();
+    for entries in [page.entries, recent.entries] {
+        assert_eq!(entries.len(), 2);
+        assert_eq!(listing.revision, RevisionGuard::At(entries[0].write_id));
+        assert!(entries[0].before.is_none());
+        assert_eq!(entries[0].after.value().as_str(), Some(image.as_str()));
+        assert_eq!(entries[1].before.as_ref(), Some(&entries[0].after));
+        assert_eq!(entries[1].after.value()["state"]["variant"], "off");
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
 async fn a_history_longer_than_a_page_says_where_to_continue() {
     let f = Fixture::migrated().await;
     f.seed("busy_flag", "mode", "toggle", "stopped").await;

@@ -10,7 +10,8 @@ mod world;
 use std::sync::Arc;
 
 use batter_flags_core::{
-    Freshness, Layer, PrePublication, Source, SwitchState, Toggle,
+    CatalogBuilder, Freshness, Layer, PrePublication, SafeState, SettingsPrefix, Source, StaleRule,
+    SwitchState, Toggle,
     low_level::{
         Base, Candidate, CandidateRow, Disposition, Publisher, Record, Refusal, Restored,
         SnapshotRejection, Standing, ViewError,
@@ -71,6 +72,49 @@ fn before_any_publication_views_are_not_loaded_and_age_from_registration() {
         .record_view(record, PrePublication::ServeDefaults, recent(200))
         .unwrap();
     assert_eq!(late.freshness(), Freshness::Stale);
+}
+
+#[test]
+fn a_foreign_registration_cannot_refresh_an_unpublished_base() {
+    let setup = || {
+        let (mut catalog, serving, _) =
+            CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted")
+                .unwrap();
+        let halt = catalog
+            .kill_switch("halt", SafeState::Released, StaleRule::EngageWhenStale)
+            .declare()
+            .unwrap();
+        (base(catalog.build(), &serving, &[]), halt)
+    };
+    let (stale, halt) = setup();
+    let (fresh, other_halt) = setup();
+    let original = Publisher::new(&stale.validation_scope(), 1);
+    let scope = fresh.validation_scope();
+    let mut other = Publisher::new(&scope, 100);
+    let initial = other.record().clone();
+    assert_eq!(
+        other.judge(read(&stale, 1, [])).publish(110),
+        Disposition::Refused(Refusal::Rejected(SnapshotRejection::ForeignScope))
+    );
+    let row = switch_row(&other_halt, SwitchState::Released, 1);
+    let (restored, result) = Publisher::restore(&scope, 100, version(1), [row.clone(), row]);
+    assert!(matches!(result, Restored::Rejected(_)));
+
+    let defaults = PrePublication::ServeDefaults;
+    let local = stale
+        .record_view(original.record(), defaults, recent(120))
+        .unwrap();
+    assert_eq!(local.switch(&halt).value(), SwitchState::Engaged);
+    for record in [&initial, other.record(), restored.record()] {
+        let own = fresh.record_view(record, defaults, recent(120)).unwrap();
+        assert_eq!(own.switch(&other_halt).value(), SwitchState::Released);
+        for policy in [defaults, PrePublication::Unready] {
+            assert_eq!(
+                stale.record_view(record, policy, recent(120)).unwrap_err(),
+                ViewError::ForeignSnapshot
+            );
+        }
+    }
 }
 
 #[test]

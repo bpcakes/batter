@@ -289,10 +289,6 @@ impl Shared {
         std::mem::replace(&mut self.state().last_run, LastRun::Failed(cause))
     }
 
-    pub(crate) fn schema_is_behind(&self) -> bool {
-        matches!(self.state().latest_read, Judgement::SchemaBehind(_))
-    }
-
     pub(crate) fn last_rejection(&self) -> Option<Refusal> {
         self.state().last_rejection
     }

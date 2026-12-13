@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn replacing_a_parent_symlink_cannot_redirect_a_locked_write() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let first = Directory::new();
+    let second = Directory::new();
+    fs::write(first.path().file(), format::encode(&snapshot(4)).unwrap()).unwrap();
+    fs::write(second.path().file(), format::encode(&snapshot(9)).unwrap()).unwrap();
+    let residue = second.0.join("snapshot.bfsn.tmp");
+    fs::write(&residue, b"in flight").unwrap();
+    let link = first.0.join("active");
+    symlink(&first.0, &link).unwrap();
+    let path = SnapshotFilePath::new(&link, "snapshot.bfsn").unwrap();
+    let (writer, current) = LockedDirectory::acquire(&path).unwrap();
+    let Initial::Read { bytes, .. } = current else {
+        panic!("missing current publication");
+    };
+    assert_eq!(format::decode(&bytes).unwrap().version, 4);
+    let replacement = first.0.join("next");
+    symlink(&second.0, &replacement).unwrap();
+    fs::rename(replacement, link).unwrap();
+    assert!(matches!(
+        LockedDirectory::acquire(&first.path()),
+        Err(PersistFailure::Busy)
+    ));
+    writer
+        .replace(&format::encode(&snapshot(5)).unwrap())
+        .unwrap();
+    assert_eq!(on_disk(&first), 5);
+    assert_eq!(on_disk(&second), 9);
+    assert_eq!(fs::read(&residue).unwrap(), b"in flight");
+    let result = write(
+        &path,
+        &format::encode(&snapshot(6)).unwrap(),
+        &Written::At(5),
+        6,
+    );
+    assert_eq!(result, Ok(Persisted::Preserved));
+    assert_eq!(on_disk(&second), 9);
+}
+
 #[tokio::test]
 async fn delayed_first_writer_keeps_another_writers_newer_publication() {
     let directory = Directory::new();

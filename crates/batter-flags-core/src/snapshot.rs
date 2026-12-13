@@ -14,7 +14,7 @@ use crate::{
     decision::{Freshness, SwitchState},
     declaration::{Entry, Kind},
     digest::{DigestRow, SnapshotDigest},
-    encoding::{self, Decoded, Expect},
+    encoding::{DecodedState, decode_state},
     key::FlagKey,
     version::Version,
 };
@@ -41,11 +41,12 @@ impl fmt::Debug for ValidationScope {
     }
 }
 
-/// First applicable hold reason in declaration order. Held flags use the declared base. A held
+/// Checks run in order of environment restriction, declaration match, encoding, variant,
+/// required settings, then cross-flag invariants. Held flags use the declared base. A held
 /// switch keeps its last published state or, if none exists, uses its safe state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HoldCause {
-    /// The row's kind or value type is not the declaration's.
+    /// The row's kind, value type or recorded fingerprint differs from the declaration.
     EntryTypeMismatch,
     /// The row's state is not exactly encoding 1: a higher encoding, an extra
     /// field or a field of the wrong shape.
@@ -65,7 +66,7 @@ pub enum HoldCause {
 }
 
 impl HoldCause {
-    /// The cause's name in load events and heartbeats.
+    /// Stable name for a cause returned by [`Snapshot::held`].
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EntryTypeMismatch => "entry_type_mismatch",
@@ -372,14 +373,10 @@ fn classify(
         }
         WrittenFor::Declaration(_) | WrittenFor::Unrecorded => {}
     }
-    let expect = match entry.kind {
-        Kind::Switch => Expect::Switch,
-        Kind::Release | Kind::Mode => Expect::Flag,
-    };
-    match encoding::decode(&row.state, expect) {
-        Err(_) => held(HoldCause::UnknownRowEncoding),
-        Ok(Decoded::Switch(state)) => EntryState::Switch(state),
-        Ok(Decoded::Flag(variant)) => {
+    match decode_state(entry.kind, &row.state) {
+        None => held(HoldCause::UnknownRowEncoding),
+        Some(DecodedState::Switch(state)) => EntryState::Switch(state),
+        Some(DecodedState::Flag(variant)) => {
             let Some(chosen) = entry
                 .variants
                 .iter()

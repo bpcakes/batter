@@ -31,8 +31,8 @@ pub enum ErrorClass {
     InvalidData,
     /// SQLx, acquisition, migration or boundary failure.
     Database,
-    /// The caller interrupted an audited mutation before COMMIT was sent; it
-    /// was rolled back and nothing was written.
+    /// The caller interrupted an audited mutation before COMMIT. Nothing
+    /// was written, even if the caller did not receive a rollback acknowledgement.
     Interrupted,
     /// A heartbeat, stop or prune may have committed without acknowledgement. The next
     /// heartbeat restates presence. An uncertain stop consumes the presence.
@@ -75,6 +75,7 @@ impl StoreError {
                     .downcast_ref::<crate::RollbackFailure>()
                     .is_some_and(|failure| {
                         failure.operation().class() == ErrorClass::Interrupted
+                            || failure.cleanup().class() == ErrorClass::Interrupted
                     }) =>
             {
                 ErrorClass::Interrupted

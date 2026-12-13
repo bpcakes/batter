@@ -3,7 +3,10 @@ use crate::{
     atomic::CommitFailure, errors::ErrorKind, prepared::Prepared, store::bounded,
 };
 use batter_flags_core::FlagKey;
-use batter_sqlx::{PgScopedSql, PgTransactionError, low_level::PgAtomicTransaction};
+use batter_sqlx::{
+    PgOperationError, PgRollbackConfirmed, PgScopedSql, PgTransactionError,
+    low_level::PgAtomicTransaction,
+};
 use sqlx::Row;
 use tokio::time::Instant;
 
@@ -22,23 +25,24 @@ pub enum FlipPolicy {
     /// Refuse it with [`Refusal::CoordinatedFlip`](crate::Refusal::CoordinatedFlip),
     /// judged inside the write's transaction.
     RefuseCoordinated,
-    /// Write it; processes apply it poll by poll.
+    /// Allow the change even though processes poll independently.
     AcceptRolling,
 }
 
-/// Whether a write may leave a cross-flag invariant unmet.
+/// Whether to accept possible holds or unjudged catalogs when writing or restoring a flag.
+/// Switch changes report new holds regardless of this policy. Archives skip the check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvariantPolicy {
-    /// Refuse it with [`Refusal::InvariantUnmet`](crate::Refusal::InvariantUnmet),
-    /// judged inside the write's transaction against the stored rows.
+    /// Refuse possible new holds and a continuing hold on the written flag.
+    /// Also refuse if a Live or Silent declarer's catalog cannot be judged.
     RefuseUnmet,
-    /// Allows a change that breaks a relationship. Affected processes hold a flag at its
-    /// declared base until the pair agrees. [`WriteOutcome::Written`] reports the deferrals.
+    /// Accept those risks. Processes that find the relationship broken
+    /// hold a flag at its declared base until the pair agrees.
     AcceptHeld,
 }
 
-/// Changes that processes may apply later. [`WritePolicy::STRICT`] rejects both unless the
-/// operator chooses a more permissive policy.
+/// Acceptance of coordinated flips and the effects of cross-flag invariants.
+/// Neither check applies to archives.
 ///
 /// ```
 /// use batter_flags_postgres::{FlipPolicy, InvariantPolicy, WritePolicy};
@@ -53,12 +57,12 @@ pub enum InvariantPolicy {
 pub struct WritePolicy {
     /// A flip a retained catalog declares coordinated.
     pub flip: FlipPolicy,
-    /// A cross-flag invariant the write leaves unmet.
+    /// The hold and catalog checks on flag changes.
     pub invariants: InvariantPolicy,
 }
 
 impl WritePolicy {
-    /// Refuse a coordinated flip and an unmet invariant.
+    /// Refuse coordinated flips and apply [`InvariantPolicy::RefuseUnmet`] to flag changes.
     pub const STRICT: Self = Self {
         flip: FlipPolicy::RefuseCoordinated,
         invariants: InvariantPolicy::RefuseUnmet,
@@ -136,9 +140,9 @@ impl PooledStore {
             .await
     }
 
-    /// Writes once under the counter lock. Coordinated flips and unmet invariants are allowed.
-    /// Use [`submit`](Self::submit) with [`WritePolicy::STRICT`] to refuse them. No-ops and
-    /// refusals acknowledge rollback.
+    /// Writes once under the counter lock with [`WritePolicy::ACCEPT_ALL`].
+    /// Use [`submit`](Self::submit) to select another policy, such as [`WritePolicy::STRICT`].
+    /// No-ops and refusals acknowledge rollback.
     pub async fn write(&self, write: Write, deadline: Instant) -> Result<WriteOutcome, StoreError> {
         self.mutate(Request::Write(write), deadline).await
     }
@@ -191,26 +195,25 @@ impl PooledStore {
             () = interrupt.wait() => return Err(StoreError::classified(ErrorClass::Interrupted)),
             born = birth => born?,
         };
-        let operation = tx.operation_until(deadline, async |sql| {
-            self.prepare(sql, &mutation, policy, deadline).await
-        });
-        // Dropping the owner retires the connection before COMMIT. Waiting for rollback here
-        // would make interruption depend on the stalled server.
-        let (tx, result) = tokio::select! {
-            biased;
-            () = interrupt.wait() => return Err(StoreError::classified(ErrorClass::Interrupted)),
-            done = operation => done,
-        }
-        .map_err(crate::atomic::scope_error)?;
+        let (tx, result) = tx
+            .operation_until_or_interrupt(deadline, interrupt.wait(), async |sql| {
+                self.prepare(sql, &mutation, policy, deadline).await
+            })
+            .await
+            .map_err(|error| match error {
+                PgOperationError::Interrupted(()) => {
+                    StoreError::classified(ErrorClass::Interrupted)
+                }
+                PgOperationError::RecoveryInterrupted { application, .. } => RollbackFailure::both(
+                    application,
+                    StoreError::classified(ErrorClass::Interrupted),
+                ),
+                PgOperationError::Failed(error) => crate::atomic::scope_error(error),
+            })?;
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                // Preserve both causes if rollback fails. The private body cannot commit.
-                return match bounded(deadline, async {
-                    tx.rollback().await.map_err(StoreError::from)
-                })
-                .await
-                {
+                return match rollback(tx, deadline, interrupt).await {
                     Ok(_) => Err(error),
                     Err(cleanup) => Err(RollbackFailure::both(error, cleanup)),
                 };
@@ -219,10 +222,7 @@ impl PooledStore {
         let pending = match outcome {
             Prepared::Commit(pending) => pending,
             Prepared::Rollback(decision) => {
-                let proof = bounded(deadline, async {
-                    tx.rollback().await.map_err(StoreError::from)
-                })
-                .await?;
+                let proof = rollback(tx, deadline, interrupt).await?;
                 return Ok(decision.completed(proof));
             }
         };
@@ -271,6 +271,19 @@ impl PooledStore {
         super::validate::apply(sql, mutation, policy, head).await
     }
 }
+
+async fn rollback(
+    tx: PgAtomicTransaction,
+    deadline: Instant,
+    interrupt: &mut WriteInterrupt,
+) -> Result<PgRollbackConfirmed, StoreError> {
+    tokio::select! {
+        biased;
+        () = interrupt.wait() => Err(StoreError::classified(ErrorClass::Interrupted)),
+        result = bounded(deadline, async { tx.rollback().await.map_err(StoreError::from) }) => result,
+    }
+}
+
 // Connection errors and unknown-completion SQLSTATEs cannot prove COMMIT was rejected.
 pub(crate) fn known_commit_rejection(error: &PgTransactionError) -> bool {
     match error {

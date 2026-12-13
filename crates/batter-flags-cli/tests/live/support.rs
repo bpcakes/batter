@@ -15,8 +15,8 @@ use batter_flags_core::{
 };
 use batter_flags_postgres::{
     Actor, Cadence, Change, ChangeReason, KeySample, PooledStore, Precondition, PresenceReport,
-    ProcessLabel, ProcessLabels, ProcessPresence, SnapshotReport, StoreTiming, Variant, Write,
-    WriteOutcome,
+    ProcessLabel, ProcessLabels, ProcessPresence, PruneLimit, SnapshotReport, StoreTiming, Variant,
+    Write, WriteOutcome,
 };
 use postgres_test_harness::{DatabaseLease, HarnessConfig, PostgresHarness};
 use serde_json::Value;
@@ -89,7 +89,7 @@ pub struct Database {
     url: String,
 }
 
-fn deadline() -> Instant {
+pub fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
@@ -122,10 +122,38 @@ fn process(
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
     for key in catalog_keys {
         match *key {
-            "halt" => {
+            "halt" | "pause" => {
                 catalog
-                    .kill_switch("halt", SafeState::Released, StaleRule::HoldLastKnown)
+                    .kill_switch(key, SafeState::Released, StaleRule::HoldLastKnown)
                     .declare()
+                    .unwrap();
+            }
+            "governors" => {
+                for (index, name) in GOVERNORS.iter().enumerate() {
+                    let switch = catalog
+                        .kill_switch(name, SafeState::Released, StaleRule::HoldLastKnown)
+                        .declare()
+                        .unwrap();
+                    catalog
+                        .release_flag(&format!("governed_{index}"), Toggle::Off, expiries.future)
+                        .governed_by(&switch)
+                        .declare()
+                        .unwrap();
+                }
+            }
+            "governed_by_pause" => {
+                let governor = catalog
+                    .kill_switch("pause", SafeState::Released, StaleRule::HoldLastKnown)
+                    .declare()
+                    .unwrap();
+                let governed = catalog
+                    .release_flag("governed", Toggle::Off, expiries.future)
+                    .governed_by(&governor)
+                    .declare()
+                    .unwrap();
+                let summary = catalog.mode_flag("summary", Toggle::Off).declare().unwrap();
+                catalog
+                    .requires(&summary, Toggle::On, &governed, Toggle::On)
                     .unwrap();
             }
             "rollout" => {
@@ -150,8 +178,15 @@ fn process(
                     .mode_flag("ledger_audit", Toggle::Off)
                     .declare()
                     .unwrap();
+                let stage = catalog
+                    .mode_flag("stage_three", Toggle::Off)
+                    .declare()
+                    .unwrap();
                 catalog
                     .requires(&v2, Toggle::On, &audit, Toggle::On)
+                    .unwrap();
+                catalog
+                    .requires(&stage, Toggle::On, &v2, Toggle::On)
                     .unwrap();
             }
             other => {
@@ -171,6 +206,8 @@ fn process(
     let cadence = Cadence::new(Duration::from_secs(liveness), Duration::from_secs(3_600)).unwrap();
     ProcessPresence::new(store, labels, &base, cadence)
 }
+
+const GOVERNORS: [&str; 5] = ["halt_a", "halt_b", "halt_c", "halt_d", "halt_e"];
 
 fn report(floor: &[&str]) -> PresenceReport {
     PresenceReport {
@@ -332,12 +369,30 @@ impl Database {
             .unwrap();
     }
 
-    pub async fn audited_writes(&self, key: &str, count: usize) {
+    fn store(&self) -> PooledStore {
         let second = Duration::from_secs(1);
-        let store = PooledStore::new(
+        PooledStore::new(
             self.pool.clone(),
             StoreTiming::new(second * 3, second * 3, second * 3, second * 3).unwrap(),
-        );
+        )
+    }
+
+    pub async fn prune_seeded_declarations(&self) {
+        sqlx::raw_sql(
+            "UPDATE flags.flag_processes SET last_seen_at = last_seen_at - interval '31 days',
+                 expires_at = expires_at - interval '31 days';
+             UPDATE flags.flag_catalogs SET last_referenced_at = last_referenced_at - interval '31 days'",
+        ).execute(&self.pool).await.unwrap();
+        let pruned = self
+            .store()
+            .prune(PruneLimit::new(100).unwrap(), deadline())
+            .await
+            .unwrap();
+        assert_eq!((pruned.processes, pruned.catalogs), (3, 2));
+    }
+
+    pub async fn audited_writes(&self, key: &str, count: usize) {
+        let store = self.store();
         let key = batter_flags_core::FlagKey::new(key).unwrap();
         for n in 0..count {
             let variant = Variant::new(if n % 2 == 0 { "on" } else { "off" }).unwrap();
@@ -358,24 +413,46 @@ impl Database {
     }
 
     pub async fn live(&self, keys: &[&str], build: &str) {
-        let second = Duration::from_secs(1);
-        let store = PooledStore::new(
-            self.pool.clone(),
-            StoreTiming::new(second * 3, second * 3, second * 3, second * 3).unwrap(),
-        );
-        let mut live = process(self.expiries, &store, keys, build, 3_600);
+        let mut live = process(self.expiries, &self.store(), keys, build, 3_600);
         live.heartbeat(&report(&[]), deadline()).await.unwrap();
     }
 
-    pub async fn silent(&self, build: &str) {
-        let second = Duration::from_secs(1);
-        let store = PooledStore::new(
-            self.pool.clone(),
-            StoreTiming::new(second * 3, second * 3, second * 3, second * 3).unwrap(),
-        );
-        let mut silent = process(self.expiries, &store, &["fast_path"], build, 1);
+    pub async fn seed_unjudged_catalogs(&self) {
+        self.live(&["governors"], "worker").await;
+        self.live(&["governed_0"], "incomplete").await;
+        sqlx::query(
+            "UPDATE flags.flag_catalogs SET manifest = '{}' WHERE manifest_digest =
+            (SELECT manifest_digest FROM flags.flag_processes WHERE build = 'incomplete')",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        // Both processes reported an empty store before the malformed encoding-1 rows appeared.
+        for name in GOVERNORS {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::raw_sql(
+                "SELECT set_config('batter_flags.actor','fixture',true),
+                        set_config('batter_flags.reason','malformed state',true),
+                        set_config('batter_flags.guard','unconditional',true);
+                 UPDATE flags.flag_control SET version = version + 1;",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"INSERT INTO flags.flag_state(name,kind,value_type,state,created_version,updated_version)
+                   SELECT $1,'switch','switch','{"encoding":1,"switch":"unknown"}',version,version
+                   FROM flags.flag_control"#,
+            ).bind(name).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    }
+
+    pub async fn silent(&self, build: &str) -> ProcessPresence {
+        let mut silent = process(self.expiries, &self.store(), &["fast_path"], build, 1);
         silent.heartbeat(&report(&[]), deadline()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1_500)).await;
+        silent
     }
 
     pub async fn close(self) {

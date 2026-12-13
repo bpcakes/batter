@@ -7,6 +7,15 @@ pub struct Actor(pub(crate) String);
 /// Audit explanation, validated and redacted in formatting.
 #[derive(Clone)]
 pub struct ChangeReason(pub(crate) String);
+macro_rules! redacted_debug {
+    ($name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "([redacted])"))
+            }
+        }
+    };
+}
 macro_rules! audit_text {
     ($name:ident, $max:literal) => {
         impl $name {
@@ -22,11 +31,7 @@ macro_rules! audit_text {
                 &self.0
             }
         }
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(concat!(stringify!($name), "([redacted])"))
-            }
-        }
+        redacted_debug!($name);
     };
 }
 audit_text!(Actor, 128);
@@ -116,8 +121,9 @@ impl Change {
     }
 }
 /// A canonical lower-case variant, `[a-z][a-z0-9_]{0,63}`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Variant(pub(crate) String);
+redacted_debug!(Variant);
 impl Variant {
     /// Validate a wire variant before acquiring a connection.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
@@ -125,9 +131,9 @@ impl Variant {
         Ok(Self(value.into()))
     }
 }
-/// Explicit declaration for a key never published in a catalog.
+/// Explicit declaration for a write without a required catalog entry.
 /// Each arm fixes a compatible kind, value type and state.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ExplicitValue {
     /// Release toggle.
     ReleaseToggle(Toggle),
@@ -140,6 +146,7 @@ pub enum ExplicitValue {
     /// Kill switch.
     Switch(SwitchState),
 }
+redacted_debug!(ExplicitValue);
 /// A complete write request. Constructors prevent invalid encoding or missing audit data.
 #[derive(Clone, Debug)]
 pub struct Write {
@@ -147,12 +154,13 @@ pub struct Write {
     pub(crate) change: Change,
     pub(crate) value: RequestedValue,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum RequestedValue {
     DeclaredFlag(Variant),
     DeclaredSwitch(SwitchState),
     Explicit(ExplicitValue),
 }
+redacted_debug!(RequestedValue);
 impl Write {
     /// Set a declared flag's canonical variant. The store resolves its declaration.
     pub fn set(key: FlagKey, variant: Variant, change: Change) -> Self {

@@ -3,15 +3,28 @@
 ## Migrate before deploying
 
 Run `PooledStore::migrate` as a finite command under a login that is neither the
-serving nor the operator login, before the build that needs it serves. A build
-deployed ahead of its migration reports `LatestRead::SchemaBehind` in its status, reads
-nothing and skips its heartbeat until the migration runs, each skip counted in
-`RegisteredFlags::presence().skipped`, not `succeeded`; under
-`Gate::Published` it never becomes ready.
+serving nor the operator login, before the build that needs it serves. When a
+loader sees an older schema it reports `LatestRead::SchemaBehind`, which
+blocks `Gate::Published` even with a usable last-good file. Heartbeats on the
+older schema count toward `RegisteredFlags::presence().skipped`.
+
+The heartbeat checks its own transaction's schema even before the loader has
+a verdict. After migration it can report `not_loaded` or `persisted_file` on
+a compatible database while a separate snapshot read is failing. A failed
+read leaves the previous schema verdict in place for readiness.
 
 Schema revision 2 assigns an immutable identity to each audit event. Apply the
 migration first, then apply the updated serving, audited-write, catalog-read and fleet-read grants before
-upgrading processes or the CLI. During a rolling upgrade, the new fleet reader
+upgrading processes or the CLI. Reapply the serving grant fragment before
+deploying the updated pruner. It reads `flags.flag_processes.last_seen_at`
+to keep catalogs for 30 days after the final heartbeat. Grant that read
+to standalone writers and catalog readers too, so both can rank declarations
+across prune batches. The combined operator role already has it. A presence-only
+role needs `SELECT (singleton, schema_revision) ON flags.flag_control`.
+Upgrade every process that prunes. An older pruner can still discard a
+heartbeat more recent than the daily sample. Once that process row is gone,
+the exact time cannot be recovered from the catalog.
+During a rolling upgrade, the new fleet reader
 lists a Live process with a version-only heartbeat under `behind` until it
 reports an accepted primary read with its event identity.
 
@@ -28,11 +41,18 @@ Exit 0 means the command succeeded, not that it wrote: read the report's
 precondition failure with nothing written. Exit 4 means the outcome is unknown.
 Use the report's `data.proposed_write_id` with `batter-flags fleet --write VERSION/UUID`
 to check for that exact event. Inspect `batter-flags history outbound_halt`
-and the current revision before deciding whether a new write is appropriate. `fleet
---write VERSION/UUID` also exits 0 while the rollout is pending or no process is Live;
-the change has reached every Live process only when `data.rollout.reached` is
-`true`. A committed write notifies nobody: each process applies it at the
-first refresh that starts after the commit. Before reading the rollout, allow
+and the current revision before deciding whether a new write is appropriate.
+`fleet --write VERSION/UUID` also exits 0 while the rollout is pending or
+no process is Live. A true `data.rollout.reached` means every Live process
+reports a confirmed publication in this history at or above the requested
+version. On a pending rollout, `data.rollout.applied` counts those reports.
+A process can skip the requested version entirely. With no Live processes
+the fleet cannot confirm application.
+Processes poll for writes. Even after a successful refresh a process may
+hold a flag or override it with a switch. During a rolling upgrade, builds
+that declare both keys can disagree about whether the switch governs the
+flag. Check the relationship in each build before interpreting an override
+warning. Before reading the rollout, allow
 the longer of the poll interval and the refresh run budget, plus one more run
 budget (derived from the serial schedule; no test measures it). The settings floor
 (`FLAG_OUTBOUND_HALT=engaged` and a restart) engages the switch without the
@@ -44,61 +64,77 @@ the report retains the write outcome and warns that the count is unavailable.
 
 ## Change flags an invariant relates
 
-A `set` after which a running declarer's processes would newly hold a flag
-exits 3 with `refusal` `invariant_unmet`, listing each flag that would be held
-and its invariant under `data.unmet`; nothing is written. Write the missing
-flag first. A `both_or_none` pair, or two flags that require each other,
-cannot change one strict write at a time: pass `--accept-invariant-hold` on
-the first write, read the warning naming the held flag, then write the other
-without it. `invariants_unjudged` (`data.catalogs`) has two causes, counted
-apart and each named in the message: a running build's catalog is newer than
-the command (`data.undecodable`), which upgrading `batter-flags` resolves, or
-a catalog has more than four governing kill switches whose stored rows a
-newer build wrote (`data.held_governors`), which only a write of those
-switches from a build that reads them resolves; accept the hold only once the
-fleet's holds are known. An accepted write reports the same counts under
-`data.deferral.unjudged`. Invariant holds never refuse a `kill`, whose report
-lists the flags engaging the switch newly holds; its revision, encoding and
-coordinated-flip refusals still apply.
+A strict `set` or flag `restore` exits 3 with `refusal` `invariant_unmet`
+if a flag could become newly held or the written flag could remain held.
+Nothing is written. `data.unmet` lists those holds and their invariants.
+Continuing holds on other flags are omitted from both this list and an
+accepted write's `data.deferral.unmet`. A successful strict write can leave
+an earlier hold on another flag in place.
+
+If a dependency's governing switch is
+unreadable, the writer considers both switch states. A process that retained
+Released can meet an invariant that would fail under Engaged.
+If an earlier hold substituted a code default for either input, the next
+judgement reports `basis = "code_default"`. Check that input's own
+prerequisites even when both stored values look compatible.
+Write the missing flag first. For a `both_or_none` pair or two flags that
+require each other, pass `--accept-invariant-hold` on
+the first write, read the warning naming the possible hold, then write the other
+without it.
+
+`invariants_unjudged` counts catalogs of Live or Silent declarers under
+`data.catalogs`. The writer could not decode the manifest for
+`data.undecodable` catalogs. In each of the `data.held_governors` remaining
+unjudged catalogs, more than four governing switches have stored rows the
+writer cannot decode against their declarations. Even a current encoding can
+have a mismatched shape. A process may still be serving an earlier snapshot.
+Inspect the declaring builds, stored rows and process reports before accepting
+the risk. An accepted write reports the same counts under
+`data.deferral.unjudged`. A `kill` or switch `restore` reports possible new
+holds. Neither holds nor unjudged catalogs refuse the change. The revision,
+encoding and coordinated-flip checks still apply. `archive` skips the
+invariant and coordinated-flip checks.
 
 ## Restore or fail over the flags database
 
-After a point-in-time restore or a failover to an older head, state written
-between the restored head and the version the fleet had applied is not
-recovered. Running processes refuse the lower head (`Regressed`), keep serving
-their pre-restore state and go stale; no write is refused for it.
+The restored database can lack writes that processes have already seen.
+Check the restored state before making another change. A write advances one
+past the higher of the head and the highest eligible Live `control_plane`
+report visible in its transaction. The first write may see zero, some or all
+of the new heartbeats. It cannot recover lost writes.
 
-An audited write makes the fleet converge only once the store knows what the
-fleet has applied, and it learns that from heartbeats:
+Each running reader compares a valid read with its own last control-plane
+publication. The version alone cannot tell you what happened.
 
-1. Wait at least one heartbeat interval after the restored database accepts
-   connections, then run `batter-flags fleet` and confirm that Live processes
-   report `control_plane` versions above the restored head. The restored
-   presence rows hold restore-point versions until each process reports again.
-   A write made before that is numbered one above the restored head, running
-   processes refuse it as `Regressed`, and they keep serving their pre-restore
-   state; write again once the reports are in.
-2. Make an audited write (`kill` or `set` with `--if-revision` from
-   the current `batter-flags show` report’s `data.revision_guard`). It is numbered above the highest version a Live
-   control-plane process reports, so running processes apply the whole
-   restored state at their next refresh without a restart.
-3. If the command answers `unchanged`, the restored store already holds that
-   state and nothing was written, so nothing converges. Make a change that
-   does write: any audited write of any key carries the whole state to every
-   process, for example setting a flag that is safe to move to another value
-   and back.
-4. Pass `data.write_id` from the acknowledged recovery write to `batter-flags fleet --write VERSION/UUID`. A write missing from the restored audit history returns `write_absent`, even when every Live process confirms a later write.
+| Read | Reader action |
+| --- | --- |
+| Lower version | Refuse with `Regressed` and retain the prior publication. |
+| Equal version, matching snapshot digest | Confirm the rows. The next heartbeat can report the restored history's audit identity, even if it changed. |
+| Equal version, different snapshot digest | Refuse with `DigestDrift` and retain the prior publication. |
+| Higher version | Apply the snapshot and judge its rows against the local catalog. |
 
-Versions therefore skip from the restored head to above the fleet; the counter
-is never rebased. One write moves the counter by at most 1,000,000
-(`MAX_VERSION_JUMP`): a report at or beyond that distance above the head is
-ignored, so a process reporting a wild version can neither refuse a write nor
-exhaust the counter, and a fleet genuinely that far ahead of a restored store
-needs its processes restarted instead.
+The digest covers the version and row contents, excluding the audit UUID.
+Refusals do not renew freshness. A restarted process can publish a usable
+last-good file and accept the first valid control-plane read even if its
+version is lower than the file's. Processes may temporarily disagree.
 
-A process that restarts before that write serves its last-good file and then
-accepts the restored head. Until someone writes, the fleet can so serve a mix
-of pre-restore and restored state.
+1. Inspect `batter-flags history KEY` and `batter-flags show KEY`. Pass
+   any relevant write ID to `batter-flags fleet --write VERSION/UUID`.
+   `write_absent` means this history lacks that exact event, even if a
+   different write now has the same version.
+2. Allow time for a successful refresh and a heartbeat. Use `batter-flags
+   fleet` to check `last_seen_at`, source and version against the expected
+   processes. Restored process rows can contain old reports. Check loader
+   refusals and the rollout again. If readers have confirmed the intended
+   state, no recovery write is needed.
+3. If readers are still ahead or report drift, plan a restart or an intended
+   audited change after the fresh reports arrive. For `kill` or `set`, use
+   `--if-revision` with the current `data.revision_guard` from `show`. A
+   report at least 1,000,000 (`MAX_VERSION_JUMP`) above the head is excluded
+   from the bump. Plan a restart for readers that far ahead.
+4. An `unchanged` result creates no event and moves no version. Check any
+   new `data.write_id` with `fleet --write VERSION/UUID` after refresh and
+   heartbeat. Verify the served decisions separately.
 
 ## Size the pool
 
@@ -110,4 +146,4 @@ applies each switch's stale rule.
 
 A process's settings floor, its environment class and its catalog travel with
 its build: change them by deploying, and expect `batter-flags fleet --write`
-to group processes by build, applied version and declared revision.
+to group Live processes by build, snapshot source, reported version and declared revision.

@@ -344,7 +344,7 @@ async fn an_unready_load_that_outlasts_its_allowance_drains() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn presence_skips_its_heartbeat_while_the_schema_is_behind_and_prunes_every_ten_intervals() {
+async fn presence_checks_its_own_store_during_loader_lag_and_prunes_every_ten_intervals() {
     let mut supervisor = supervisor();
     let (input, handles) = resolved(&[]);
     let script = serve(&handles, 1, SwitchState::Released, Toggle::On);
@@ -370,22 +370,20 @@ async fn presence_skips_its_heartbeat_while_the_schema_is_behind_and_prunes_ever
 
     fake.set(schema_behind(0));
     sleep(POLL + SECOND).await;
+    assert!(matches!(
+        flags.status().latest_read,
+        LatestRead::SchemaBehind { found: 0, .. }
+    ));
     let before = flags.presence();
     sleep(Duration::from_secs(20)).await;
     let after = flags.presence();
     assert!(after.invocations > before.invocations);
-    assert_eq!(
-        after.recoverable_failures, before.recoverable_failures,
-        "no heartbeat reached the store"
-    );
     assert!(
-        after.skipped > before.skipped,
-        "a heartbeat while the schema is behind is skipped"
+        after.recoverable_failures > before.recoverable_failures,
+        "the loader's verdict must not mask an unreachable presence store"
     );
-    assert_eq!(
-        after.succeeded, before.succeeded,
-        "a skipped heartbeat is not a success"
-    );
+    assert_eq!(after.skipped, before.skipped);
+    assert_eq!(after.succeeded, before.succeeded);
     assert_eq!(
         after.deadline_exceeded, 0,
         "every store call returned within its run"

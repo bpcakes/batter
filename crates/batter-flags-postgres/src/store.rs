@@ -111,6 +111,21 @@ pub(crate) async fn require_primary(
         .await?;
     crate::errors::check_primary(recovery)
 }
+
+pub(crate) async fn require_schema<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+) -> Result<(), StoreError> {
+    let found: i32 =
+        sqlx::query_scalar("SELECT schema_revision FROM flags.flag_control WHERE singleton")
+            .fetch_one(executor)
+            .await
+            .map_err(crate::errors::missing_schema)?;
+    if found < crate::REQUIRED_SCHEMA_REVISION {
+        return Err(StoreError::schema_behind(found));
+    }
+    Ok(())
+}
+
 pub(crate) fn remaining(deadline: Instant) -> Result<Duration, StoreError> {
     deadline
         .checked_duration_since(Instant::now())

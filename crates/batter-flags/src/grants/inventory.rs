@@ -83,6 +83,7 @@ const SNAPSHOT_READ: &[Requirement] = &[
 ];
 
 const PRESENCE: &[Requirement] = &[
+    READ_GUARD,
     // The key-share read needs UPDATE on one column, which the daily
     // reference refresh needs anyway.
     Requirement {
@@ -175,6 +176,7 @@ const PRESENCE_PRUNE: &[Requirement] = &[
         relation_privileges: &[ObjectPrivilege::Delete],
         select: &[
             "expires_at",
+            "last_seen_at",
             "manifest_digest",
             "process_id",
             "retention_seconds",
@@ -250,6 +252,7 @@ const AUDITED_WRITE: &[Requirement] = &[
         select: &[
             "build",
             "expires_at",
+            "last_seen_at",
             "manifest_digest",
             "process_id",
             "row_encoding",
@@ -297,7 +300,7 @@ const CATALOG_READ: &[Requirement] = &[
     Requirement {
         relation: PROCESSES,
         relation_privileges: &[],
-        select: &["manifest_digest"],
+        select: &["last_seen_at", "manifest_digest"],
         insert: &[],
         update: &[],
     },

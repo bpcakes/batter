@@ -1,9 +1,4 @@
-use std::{
-    fs::{File, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use batter_flags_core::Version;
 use tokio::time::Instant;
@@ -11,7 +6,7 @@ use tokio::time::Instant;
 use super::{
     LastGoodStatus, PersistFailure, SnapshotDirectory, SnapshotFilePath,
     format::{self, FileSnapshot},
-    path::{Initial, read_bounded},
+    path::{Initial, LockedDirectory},
 };
 
 #[derive(Clone)]
@@ -374,13 +369,8 @@ fn write(
     written: &Written,
     version: u64,
 ) -> Result<Persisted, PersistFailure> {
-    let directory = File::open(path.directory()).map_err(|_| PersistFailure::Io)?;
-    match directory.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(PersistFailure::Busy),
-        Err(std::fs::TryLockError::Error(_)) => return Err(PersistFailure::Io),
-    }
-    match read_bounded(&path.file()) {
+    let (directory, current) = LockedDirectory::acquire(path)?;
+    match current {
         Initial::Unreadable => return Err(PersistFailure::Io),
         Initial::Absent => {}
         Initial::Read {
@@ -396,37 +386,14 @@ fn write(
             };
             if !inherited && format::decode(&current).is_ok_and(|f| f.version >= version) {
                 if written.last() == Some(version) && current == bytes {
-                    directory
-                        .sync_all()
-                        .map_err(|_| PersistFailure::NotDurable)?;
+                    directory.sync()?;
                     return Ok(Persisted::Written);
                 }
                 return Ok(Persisted::Preserved);
             }
         }
     }
-    // The directory lock excludes live writers and the temporary name cannot refer to a
-    // snapshot.
-    match std::fs::remove_file(path.temporary()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(PersistFailure::Io),
-    }
-    let mut temporary = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path.temporary())
-        .map_err(|_| PersistFailure::Io)?;
-    temporary.write_all(bytes).map_err(|_| PersistFailure::Io)?;
-    temporary.sync_all().map_err(|_| PersistFailure::Io)?;
-    drop(temporary);
-    std::fs::rename(path.temporary(), path.file()).map_err(|_| PersistFailure::Io)?;
-    // Rename has taken effect. Only durability is uncertain, and directory fsync on macOS
-    // remains unverified.
-    directory
-        .sync_all()
-        .map_err(|_| PersistFailure::NotDurable)?;
+    directory.replace(bytes)?;
     Ok(Persisted::Written)
 }
 

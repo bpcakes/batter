@@ -61,7 +61,9 @@ impl Manifest {
     ) -> InvariantJudgement {
         let owned = |entry: &ManifestEntry| match entry.owners() {
             ManifestOwners::All => true,
-            ManifestOwners::Only(kinds) => kinds.iter().any(|owner| owner == kind),
+            ManifestOwners::Only(kinds) => kinds
+                .binary_search_by(|owner| owner.as_str().cmp(kind))
+                .is_ok(),
         };
         let mut nodes: Vec<(&ManifestEntry, FlagStanding<'a>)> = Vec::new();
         for entry in self.flags() {
@@ -71,7 +73,11 @@ impl Manifest {
                 nodes.push((entry, stands));
             }
         }
-        let node_of = |key: &FlagKey| nodes.iter().position(|(entry, _)| entry.key() == key);
+        let node_of = |key: &FlagKey| {
+            nodes
+                .binary_search_by(|(entry, _)| entry.key().cmp(key))
+                .ok()
+        };
         let mut relations = Vec::new();
         let mut stated: Vec<(&ManifestEntry, &ManifestInvariant)> = Vec::new();
         for (flag, (entry, _)) in nodes.iter().enumerate() {

@@ -1,4 +1,8 @@
 use crate::{ErrorClass, ExplicitValue, StoreError, request::RequestedValue};
+use batter_flags_core::{
+    Kind,
+    low_level::{DecodedState, decode_state},
+};
 use sqlx::{Row, postgres::PgRow};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -67,20 +71,13 @@ impl Shape {
             ExplicitValue::Switch(_) => Self::Switch,
         }
     }
-    pub(crate) fn known_encoding(self, state: &serde_json::Value) -> bool {
-        state.as_object().is_some_and(|o| {
-            o.len() == 2
-                && o.get("encoding").and_then(serde_json::Value::as_u64) == Some(1)
-                && match self {
-                    Self::Switch => matches!(
-                        o.get("switch").and_then(serde_json::Value::as_str),
-                        Some("engaged" | "released")
-                    ),
-                    Self::ReleaseToggle | Self::ReleaseEnum | Self::ModeToggle | Self::ModeEnum => {
-                        o.get("variant").is_some_and(serde_json::Value::is_string)
-                    }
-                }
-        })
+    pub(crate) fn decode(self, text: &str) -> Option<DecodedState<'_>> {
+        let kind = match self {
+            Self::ReleaseToggle | Self::ReleaseEnum => Kind::Release,
+            Self::ModeToggle | Self::ModeEnum => Kind::Mode,
+            Self::Switch => Kind::Switch,
+        };
+        decode_state(kind, text)
     }
 }
 pub(crate) struct ExistingRow {
@@ -102,11 +99,14 @@ impl StoredRow {
             return Ok(Continue(Self::Absent));
         };
         let shape = Shape::read(&row)?;
-        let Some(state) = serde_json::from_str(row.try_get("state")?)
-            .ok()
-            .filter(|state| shape.known_encoding(state))
-        else {
-            return Ok(Break(crate::Refusal::UnknownRowEncoding));
+        let state = match shape.decode(row.try_get("state")?) {
+            Some(DecodedState::Flag(variant)) => {
+                serde_json::json!({"encoding":1,"variant":variant})
+            }
+            Some(DecodedState::Switch(state)) => {
+                serde_json::json!({"encoding":1,"switch":state.as_str()})
+            }
+            None => return Ok(Break(crate::Refusal::UnknownRowEncoding)),
         };
         let existing = ExistingRow {
             shape,

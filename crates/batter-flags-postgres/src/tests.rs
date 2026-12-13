@@ -33,6 +33,63 @@ fn construction_and_server_refusals() {
     );
 }
 #[test]
+fn inspection_preserves_images_that_would_change_type_or_precision() {
+    for text in [
+        r#"{"state":{"payload":[18446744073709551617]}}"#,
+        r#"{"state":{"payload":-9223372036854775809}}"#,
+        r#"{"state":{"payload":0.1234567890123456789}}"#,
+        r#"{"state":{"payload":{"$serde_json::private::RawValue":"true"}}}"#,
+    ] {
+        let image = StoredState::from_jsonb(text);
+        assert_eq!(image.value().as_str(), Some(text));
+        assert!(!format!("{image:?}").contains("payload"));
+    }
+    let image = StoredState::from_jsonb(r#"{"range":[-9223372036854775808,18446744073709551615]}"#);
+    assert_eq!(image.value()["range"][0].as_i64(), Some(i64::MIN));
+    assert_eq!(image.value()["range"][1].as_u64(), Some(u64::MAX));
+}
+
+#[test]
+fn requested_values_are_redacted_before_and_after_wrapping() {
+    use batter_flags_core::{SwitchState, Toggle};
+    use fixture::{change, key};
+
+    fn redacted(value: &impl std::fmt::Debug) {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(text.contains("[redacted]"));
+            for marker in ["unvalidated_variant", "Engaged", "Released", "On", "Off"] {
+                assert!(
+                    !text.contains(marker),
+                    "request diagnostics disclosed a value"
+                );
+            }
+        }
+    }
+
+    let variant = Variant::new("unvalidated_variant").unwrap();
+    redacted(&variant);
+    for write in [
+        Write::set(key("mode"), variant.clone(), change(None)),
+        Write::kill(key("halt"), SwitchState::Engaged, change(None)),
+    ] {
+        redacted(&write);
+        redacted(&Request::Write(write));
+    }
+    for value in [
+        ExplicitValue::ModeEnum(variant.clone()),
+        ExplicitValue::ReleaseEnum(variant),
+        ExplicitValue::Switch(SwitchState::Released),
+        ExplicitValue::ReleaseToggle(Toggle::Off),
+        ExplicitValue::ModeToggle(Toggle::On),
+    ] {
+        redacted(&value);
+        let write = Write::explicit(key("mode"), value, change(None));
+        redacted(&write);
+        redacted(&Request::Write(write));
+    }
+}
+
+#[test]
 fn diagnostics_do_not_print_causes() {
     let marker = "secret-marker";
     let error: StoreError = sqlx::Error::Protocol(marker.into()).into();

@@ -65,6 +65,54 @@ fn publication_identity_migration_checksum_is_immutable() {
 }
 
 const MIGRATIONS: i64 = 3;
+
+fn flags_ledger_entry(version: i64) -> Migrator {
+    let mut migrator = Migrator::with_migrations(vec![Migration::new(
+        version,
+        "fixture".into(),
+        MigrationType::Simple,
+        "SELECT 1".into_sql_str(),
+        false,
+    )]);
+    migrator.create_schema("flags");
+    migrator.dangerous_set_table_name("flags._sqlx_migrations");
+    migrator.set_ignore_missing(true);
+    migrator
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn a_newer_successful_flags_migration_survives_the_store_migrator() {
+    let f = Fixture::migrated().await;
+    let newer = MIGRATOR.iter().next_back().unwrap().version + 1;
+    flags_ledger_entry(newer).run(&f.pool).await.unwrap();
+    f.store.migrate(deadline()).await.unwrap();
+    assert_eq!(applied(&f).await, MIGRATIONS + 1);
+    assert!(matches!(
+        MIGRATOR.run(&f.pool).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(version)) if version == newer
+    ));
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn a_known_flags_migration_with_a_different_checksum_is_rejected() {
+    use std::error::Error;
+    let f = Fixture::new().await;
+    let known = MIGRATOR.iter().next().unwrap().version;
+    flags_ledger_entry(known).run(&f.pool).await.unwrap();
+    let error = f.store.migrate(deadline()).await.unwrap_err();
+    let native = std::iter::successors(error.source(), |&source| source.source())
+        .find_map(|source| source.downcast_ref::<sqlx::Error>());
+    assert!(matches!(
+        native, Some(sqlx::Error::Migrate(cause))
+        if matches!(cause.as_ref(), sqlx::migrate::MigrateError::VersionMismatch(version) if *version == known)
+    ));
+    assert_eq!(applied(&f).await, 1);
+    f.close().await;
+}
+
 fn host() -> Migrator {
     Migrator::with_migrations(vec![Migration::new(
         1,

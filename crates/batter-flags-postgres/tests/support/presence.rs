@@ -1,7 +1,7 @@
 #![allow(dead_code, reason = "shared by independently compiled test targets")]
 use batter_flags_core::{
     CatalogBuilder, CivilDate, Expiry, SafeState, SettingsPrefix, StaleRule, Toggle,
-    low_level::BaseBuilder,
+    low_level::{Base, BaseBuilder},
 };
 use batter_flags_postgres::*;
 use std::time::Duration;
@@ -10,22 +10,27 @@ use std::time::Duration;
 pub enum Build {
     Base,
     Extended,
+    Mode,
 }
 
-pub fn process(
-    store: &PooledStore,
-    build: Build,
-    label: &str,
-    liveness: u64,
-    retention: u64,
-) -> ProcessPresence {
+pub fn base_for(build: Build) -> Base {
     let (mut catalog, serving, _) =
         CatalogBuilder::new(SettingsPrefix::new("FLAG_").unwrap(), "serving", "hosted").unwrap();
     let expiry = Expiry::on(CivilDate::new(2027, 3, 31).unwrap());
-    catalog
-        .release_flag("fast_path", Toggle::Off, expiry)
-        .declare()
-        .unwrap();
+    match build {
+        Build::Base | Build::Extended => {
+            catalog
+                .release_flag("fast_path", Toggle::Off, expiry)
+                .declare()
+                .unwrap();
+        }
+        Build::Mode => {
+            catalog
+                .mode_flag("fast_path", Toggle::Off)
+                .declare()
+                .unwrap();
+        }
+    }
     catalog
         .kill_switch("halt", SafeState::Released, StaleRule::HoldLastKnown)
         .declare()
@@ -36,7 +41,17 @@ pub fn process(
             .declare()
             .unwrap();
     }
-    let base = BaseBuilder::new(catalog.build(), serving).unwrap().finish();
+    BaseBuilder::new(catalog.build(), serving).unwrap().finish()
+}
+
+pub fn process(
+    store: &PooledStore,
+    build: Build,
+    label: &str,
+    liveness: u64,
+    retention: u64,
+) -> ProcessPresence {
+    let base = base_for(build);
     let labels = ProcessLabels {
         application: ProcessLabel::new("service").unwrap(),
         environment: ProcessLabel::new("hosted").unwrap(),

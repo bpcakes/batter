@@ -359,6 +359,72 @@ async fn a_rollout_counts_only_live_control_plane_publications() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
+async fn identical_rows_at_a_reused_version_can_confirm_the_new_history_without_another_write() {
+    use batter_flags_core::{
+        Toggle,
+        low_level::{Disposition, Publisher},
+    };
+
+    async fn publish_first(f: &Fixture) -> WriteId {
+        let request = Write::explicit(
+            key("fast_path"),
+            ExplicitValue::ReleaseToggle(Toggle::On),
+            change(None),
+        );
+        let written = f.store.write(request, deadline()).await.unwrap();
+        let WriteOutcome::WrittenUndeclared { write_id, .. } = written else {
+            panic!("{written:?}");
+        };
+        write_id
+    }
+
+    let original = Fixture::migrated().await;
+    let old_id = publish_first(&original).await;
+    let old = original.store.load(deadline()).await.unwrap();
+    let old_publication = old.publication();
+    let scope = base_for(Build::Base).validation_scope();
+    let mut reader = Publisher::new(&scope, 0);
+    assert_eq!(
+        reader.judge(old.candidate(&scope)).publish(1),
+        Disposition::Applied
+    );
+    original.close().await;
+
+    let restored = Fixture::migrated().await;
+    let new_id = publish_first(&restored).await;
+    assert_eq!(old_id.version(), new_id.version());
+    assert_ne!(old_id, new_id);
+    let mut running = process(&restored.store, Build::Base, "running", 60, 600);
+    published(&mut running, old_publication).await;
+    assert_eq!(
+        restored.store.rollout(new_id, deadline()).await.unwrap().1,
+        Rollout::Pending {
+            reached: 0,
+            behind: vec![running.process()]
+        },
+    );
+    let new = restored.store.load(deadline()).await.unwrap();
+    let current = new.publication();
+    assert_eq!(
+        reader.judge(new.candidate(&scope)).publish(2),
+        Disposition::Confirmed
+    );
+    published(&mut running, current).await;
+    assert_eq!(
+        restored.store.rollout(new_id, deadline()).await.unwrap().1,
+        Rollout::Reached {
+            live: NonZeroUsize::new(1).unwrap()
+        },
+    );
+    assert_eq!(
+        restored.store.fleet(deadline()).await.unwrap().head(),
+        new_id.version()
+    );
+    restored.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
 async fn a_report_above_the_head_never_counts_as_reached() {
     let f = Fixture::migrated().await;
     let mut wild = process(&f.store, Build::Base, "a-wild", 60, 600);

@@ -74,7 +74,8 @@ impl Declared {
                     AND snapshot_source = 'control_plane' AND snapshot_version > $2 \
                     AND snapshot_version - $2 < $3 \
              ), declared AS ( \
-             SELECT e.manifest_digest, c.last_referenced_at, e.kind, e.value_type, \
+             SELECT e.manifest_digest, e.kind, e.value_type, \
+                greatest(c.last_referenced_at, max(p.last_seen_at) OVER catalog) AS last_reference, \
                 e.only_in IS NOT NULL AS restricted, \
                 e.flip_discipline = 'coordinated' AS coordinated, e.variants, \
                 p.process_id IS NOT NULL AS declaring, p.build, p.row_encoding, \
@@ -91,7 +92,7 @@ impl Declared {
              WINDOW catalog AS (PARTITION BY e.manifest_digest) \
              ) \
              SELECT fleet.ahead, d.* FROM fleet LEFT JOIN declared d ON true \
-             ORDER BY d.last_referenced_at DESC, d.manifest_digest",
+             ORDER BY d.last_reference DESC, d.manifest_digest",
         )
         .bind(key)
         .bind(head)

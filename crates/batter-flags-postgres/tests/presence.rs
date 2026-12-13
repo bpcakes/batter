@@ -214,6 +214,53 @@ async fn a_heartbeat_stamps_its_expiry_after_waiting_for_its_row() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
+async fn a_heartbeat_renews_after_a_prune_commits_the_process_deletion() {
+    let f = Fixture::migrated().await;
+    let mut returning = process(&f.store, Build::Base, "returning", 1, 1);
+    returning
+        .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE flags.flag_processes SET last_seen_at = clock_timestamp() - interval '1 minute', expires_at = clock_timestamp() - interval '59 seconds'")
+        .execute(&f.pool).await.unwrap();
+    let mut prune = f.pool.begin().await.unwrap();
+    // This catalog lock permits the heartbeat's key-share read. The process deletion
+    // must finish before the returning process samples the clock, even on INSERT.
+    sqlx::query("SELECT manifest_digest FROM flags.flag_catalogs FOR NO KEY UPDATE")
+        .fetch_one(&mut *prune)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM flags.flag_processes")
+        .execute(&mut *prune)
+        .await
+        .unwrap();
+    let beat = tokio::spawn(async move {
+        returning
+            .heartbeat(&report(SnapshotReport::NotLoaded), deadline())
+            .await
+    });
+    blocked_by(&f, &mut prune).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let before_commit: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *prune)
+            .await
+            .unwrap();
+    prune.commit().await.unwrap();
+    beat.await.unwrap().unwrap();
+    let renewed: bool = sqlx::query_scalar(
+        "SELECT last_seen_at >= $1 AND expires_at >= $1 + interval '1 second' FROM flags.flag_processes",
+    )
+    .bind(before_commit).fetch_one(&f.pool).await.unwrap();
+    assert!(
+        renewed,
+        "the renewal must use the clock after the committed deletion"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
 async fn a_heartbeat_outlasts_a_prune_that_deletes_its_catalog() {
     let f = Fixture::migrated().await;
     let mut gone = process(&f.store, Build::Base, "build-1", 60, 600);

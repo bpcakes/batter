@@ -1,32 +1,13 @@
 use batter_flags_core::FlagKey;
 use batter_flags_postgres::{
-    Basis, Coordination, Deferral, ErrorClass, PooledStore, Refusal, Request, StoreError,
-    UndeclaredBasis, UnjudgedCatalogs, UnmetInvariant, WriteOutcome, WritePolicy,
+    Basis, Coordination, Deferral, ErrorClass, Refusal, StoreError, UndeclaredBasis,
+    UnjudgedCatalogs, UnmetInvariant, WriteOutcome,
 };
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
-use crate::{commands::Failure, exit::Exit, output::Report};
+use crate::{exit::Exit, output::Report};
 
-pub(crate) async fn write(
-    name: &'static str,
-    store: &PooledStore,
-    deadline: Instant,
-    interrupt: &mut batter_flags_postgres::WriteInterrupt,
-    policy: WritePolicy,
-    key: &FlagKey,
-    request: Request,
-) -> Result<Report, Failure> {
-    match store
-        .submit_with_interrupt(request, policy, deadline, interrupt)
-        .await
-    {
-        Ok(outcome) => Ok(outcome_report(name, key, outcome)),
-        Err(error) => Err(Failure::Store(error)),
-    }
-}
-
-fn outcome_report(name: &'static str, key: &FlagKey, outcome: WriteOutcome) -> Report {
+pub(crate) fn outcome_report(name: &'static str, key: &FlagKey, outcome: WriteOutcome) -> Report {
     match outcome {
         WriteOutcome::Written { write_id, live_declaring, deferral, .. } => deferred(
             Report::new(name, Exit::Ok, "written", format!("written at version {} (write {write_id})", write_id.version().get()))
@@ -35,15 +16,15 @@ fn outcome_report(name: &'static str, key: &FlagKey, outcome: WriteOutcome) -> R
             &deferral,
         ),
         WriteOutcome::WrittenUndeclared { write_id, basis, deferral } => {
-            let basis = match basis {
-                UndeclaredBasis::NoLiveDeclarer => "no_live_declarer",
-                UndeclaredBasis::Orphaned => "orphaned",
-                UndeclaredBasis::NeverDeclared => "never_declared",
+            let (basis, evidence) = match basis {
+                UndeclaredBasis::NoLiveDeclarer => ("no_live_declarer", "no Live process declares the key (no_live_declarer)"),
+                UndeclaredBasis::Orphaned => ("orphaned", "no Live process declares the key (orphaned)"),
+                UndeclaredBasis::NeverDeclared => ("never_declared", "no retained catalog declares the key"),
             };
             deferred(
                 Report::new(name, Exit::Ok, "written_undeclared", format!("written at version {} (write {write_id})", write_id.version().get()))
                     .with_data(json!({"version": write_id.version().get(), "write_id": write_id.to_string(), "basis": basis, "deferral": deferral_data(&deferral)}))
-                    .warn(format!("no Live process declares the key ({basis}); nothing applies it yet")),
+                    .warn(format!("{evidence}. The fleet cannot confirm whether this write was applied")),
                 key,
                 &deferral,
             )
@@ -89,7 +70,7 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
     match refusal {
         Refusal::UnknownRowEncoding => report(
             "unknown_row_encoding",
-            "the stored row uses a newer encoding".into(),
+            "this writer cannot decode the stored row".into(),
             Value::Null,
         ),
         Refusal::WrongKind { stored, requested } => report(
@@ -125,7 +106,7 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
         Refusal::UndecodableByLiveDeclaration { builds: blocking } => report(
             "undecodable_by_live_declaration",
             format!(
-                "a Live or Silent build cannot decode it; see `batter-flags fleet --flag {}`; a block by Silent builds only clears when prune deletes their rows, at their expiry plus their retention",
+                "a Live or Silent build cannot decode it. See `batter-flags fleet --flag {}`. A Silent process blocks until it records a stop or prune removes its row. Expiry plus retention determines when the row becomes eligible for pruning",
                 key.as_str()
             ),
             json!({"builds": blocking_builds(&blocking)}),
@@ -146,14 +127,13 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
         ),
         Refusal::CoordinatedFlip => report(
             "coordinated",
-            "the catalog marks this flip coordinated, but processes apply it poll by poll; pass --accept-rolling-flip to accept that".into(),
+            "the catalog marks this flip coordinated. Processes poll independently. Pass --accept-rolling-flip to allow a rolling change".into(),
             Value::Null,
         ),
         Refusal::InvariantUnmet { unmet } => report(
             "invariant_unmet",
             format!(
-                "processes would newly hold {} flag(s) at their declared base for unmet invariants ({}). Write the missing flag first, or pass --accept-invariant-hold to accept the hold",
-                unmet.len(),
+                "{}. Satisfy the invariants first or pass --accept-invariant-hold to allow possible holds",
                 unmet.iter().map(described).collect::<Vec<_>>().join("; ")
             ),
             json!({"unmet": unmet.iter().map(unmet_data).collect::<Vec<_>>()}),
@@ -161,7 +141,7 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
         Refusal::InvariantsUnjudged { catalogs } => report(
             "invariants_unjudged",
             format!(
-                "{}; pass --accept-invariant-hold to write unjudged once the fleet's holds are known",
+                "{} Inspect the declaring builds and stored rows before using --accept-invariant-hold",
                 unjudged_text(catalogs)
             ),
             unjudged_data(catalogs),
@@ -174,20 +154,20 @@ fn deferred(mut report: Report, key: &FlagKey, deferral: &Deferral) -> Report {
         Coordination::Rolling => {}
         Coordination::Coordinated => {
             report = report.warn(format!(
-                "{key} is declared coordinated: processes apply this write poll by poll, not together",
+                "{key} is declared coordinated. Processes poll independently and may skip intermediate versions",
                 key = key.as_str()
             ));
         }
     }
     for unmet in &deferral.unmet {
-        report = report.warn(format!("held until met: {}", described(unmet)));
+        report = report.warn(described(unmet));
     }
     if let Some(catalogs) = deferral.unjudged {
         report = report.warn(unjudged_text(catalogs));
     }
     for switch in &deferral.overridden_by {
         report = report.warn(format!(
-            "{switch} is engaged and governs {key}: processes serve its code default until {switch} is released",
+            "{switch} may override {key}. The code default applies when the build declares this relationship and {switch} is engaged",
             switch = switch.as_str(),
             key = key.as_str()
         ));
@@ -196,20 +176,25 @@ fn deferred(mut report: Report, key: &FlagKey, deferral: &Deferral) -> Report {
 }
 
 fn unjudged_text(catalogs: UnjudgedCatalogs) -> String {
-    let mut causes = Vec::new();
-    if catalogs.undecodable() > 0 {
-        causes.push(format!(
-            "{} running declarer catalog(s) come from a newer build this command cannot read (upgrading batter-flags reads them)",
-            catalogs.undecodable()
+    let mut message =
+        String::from("this writer could not check all invariants for Live or Silent declarers.");
+    let manifests = catalogs.undecodable();
+    if manifests > 0 {
+        let noun = if manifests == 1 {
+            "manifest"
+        } else {
+            "manifests"
+        };
+        message.push_str(&format!(" It could not decode {manifests} {noun}."));
+    }
+    let affected = catalogs.held_governors();
+    if affected > 0 {
+        let noun = if affected == 1 { "catalog" } else { "catalogs" };
+        message.push_str(&format!(
+            " In {affected} {noun}, more than four governing switches have rows this writer cannot decode."
         ));
     }
-    if catalogs.held_governors() > 0 {
-        causes.push(format!(
-            "{} running declarer catalog(s) hold more than four governing kill switches whose rows their processes cannot read (only writing those switches from a build that reads them clears this)",
-            catalogs.held_governors()
-        ));
-    }
-    format!("{}, so their invariants were not judged", causes.join("; "))
+    message
 }
 
 fn unjudged_data(catalogs: UnjudgedCatalogs) -> Value {
@@ -226,7 +211,7 @@ fn described(unmet: &UnmetInvariant) -> String {
         Basis::CodeDefault => "judged against a code default",
     };
     format!(
-        "{held} held, as {flag} {variant} {rule} {other} {other_variant}, {judged}",
+        "{held} may be held at its declared base because {flag} {variant} {rule} {other} {other_variant} ({judged})",
         held = unmet.held.as_str(),
         flag = unmet.flag.as_str(),
         variant = unmet.variant,
