@@ -117,31 +117,19 @@ impl fmt::Debug for Redacted {
 mod tests {
     use std::time::Duration;
 
-    use runlimit_core::{Check, FixedWindowPolicy, GcraPolicy, PolicyId, ScopeId, SubjectKey};
+    use runlimit_core::Check;
 
-    use crate::{GcraStore, MemoryStore, MemoryStoreConfig};
+    use crate::{GcraStore, MemoryStore, MemoryStoreConfig, test_support};
 
     #[test]
     fn both_stores_print_one_redacted_shape() {
         let config = MemoryStoreConfig::new(8).unwrap();
         let fixed_window = MemoryStore::new(config.clone());
         let gcra = GcraStore::new(config);
-        let subject = SubjectKey::from_digest([0xab; 32]);
-        let fixed_window_policy = FixedWindowPolicy::new(
-            PolicyId::new("shell.debug").unwrap(),
-            ScopeId::new("client").unwrap(),
-            2,
-            Duration::from_mins(1),
-        )
-        .unwrap();
-        let gcra_policy = GcraPolicy::new(
-            PolicyId::new("shell.debug").unwrap(),
-            ScopeId::new("client").unwrap(),
-            2,
-            Duration::from_mins(1),
-            2,
-        )
-        .unwrap();
+        let subject = test_support::subject(0xab);
+        let fixed_window_policy =
+            test_support::fixed_window("shell.debug", "client", 2, Duration::from_mins(1));
+        let gcra_policy = test_support::gcra("shell.debug", 2, Duration::from_mins(1), 2);
         assert!(
             fixed_window
                 .check(&Check::new(subject.bind(&fixed_window_policy)))

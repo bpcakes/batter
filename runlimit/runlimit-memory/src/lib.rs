@@ -27,6 +27,8 @@ mod shards;
 mod shell;
 mod stats;
 mod store;
+#[cfg(test)]
+mod test_support;
 
 pub use clock::{Clock, SystemClock};
 pub use config::{MemoryStoreConfig, MemoryStoreConfigError};
