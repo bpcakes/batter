@@ -43,65 +43,84 @@ pub fn child(config: Config) {
 }
 
 async fn run(workers: usize, seed: Option<u64>, schedule: &str) {
-    if schedule == "early-exit" {
-        std::process::exit(0);
+    if schedule == "corpus" {
+        return corpus(workers, seed).await;
     }
-    if schedule == "overflow" {
-        overflow_fixture();
+    let case = Case {
+        workers,
+        seed: seed.expect("named fixtures require a seed"),
+        index: 0,
+        family: "capacity",
+    };
+    match schedule {
+        "early-exit" => std::process::exit(0),
+        "overflow" => overflow_fixture(),
+        "stuck" => blocked_runtime(case).await,
+        "unjoined" | "unjoined-delayed-start" => {
+            case.bounded(escalation::unjoined_finite(case)).await;
+        }
+        "capacity-before-drain" => {
+            case.bounded(admission::capacity_one(case, AdmissionPhase::Running))
+                .await
+        }
+        "capacity-after-drain" => {
+            case.bounded(admission::capacity_one(case, AdmissionPhase::Draining))
+                .await
+        }
+        _ => panic!("unknown schedule"),
     }
-    let seeds: Vec<_> = seed.map_or_else(|| (0..32).collect(), |seed| vec![seed]);
+}
+
+async fn corpus(workers: usize, seed: Option<u64>) {
     let mut cycles = 0;
     let mut completed = 0;
     let mut coverage = [0; 8];
-    for seed in seeds {
-        let case = Case {
-            workers,
-            seed,
-            index: 0,
-            family: "capacity",
-        };
-        if schedule == "stuck" {
-            blocked_runtime(case).await;
-            return;
+    let mut record = |results: [(u64, u64); 8]| {
+        for (count, (done_cycles, done_tasks)) in coverage.iter_mut().zip(results) {
+            cycles += done_cycles;
+            completed += done_tasks;
+            *count += 1;
         }
-        if matches!(schedule, "unjoined" | "unjoined-delayed-start") {
-            case.bounded(escalation::unjoined_finite(case)).await;
-            return;
-        }
-        match schedule {
-            "corpus" => {
-                let mut choices = Choices::new(seed);
-                for (family, count) in coverage.iter_mut().enumerate() {
-                    let (done_cycles, done_tasks) = explore(case, family, &mut choices).await;
-                    cycles += done_cycles;
-                    completed += done_tasks;
-                    *count += 1;
-                }
-            }
-            "capacity-before-drain" => {
-                case.bounded(admission::capacity_one(case, AdmissionPhase::Running))
-                    .await
-            }
-            "capacity-after-drain" => {
-                case.bounded(admission::capacity_one(case, AdmissionPhase::Draining))
-                    .await
-            }
-            _ => panic!("unknown schedule"),
+    };
+    if let Some(seed) = seed {
+        record(explore_seed(workers, seed).await);
+    } else {
+        // Independent seeds can overlap timer waits on the same fixed-size runtime.
+        for first in (0..32).step_by(2) {
+            let (left, right) = tokio::join!(
+                Box::pin(explore_seed(workers, first)),
+                Box::pin(explore_seed(workers, first + 1)),
+            );
+            record(left);
+            record(right);
         }
     }
-    if schedule == "corpus" {
-        let expected_cycles = if seed.is_some() { 2 } else { 64 };
-        assert_eq!(cycles, expected_cycles);
-        assert_eq!(completed, expected_cycles * 64);
-        assert_eq!(
-            coverage,
-            [expected_cycles / 2; 8],
-            "required scenario family missing"
-        );
-        eprintln!(
-            "COUNTS workers={workers} workload_cycles={cycles} completed={completed} families={coverage:?}"
-        );
+    let expected_cycles = if seed.is_some() { 2 } else { 64 };
+    assert_eq!(cycles, expected_cycles);
+    assert_eq!(completed, expected_cycles * 64);
+    assert_eq!(
+        coverage,
+        [expected_cycles / 2; 8],
+        "required scenario family missing"
+    );
+    eprintln!(
+        "COUNTS workers={workers} workload_cycles={cycles} completed={completed} families={coverage:?}"
+    );
+}
+
+async fn explore_seed(workers: usize, seed: u64) -> [(u64, u64); 8] {
+    let case = Case {
+        workers,
+        seed,
+        index: 0,
+        family: "capacity",
+    };
+    let mut choices = Choices::new(seed);
+    let mut results = [(0, 0); 8];
+    for (family, result) in results.iter_mut().enumerate() {
+        *result = explore(case, family, &mut choices).await;
     }
+    results
 }
 
 fn overflow_fixture() -> ! {

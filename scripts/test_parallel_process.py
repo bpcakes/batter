@@ -271,7 +271,7 @@ class ShardTests(unittest.TestCase):
             with mock.patch("test_scheduling_process.BINARY", binary):
                 suite = self.suite()
                 expected = sorted(t.id() for t in controls.cases(suite))
-                self.assertEqual(len(expected), 24 if binary is None else 30)
+                self.assertEqual(len(expected), 25 if binary is None else 31)
                 for count in range(1, 5):
                     first = [[t.id() for t in shard] for shard in controls.partition(suite, count)]
                     second = [[t.id() for t in shard] for shard in controls.partition(suite, count)]
