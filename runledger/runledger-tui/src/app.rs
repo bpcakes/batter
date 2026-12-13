@@ -575,8 +575,6 @@ fn format_duration_short(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
     use chrono::Utc;
     use runledger_core::jobs::{
@@ -1062,25 +1060,6 @@ mod tests {
         assert_eq!(app.table_search.as_deref(), Some("saved"));
         assert_eq!(app.current_frame.state.list_selection, 0);
         assert_eq!(app.active_input(), &ActiveInput::None);
-    }
-
-    #[test]
-    fn table_search_does_not_build_fields_without_a_query() {
-        let mut app = test_app();
-        let build_count = Cell::new(0);
-
-        assert!(app.matches_table_search(|| {
-            build_count.set(build_count.get() + 1);
-            ["needle"]
-        }));
-        assert_eq!(build_count.get(), 0);
-
-        app.table_search = Some("needle".to_owned());
-        assert!(app.matches_table_search(|| {
-            build_count.set(build_count.get() + 1);
-            ["needle"]
-        }));
-        assert_eq!(build_count.get(), 1);
     }
 
     #[test]

@@ -381,13 +381,7 @@ fn draw_payload(
 ) -> JobDetailViewport {
     let lines = job_payload_lines(&data.job.payload, app.payload_raw);
     let visible_rows = usize::from(area.height.saturating_sub(2));
-    let searched: Vec<_> = lines
-        .iter()
-        .filter(|line| {
-            app.table_search_query()
-                .is_none_or(|q| line.to_ascii_lowercase().contains(&q.to_ascii_lowercase()))
-        })
-        .collect();
+    let searched: Vec<_> = app.visible_payload_lines(&lines).collect();
     let viewport = viewport.resized(visible_rows, searched.len());
     let visible: Vec<Line> = searched
         .into_iter()
