@@ -447,13 +447,12 @@ mod tests {
     use chrono::Utc;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use runledger_core::jobs::{JobEventType, JobStage, JobStatus, JobTypeName};
-    use runledger_postgres::jobs::JobQueueRecord;
+    use runledger_core::jobs::JobEventType;
     use serde_json::Value;
     use uuid::Uuid;
 
     use super::*;
-    use crate::config::Config;
+    use crate::test_support::{job_record_with_payload, test_app};
 
     fn event_record(event_type: JobEventType, payload: Value) -> JobEventRecord {
         JobEventRecord {
@@ -471,50 +470,14 @@ mod tests {
     }
 
     fn payload_app() -> App {
-        let mut app = App::new(Config {
-            database_url: "postgres://example/runledger".to_owned(),
-            org: None,
-            refresh_ms: 2_000,
-            limit: 100,
-            skip_schema_check: false,
-        });
+        let mut app = test_app();
         app.current_frame.state.job_detail_pane = JobDetailPane::Payload;
         app
     }
 
     fn job_detail(payload: Value) -> JobDetailData {
-        let now = Utc::now();
         JobDetailData {
-            job: JobQueueRecord {
-                id: Uuid::new_v4(),
-                job_type: JobTypeName::new("jobs.test").expect("valid job type"),
-                organization_id: None,
-                payload,
-                status: JobStatus::Pending,
-                priority: 0,
-                run_number: 1,
-                attempt: 0,
-                max_attempts: 3,
-                timeout_seconds: 300,
-                next_run_at: now,
-                lease_expires_at: None,
-                last_heartbeat_at: None,
-                worker_id: None,
-                started_at: None,
-                finished_at: None,
-                stage: JobStage::Queued,
-                progress_done: None,
-                progress_total: None,
-                progress_pct: None,
-                checkpoint: None,
-                output: None,
-                idempotency_key: None,
-                status_reason: None,
-                last_error_code: None,
-                last_error_message: None,
-                created_at: now,
-                updated_at: now,
-            },
+            job: job_record_with_payload(Uuid::new_v4(), payload),
             events: Vec::new(),
             logs: Vec::new(),
             workflow_run_id: None,

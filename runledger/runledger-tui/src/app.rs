@@ -606,58 +606,13 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use runledger_core::jobs::{
-        JobEventType, JobStage, JobStatus, JobTypeName, StepKeyName, WorkflowRunStatus,
+        JobEventType, JobStage, JobTypeName, StepKeyName, WorkflowRunStatus,
         WorkflowStepExecutionKind, WorkflowStepStatus, WorkflowTypeName,
     };
-    use runledger_postgres::jobs::{
-        JobEventRecord, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
-    };
+    use runledger_postgres::jobs::{JobEventRecord, WorkflowRunDbRecord, WorkflowStepDbRecord};
 
     use crate::data::DashboardContinuationMetrics;
-
-    fn test_config() -> Config {
-        Config {
-            database_url: "postgres://example/runledger".to_owned(),
-            org: None,
-            refresh_ms: 2000,
-            limit: 100,
-            skip_schema_check: false,
-        }
-    }
-
-    fn job_record_with_payload(id: Uuid, payload: serde_json::Value) -> JobQueueRecord {
-        let now = Utc::now();
-        JobQueueRecord {
-            id,
-            job_type: JobTypeName::new("jobs.test").expect("valid job type"),
-            organization_id: None,
-            payload,
-            status: JobStatus::Pending,
-            priority: 0,
-            run_number: 1,
-            attempt: 0,
-            max_attempts: 3,
-            timeout_seconds: 300,
-            next_run_at: now,
-            lease_expires_at: None,
-            last_heartbeat_at: None,
-            worker_id: None,
-            started_at: None,
-            finished_at: None,
-            stage: JobStage::Queued,
-            progress_done: None,
-            progress_total: None,
-            progress_pct: None,
-            checkpoint: None,
-            output: None,
-            idempotency_key: None,
-            status_reason: None,
-            last_error_code: None,
-            last_error_message: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
+    use crate::test_support::{job_record_with_payload, key, test_app};
 
     fn job_metrics(job_type: &str) -> runledger_postgres::jobs::JobMetricsRecord {
         runledger_postgres::jobs::JobMetricsRecord {
@@ -775,13 +730,9 @@ mod tests {
         });
     }
 
-    fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
-    }
-
     #[test]
     fn active_input_representation_keeps_modal_modes_mutually_exclusive() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
 
         assert_eq!(app.active_input(), &ActiveInput::None);
 
@@ -814,7 +765,7 @@ mod tests {
 
     #[test]
     fn only_organization_and_filter_inputs_block_fetches() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
 
         assert!(app.allows_fetch());
 
@@ -836,7 +787,7 @@ mod tests {
 
     #[test]
     fn ignored_keys_preserve_every_active_input_variant() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         let cases = [
             (
                 ActiveInput::Organization {
@@ -874,7 +825,7 @@ mod tests {
 
     #[test]
     fn invalid_organization_input_closes_without_changing_scope_or_cache() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         let original_scope = Scope::for_org(Uuid::new_v4());
         app.scope = original_scope;
         app.jobs = Some(JobsData { jobs: Vec::new() });
@@ -891,7 +842,7 @@ mod tests {
 
     #[test]
     fn command_input_preserves_refresh_and_non_refresh_return_semantics() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.scope = Scope::for_org(Uuid::new_v4());
         app.active_input = ActiveInput::Command {
             text: "scope global".to_owned(),
@@ -911,7 +862,7 @@ mod tests {
 
     #[test]
     fn scope_transition_invalidates_every_cache_without_moving_selection() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         seed_all_caches(&mut app);
         app.current_frame.state.list_selection = 7;
         let scope = Scope::for_org(Uuid::new_v4());
@@ -930,7 +881,7 @@ mod tests {
 
     #[test]
     fn queue_status_transition_invalidates_only_jobs_and_preserves_selection() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         seed_all_caches(&mut app);
         app.current_frame.state.list_selection = 7;
 
@@ -948,7 +899,7 @@ mod tests {
 
     #[test]
     fn job_type_transition_invalidates_jobs_and_definitions_and_preserves_selection() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         seed_all_caches(&mut app);
         app.current_frame.state.list_selection = 7;
 
@@ -966,7 +917,7 @@ mod tests {
 
     #[test]
     fn workflow_type_transition_invalidates_only_workflows_and_preserves_selection() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         seed_all_caches(&mut app);
         app.current_frame.state.list_selection = 7;
 
@@ -987,7 +938,7 @@ mod tests {
 
     #[test]
     fn table_search_transition_reuses_caches_and_resets_selection_without_refresh() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         seed_all_caches(&mut app);
         app.current_frame.state.list_selection = 7;
 
@@ -1006,7 +957,7 @@ mod tests {
     #[test]
     fn dashboard_job_type_activation_invalidates_shared_caches_and_preserves_queue_selection() {
         let target_job_type = "jobs.dashboard.target";
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.dashboard = Some(DashboardData {
             metrics: vec![job_metrics(target_job_type)],
             continuation_metrics: std::collections::BTreeMap::new(),
@@ -1040,7 +991,7 @@ mod tests {
 
     #[test]
     fn clearing_definition_job_type_filter_invalidates_queue_and_definition_caches() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::Definitions;
         app.job_type_filter = Some("jobs.filtered".to_owned());
         app.jobs = Some(JobsData { jobs: Vec::new() });
@@ -1059,7 +1010,7 @@ mod tests {
 
     #[test]
     fn type_filter_input_selects_the_target_and_invalidates_its_cache() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.jobs = Some(JobsData { jobs: Vec::new() });
         app.definitions = Some(DefinitionsData {
             definitions: Vec::new(),
@@ -1097,7 +1048,7 @@ mod tests {
 
     #[test]
     fn search_input_edits_without_scheduling_a_fetch_and_resets_selection() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::Queue;
         app.jobs = Some(JobsData { jobs: Vec::new() });
         app.table_search = Some("saved".to_owned());
@@ -1121,7 +1072,7 @@ mod tests {
 
     #[test]
     fn table_search_does_not_build_fields_without_a_query() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         let build_count = Cell::new(0);
 
         assert!(app.matches_table_search(|| {
@@ -1140,7 +1091,7 @@ mod tests {
 
     #[test]
     fn workflow_detail_open_hint_tracks_selected_step_job() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         let external_detail = workflow_detail_with_step(None);
         app.current_frame.screen = Screen::WorkflowDetail {
             run_id: external_detail.run.id,
@@ -1173,7 +1124,7 @@ mod tests {
         detail.steps.push(target);
         detail.steps_total = 2;
 
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::WorkflowDetail {
             run_id: detail.run.id,
         };
@@ -1195,7 +1146,7 @@ mod tests {
         const SEARCH_SENTINEL: &str = "payload-only-replay-reason";
 
         let job_id = Uuid::new_v4();
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::JobDetail { job_id };
         app.current_frame.state.job_detail_pane = JobDetailPane::Events;
         app.table_search = Some(SEARCH_SENTINEL.to_owned());
@@ -1271,16 +1222,13 @@ mod tests {
             "90909",
             "100011",
         ] {
-            let mut app = App::new(test_config());
+            let mut app = test_app();
             app.table_search = Some(query.to_owned());
             app.dashboard = Some(dashboard.clone());
 
             assert_eq!(app.list_len(), 1, "query {query}");
 
-            let refresh = app.handle_key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Enter,
-                crossterm::event::KeyModifiers::NONE,
-            ));
+            let refresh = app.handle_key(key(crossterm::event::KeyCode::Enter));
 
             assert!(refresh, "query {query}");
             assert_eq!(app.current_frame.screen, Screen::Queue, "query {query}");
@@ -1291,7 +1239,7 @@ mod tests {
             );
         }
 
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.table_search = Some("90909.4".to_owned());
         app.dashboard = Some(dashboard);
         assert_eq!(app.list_len(), 0, "search uses the rendered rounded value");
@@ -1299,7 +1247,7 @@ mod tests {
         let mut duration_other = job_metrics("jobs.duration_other");
         duration_other.p50_duration_ms_24h = Some(1.0);
         duration_other.p95_duration_ms_24h = Some(2.0);
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.table_search = Some("—".to_owned());
         app.dashboard = Some(DashboardData {
             metrics: vec![duration_other, job_metrics("jobs.no_duration_target")],
@@ -1313,10 +1261,7 @@ mod tests {
             1,
             "rendered em dash matches missing duration"
         );
-        let refresh = app.handle_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            crossterm::event::KeyModifiers::NONE,
-        ));
+        let refresh = app.handle_key(key(crossterm::event::KeyCode::Enter));
         assert!(refresh);
         assert_eq!(app.current_frame.screen, Screen::Queue);
         assert_eq!(
@@ -1331,7 +1276,7 @@ mod tests {
         let payload = serde_json::json!({
             "lines": (0..30).collect::<Vec<_>>()
         });
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::JobDetail { job_id };
         app.current_frame.state.job_detail_pane = JobDetailPane::Payload;
         app.job_detail = Some(JobDetailData {
@@ -1362,7 +1307,7 @@ mod tests {
 
     #[test]
     fn top_navigation_preserves_selection_for_cached_screens() {
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::Queue;
         app.jobs = Some(JobsData {
             jobs: vec![
@@ -1401,7 +1346,7 @@ mod tests {
         workflow_detail.steps_total = 2;
 
         let other_run = workflow_detail_with_step(None).run;
-        let mut app = App::new(test_config());
+        let mut app = test_app();
         app.current_frame.screen = Screen::Workflows;
         app.workflows = Some(WorkflowsData {
             runs: vec![other_run, workflow_detail.run.clone()],
