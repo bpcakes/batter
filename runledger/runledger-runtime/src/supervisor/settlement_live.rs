@@ -1,10 +1,11 @@
 use super::Supervisor;
+use crate::test_jobs::queued_job;
 use crate::{
     JobLifecycleObserver, JobSucceededEvent, RuntimeShutdownBudget, catalog::JobCatalog,
     config::JobsConfig,
 };
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobHandler, JobStatus, JobType};
-use runledger_postgres::jobs::{JobEnqueue, enqueue_job, get_job_by_id};
+use runledger_postgres::jobs::{enqueue_job, get_job_by_id};
 use runledger_test_support::{
     record_postgres_server_version, setup_ephemeral_pool_with_untracked_migrations,
     teardown_ephemeral_pool,
@@ -60,17 +61,7 @@ async fn native_report_retains_terminal_callback_after_aborted_worker() {
         .expect("sync fixture definition");
     let job = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.settlement"),
-            organization_id: None,
-            payload: &serde_json::json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(JobType::new("jobs.settlement"), &serde_json::json!({})),
     )
     .await
     .expect("enqueue fixture work");

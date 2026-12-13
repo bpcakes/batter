@@ -35,11 +35,8 @@ exclude = [
   "runledger/runledger-runtime/src/supervisor.rs",
   "runledger/runledger-runtime/src/task_group/report/tests.rs",
   "runledger/runledger-runtime/src/worker/tests/completion_and_retry.rs",
-  "runledger/runledger-runtime/src/worker/tests.rs",
-  "runledger/runledger-runtime/src/worker/tests/observer_tasks.rs",
   "runledger/runledger-runtime/tests/catalog.rs",
   "runledger/runledger-runtime/tests/idempotency.rs",
-  "runledger/runledger-runtime/tests/worker_loop.rs",
   "runledger/runledger-runtime/tests/workflow_cancel_lock_order.rs",
   "runledger/runledger-tui/src/app.rs",
 ]
@@ -268,24 +265,6 @@ warn_lines = 500
 max_lines = 1252
 
 [[rules]]
-id = "runledger-import-29"
-category = "source"
-include = ["runledger/runledger-runtime/src/worker/tests.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1309
-
-[[rules]]
-id = "runledger-import-30"
-category = "source"
-include = ["runledger/runledger-runtime/src/worker/tests/observer_tasks.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1098
-
-[[rules]]
 id = "runledger-import-31"
 category = "source"
 include = ["runledger/runledger-runtime/tests/catalog.rs"]
@@ -302,15 +281,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 1654
-
-[[rules]]
-id = "runledger-import-33"
-category = "source"
-include = ["runledger/runledger-runtime/tests/worker_loop.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1083
 
 [[rules]]
 id = "runledger-import-34"

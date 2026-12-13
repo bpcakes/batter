@@ -149,6 +149,9 @@ mod startup;
 pub mod supervisor;
 mod task_group;
 #[cfg(test)]
+#[path = "../tests/support/jobs.rs"]
+mod test_jobs;
+#[cfg(test)]
 mod test_logs;
 pub mod worker;
 
