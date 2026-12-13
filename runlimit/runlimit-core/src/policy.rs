@@ -5,6 +5,9 @@ use thiserror::Error;
 
 use crate::{PolicyId, ScopeId};
 
+#[cfg(feature = "serde")]
+mod wire;
+
 const FIXED_WINDOW_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/fixed-window-policy/v1\0";
 const GCRA_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/gcra-policy/v1\0";
 const MAX_EXACT_DOUBLE_INTEGER: u64 = 1_u64 << f64::MANTISSA_DIGITS;
@@ -341,6 +344,69 @@ fn write_hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
+macro_rules! impl_quota_policy {
+    ($policy:ty, quota = $quota:ident, period = $period:ident, capacity = $capacity:ident) => {
+        impl $policy {
+            /// Changes the quota mode without changing the storage fingerprint.
+            #[must_use]
+            pub const fn with_quota_mode(mut self, quota_mode: QuotaMode) -> Self {
+                self.quota_mode = quota_mode;
+                self
+            }
+
+            /// Returns the application-defined policy identifier.
+            pub const fn id(&self) -> &PolicyId {
+                &self.id
+            }
+
+            /// Returns the application-defined policy scope.
+            pub const fn scope(&self) -> &ScopeId {
+                &self.scope
+            }
+
+            /// Returns the deterministic configuration fingerprint.
+            pub const fn fingerprint(&self) -> PolicyFingerprint {
+                self.fingerprint
+            }
+
+            /// Returns whether quota exhaustion is enforced or shadowed.
+            pub const fn quota_mode(&self) -> QuotaMode {
+                self.quota_mode
+            }
+        }
+
+        impl RateLimitPolicy for $policy {
+            fn id(&self) -> &PolicyId {
+                self.id()
+            }
+
+            fn scope(&self) -> &ScopeId {
+                self.scope()
+            }
+
+            fn quota(&self) -> Capacity {
+                self.$quota()
+            }
+
+            fn quota_period(&self) -> QuotaPeriod {
+                self.$period()
+            }
+
+            fn capacity(&self) -> Capacity {
+                self.$capacity()
+            }
+
+            fn fingerprint(&self) -> PolicyFingerprint {
+                self.fingerprint()
+            }
+
+            fn quota_mode(&self) -> QuotaMode {
+                self.quota_mode()
+            }
+        }
+    };
+}
+
 /// An anchored fixed-window rate-limit policy.
 ///
 /// A backend starts a window on the first allowed check for a storage key.
@@ -408,26 +474,6 @@ impl FixedWindowPolicy {
         })
     }
 
-    /// Returns this policy with the requested quota deployment mode.
-    ///
-    /// The policy fingerprint is unchanged because the mode is not
-    /// storage-relevant.
-    #[must_use]
-    pub const fn with_quota_mode(mut self, quota_mode: QuotaMode) -> Self {
-        self.quota_mode = quota_mode;
-        self
-    }
-
-    /// Returns the application-defined policy identifier.
-    pub const fn id(&self) -> &PolicyId {
-        &self.id
-    }
-
-    /// Returns the application-defined policy scope.
-    pub const fn scope(&self) -> &ScopeId {
-        &self.scope
-    }
-
     /// Returns the maximum cost allowed during one window.
     pub const fn limit(&self) -> Capacity {
         self.limit
@@ -437,106 +483,14 @@ impl FixedWindowPolicy {
     pub const fn window(&self) -> QuotaPeriod {
         self.window
     }
-
-    /// Returns the deterministic configuration fingerprint.
-    pub const fn fingerprint(&self) -> PolicyFingerprint {
-        self.fingerprint
-    }
-
-    /// Returns whether quota exhaustion is enforced or shadowed.
-    pub const fn quota_mode(&self) -> QuotaMode {
-        self.quota_mode
-    }
 }
 
-impl RateLimitPolicy for FixedWindowPolicy {
-    fn id(&self) -> &PolicyId {
-        self.id()
-    }
-
-    fn scope(&self) -> &ScopeId {
-        self.scope()
-    }
-
-    fn quota(&self) -> Capacity {
-        self.limit()
-    }
-
-    fn quota_period(&self) -> QuotaPeriod {
-        self.window()
-    }
-
-    fn capacity(&self) -> Capacity {
-        self.limit()
-    }
-
-    fn fingerprint(&self) -> PolicyFingerprint {
-        self.fingerprint()
-    }
-
-    fn quota_mode(&self) -> QuotaMode {
-        self.quota_mode()
-    }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct FixedWindowPolicyRef<'a> {
-    id: &'a PolicyId,
-    scope: &'a ScopeId,
-    limit: u64,
-    window_millis: u64,
-    quota_mode: QuotaMode,
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FixedWindowPolicyWire {
-    id: PolicyId,
-    scope: ScopeId,
-    limit: u64,
-    window_millis: u64,
-    #[serde(default)]
-    quota_mode: QuotaMode,
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for FixedWindowPolicy {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &FixedWindowPolicyRef {
-                id: self.id(),
-                scope: self.scope(),
-                limit: self.limit().get(),
-                window_millis: self.window().millis(),
-                quota_mode: self.quota_mode(),
-            },
-            serializer,
-        )
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for FixedWindowPolicy {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = <FixedWindowPolicyWire as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(
-            wire.id,
-            wire.scope,
-            wire.limit,
-            Duration::from_millis(wire.window_millis),
-        )
-        .map(|policy| policy.with_quota_mode(wire.quota_mode))
-        .map_err(serde::de::Error::custom)
-    }
-}
+impl_quota_policy!(
+    FixedWindowPolicy,
+    quota = limit,
+    period = window,
+    capacity = limit
+);
 
 /// A generic-cell-rate-algorithm policy.
 ///
@@ -615,23 +569,6 @@ impl GcraPolicy {
         })
     }
 
-    /// Returns this policy with the requested quota deployment mode.
-    #[must_use]
-    pub const fn with_quota_mode(mut self, quota_mode: QuotaMode) -> Self {
-        self.quota_mode = quota_mode;
-        self
-    }
-
-    /// Returns the application-defined policy identifier.
-    pub const fn id(&self) -> &PolicyId {
-        &self.id
-    }
-
-    /// Returns the application-defined policy scope.
-    pub const fn scope(&self) -> &ScopeId {
-        &self.scope
-    }
-
     /// Returns the number of units replenished during one period.
     pub const fn quota(&self) -> Capacity {
         self.quota
@@ -646,110 +583,14 @@ impl GcraPolicy {
     pub const fn burst_capacity(&self) -> Capacity {
         self.burst_capacity
     }
-
-    /// Returns the deterministic configuration fingerprint.
-    pub const fn fingerprint(&self) -> PolicyFingerprint {
-        self.fingerprint
-    }
-
-    /// Returns whether quota exhaustion is enforced or shadowed.
-    pub const fn quota_mode(&self) -> QuotaMode {
-        self.quota_mode
-    }
 }
 
-impl RateLimitPolicy for GcraPolicy {
-    fn id(&self) -> &PolicyId {
-        self.id()
-    }
-
-    fn scope(&self) -> &ScopeId {
-        self.scope()
-    }
-
-    fn quota(&self) -> Capacity {
-        self.quota()
-    }
-
-    fn quota_period(&self) -> QuotaPeriod {
-        self.period()
-    }
-
-    fn capacity(&self) -> Capacity {
-        self.burst_capacity()
-    }
-
-    fn fingerprint(&self) -> PolicyFingerprint {
-        self.fingerprint()
-    }
-
-    fn quota_mode(&self) -> QuotaMode {
-        self.quota_mode()
-    }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct GcraPolicyRef<'a> {
-    id: &'a PolicyId,
-    scope: &'a ScopeId,
-    quota: u64,
-    period_millis: u64,
-    burst_capacity: u64,
-    quota_mode: QuotaMode,
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GcraPolicyWire {
-    id: PolicyId,
-    scope: ScopeId,
-    quota: u64,
-    period_millis: u64,
-    burst_capacity: u64,
-    #[serde(default)]
-    quota_mode: QuotaMode,
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for GcraPolicy {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &GcraPolicyRef {
-                id: self.id(),
-                scope: self.scope(),
-                quota: self.quota().get(),
-                period_millis: self.period().millis(),
-                burst_capacity: self.burst_capacity().get(),
-                quota_mode: self.quota_mode(),
-            },
-            serializer,
-        )
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for GcraPolicy {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = <GcraPolicyWire as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(
-            wire.id,
-            wire.scope,
-            wire.quota,
-            Duration::from_millis(wire.period_millis),
-            wire.burst_capacity,
-        )
-        .map(|policy| policy.with_quota_mode(wire.quota_mode))
-        .map_err(serde::de::Error::custom)
-    }
-}
+impl_quota_policy!(
+    GcraPolicy,
+    quota = quota,
+    period = period,
+    capacity = burst_capacity
+);
 
 /// An invalid fixed-window policy configuration.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
