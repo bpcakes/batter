@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
+use crate::join_error::{join_failure_description, log_join_error};
 use crate::settlement::TaskSet;
 use runledger_core::jobs::{
     JobContext, JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason,
@@ -472,26 +473,23 @@ fn log_panicked_hook(meta: Option<HookMetadata>) {
     }
 }
 
-// `JoinError` Display and Debug include the panic payload, so these helpers log
-// only its task id and classification.
 fn log_join_failed_hook(meta: Option<HookMetadata>, error: &tokio::task::JoinError) {
-    match (meta, join_error_kind(error)) {
-        (Some(meta), JoinErrorKind::Panic) => meta.warn_join_panic(error),
-        (Some(meta), JoinErrorKind::Cancelled) => meta.warn_join_cancelled(error),
-        (Some(meta), JoinErrorKind::Other) => meta.warn_join_failed(error),
-        (None, JoinErrorKind::Panic) => warn_join_panic_missing_metadata(error),
-        (None, JoinErrorKind::Cancelled) => warn_join_cancelled_missing_metadata(error),
-        (None, JoinErrorKind::Other) => warn_join_failed_missing_metadata(error),
-    }
-}
-
-fn join_error_kind(error: &tokio::task::JoinError) -> JoinErrorKind {
-    if error.is_panic() {
-        JoinErrorKind::Panic
-    } else if error.is_cancelled() {
-        JoinErrorKind::Cancelled
-    } else {
-        JoinErrorKind::Other
+    let description = join_failure_description(error);
+    match meta {
+        Some(meta) => log_join_error!(
+            warn,
+            error,
+            job_id = meta.job_id,
+            job_type = meta.job_type,
+            run_number = meta.run_number,
+            attempt = meta.attempt,
+            "terminal failure hook {description}; continuing reaper loop"
+        ),
+        None => log_join_error!(
+            warn,
+            error,
+            "terminal failure hook {description}; metadata missing in reaper loop"
+        ),
     }
 }
 
@@ -516,45 +514,6 @@ impl HookMetadata {
             "terminal failure hook panicked; continuing reaper loop"
         );
     }
-
-    fn warn_join_panic(&self, error: &tokio::task::JoinError) {
-        warn!(
-            job_id = self.job_id,
-            job_type = self.job_type,
-            run_number = self.run_number,
-            attempt = self.attempt,
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
-            "terminal failure hook panicked; continuing reaper loop"
-        );
-    }
-
-    fn warn_join_cancelled(&self, error: &tokio::task::JoinError) {
-        warn!(
-            job_id = self.job_id,
-            job_type = self.job_type,
-            run_number = self.run_number,
-            attempt = self.attempt,
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
-            "terminal failure hook was cancelled; continuing reaper loop"
-        );
-    }
-
-    fn warn_join_failed(&self, error: &tokio::task::JoinError) {
-        warn!(
-            job_id = self.job_id,
-            job_type = self.job_type,
-            run_number = self.run_number,
-            attempt = self.attempt,
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
-            "terminal failure hook join failed; continuing reaper loop"
-        );
-    }
 }
 
 fn warn_timed_out_hook_missing_metadata() {
@@ -568,33 +527,6 @@ fn warn_panicked_hook_missing_metadata() {
     warn!("terminal failure hook panicked; metadata missing in reaper loop");
 }
 
-fn warn_join_panic_missing_metadata(error: &tokio::task::JoinError) {
-    warn!(
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "terminal failure hook panicked; metadata missing in reaper loop"
-    );
-}
-
-fn warn_join_cancelled_missing_metadata(error: &tokio::task::JoinError) {
-    warn!(
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "terminal failure hook was cancelled; metadata missing in reaper loop"
-    );
-}
-
-fn warn_join_failed_missing_metadata(error: &tokio::task::JoinError) {
-    warn!(
-        task_id = %error.id(),
-        is_panic = error.is_panic(),
-        is_cancelled = error.is_cancelled(),
-        "terminal failure hook join failed; metadata missing in reaper loop"
-    );
-}
-
 type HookJoinResult =
     std::result::Result<(Id, DeadLetterHookOutcome), std::sync::Arc<tokio::task::JoinError>>;
 
@@ -602,11 +534,4 @@ type HookJoinResult =
 enum HookWaitOutcome {
     HookCompleted,
     ShutdownRequested,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinErrorKind {
-    Panic,
-    Cancelled,
-    Other,
 }

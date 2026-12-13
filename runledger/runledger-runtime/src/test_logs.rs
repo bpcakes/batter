@@ -49,6 +49,35 @@ impl LogBuffer {
             "panic payload reached diagnostics: {text}"
         );
     }
+
+    pub(crate) fn assert_join_error(&self, message: &str, error: &tokio::task::JoinError) {
+        self.assert_join_fields(message, error.id(), error.is_panic(), error.is_cancelled());
+    }
+
+    pub(crate) fn assert_join_fields(
+        &self,
+        message: &str,
+        task_id: tokio::task::Id,
+        is_panic: bool,
+        is_cancelled: bool,
+    ) {
+        self.assert_redacted_event(message);
+        let text = self.text();
+        let event = text
+            .lines()
+            .find(|line| line.contains(message))
+            .expect("join event");
+        for field in [
+            format!("task_id={task_id}"),
+            format!("is_panic={is_panic}"),
+            format!("is_cancelled={is_cancelled}"),
+        ] {
+            assert!(
+                event.split_whitespace().any(|part| part == field),
+                "{event}"
+            );
+        }
+    }
 }
 
 pub(crate) fn capture_logs(log: &LogBuffer) -> tracing::subscriber::DefaultGuard {
@@ -96,4 +125,21 @@ pub(crate) async fn panicked_join_error(payload: SentinelPayload) -> tokio::task
         "the fixture must carry a formattable payload"
     );
     error
+}
+
+pub(crate) async fn cancelled_join_error() -> tokio::task::JoinError {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let error = task.await.expect_err("task was aborted");
+    assert!(error.is_cancelled());
+    error
+}
+
+pub(crate) async fn classified_join_errors() -> Vec<tokio::task::JoinError> {
+    let mut errors = Vec::new();
+    for payload in SentinelPayload::ALL {
+        errors.push(panicked_join_error(payload).await);
+    }
+    errors.push(cancelled_join_error().await);
+    errors
 }

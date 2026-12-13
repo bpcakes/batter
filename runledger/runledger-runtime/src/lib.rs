@@ -136,6 +136,7 @@ mod dead_letter_hook;
 mod diagnostic;
 pub mod error;
 pub mod intent_promoter;
+mod join_error;
 pub mod observer;
 mod panic_payload;
 pub mod reaper;
