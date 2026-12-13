@@ -8,7 +8,8 @@ use runledger_core::jobs::{JobStage, JobStatus, JobType};
 use runledger_postgres::jobs::{
     JobDefinitionUpdate, JobEnqueue, JobEnqueueIntent, JobEnqueueIntentDisposition,
     JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter, JobEnqueueIntentMetricsRecord,
-    JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentState, JobEnqueueIntentStatus, JobReadScope,
+    JobEnqueueIntentOutcome, JobEnqueueIntentPromotionReport, JobEnqueueIntentReadMetricsFilter,
+    JobEnqueueIntentRecord, JobEnqueueIntentState, JobEnqueueIntentStatus, JobReadScope,
     delete_promoted_job_enqueue_intents_before, delete_promoted_job_enqueue_intents_for_jobs_tx,
     enqueue_job, get_job_by_id, get_job_enqueue_intent_metrics,
     get_job_enqueue_intent_metrics_with_scope, list_job_enqueue_intents, list_job_events,
@@ -16,17 +17,102 @@ use runledger_postgres::jobs::{
     update_job_definition,
 };
 use runledger_test_support::{
-    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+    EphemeralDatabase, record_postgres_server_version, setup_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 use serde_json::{Value, json};
-use sqlx::types::Uuid;
+use sqlx::{PgPool, types::Uuid};
 use tokio::time::{sleep, timeout};
 
 use crate::support;
 
 use support::register_test_job_definition;
 
-const JOB_TYPE: &str = "jobs.test.enqueue_intent";
+const JOB_TYPE: JobType<'static> = JobType::new("jobs.test.enqueue_intent");
+
+async fn setup_job_pool(
+    prefix: &str,
+    connections: u32,
+    diagnostic: &str,
+) -> (PgPool, EphemeralDatabase) {
+    let (pool, database) = setup_ephemeral_pool(prefix, connections).await;
+    record_postgres_server_version(&pool, diagnostic).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
+    (pool, database)
+}
+
+async fn record_intent(pool: &PgPool, payload: &Value, key: &str) -> JobEnqueueIntentOutcome {
+    record_job_enqueue_intent(pool, &JobEnqueueIntent::new(JOB_TYPE, payload, key))
+        .await
+        .unwrap_or_else(|error| panic!("record intent {key}: {error:?}"))
+}
+
+async fn require_intent(
+    pool: &PgPool,
+    organization: Option<Uuid>,
+    id: Uuid,
+) -> JobEnqueueIntentRecord {
+    inspect_intent(pool, organization, id)
+        .await
+        .unwrap_or_else(|error| panic!("inspect intent {id}: {error:?}"))
+        .unwrap_or_else(|| panic!("missing intent {id} for scope {organization:?}"))
+}
+
+async fn promote_intents(pool: &PgPool, limit: i64) -> JobEnqueueIntentPromotionReport {
+    promote_job_enqueue_intents_for_types(pool, &[JOB_TYPE], limit)
+        .await
+        .expect("promote intents")
+}
+
+fn spawn_promotion(
+    pool: &PgPool,
+    limit: i64,
+) -> tokio::task::JoinHandle<runledger_postgres::Result<JobEnqueueIntentPromotionReport>> {
+    let pool = pool.clone();
+    tokio::spawn(
+        async move { promote_job_enqueue_intents_for_types(&pool, &[JOB_TYPE], limit).await },
+    )
+}
+
+fn assert_lock_timeout(error: &runledger_postgres::Error) {
+    let runledger_postgres::Error::QueryError(query_error) = error else {
+        panic!("expected a lock timeout, got {error:?}");
+    };
+    assert_eq!(query_error.sqlstate(), Some("55P03"));
+    assert!(
+        query_error.source_arc().is_some(),
+        "lock timeout must preserve its SQLx source"
+    );
+}
+
+async fn wait_for_activity(what: &str, mut observed: impl AsyncFnMut() -> sqlx::Result<bool>) {
+    timeout(Duration::from_secs(2), async {
+        while !observed()
+            .await
+            .unwrap_or_else(|error| panic!("inspect activity for {what}: {error}"))
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(what);
+}
+
+async fn wait_for_lock(pool: &PgPool, patterns: &[&str], what: &str) {
+    wait_for_activity(what, || {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE ALL($1::text[])
+             )",
+        )
+        .bind(patterns)
+        .fetch_one(pool)
+    })
+    .await;
+}
 
 fn query_error_code(error: &runledger_postgres::Error) -> Option<&str> {
     match error {
@@ -35,7 +121,7 @@ fn query_error_code(error: &runledger_postgres::Error) -> Option<&str> {
     }
 }
 
-async fn assert_pending_intent_metrics(pool: &sqlx::PgPool, organization_id: Uuid) {
+async fn assert_pending_intent_metrics(pool: &PgPool, organization_id: Uuid) {
     let metrics = get_job_enqueue_intent_metrics(
         pool,
         &JobEnqueueIntentMetricsFilter::new(10, 0).with_organization_id(organization_id),
@@ -54,8 +140,8 @@ async fn assert_pending_intent_metrics(pool: &sqlx::PgPool, organization_id: Uui
 async fn records_without_definition_and_enforces_strict_transactional_idempotency() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_record", 4).await;
     let payload = json!({"event": "analytics.capture", "value": 1});
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "analytics:1")
-        .with_stage(JobStage::Scheduled);
+    let intent =
+        JobEnqueueIntent::new(JOB_TYPE, &payload, "analytics:1").with_stage(JobStage::Scheduled);
 
     let mut tx = pool.begin().await.expect("begin application transaction");
     let inserted = record_job_enqueue_intent_tx(&mut tx, &intent)
@@ -88,7 +174,7 @@ async fn records_without_definition_and_enforces_strict_transactional_idempotenc
     assert_eq!(existing.disposition, JobEnqueueIntentDisposition::Existing);
 
     let changed_payload = json!({"event": "analytics.capture", "value": 2});
-    let changed = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &changed_payload, "analytics:1")
+    let changed = JobEnqueueIntent::new(JOB_TYPE, &changed_payload, "analytics:1")
         .with_stage(JobStage::Scheduled);
     let error = record_job_enqueue_intent(&pool, &changed)
         .await
@@ -99,11 +185,7 @@ async fn records_without_definition_and_enforces_strict_transactional_idempotenc
     );
 
     let rollback_payload = json!({"event": "rolled-back"});
-    let rollback_intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &rollback_payload,
-        "analytics:rollback",
-    );
+    let rollback_intent = JobEnqueueIntent::new(JOB_TYPE, &rollback_payload, "analytics:rollback");
     let mut rollback_tx = pool.begin().await.expect("begin rollback transaction");
     let rolled_back = record_job_enqueue_intent_tx(&mut rollback_tx, &rollback_intent)
         .await
@@ -142,7 +224,7 @@ async fn owned_record_reports_deferred_commit_failure_as_unconfirmed() {
     .expect("install deferred commit failure");
 
     let payload = json!({"event": "deferred-commit"});
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, IDEMPOTENCY_KEY);
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, IDEMPOTENCY_KEY);
     let error = record_job_enqueue_intent(&pool, &intent)
         .await
         .expect_err("deferred constraint rejects commit");
@@ -167,7 +249,7 @@ async fn owned_record_reports_deferred_commit_failure_as_unconfirmed() {
          FROM job_enqueue_intents
          WHERE job_type = $1 AND idempotency_key = $2",
     )
-    .bind(JOB_TYPE)
+    .bind(JOB_TYPE.as_str())
     .bind(IDEMPOTENCY_KEY)
     .fetch_one(&pool)
     .await
@@ -181,32 +263,26 @@ async fn owned_record_reports_deferred_commit_failure_as_unconfirmed() {
 async fn jsonb_numeric_normalization_preserves_idempotency_and_promotion() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_jsonb_numeric", 4).await;
     let exponent_payload = json!({"value": 1.7e18});
-    let exponent_intent =
-        JobEnqueueIntent::new(JobType::new(JOB_TYPE), &exponent_payload, "numeric-jsonb");
+    let exponent_intent = JobEnqueueIntent::new(JOB_TYPE, &exponent_payload, "numeric-jsonb");
     let inserted = record_job_enqueue_intent(&pool, &exponent_intent)
         .await
         .expect("record exponent-form JSON number");
 
     let integer_payload = json!({"value": 1_700_000_000_000_000_000_u64});
-    let integer_intent =
-        JobEnqueueIntent::new(JobType::new(JOB_TYPE), &integer_payload, "numeric-jsonb");
+    let integer_intent = JobEnqueueIntent::new(JOB_TYPE, &integer_payload, "numeric-jsonb");
     let existing = record_job_enqueue_intent(&pool, &integer_intent)
         .await
         .expect("JSONB-equivalent numeric retry");
     assert_eq!(existing.intent_id, inserted.intent_id);
     assert_eq!(existing.disposition, JobEnqueueIntentDisposition::Existing);
 
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promote normalized JSONB request");
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.conflicted, 0);
     assert_eq!(
-        inspect_intent(&pool, None, inserted.intent_id)
+        require_intent(&pool, None, inserted.intent_id)
             .await
-            .expect("load normalized JSONB intent")
-            .expect("normalized JSONB intent exists")
             .status(),
         JobEnqueueIntentStatus::Promoted
     );
@@ -229,21 +305,19 @@ async fn validates_inputs_and_does_not_wait_on_job_definition_locks() {
             "job.invalid_job_type",
         ),
         (
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "   "),
+            JobEnqueueIntent::new(JOB_TYPE, &payload, "   "),
             "job.intent_invalid_idempotency_key",
         ),
         (
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "invalid-attempts")
-                .with_max_attempts(0),
+            JobEnqueueIntent::new(JOB_TYPE, &payload, "invalid-attempts").with_max_attempts(0),
             "job.intent_invalid_max_attempts",
         ),
         (
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "invalid-timeout")
-                .with_timeout_seconds(0),
+            JobEnqueueIntent::new(JOB_TYPE, &payload, "invalid-timeout").with_timeout_seconds(0),
             "job.intent_invalid_timeout",
         ),
         (
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "invalid-resource")
+            JobEnqueueIntent::new(JOB_TYPE, &payload, "invalid-resource")
                 .with_execution_resource("   "),
             "job.invalid_execution_resource_key",
         ),
@@ -287,8 +361,7 @@ async fn validates_inputs_and_does_not_wait_on_job_definition_locks() {
         .execute(&mut *isolation_tx)
         .await
         .expect("set repeatable read");
-    let isolation_intent =
-        JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "repeatable-read");
+    let isolation_intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "repeatable-read");
     let error = record_job_enqueue_intent_tx(&mut isolation_tx, &isolation_intent)
         .await
         .expect_err("repeatable read must be rejected");
@@ -309,8 +382,7 @@ async fn validates_inputs_and_does_not_wait_on_job_definition_locks() {
     let pool_clone = pool.clone();
     let record_task = tokio::spawn(async move {
         let payload = json!({"event": "not-blocked"});
-        let intent =
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "definition-lock-free");
+        let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "definition-lock-free");
         record_job_enqueue_intent(&pool_clone, &intent).await
     });
     let outcome = timeout(Duration::from_secs(1), record_task)
@@ -357,7 +429,7 @@ async fn database_rejects_unicode_blank_intent_keys_and_stages() {
              )
              VALUES ($1, '{}'::jsonb, $2, $3, '{}'::jsonb)",
         )
-        .bind(JOB_TYPE)
+        .bind(JOB_TYPE.as_str())
         .bind(idempotency_key)
         .bind(stage)
         .execute(&pool)
@@ -378,12 +450,7 @@ async fn database_rejects_impossible_enqueue_intent_lifecycle_shapes() {
         setup_ephemeral_pool("postgres_enqueue_intent_state_constraint", 2).await;
     record_postgres_server_version(&pool, "intent lifecycle state rejection").await;
     let payload = json!({"event": "state-constraint"});
-    let outcome = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "state-constraint"),
-    )
-    .await
-    .expect("record initial pending intent");
+    let outcome = record_intent(&pool, &payload, "state-constraint").await;
 
     for update in [
         "UPDATE job_enqueue_intents
@@ -421,10 +488,7 @@ async fn database_rejects_impossible_enqueue_intent_lifecycle_shapes() {
         );
     }
 
-    let record = inspect_intent(&pool, None, outcome.intent_id)
-        .await
-        .expect("decode intent after rejected updates")
-        .expect("intent remains present");
+    let record = require_intent(&pool, None, outcome.intent_id).await;
     assert_eq!(record.state, JobEnqueueIntentState::InitialPending);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -435,12 +499,7 @@ async fn duplicate_recording_does_not_wait_on_a_promoters_row_lock() {
     let (pool, database) =
         setup_ephemeral_pool("postgres_enqueue_intent_lock_compatibility", 4).await;
     let payload = json!({"event": "lock-compatible"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "lock-compatible"),
-    )
-    .await
-    .expect("record intent before simulated promotion claim");
+    let recorded = record_intent(&pool, &payload, "lock-compatible").await;
 
     let mut promotion_tx = pool.begin().await.expect("begin simulated promotion");
     sqlx::query("SELECT id FROM job_enqueue_intents WHERE id = $1 FOR NO KEY UPDATE")
@@ -452,7 +511,7 @@ async fn duplicate_recording_does_not_wait_on_a_promoters_row_lock() {
     let pool_clone = pool.clone();
     let retry = tokio::spawn(async move {
         let payload = json!({"event": "lock-compatible"});
-        let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "lock-compatible");
+        let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "lock-compatible");
         record_job_enqueue_intent(&pool_clone, &intent).await
     });
     let outcome = timeout(Duration::from_secs(1), retry)
@@ -476,7 +535,7 @@ async fn concurrent_uncommitted_recorders_converge_after_unique_key_wait() {
         setup_ephemeral_pool("postgres_enqueue_intent_concurrent_recorders", 5).await;
     record_postgres_server_version(&pool, "concurrent intent recorder regression").await;
     let payload = json!({"event": "concurrent-recorder"});
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "concurrent-recorder-key");
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "concurrent-recorder-key");
 
     let mut first_tx = pool.begin().await.expect("begin first recorder");
     let first = record_job_enqueue_intent_tx(&mut first_tx, &intent)
@@ -487,8 +546,7 @@ async fn concurrent_uncommitted_recorders_converge_after_unique_key_wait() {
     let second_pool = pool.clone();
     let second_recorder = tokio::spawn(async move {
         let payload = json!({"event": "concurrent-recorder"});
-        let intent =
-            JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "concurrent-recorder-key");
+        let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "concurrent-recorder-key");
         let mut tx = second_pool.begin().await.expect("begin second recorder");
         let outcome = record_job_enqueue_intent_tx(&mut tx, &intent).await;
         if outcome.is_ok() {
@@ -497,28 +555,12 @@ async fn concurrent_uncommitted_recorders_converge_after_unique_key_wait() {
         outcome
     });
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
-                      AND query LIKE '%INSERT INTO job_enqueue_intents%'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("inspect recorder unique-key wait");
-            if waiting {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("second recorder should wait for the uncommitted unique-key winner");
+    wait_for_lock(
+        &pool,
+        &["%INSERT INTO job_enqueue_intents%"],
+        "second recorder should wait for the uncommitted unique-key winner",
+    )
+    .await;
 
     first_tx.commit().await.expect("commit first recorder");
     let second = timeout(Duration::from_secs(2), second_recorder)
@@ -536,7 +578,7 @@ async fn concurrent_uncommitted_recorders_converge_after_unique_key_wait() {
                AND organization_id IS NULL
                AND idempotency_key = 'concurrent-recorder-key'",
         )
-        .bind(JOB_TYPE)
+        .bind(JOB_TYPE.as_str())
         .fetch_one(&pool)
         .await
         .expect("count converged intent rows"),
@@ -558,7 +600,7 @@ async fn promotion_creates_ordinary_job_event_metrics_and_cleanup_state() {
     let persisted_next_run_at = chrono::DateTime::parse_from_rfc3339("2035-04-03T02:01:00.123456Z")
         .expect("valid microsecond timestamp")
         .with_timezone(&Utc);
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "analytics:acct_1")
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "analytics:acct_1")
         .with_organization_id(organization_id)
         .with_priority(250)
         .with_max_attempts(5)
@@ -570,28 +612,21 @@ async fn promotion_creates_ordinary_job_event_metrics_and_cleanup_state() {
         .await
         .expect("record intent");
     assert_eq!(
-        inspect_intent(&pool, Some(organization_id), recorded.intent_id)
+        require_intent(&pool, Some(organization_id), recorded.intent_id)
             .await
-            .expect("load scheduled intent")
-            .expect("scheduled intent exists")
             .next_run_at,
         Some(persisted_next_run_at)
     );
 
     assert_pending_intent_metrics(&pool, organization_id).await;
 
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promote intent");
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.existing_jobs, 0);
     assert_eq!(report.total_promoted, 1);
 
-    let promoted = inspect_intent(&pool, Some(organization_id), recorded.intent_id)
-        .await
-        .expect("load promoted intent")
-        .expect("promoted intent exists");
+    let promoted = require_intent(&pool, Some(organization_id), recorded.intent_id).await;
     assert_eq!(promoted.status(), JobEnqueueIntentStatus::Promoted);
     assert!(matches!(
         &promoted.state,
@@ -706,8 +741,8 @@ async fn global_and_organization_scopes_keep_the_same_key_independent() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_scope", 4).await;
     let payload = json!({"event": "same-key-different-scope"});
     let organization_id = Uuid::from_u128(77);
-    let global = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "shared-key");
-    let organization = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "shared-key")
+    let global = JobEnqueueIntent::new(JOB_TYPE, &payload, "shared-key");
+    let organization = JobEnqueueIntent::new(JOB_TYPE, &payload, "shared-key")
         .with_organization_id(organization_id);
 
     let global_outcome = record_job_enqueue_intent(&pool, &global)
@@ -832,37 +867,22 @@ async fn intent_metrics_are_bounded_and_page_in_stable_job_type_order() {
 async fn intent_metrics_bound_conflicts_to_the_recent_operational_window() {
     let (pool, database) =
         setup_ephemeral_pool("postgres_enqueue_intent_recent_conflict_metrics", 4).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let intent_payload = json!({"event": "intent-conflict-version"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(
-            JobType::new(JOB_TYPE),
-            &intent_payload,
-            "recent-conflict-metrics",
-        ),
-    )
-    .await
-    .expect("record intent for recent conflict metrics");
+    let recorded = record_intent(&pool, &intent_payload, "recent-conflict-metrics").await;
     let direct_payload = json!({"event": "direct-conflict-version"});
     enqueue_job(
         &pool,
-        &support::keyed_test_job(
-            JobType::new(JOB_TYPE),
-            &direct_payload,
-            "recent-conflict-metrics",
-        ),
+        &support::keyed_test_job(JOB_TYPE, &direct_payload, "recent-conflict-metrics"),
     )
     .await
     .expect("enqueue conflicting direct request");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1)
-        .await
-        .expect("promote intent into conflicted evidence");
+    let report = promote_intents(&pool, 1).await;
     assert_eq!(report.conflicted, 1);
     let recent = get_job_enqueue_intent_metrics(
         &pool,
-        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JobType::new(JOB_TYPE)),
+        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JOB_TYPE),
     )
     .await
     .expect("read recent conflict metrics");
@@ -882,17 +902,15 @@ async fn intent_metrics_bound_conflicts_to_the_recent_operational_window() {
     assert!(
         get_job_enqueue_intent_metrics(
             &pool,
-            &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JobType::new(JOB_TYPE)),
+            &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JOB_TYPE),
         )
         .await
         .expect("read metrics after conflict window elapsed")
         .is_empty()
     );
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load aged conflicted evidence")
-            .expect("aged conflicted evidence remains available")
             .status(),
         JobEnqueueIntentStatus::Conflicted
     );
@@ -904,7 +922,7 @@ async fn intent_metrics_bound_conflicts_to_the_recent_operational_window() {
 async fn recording_retries_when_a_conflicting_intent_disappears_before_lookup() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_disappearing", 4).await;
     let payload = json!({"event": "disappearing-winner"});
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "disappearing-intent-key");
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "disappearing-intent-key");
     let original = record_job_enqueue_intent(&pool, &intent)
         .await
         .expect("record original intent");
@@ -965,10 +983,10 @@ async fn recording_retries_when_a_conflicting_intent_disappears_before_lookup() 
     teardown_ephemeral_pool(pool, database).await;
 }
 
-async fn assert_disabled_definition_keeps_intent_pending(pool: &sqlx::PgPool) {
+async fn assert_disabled_definition_keeps_intent_pending(pool: &PgPool) {
     update_job_definition(
         pool,
-        JobType::new(JOB_TYPE),
+        JOB_TYPE,
         &JobDefinitionUpdate {
             max_attempts: None,
             default_timeout_seconds: None,
@@ -980,29 +998,19 @@ async fn assert_disabled_definition_keeps_intent_pending(pool: &sqlx::PgPool) {
     .expect("disable definition");
 
     let pending_payload = json!({"event": "pending"});
-    let pending_intent =
-        JobEnqueueIntent::new(JobType::new(JOB_TYPE), &pending_payload, "pending-key");
+    let pending_intent = JobEnqueueIntent::new(JOB_TYPE, &pending_payload, "pending-key");
     let pending = record_job_enqueue_intent(pool, &pending_intent)
         .await
         .expect("record pending intent");
+    assert_eq!(promote_intents(pool, 10).await, Default::default());
     assert_eq!(
-        promote_job_enqueue_intents_for_types(pool, &[JobType::new(JOB_TYPE)], 10)
-            .await
-            .expect("skip disabled definition"),
-        Default::default()
-    );
-    assert_eq!(
-        inspect_intent(pool, None, pending.intent_id)
-            .await
-            .expect("load pending intent")
-            .expect("pending intent exists")
-            .status(),
+        require_intent(pool, None, pending.intent_id).await.status(),
         JobEnqueueIntentStatus::Pending
     );
 
     update_job_definition(
         pool,
-        JobType::new(JOB_TYPE),
+        JOB_TYPE,
         &JobDefinitionUpdate {
             max_attempts: None,
             default_timeout_seconds: None,
@@ -1014,7 +1022,7 @@ async fn assert_disabled_definition_keeps_intent_pending(pool: &sqlx::PgPool) {
     .expect("enable definition");
 }
 
-async fn assert_exact_retention_cleanup(pool: &sqlx::PgPool, intent_id: Uuid, job_id: Uuid) {
+async fn assert_exact_retention_cleanup(pool: &PgPool, intent_id: Uuid, job_id: Uuid) {
     let mut tx = pool
         .begin()
         .await
@@ -1072,15 +1080,8 @@ async fn assert_exact_retention_cleanup(pool: &sqlx::PgPool, intent_id: Uuid, jo
     );
 }
 
-async fn assert_promoted_intent_retention_fence(
-    pool: &sqlx::PgPool,
-    intent_id: Uuid,
-    job_id: Uuid,
-) {
-    let equivalent = inspect_intent(pool, None, intent_id)
-        .await
-        .expect("load equivalent intent")
-        .expect("equivalent intent exists");
+async fn assert_promoted_intent_retention_fence(pool: &PgPool, intent_id: Uuid, job_id: Uuid) {
+    let equivalent = require_intent(pool, None, intent_id).await;
     assert_eq!(equivalent.status(), JobEnqueueIntentStatus::Promoted);
     assert_eq!(equivalent.promoted_job_id(), Some(job_id));
     let delete_error = sqlx::query("DELETE FROM job_queue WHERE id = $1")
@@ -1109,25 +1110,17 @@ async fn assert_promoted_intent_retention_fence(
 #[tokio::test]
 async fn unavailable_definitions_stay_pending_and_direct_enqueues_converge_or_conflict() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_conflicts", 4).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     assert_disabled_definition_keeps_intent_pending(&pool).await;
 
     let equivalent_payload = json!({"event": "equivalent"});
-    let equivalent_intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &equivalent_payload,
-        "equivalent-key",
-    );
+    let equivalent_intent = JobEnqueueIntent::new(JOB_TYPE, &equivalent_payload, "equivalent-key");
     let equivalent = record_job_enqueue_intent(&pool, &equivalent_intent)
         .await
         .expect("record equivalent intent");
     let existing_job_id = enqueue_job(
         &pool,
-        &support::keyed_test_job(
-            JobType::new(JOB_TYPE),
-            &equivalent_payload,
-            "equivalent-key",
-        ),
+        &support::keyed_test_job(JOB_TYPE, &equivalent_payload, "equivalent-key"),
     )
     .await
     .expect("direct equivalent enqueue");
@@ -1138,35 +1131,27 @@ async fn unavailable_definitions_stay_pending_and_direct_enqueues_converge_or_co
         .expect("age existing job beyond a typical queue retention cutoff");
 
     let conflicting_intent_payload = json!({"event": "intent-version"});
-    let conflicting_intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &conflicting_intent_payload,
-        "conflicting-key",
-    );
+    let conflicting_intent =
+        JobEnqueueIntent::new(JOB_TYPE, &conflicting_intent_payload, "conflicting-key");
     let conflicting = record_job_enqueue_intent(&pool, &conflicting_intent)
         .await
         .expect("record conflicting intent");
     let direct_payload = json!({"event": "direct-version"});
     enqueue_job(
         &pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), &direct_payload, "conflicting-key"),
+        &support::keyed_test_job(JOB_TYPE, &direct_payload, "conflicting-key"),
     )
     .await
     .expect("direct conflicting enqueue");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promote pending intents");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.existing_jobs, 1);
     assert_eq!(report.conflicted, 1);
     assert_eq!(report.total_promoted, 2);
 
     assert_promoted_intent_retention_fence(&pool, equivalent.intent_id, existing_job_id).await;
-    let conflicted = inspect_intent(&pool, None, conflicting.intent_id)
-        .await
-        .expect("load conflicted intent")
-        .expect("conflicted intent exists");
+    let conflicted = require_intent(&pool, None, conflicting.intent_id).await;
     assert_eq!(conflicted.status(), JobEnqueueIntentStatus::Conflicted);
     assert!(matches!(
         &conflicted.state,
@@ -1185,14 +1170,16 @@ async fn unavailable_definitions_stay_pending_and_direct_enqueues_converge_or_co
 
 #[tokio::test]
 async fn retention_cleanup_preserves_stricter_caller_lock_timeout() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_retention_lock_timeout", 4).await;
-    record_postgres_server_version(&pool, "intent retention bounded lock wait").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_retention_lock_timeout",
+        4,
+        "intent retention bounded lock wait",
+    )
+    .await;
     let payload = json!({"event": "retention-lock-timeout"});
     let job_id = enqueue_job(
         &pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "retention-lock-timeout"),
+        &support::keyed_test_job(JOB_TYPE, &payload, "retention-lock-timeout"),
     )
     .await
     .expect("enqueue retention lock-timeout job");
@@ -1218,14 +1205,7 @@ async fn retention_cleanup_preserves_stricter_caller_lock_timeout() {
         "retention exceeded its bounded lock wait: {:?}",
         started.elapsed()
     );
-    let runledger_postgres::Error::QueryError(query_error) = error else {
-        panic!("expected retention lock timeout query error");
-    };
-    assert_eq!(query_error.sqlstate(), Some("55P03"));
-    assert!(
-        query_error.source_arc().is_some(),
-        "retention lock timeout must preserve its sqlx source"
-    );
+    assert_lock_timeout(&error);
 
     retention_tx
         .rollback()
@@ -1240,24 +1220,20 @@ async fn retention_cleanup_preserves_stricter_caller_lock_timeout() {
 
 #[tokio::test]
 async fn retention_delete_wait_is_bounded_while_holding_fence() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_retention_delete_timeout", 6).await;
-    record_postgres_server_version(&pool, "intent retention bounded delete wait").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_retention_delete_timeout",
+        6,
+        "intent retention bounded delete wait",
+    )
+    .await;
     let payload = json!({"event": "retention-delete-timeout"});
-    let intent =
-        JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "retention-delete-timeout");
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "retention-delete-timeout");
     let recorded = record_job_enqueue_intent(&pool, &intent)
         .await
         .expect("record intent before promotion");
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1)
-        .await
-        .expect("promote intent before retention");
+    let report = promote_intents(&pool, 1).await;
     assert_eq!(report.total_promoted, 1);
-    let promoted = inspect_intent(&pool, None, recorded.intent_id)
-        .await
-        .expect("load promoted intent")
-        .expect("promoted intent exists");
+    let promoted = require_intent(&pool, None, recorded.intent_id).await;
     let promoted_job_id = promoted.promoted_job_id().expect("promoted intent job id");
 
     let mut recorder_tx = pool.begin().await.expect("begin duplicate recorder");
@@ -1281,10 +1257,7 @@ async fn retention_delete_wait_is_bounded_while_holding_fence() {
         "retention delete wait was not bounded near five seconds: {:?}",
         started.elapsed()
     );
-    let runledger_postgres::Error::QueryError(query_error) = error else {
-        panic!("expected retention delete lock-timeout query error");
-    };
-    assert_eq!(query_error.sqlstate(), Some("55P03"));
+    assert_lock_timeout(&error);
 
     retention_tx
         .rollback()
@@ -1295,10 +1268,8 @@ async fn retention_delete_wait_is_bounded_while_holding_fence() {
         .await
         .expect("release duplicate recorder intent lock");
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load intent after bounded retention delete")
-            .expect("intent remains after bounded retention delete")
             .status(),
         JobEnqueueIntentStatus::Promoted
     );
@@ -1312,24 +1283,16 @@ async fn intent_first_recorder_and_retention_share_one_lock_order() {
         setup_ephemeral_pool("postgres_enqueue_intent_recorder_retention_deadlock", 6).await;
     record_postgres_server_version(&pool, "intent recorder/retention deadlock characterization")
         .await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let payload = json!({"event": "recorder-retention-deadlock"});
-    let intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &payload,
-        "recorder-retention-deadlock",
-    );
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "recorder-retention-deadlock");
     let recorded = record_job_enqueue_intent(&pool, &intent)
         .await
         .expect("record intent before deadlock characterization");
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1)
-        .await
-        .expect("promote intent before deadlock characterization");
+    let report = promote_intents(&pool, 1).await;
     assert_eq!(report.total_promoted, 1);
-    let promoted_job_id = inspect_intent(&pool, None, recorded.intent_id)
+    let promoted_job_id = require_intent(&pool, None, recorded.intent_id)
         .await
-        .expect("load promoted intent for deadlock characterization")
-        .expect("promoted intent exists for deadlock characterization")
         .promoted_job_id()
         .expect("promoted intent has a job id");
 
@@ -1363,29 +1326,15 @@ async fn intent_first_recorder_and_retention_share_one_lock_order() {
         }
     });
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
-                      AND query LIKE '%DELETE FROM job_enqueue_intents%'
-                      AND query LIKE '%promoted_job_id = ANY%'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("inspect canonical-order retention wait");
-            if waiting {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retention must wait on the duplicate recorder before locking the job");
+    wait_for_lock(
+        &pool,
+        &[
+            "%DELETE FROM job_enqueue_intents%",
+            "%promoted_job_id = ANY%",
+        ],
+        "retention must wait on the duplicate recorder before locking the job",
+    )
+    .await;
 
     timeout(
         Duration::from_secs(3),
@@ -1500,21 +1449,18 @@ async fn exact_retention_validates_its_domain_batch_limit() {
 
 #[tokio::test]
 async fn retention_cleanup_serializes_concurrent_promotion() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_retention_promotion_race", 6).await;
-    record_postgres_server_version(&pool, "intent retention/promotion lock regression").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_retention_promotion_race",
+        6,
+        "intent retention/promotion lock regression",
+    )
+    .await;
 
     let payload = json!({"event": "retention-promotion-race"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "retention-race-key"),
-    )
-    .await
-    .expect("record intent before retention race");
+    let recorded = record_intent(&pool, &payload, "retention-race-key").await;
     let old_job_id = enqueue_job(
         &pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "retention-race-key"),
+        &support::keyed_test_job(JOB_TYPE, &payload, "retention-race-key"),
     )
     .await
     .expect("enqueue existing job before retention race");
@@ -1527,33 +1473,14 @@ async fn retention_cleanup_serializes_concurrent_promotion() {
         0
     );
 
-    let promotion_pool = pool.clone();
-    let promotion = tokio::spawn(async move {
-        promote_job_enqueue_intents_for_types(&promotion_pool, &[JobType::new(JOB_TYPE)], 1).await
-    });
+    let promotion = spawn_promotion(&pool, 1);
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
-                      AND query LIKE '%runledger:lock_job_enqueue_intent_promotion%'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("inspect promotion job-lock wait");
-            if waiting {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("promotion should wait on the retention fence");
+    wait_for_lock(
+        &pool,
+        &["%runledger:lock_job_enqueue_intent_promotion%"],
+        "promotion should wait on the retention fence",
+    )
+    .await;
 
     assert_eq!(
         sqlx::query("DELETE FROM job_queue WHERE id = $1")
@@ -1578,10 +1505,7 @@ async fn retention_cleanup_serializes_concurrent_promotion() {
     assert_eq!(report.retry_deferred, 0);
     assert_eq!(report.total_promoted, 1);
 
-    let promoted = inspect_intent(&pool, None, recorded.intent_id)
-        .await
-        .expect("load serialized retention-race intent")
-        .expect("serialized retention-race intent exists");
+    let promoted = require_intent(&pool, None, recorded.intent_id).await;
     assert_eq!(promoted.status(), JobEnqueueIntentStatus::Promoted);
     assert_ne!(
         promoted.promoted_job_id().expect("replacement job id"),
@@ -1593,17 +1517,14 @@ async fn retention_cleanup_serializes_concurrent_promotion() {
 
 #[tokio::test]
 async fn promotion_retention_fence_wait_is_bounded() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_promotion_fence_timeout", 4).await;
-    record_postgres_server_version(&pool, "intent promotion bounded fence wait").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let payload = json!({"event": "promotion-fence-timeout"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "promotion-fence-timeout"),
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_promotion_fence_timeout",
+        4,
+        "intent promotion bounded fence wait",
     )
-    .await
-    .expect("record intent before holding retention fence");
+    .await;
+    let payload = json!({"event": "promotion-fence-timeout"});
+    let recorded = record_intent(&pool, &payload, "promotion-fence-timeout").await;
 
     let mut retention_tx = pool.begin().await.expect("begin retention fence holder");
     delete_promoted_job_enqueue_intents_for_jobs_tx(&mut retention_tx, &[Uuid::now_v7()])
@@ -1611,7 +1532,7 @@ async fn promotion_retention_fence_wait_is_bounded() {
         .expect("acquire exclusive retention fence");
 
     let started = Instant::now();
-    let error = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1)
+    let error = promote_job_enqueue_intents_for_types(&pool, &[JOB_TYPE], 1)
         .await
         .expect_err("promotion must stop waiting at the retention fence timeout");
     assert!(
@@ -1619,20 +1540,15 @@ async fn promotion_retention_fence_wait_is_bounded() {
         "promotion fence wait was not bounded near five seconds: {:?}",
         started.elapsed()
     );
-    let runledger_postgres::Error::QueryError(query_error) = error else {
-        panic!("expected promotion fence timeout query error");
-    };
-    assert_eq!(query_error.sqlstate(), Some("55P03"));
+    assert_lock_timeout(&error);
 
     retention_tx
         .rollback()
         .await
         .expect("release exclusive retention fence");
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load intent after promotion fence timeout")
-            .expect("intent remains after promotion fence timeout")
             .status(),
         JobEnqueueIntentStatus::Pending
     );
@@ -1642,9 +1558,12 @@ async fn promotion_retention_fence_wait_is_bounded() {
 
 #[tokio::test]
 async fn idle_promotion_skips_the_retention_fence() {
-    let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_idle_fence_skip", 4).await;
-    record_postgres_server_version(&pool, "idle intent promotion fence skip").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_idle_fence_skip",
+        4,
+        "idle intent promotion fence skip",
+    )
+    .await;
 
     let mut retention_tx = pool.begin().await.expect("begin retention fence holder");
     assert_eq!(
@@ -1656,7 +1575,7 @@ async fn idle_promotion_skips_the_retention_fence() {
 
     let report = timeout(
         Duration::from_secs(1),
-        promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1),
+        promote_job_enqueue_intents_for_types(&pool, &[JOB_TYPE], 1),
     )
     .await
     .expect("idle promotion must not wait on the retention fence")
@@ -1672,17 +1591,14 @@ async fn idle_promotion_skips_the_retention_fence() {
 
 #[tokio::test]
 async fn retention_fence_budget_covers_total_promotion_critical_section() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_total_promotion_timeout", 6).await;
-    record_postgres_server_version(&pool, "intent total promotion timeout regression").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let payload = json!({"event": "total-promotion-timeout"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "total-promotion-timeout"),
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_total_promotion_timeout",
+        6,
+        "intent total promotion timeout regression",
     )
-    .await
-    .expect("record intent before delayed promotion");
+    .await;
+    let payload = json!({"event": "total-promotion-timeout"});
+    let recorded = record_intent(&pool, &payload, "total-promotion-timeout").await;
     assert_eq!(recorded.status(), JobEnqueueIntentStatus::Pending);
 
     sqlx::query(
@@ -1722,14 +1638,12 @@ async fn retention_fence_budget_covers_total_promotion_critical_section() {
     .await
     .expect("create delayed promotion trigger");
 
-    let promotion_pool = pool.clone();
-    let promotion = tokio::spawn(async move {
-        promote_job_enqueue_intents_for_types(&promotion_pool, &[JobType::new(JOB_TYPE)], 1).await
-    });
+    let promotion = spawn_promotion(&pool, 1);
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let sleeping = sqlx::query_scalar::<_, bool>(
+    wait_for_activity(
+        "promotion should sleep while holding the shared retention fence",
+        || {
+            sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT 1
                     FROM pg_stat_activity
@@ -1740,16 +1654,9 @@ async fn retention_fence_budget_covers_total_promotion_critical_section() {
                  )",
             )
             .fetch_one(&pool)
-            .await
-            .expect("inspect delayed promotion");
-            if sleeping {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("promotion should sleep while holding the shared retention fence");
+        },
+    )
+    .await;
 
     let mut retention_tx = pool.begin().await.expect("begin waiting retention");
     let started = Instant::now();
@@ -1795,21 +1702,14 @@ async fn retention_fence_budget_covers_total_promotion_critical_section() {
 #[tokio::test]
 #[ignore = "slow PostgreSQL 18 transaction-timeout regression (~25 seconds)"]
 async fn promotion_transaction_timeout_terminates_and_rolls_back_the_session() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_transaction_timeout_fires", 1).await;
-    record_postgres_server_version(&pool, "intent promotion transaction timeout firing").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let payload = json!({"event": "promotion-transaction-timeout-fires"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(
-            JobType::new(JOB_TYPE),
-            &payload,
-            "promotion-transaction-timeout-fires",
-        ),
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_transaction_timeout_fires",
+        1,
+        "intent promotion transaction timeout firing",
     )
-    .await
-    .expect("record intent before transaction-timeout regression");
+    .await;
+    let payload = json!({"event": "promotion-transaction-timeout-fires"});
+    let recorded = record_intent(&pool, &payload, "promotion-transaction-timeout-fires").await;
 
     sqlx::query("SET SESSION transaction_timeout = '1min'")
         .execute(&pool)
@@ -1845,7 +1745,7 @@ async fn promotion_transaction_timeout_terminates_and_rolls_back_the_session() {
     let started = Instant::now();
     let error = timeout(
         Duration::from_secs(35),
-        promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1),
+        promote_job_enqueue_intents_for_types(&pool, &[JOB_TYPE], 1),
     )
     .await
     .expect("promotion must stop at its transaction timeout")
@@ -1876,10 +1776,8 @@ async fn promotion_transaction_timeout_terminates_and_rolls_back_the_session() {
         0
     );
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load intent after transaction timeout")
-            .expect("intent remains after transaction timeout")
             .status(),
         JobEnqueueIntentStatus::Pending
     );
@@ -1889,20 +1787,17 @@ async fn promotion_transaction_timeout_terminates_and_rolls_back_the_session() {
 
 #[tokio::test]
 async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_promotion_row_timeout", 6).await;
-    record_postgres_server_version(&pool, "intent promotion bounded row-lock wait").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
-    let payload = json!({"event": "promotion-row-timeout"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "promotion-row-timeout"),
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_promotion_row_timeout",
+        6,
+        "intent promotion bounded row-lock wait",
     )
-    .await
-    .expect("record intent before blocking its existing job");
+    .await;
+    let payload = json!({"event": "promotion-row-timeout"});
+    let recorded = record_intent(&pool, &payload, "promotion-row-timeout").await;
     let existing_job_id = enqueue_job(
         &pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), &payload, "promotion-row-timeout"),
+        &support::keyed_test_job(JOB_TYPE, &payload, "promotion-row-timeout"),
     )
     .await
     .expect("enqueue existing job before blocking promotion");
@@ -1914,34 +1809,14 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
         .await
         .expect("lock existing job before promotion");
 
-    let promotion_pool = pool.clone();
-    let promotion = tokio::spawn(async move {
-        promote_job_enqueue_intents_for_types(&promotion_pool, &[JobType::new(JOB_TYPE)], 1).await
-    });
+    let promotion = spawn_promotion(&pool, 1);
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
-                      AND query LIKE '%FROM job_queue%'
-                      AND query LIKE '%FOR NO KEY UPDATE%'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("inspect promotion existing-job wait");
-            if waiting {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("promotion should wait on the existing job row");
+    wait_for_lock(
+        &pool,
+        &["%FROM job_queue%", "%FOR NO KEY UPDATE%"],
+        "promotion should wait on the existing job row",
+    )
+    .await;
 
     sleep(Duration::from_millis(250)).await;
     let mut retention_tx = pool.begin().await.expect("begin waiting retention");
@@ -1969,10 +1844,7 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
         .expect("row-lock timeout should defer only the blocked intent");
     assert_eq!(report.retry_deferred, 1);
     assert_eq!(report.total_promoted, 0);
-    let pending = inspect_intent(&pool, None, recorded.intent_id)
-        .await
-        .expect("load intent after bounded row-lock wait")
-        .expect("intent remains after bounded row-lock wait");
+    let pending = require_intent(&pool, None, recorded.intent_id).await;
     assert_eq!(pending.status(), JobEnqueueIntentStatus::Pending);
     assert_eq!(pending.promotion_attempts(), 1);
 
@@ -1983,16 +1855,16 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
-async fn prepare_inverse_retention_order(pool: &sqlx::PgPool, payload: &Value) -> (Uuid, Uuid) {
+async fn prepare_inverse_retention_order(pool: &PgPool, payload: &Value) -> (Uuid, Uuid) {
     let job_a = enqueue_job(
         pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), payload, "inverse-order-a"),
+        &support::keyed_test_job(JOB_TYPE, payload, "inverse-order-a"),
     )
     .await
     .expect("enqueue first inverse-order job");
     let job_b = enqueue_job(
         pool,
-        &support::keyed_test_job(JobType::new(JOB_TYPE), payload, "inverse-order-b"),
+        &support::keyed_test_job(JOB_TYPE, payload, "inverse-order-b"),
     )
     .await
     .expect("enqueue second inverse-order job");
@@ -2002,18 +1874,8 @@ async fn prepare_inverse_retention_order(pool: &sqlx::PgPool, payload: &Value) -
         (job_b, "inverse-order-b", job_a, "inverse-order-a")
     };
 
-    let high_intent = record_job_enqueue_intent(
-        pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), payload, high_key),
-    )
-    .await
-    .expect("record high-job intent first");
-    let low_intent = record_job_enqueue_intent(
-        pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), payload, low_key),
-    )
-    .await
-    .expect("record low-job intent second");
+    let high_intent = record_intent(pool, payload, high_key).await;
+    let low_intent = record_intent(pool, payload, low_key).await;
     sqlx::query(
         "UPDATE job_enqueue_intents
          SET created_at = CASE
@@ -2059,10 +1921,12 @@ async fn prepare_inverse_retention_order(pool: &sqlx::PgPool, payload: &Value) -
 async fn inverse_existing_job_order_is_serialized_with_retention() {
     const PROMOTION_BLOCKER_LOCK: i64 = 0x7275_6e6c_7465_7374;
 
-    let (pool, database) =
-        setup_ephemeral_pool("postgres_enqueue_intent_inverse_retention_order", 8).await;
-    record_postgres_server_version(&pool, "inverse intent retention lock characterization").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_inverse_retention_order",
+        8,
+        "inverse intent retention lock characterization",
+    )
+    .await;
     let payload = json!({"event": "inverse-retention-order"});
     let (low_job_id, high_job_id) = prepare_inverse_retention_order(&pool, &payload).await;
 
@@ -2077,14 +1941,12 @@ async fn inverse_existing_job_order_is_serialized_with_retention() {
         .await
         .expect("lock promotion trigger blocker");
 
-    let promotion_pool = pool.clone();
-    let promotion = tokio::spawn(async move {
-        promote_job_enqueue_intents_for_types(&promotion_pool, &[JobType::new(JOB_TYPE)], 2).await
-    });
+    let promotion = spawn_promotion(&pool, 2);
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let blocked = sqlx::query_scalar::<_, bool>(
+    wait_for_activity(
+        "promotion must hold the high job while blocked by the trigger",
+        || {
+            sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT 1
                     FROM pg_stat_activity activity
@@ -2094,16 +1956,9 @@ async fn inverse_existing_job_order_is_serialized_with_retention() {
             )
             .bind(blocker_pid)
             .fetch_one(&pool)
-            .await
-            .expect("inspect promotion blocker graph");
-            if blocked {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("promotion must hold the high job while blocked by the trigger");
+        },
+    )
+    .await;
 
     let retention_pool = pool.clone();
     let (retention_pid_tx, retention_pid_rx) = tokio::sync::oneshot::channel();
@@ -2141,9 +1996,10 @@ async fn inverse_existing_job_order_is_serialized_with_retention() {
         .expect("retention must publish its backend pid")
         .expect("retention pid sender must remain alive");
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let blocked = sqlx::query_scalar::<_, bool>(
+    wait_for_activity(
+        "retention must wait on promotion before locking either job",
+        || {
+            sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT 1
                     FROM pg_stat_activity
@@ -2154,16 +2010,9 @@ async fn inverse_existing_job_order_is_serialized_with_retention() {
             )
             .bind(retention_pid)
             .fetch_one(&pool)
-            .await
-            .expect("inspect retention fence wait");
-            if blocked {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retention must wait on promotion before locking either job");
+        },
+    )
+    .await;
 
     blocker_tx
         .rollback()
@@ -2190,9 +2039,9 @@ async fn inverse_existing_job_order_is_serialized_with_retention() {
 #[tokio::test]
 async fn concurrent_promoters_create_one_job() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_concurrent", 4).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let payload = json!({"event": "concurrent"});
-    let intent = JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "concurrent-key");
+    let intent = JobEnqueueIntent::new(JOB_TYPE, &payload, "concurrent-key");
     let recorded = record_job_enqueue_intent(&pool, &intent)
         .await
         .expect("record concurrent intent");
@@ -2200,12 +2049,8 @@ async fn concurrent_promoters_create_one_job() {
     let first_pool = pool.clone();
     let second_pool = pool.clone();
     let (first, second) = tokio::join!(
-        async move {
-            promote_job_enqueue_intents_for_types(&first_pool, &[JobType::new(JOB_TYPE)], 1).await
-        },
-        async move {
-            promote_job_enqueue_intents_for_types(&second_pool, &[JobType::new(JOB_TYPE)], 1).await
-        }
+        async move { promote_job_enqueue_intents_for_types(&first_pool, &[JOB_TYPE], 1).await },
+        async move { promote_job_enqueue_intents_for_types(&second_pool, &[JOB_TYPE], 1).await }
     );
     let first = first.expect("first promoter");
     let second = second.expect("second promoter");
@@ -2220,10 +2065,8 @@ async fn concurrent_promoters_create_one_job() {
         1
     );
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load concurrent intent")
-            .expect("concurrent intent exists")
             .status(),
         JobEnqueueIntentStatus::Promoted
     );
@@ -2233,32 +2076,17 @@ async fn concurrent_promoters_create_one_job() {
 
 #[tokio::test]
 async fn invalid_persisted_stage_conflicts_without_starving_valid_intent() {
-    let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_action_conflict", 4).await;
-    record_postgres_server_version(&pool, "intent promotion failure action conflict").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_action_conflict",
+        4,
+        "intent promotion failure action conflict",
+    )
+    .await;
 
     let invalid_payload = json!({"event": "invalid-persisted-stage"});
-    let invalid = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(
-            JobType::new(JOB_TYPE),
-            &invalid_payload,
-            "invalid-persisted-stage",
-        ),
-    )
-    .await
-    .expect("record intent before corrupting its stage");
+    let invalid = record_intent(&pool, &invalid_payload, "invalid-persisted-stage").await;
     let healthy_payload = json!({"event": "healthy-after-invalid-stage"});
-    let healthy = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(
-            JobType::new(JOB_TYPE),
-            &healthy_payload,
-            "healthy-after-invalid-stage",
-        ),
-    )
-    .await
-    .expect("record healthy intent after invalid candidate");
+    let healthy = record_intent(&pool, &healthy_payload, "healthy-after-invalid-stage").await;
 
     sqlx::query("UPDATE job_enqueue_intents SET stage = 'future_stage' WHERE id = $1")
         .bind(invalid.intent_id)
@@ -2266,9 +2094,7 @@ async fn invalid_persisted_stage_conflicts_without_starving_valid_intent() {
         .await
         .expect("simulate an unsupported persisted stage");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("classify invalid row and continue promotion");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.conflicted, 1);
     assert_eq!(report.retry_deferred, 0);
     assert_eq!(report.inserted_jobs, 1);
@@ -2306,23 +2132,16 @@ async fn invalid_persisted_stage_conflicts_without_starving_valid_intent() {
 
 #[tokio::test]
 async fn snapshot_drift_defers_without_starving_and_promotes_after_repair() {
-    let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_poison_row", 4).await;
-    record_postgres_server_version(&pool, "intent promotion failure action defer").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_poison_row",
+        4,
+        "intent promotion failure action defer",
+    )
+    .await;
     let poison_payload = json!({"event": "poison"});
     let healthy_payload = json!({"event": "healthy"});
-    let poison = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &poison_payload, "poison-key"),
-    )
-    .await
-    .expect("record poison candidate");
-    let healthy = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &healthy_payload, "healthy-key"),
-    )
-    .await
-    .expect("record healthy intent");
+    let poison = record_intent(&pool, &poison_payload, "poison-key").await;
+    let healthy = record_intent(&pool, &healthy_payload, "healthy-key").await;
     let original_snapshot = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT enqueue_request FROM job_enqueue_intents WHERE id = $1",
     )
@@ -2336,18 +2155,13 @@ async fn snapshot_drift_defers_without_starving_and_promotes_after_repair() {
         .await
         .expect("corrupt canonical snapshot for poison-row regression");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("process poison and healthy intents");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.retry_deferred, 1);
     assert_eq!(report.conflicted, 0);
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.total_promoted, 1);
 
-    let poison = inspect_intent(&pool, None, poison.intent_id)
-        .await
-        .expect("load poison intent")
-        .expect("poison intent exists");
+    let poison = require_intent(&pool, None, poison.intent_id).await;
     assert_eq!(poison.status(), JobEnqueueIntentStatus::Pending);
     assert!(matches!(
         &poison.state,
@@ -2362,10 +2176,7 @@ async fn snapshot_drift_defers_without_starving_and_promotes_after_repair() {
         poison.promotion_error().map(|error| error.code()),
         Some("job.intent_snapshot_mismatch")
     );
-    let healthy = inspect_intent(&pool, None, healthy.intent_id)
-        .await
-        .expect("load healthy intent")
-        .expect("healthy intent exists");
+    let healthy = require_intent(&pool, None, healthy.intent_id).await;
     assert_eq!(healthy.status(), JobEnqueueIntentStatus::Promoted);
     assert!(poison.next_promotion_at > poison.last_attempted_at().expect("attempt timestamp"));
 
@@ -2381,14 +2192,9 @@ async fn snapshot_drift_defers_without_starving_and_promotes_after_repair() {
     .await
     .expect("repair canonical snapshot and make intent eligible");
 
-    let recovered = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promote repaired snapshot");
+    let recovered = promote_intents(&pool, 10).await;
     assert_eq!(recovered.inserted_jobs, 1);
-    let poison = inspect_intent(&pool, None, poison.id)
-        .await
-        .expect("reload repaired intent")
-        .expect("repaired intent exists");
+    let poison = require_intent(&pool, None, poison.id).await;
     assert_eq!(poison.status(), JobEnqueueIntentStatus::Promoted);
     assert_eq!(poison.promotion_attempts(), 2);
     assert!(poison.promotion_error().is_none());
@@ -2398,19 +2204,17 @@ async fn snapshot_drift_defers_without_starving_and_promotes_after_repair() {
 
 #[tokio::test]
 async fn deferred_intent_retries_are_jittered_within_the_backoff_cap() {
-    let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_retry_jitter", 4).await;
-    record_postgres_server_version(&pool, "intent retry jitter regression").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_retry_jitter",
+        4,
+        "intent retry jitter regression",
+    )
+    .await;
     let payload = json!({"event": "retry-jitter"});
     let mut intent_ids = Vec::new();
     for index in 0..8 {
         let idempotency_key = format!("retry-jitter-{index}");
-        let recorded = record_job_enqueue_intent(
-            &pool,
-            &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, &idempotency_key),
-        )
-        .await
-        .expect("record intent for retry jitter");
+        let recorded = record_intent(&pool, &payload, &idempotency_key).await;
         intent_ids.push(recorded.intent_id);
     }
     sqlx::query(
@@ -2423,9 +2227,7 @@ async fn deferred_intent_retries_are_jittered_within_the_backoff_cap() {
     .await
     .expect("create retryable snapshot drift for jitter regression");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("defer jittered retry batch");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.retry_deferred, intent_ids.len() as u64);
 
     let mut retry_delays_us = sqlx::query_scalar::<_, i64>(
@@ -2459,21 +2261,11 @@ async fn deferred_intent_retries_are_jittered_within_the_backoff_cap() {
 #[tokio::test]
 async fn worker_version_skips_newer_snapshot_versions_without_mutating_them() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_newer_version", 4).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let newer_payload = json!({"event": "newer-version"});
     let healthy_payload = json!({"event": "current-version"});
-    let newer = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &newer_payload, "newer-version"),
-    )
-    .await
-    .expect("record future-version candidate");
-    let healthy = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &healthy_payload, "current-version"),
-    )
-    .await
-    .expect("record current-version intent");
+    let newer = record_intent(&pool, &newer_payload, "newer-version").await;
+    let healthy = record_intent(&pool, &healthy_payload, "current-version").await;
 
     sqlx::query(
         "ALTER TABLE job_enqueue_intents
@@ -2488,22 +2280,15 @@ async fn worker_version_skips_newer_snapshot_versions_without_mutating_them() {
         .await
         .expect("mark intent as written by a newer producer");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promote only supported snapshot versions");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.conflicted, 0);
-    let newer = inspect_intent(&pool, None, newer.intent_id)
-        .await
-        .expect("load newer-version intent")
-        .expect("newer-version intent exists");
+    let newer = require_intent(&pool, None, newer.intent_id).await;
     assert_eq!(newer.status(), JobEnqueueIntentStatus::Pending);
     assert_eq!(newer.promotion_attempts(), 0);
     assert_eq!(
-        inspect_intent(&pool, None, healthy.intent_id)
+        require_intent(&pool, None, healthy.intent_id)
             .await
-            .expect("load current-version intent")
-            .expect("current-version intent exists")
             .status(),
         JobEnqueueIntentStatus::Promoted
     );
@@ -2514,17 +2299,12 @@ async fn worker_version_skips_newer_snapshot_versions_without_mutating_them() {
 #[tokio::test]
 async fn promotion_caps_savepoint_batch_below_postgres_subtransaction_cache() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_batch_cap", 4).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let payload = json!({"event": "bounded-promotion"});
 
     for index in 0..25 {
         let key = format!("bounded-promotion-{index}");
-        let outcome = record_job_enqueue_intent(
-            &pool,
-            &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, &key),
-        )
-        .await
-        .expect("record bounded promotion intent");
+        let outcome = record_intent(&pool, &payload, &key).await;
         assert_eq!(outcome.status(), JobEnqueueIntentStatus::Pending);
     }
 
@@ -2533,16 +2313,14 @@ async fn promotion_caps_savepoint_batch_below_postgres_subtransaction_cache() {
         .await
         .expect("drift snapshots so every row rolls back to its savepoint");
 
-    let first = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 1_000)
-        .await
-        .expect("process capped batch of failing rows");
+    let first = promote_intents(&pool, 1_000).await;
     assert!(first.batch_was_full());
     assert_eq!(first.retry_deferred, 24);
     assert_eq!(first.conflicted, 0);
     assert_eq!(first.total_promoted, 0);
     let metrics = get_job_enqueue_intent_metrics(
         &pool,
-        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JobType::new(JOB_TYPE)),
+        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JOB_TYPE),
     )
     .await
     .expect("read state after capped batch");
@@ -2557,49 +2335,25 @@ async fn promotion_caps_savepoint_batch_below_postgres_subtransaction_cache() {
 #[tokio::test]
 async fn definition_disabled_after_eligibility_leaves_intent_pending() {
     let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_disable_race", 6).await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    register_test_job_definition(&pool, JOB_TYPE.as_str()).await;
     let payload = json!({"event": "definition-disable-race"});
-    let recorded = record_job_enqueue_intent(
-        &pool,
-        &JobEnqueueIntent::new(JobType::new(JOB_TYPE), &payload, "disable-race-key"),
-    )
-    .await
-    .expect("record race intent");
+    let recorded = record_intent(&pool, &payload, "disable-race-key").await;
 
     let mut disable_tx = pool.begin().await.expect("begin definition disable");
     sqlx::query("UPDATE job_definitions SET is_enabled = false WHERE job_type = $1")
-        .bind(JOB_TYPE)
+        .bind(JOB_TYPE.as_str())
         .execute(&mut *disable_tx)
         .await
         .expect("hold uncommitted definition disable");
 
-    let promotion_pool = pool.clone();
-    let promotion = tokio::spawn(async move {
-        promote_job_enqueue_intents_for_types(&promotion_pool, &[JobType::new(JOB_TYPE)], 1).await
-    });
+    let promotion = spawn_promotion(&pool, 1);
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
-                      AND query LIKE '%INSERT INTO job_queue%'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("inspect promotion lock wait");
-            if waiting {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("promotion should reach definition lock after eligibility selection");
+    wait_for_lock(
+        &pool,
+        &["%INSERT INTO job_queue%"],
+        "promotion should reach definition lock after eligibility selection",
+    )
+    .await;
 
     disable_tx
         .commit()
@@ -2612,10 +2366,8 @@ async fn definition_disabled_after_eligibility_leaves_intent_pending() {
     assert_eq!(report.definition_became_unavailable, 1);
     assert_eq!(report.total_promoted, 0);
     assert_eq!(
-        inspect_intent(&pool, None, recorded.intent_id)
+        require_intent(&pool, None, recorded.intent_id)
             .await
-            .expect("load race intent")
-            .expect("race intent exists")
             .status(),
         JobEnqueueIntentStatus::Pending
     );
@@ -2625,24 +2377,19 @@ async fn definition_disabled_after_eligibility_leaves_intent_pending() {
 
 #[tokio::test]
 async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job() {
-    let (pool, database) = setup_ephemeral_pool("postgres_enqueue_intent_event_rollback", 4).await;
-    record_postgres_server_version(&pool, "intent promotion savepoint rollback").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool(
+        "postgres_enqueue_intent_event_rollback",
+        4,
+        "intent promotion savepoint rollback",
+    )
+    .await;
     let failing_payload = json!({"event": "rollback-enqueued-event"});
-    let failing_intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &failing_payload,
-        "event-rollback-key",
-    );
+    let failing_intent = JobEnqueueIntent::new(JOB_TYPE, &failing_payload, "event-rollback-key");
     let failing = record_job_enqueue_intent(&pool, &failing_intent)
         .await
         .expect("record intent before forced event failure");
     let healthy_payload = json!({"event": "healthy-enqueued-event"});
-    let healthy_intent = JobEnqueueIntent::new(
-        JobType::new(JOB_TYPE),
-        &healthy_payload,
-        "event-healthy-key",
-    );
+    let healthy_intent = JobEnqueueIntent::new(JOB_TYPE, &healthy_payload, "event-healthy-key");
     let healthy = record_job_enqueue_intent(&pool, &healthy_intent)
         .await
         .expect("record healthy intent after forced event failure candidate");
@@ -2679,9 +2426,7 @@ async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job(
     .await
     .expect("create failing enqueue event trigger");
 
-    let report = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("promotion should defer the failed row and continue");
+    let report = promote_intents(&pool, 10).await;
     assert_eq!(report.retry_deferred, 1);
     assert_eq!(report.inserted_jobs, 1);
     assert_eq!(report.total_promoted, 1);
@@ -2694,10 +2439,7 @@ async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job(
         .expect("count rolled-back queue rows"),
         0
     );
-    let failing = inspect_intent(&pool, None, failing.intent_id)
-        .await
-        .expect("load deferred intent")
-        .expect("deferred intent remains");
+    let failing = require_intent(&pool, None, failing.intent_id).await;
     assert_eq!(failing.status(), JobEnqueueIntentStatus::Pending);
     assert_eq!(failing.promotion_attempts(), 1);
     assert!(
@@ -2709,27 +2451,20 @@ async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job(
     assert!(failing.promotion_error().is_some());
     let metrics = get_job_enqueue_intent_metrics(
         &pool,
-        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JobType::new(JOB_TYPE)),
+        &JobEnqueueIntentMetricsFilter::new(10, 0).with_job_type(JOB_TYPE),
     )
     .await
     .expect("read retrying intent metrics");
     assert_eq!(metrics[0].retrying_count, 1);
     assert_eq!(metrics[0].max_promotion_attempts, 1);
     assert_eq!(
-        inspect_intent(&pool, None, healthy.intent_id)
+        require_intent(&pool, None, healthy.intent_id)
             .await
-            .expect("load healthy intent")
-            .expect("healthy intent remains")
             .status(),
         JobEnqueueIntentStatus::Promoted
     );
 
-    assert_eq!(
-        promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-            .await
-            .expect("immediate retry should skip deferred intent"),
-        Default::default()
-    );
+    assert_eq!(promote_intents(&pool, 10).await, Default::default());
 
     sqlx::query("DROP TRIGGER trg_fail_enqueue_event_for_intent_test ON job_events")
         .execute(&pool)
@@ -2740,14 +2475,9 @@ async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job(
         .execute(&pool)
         .await
         .expect("make deferred intent eligible after fixing database failure");
-    let recovered = promote_job_enqueue_intents_for_types(&pool, &[JobType::new(JOB_TYPE)], 10)
-        .await
-        .expect("retry deferred intent after database repair");
+    let recovered = promote_intents(&pool, 10).await;
     assert_eq!(recovered.inserted_jobs, 1);
-    let failing = inspect_intent(&pool, None, failing.id)
-        .await
-        .expect("load recovered intent")
-        .expect("recovered intent remains");
+    let failing = require_intent(&pool, None, failing.id).await;
     assert_eq!(failing.status(), JobEnqueueIntentStatus::Promoted);
     assert_eq!(failing.promotion_attempts(), 2);
     assert!(failing.promotion_error().is_none());
@@ -2756,7 +2486,7 @@ async fn enqueue_event_failure_defers_only_failed_intent_and_rolls_back_its_job(
 }
 
 async fn seed_metric_intent(
-    pool: &sqlx::PgPool,
+    pool: &PgPool,
     organization_id: Option<Uuid>,
     job_type: &str,
     key: &str,
@@ -2802,9 +2532,7 @@ async fn seed_metric_intent(
 
 #[tokio::test]
 async fn exact_intent_metrics_scope_every_population_and_preserve_windows_and_pages() {
-    let (pool, database) = setup_ephemeral_pool("exact_intent_metrics", 4).await;
-    record_postgres_server_version(&pool, "exact intent metrics").await;
-    register_test_job_definition(&pool, JOB_TYPE).await;
+    let (pool, database) = setup_job_pool("exact_intent_metrics", 4, "exact intent metrics").await;
     let tenants = [Uuid::now_v7(), Uuid::now_v7()];
     let job_types = [
         "jobs.test.metrics.a",
@@ -2942,7 +2670,7 @@ async fn exact_intent_metrics_scope_every_population_and_preserve_windows_and_pa
 }
 
 async fn seed_metric_populations(
-    pool: &sqlx::PgPool,
+    pool: &PgPool,
     tenants: [Uuid; 2],
     job_types: [&str; 3],
     old_type: &str,
@@ -2975,16 +2703,13 @@ async fn seed_metric_populations(
                 .await;
             }
         }
-        seed_metric_intent(
-            pool,
-            organization_id,
-            job_types[0],
-            "fresh",
-            "FRESH",
-            base,
-            true,
-        )
-        .await;
+        for (job_type, key, status) in [
+            (job_types[0], "fresh", "FRESH"),
+            (job_types[1], "terminal-only", "PROMOTED"),
+            (job_types[2], "pending-only", "FRESH"),
+        ] {
+            seed_metric_intent(pool, organization_id, job_type, key, status, base, true).await;
+        }
         for status in ["CONFLICTED", "PROMOTED"] {
             seed_metric_intent(
                 pool,
@@ -3007,31 +2732,11 @@ async fn seed_metric_populations(
             )
             .await;
         }
-        seed_metric_intent(
-            pool,
-            organization_id,
-            job_types[1],
-            "terminal-only",
-            "PROMOTED",
-            base,
-            true,
-        )
-        .await;
-        seed_metric_intent(
-            pool,
-            organization_id,
-            job_types[2],
-            "pending-only",
-            "FRESH",
-            base,
-            true,
-        )
-        .await;
     }
 }
 
 async fn assert_metric_page(
-    pool: &sqlx::PgPool,
+    pool: &PgPool,
     scope: JobReadScope,
     all: &[JobEnqueueIntentMetricsRecord],
 ) {
