@@ -589,7 +589,10 @@ fn handler_panic_failure(_panic_payload: Box<dyn Any + Send>) -> JobFailure {
     JobFailure::panicked(HANDLER_PANIC_CODE, HANDLER_PANIC_MESSAGE)
 }
 
-fn has_query_error_kind(error: &runledger_postgres::Error, expected_kind: QueryErrorKind) -> bool {
+pub(super) fn has_query_error_kind(
+    error: &runledger_postgres::Error,
+    expected_kind: QueryErrorKind,
+) -> bool {
     matches!(
         error,
         runledger_postgres::Error::QueryError(query_error)

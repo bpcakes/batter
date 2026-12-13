@@ -1,11 +1,9 @@
-use super::super::{
-    HookMetadata, TerminalHookFanout, warn_join_cancelled_missing_metadata,
-    warn_join_failed_missing_metadata, warn_join_panic_missing_metadata,
-};
+use super::super::{HookMetadata, TerminalHookFanout, log_join_failed_hook};
 use super::*;
 use crate::dead_letter_hook::DeadLetterHookOutcome;
 use crate::test_logs::{
-    LogBuffer, PANIC_SENTINEL, SentinelPayload, capture_logs, panicked_join_error,
+    LogBuffer, PANIC_SENTINEL, SentinelPayload, cancelled_join_error, capture_logs,
+    panicked_join_error,
 };
 
 struct PanickingDeadLetterHandler(SentinelPayload);
@@ -41,14 +39,6 @@ fn hook_metadata() -> HookMetadata {
         run_number: RUN_NUMBER,
         attempt: ATTEMPT,
     }
-}
-
-fn assert_join_classified(log: &LogBuffer, message: &str) {
-    log.assert_redacted_event(message);
-    let text = log.text();
-    assert!(text.contains("task_id="), "{text}");
-    assert!(text.contains("is_panic=true"), "{text}");
-    assert!(text.contains("is_cancelled=false"), "{text}");
 }
 
 #[tokio::test]
@@ -92,7 +82,7 @@ async fn terminal_hook_result_logs_omit_the_payload() {
                 &shutdown_rx,
                 crate::settlement::TaskRegistry::default(),
             );
-            let error = panicked_join_error(payload).await;
+            let error = Arc::new(panicked_join_error(payload).await);
             let id = error.id();
 
             if with_metadata {
@@ -112,48 +102,28 @@ async fn terminal_hook_result_logs_omit_the_payload() {
             }
             let log = LogBuffer::default();
             let _capture = capture_logs(&log);
-            fanout.handle_next_hook_result(Err(Arc::new(error)));
-            assert_join_classified(&log, message);
+            fanout.handle_next_hook_result(Err(error.clone()));
+            log.assert_join_error(message, &error);
         }
     }
 }
 
 #[tokio::test]
-async fn terminal_hook_join_helpers_omit_the_payload() {
-    type Helper = fn(&tokio::task::JoinError);
-    let helpers: [(Helper, &str); 6] = [
+async fn terminal_hook_join_logs_report_cancellation_with_and_without_metadata() {
+    let error = cancelled_join_error().await;
+    for (metadata, message) in [
         (
-            |error| hook_metadata().warn_join_panic(error),
-            "terminal failure hook panicked; continuing reaper loop",
-        ),
-        (
-            |error| hook_metadata().warn_join_cancelled(error),
+            Some(hook_metadata()),
             "terminal failure hook was cancelled; continuing reaper loop",
         ),
         (
-            |error| hook_metadata().warn_join_failed(error),
-            "terminal failure hook join failed; continuing reaper loop",
-        ),
-        (
-            warn_join_panic_missing_metadata,
-            "terminal failure hook panicked; metadata missing in reaper loop",
-        ),
-        (
-            warn_join_cancelled_missing_metadata,
+            None,
             "terminal failure hook was cancelled; metadata missing in reaper loop",
         ),
-        (
-            warn_join_failed_missing_metadata,
-            "terminal failure hook join failed; metadata missing in reaper loop",
-        ),
-    ];
-    for payload in SentinelPayload::ALL {
-        for (helper, message) in helpers {
-            let error = panicked_join_error(payload).await;
-            let log = LogBuffer::default();
-            let _capture = capture_logs(&log);
-            helper(&error);
-            assert_join_classified(&log, message);
-        }
+    ] {
+        let log = LogBuffer::default();
+        let _capture = capture_logs(&log);
+        log_join_failed_hook(metadata, &error);
+        log.assert_join_error(message, &error);
     }
 }

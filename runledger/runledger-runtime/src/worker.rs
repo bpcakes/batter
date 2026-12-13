@@ -1,11 +1,12 @@
 use std::cmp::min;
 use std::sync::Arc;
 
+use crate::join_error::log_join_error;
 use crate::settlement::TaskSet;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 mod completion;
 mod dead_letter;
@@ -346,14 +347,11 @@ fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) 
     is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
-// `JoinError` Display and Debug include the panic payload, so these helpers log
-// only its task id and classification.
 fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
+        log_join_error!(
+            error,
+            &error,
             "job task crashed while draining in-flight jobs"
         );
     }
@@ -361,12 +359,7 @@ fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::Jo
 
 fn log_finished_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
-            "job task crashed"
-        );
+        log_join_error!(error, &error, "job task crashed");
     }
 }
 
