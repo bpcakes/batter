@@ -153,8 +153,58 @@ async fn terminal_activation_without_failure_still_waits_for_signal() {
     assert!(report.is_cooperatively_stopped());
 }
 
+fn signal_record(report: &RuntimeShutdownReport) -> &crate::RuntimeTaskRecord {
+    report
+        .descendants()
+        .iter()
+        .find(|record| record.task == "shutdown_signal")
+        .expect("retain the shutdown signal join")
+}
+
+async fn assert_initiator_survives_grace(descendants: &crate::settlement::TaskRegistry) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !descendants.graceful_abort_started_for_tests() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("settlement enters the abort allowance");
+    assert!(
+        descendants
+            .snapshot()
+            .1
+            .iter()
+            .any(|task| { task.task == "shutdown_signal" && !task.abort_requested })
+    );
+}
+
+fn assert_initiator_joined(report: &RuntimeShutdownReport) {
+    assert!(matches!(
+        report.settlement(),
+        RuntimeShutdownSettlement::GracefulTimeout
+    ));
+    assert!(report.unjoined().is_empty());
+    assert!(report.is_cooperatively_stopped());
+    assert!(!report.is_success());
+    let signal = signal_record(report);
+    assert!(!signal.abort_requested);
+    assert!(signal.error.is_none());
+}
+
+fn abort_budget() -> RuntimeShutdownBudget {
+    RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
+        .expect("zero grace with an abort allowance is valid")
+}
+
+async fn wait_for_signal(entered: oneshot::Receiver<()>, message: &str) {
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect(message)
+        .expect("signal dropped before reaching the expected stage");
+}
+
 struct BlockingDropSignal {
-    entered: Option<std::sync::mpsc::Sender<()>>,
+    entered: Option<oneshot::Sender<()>>,
     release: std::sync::mpsc::Receiver<()>,
 }
 
@@ -177,8 +227,25 @@ impl Drop for BlockingDropSignal {
     }
 }
 
+async fn block_signal_destruction(
+    supervisor: Supervisor,
+    budget: RuntimeShutdownBudget,
+) -> (RuntimeShutdownDriver, std::sync::mpsc::Sender<()>) {
+    let (entered, entry) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let driver = supervisor.run_until_shutdown_report(
+        RuntimeShutdownSignal::infallible(BlockingDropSignal {
+            entered: Some(entered),
+            release: blocked,
+        }),
+        budget,
+    );
+    wait_for_signal(entry, "signal reaches guarded destruction").await;
+    (driver, release)
+}
+
 struct BlockingPollSignal {
-    entered: Option<std::sync::mpsc::Sender<()>>,
+    entered: Option<oneshot::Sender<()>>,
     release: std::sync::mpsc::Receiver<()>,
     dropped: Option<oneshot::Sender<()>>,
     panic_on_drop: bool,
@@ -211,6 +278,62 @@ impl Drop for BlockingPollSignal {
     }
 }
 
+struct SignalAbort {
+    driver: RuntimeShutdownDriver,
+    release: std::sync::mpsc::Sender<()>,
+    dropped: oneshot::Receiver<()>,
+}
+
+impl SignalAbort {
+    async fn join(self) -> RuntimeShutdownReport {
+        self.release.send(()).expect("release blocked signal poll");
+        let report = self.driver.await;
+        self.dropped
+            .await
+            .expect("joined cancellation completed guarded destruction");
+        report
+    }
+}
+
+async fn begin_signal_abort(panic_on_drop: bool) -> SignalAbort {
+    let supervisor = disabled_supervisor();
+    let shutdown = supervisor.shutdown.clone();
+    let descendants = supervisor.descendants.clone();
+    let (entered, entry) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (drop_tx, dropped) = oneshot::channel();
+    let driver = supervisor.run_until_shutdown_report(
+        RuntimeShutdownSignal::infallible(BlockingPollSignal {
+            entered: Some(entered),
+            release: blocked,
+            dropped: Some(drop_tx),
+            panic_on_drop,
+        }),
+        abort_budget(),
+    );
+    wait_for_signal(entry, "signal poll blocks before external stop").await;
+    shutdown.request();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (_, unjoined) = descendants.snapshot();
+            if unjoined
+                .iter()
+                .any(|task| task.task == "shutdown_signal" && task.abort_requested)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("settlement owner requests signal cancellation");
+    SignalAbort {
+        driver,
+        release,
+        dropped,
+    }
+}
+
 struct PendingDropSignal {
     entered: Option<oneshot::Sender<()>>,
     dropped: Option<oneshot::Sender<()>>,
@@ -237,10 +360,27 @@ impl Drop for PendingDropSignal {
     }
 }
 
+async fn wait_for_pending_signal(
+    supervisor: Supervisor,
+    budget: RuntimeShutdownBudget,
+) -> (RuntimeShutdownDriver, oneshot::Receiver<()>) {
+    let (entered, entry) = oneshot::channel();
+    let (dropped, destruction) = oneshot::channel();
+    let driver = supervisor.run_until_shutdown_report(
+        RuntimeShutdownSignal::infallible(PendingDropSignal {
+            entered: Some(entered),
+            dropped: Some(dropped),
+        }),
+        budget,
+    );
+    entry.await.expect("application signal is being polled");
+    (driver, destruction)
+}
+
 struct BlockingErrorOutputSignal {
-    poll_entered: Option<std::sync::mpsc::Sender<()>>,
+    poll_entered: Option<oneshot::Sender<()>>,
     release_poll: std::sync::mpsc::Receiver<()>,
-    destruction_entered: Option<std::sync::mpsc::Sender<()>>,
+    destruction_entered: Option<oneshot::Sender<()>>,
     release_destruction: std::sync::mpsc::Receiver<()>,
 }
 
@@ -274,50 +414,8 @@ impl Drop for BlockingErrorOutputSignal {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_aborted_custom_signal_denies_cleanup_with_zero_grace() {
-    let supervisor = disabled_supervisor();
-    let shutdown = supervisor.shutdown.clone();
-    let descendants = supervisor.descendants.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let (dropped_tx, dropped_rx) = oneshot::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(BlockingPollSignal {
-            entered: Some(entered_tx),
-            release: release_rx,
-            dropped: Some(dropped_tx),
-            panic_on_drop: false,
-        }),
-        RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
-            .expect("zero grace with an abort allowance is valid"),
-    );
-
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("signal poll blocks before external stop");
-    })
-    .await
-    .expect("poll observer joins");
-    shutdown.request();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let (_, unjoined) = descendants.snapshot();
-            if unjoined
-                .iter()
-                .any(|task| task.task == "shutdown_signal" && task.abort_requested)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement owner requests signal cancellation");
-    release_tx.send(()).expect("release blocked signal poll");
-    let report = driver.await;
-    dropped_rx
-        .await
-        .expect("joined cancellation completed guarded destruction");
+    let abort = begin_signal_abort(false).await;
+    let report = abort.join().await;
 
     assert!(matches!(
         report.settlement(),
@@ -330,11 +428,7 @@ async fn force_aborted_custom_signal_denies_cleanup_with_zero_grace() {
         report.failure(),
         Some(RuntimeShutdownFailure::GracefulTimeout)
     ));
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the custom signal cancellation");
+    let signal = signal_record(&report);
     assert!(signal.abort_requested);
     assert!(!signal.cancelled_by_owner());
     assert!(signal.cancelled_by_abort());
@@ -353,13 +447,11 @@ async fn force_aborted_custom_signal_denies_cleanup_with_zero_grace() {
     ));
 }
 
-#[tokio::test]
-async fn runtime_authored_pending_signal_owner_cancellation_is_accounted() {
+async fn assert_owner_cancellation(signal: RuntimeShutdownSignal) {
     let supervisor = disabled_supervisor();
     let shutdown = supervisor.shutdown.clone();
     let descendants = supervisor.descendants.clone();
-    let driver =
-        supervisor.run_until_shutdown_report(RuntimeShutdownSignal::pending(), test_budget());
+    let driver = supervisor.run_until_shutdown_report(signal, test_budget());
 
     shutdown.request();
     descendants.abort_all();
@@ -371,11 +463,7 @@ async fn runtime_authored_pending_signal_owner_cancellation_is_accounted() {
     ));
     assert!(report.is_cooperatively_stopped());
     assert!(report.is_success());
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the accounted built-in signal cancellation");
+    let signal = signal_record(&report);
     assert!(signal.abort_requested);
     assert!(signal.cancelled_by_owner());
     assert!(signal.cancelled_by_abort());
@@ -384,33 +472,13 @@ async fn runtime_authored_pending_signal_owner_cancellation_is_accounted() {
 }
 
 #[tokio::test]
+async fn runtime_authored_pending_signal_owner_cancellation_is_accounted() {
+    assert_owner_cancellation(RuntimeShutdownSignal::pending()).await;
+}
+
+#[tokio::test]
 async fn runtime_authored_ctrl_c_owner_cancellation_is_accounted() {
-    let supervisor = disabled_supervisor();
-    let shutdown = supervisor.shutdown.clone();
-    let descendants = supervisor.descendants.clone();
-    let driver =
-        supervisor.run_until_shutdown_report(RuntimeShutdownSignal::ctrl_c(), test_budget());
-
-    shutdown.request();
-    descendants.abort_all();
-    let report = driver.await;
-
-    assert!(matches!(
-        report.settlement(),
-        RuntimeShutdownSettlement::Settled
-    ));
-    assert!(report.is_cooperatively_stopped());
-    assert!(report.is_success());
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the accounted Ctrl-C listener cancellation");
-    assert!(signal.abort_requested);
-    assert!(signal.cancelled_by_owner());
-    assert!(signal.cancelled_by_abort());
-    assert!(signal.error.is_none());
-    assert!(signal.failure().is_none());
+    assert_owner_cancellation(RuntimeShutdownSignal::ctrl_c()).await;
 }
 
 #[cfg(unix)]
@@ -443,46 +511,8 @@ fn ctrl_c_without_a_signal_driver_is_retained_as_panic_evidence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_phase_signal_destruction_panic_directly_denies_cleanup() {
-    let supervisor = disabled_supervisor();
-    let shutdown = supervisor.shutdown.clone();
-    let descendants = supervisor.descendants.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(BlockingPollSignal {
-            entered: Some(entered_tx),
-            release: release_rx,
-            dropped: None,
-            panic_on_drop: true,
-        }),
-        RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
-            .expect("zero grace with an abort allowance is valid"),
-    );
-
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("signal poll blocks before external stop");
-    })
-    .await
-    .expect("poll observer joins");
-    shutdown.request();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let (_, unjoined) = descendants.snapshot();
-            if unjoined
-                .iter()
-                .any(|task| task.task == "shutdown_signal" && task.abort_requested)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement owner enters the abort phase");
-    release_tx.send(()).expect("release blocked signal poll");
-    let report = driver.await;
+    let abort = begin_signal_abort(true).await;
+    let report = abort.join().await;
 
     assert!(matches!(
         report.settlement(),
@@ -543,23 +573,7 @@ async fn unjoined_initiating_signal_still_denies_cleanup_without_self_abort() {
 async fn signal_publishes_stop_before_its_blocking_destruction_joins() {
     let supervisor = disabled_supervisor();
     let shutdown = supervisor.shutdown.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(BlockingDropSignal {
-            entered: Some(entered_tx),
-            release: release_rx,
-        }),
-        test_budget(),
-    );
-
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("signal reaches guarded destruction");
-    })
-    .await
-    .expect("destruction observer joins");
+    let (driver, release_tx) = block_signal_destruction(supervisor, test_budget()).await;
     assert!(
         shutdown.is_requested(),
         "signal output publishes stop before guarded destruction joins"
@@ -583,53 +597,14 @@ async fn signal_publishes_stop_before_its_blocking_destruction_joins() {
 async fn initiating_signal_is_not_aborted_after_grace_expires() {
     let supervisor = disabled_supervisor();
     let descendants = supervisor.descendants.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(BlockingDropSignal {
-            entered: Some(entered_tx),
-            release: release_rx,
-        }),
-        RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
-            .expect("zero grace with an abort allowance is valid"),
-    );
-
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("initiating signal reaches guarded destruction");
-    })
-    .await
-    .expect("destruction observer joins");
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !descendants.graceful_abort_started_for_tests() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement enters the abort allowance");
-    assert!(
-        descendants
-            .snapshot()
-            .1
-            .iter()
-            .any(|task| { task.task == "shutdown_signal" && !task.abort_requested })
-    );
+    let (driver, release_tx) = block_signal_destruction(supervisor, abort_budget()).await;
+    assert_initiator_survives_grace(&descendants).await;
 
     release_tx
         .send(())
         .expect("release initiating signal destruction");
     let report = driver.await;
-    assert!(matches!(
-        report.settlement(),
-        RuntimeShutdownSettlement::GracefulTimeout
-    ));
-    assert!(report.unjoined().is_empty());
-    assert!(report.descendants().iter().any(|record| {
-        record.task == "shutdown_signal" && !record.abort_requested && record.error.is_none()
-    }));
-    assert!(report.is_cooperatively_stopped());
-    assert!(!report.is_success());
+    assert_initiator_joined(&report);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -644,9 +619,9 @@ async fn signal_output_that_loses_first_cause_remains_abortable() {
             fail_requested.await.expect("test fails the native loop");
             RuntimeLoopExit::Completed
         });
-    let (poll_entered_tx, poll_entered_rx) = std::sync::mpsc::channel();
+    let (poll_entered_tx, poll_entered_rx) = oneshot::channel();
     let (release_poll_tx, release_poll_rx) = std::sync::mpsc::channel();
-    let (destruction_entered_tx, destruction_entered_rx) = std::sync::mpsc::channel();
+    let (destruction_entered_tx, destruction_entered_rx) = oneshot::channel();
     let (release_destruction_tx, release_destruction_rx) = std::sync::mpsc::channel();
     let driver = supervisor.run_until_shutdown_report(
         RuntimeShutdownSignal::fallible(BlockingErrorOutputSignal {
@@ -660,13 +635,11 @@ async fn signal_output_that_loses_first_cause_remains_abortable() {
     );
     let report = tokio::spawn(driver);
 
-    tokio::task::spawn_blocking(move || {
-        poll_entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("signal poll blocks before another cause wins");
-    })
-    .await
-    .expect("poll observer joins");
+    wait_for_signal(
+        poll_entered_rx,
+        "signal poll blocks before another cause wins",
+    )
+    .await;
     fail_loop.send(()).expect("release failing native loop");
     tokio::time::timeout(Duration::from_secs(2), async {
         while !matches!(
@@ -680,13 +653,11 @@ async fn signal_output_that_loses_first_cause_remains_abortable() {
     .expect("native loop wins first-cause arbitration");
 
     release_poll_tx.send(()).expect("release signal output");
-    tokio::task::spawn_blocking(move || {
-        destruction_entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("losing signal reaches guarded destruction");
-    })
-    .await
-    .expect("destruction observer joins");
+    wait_for_signal(
+        destruction_entered_rx,
+        "losing signal reaches guarded destruction",
+    )
+    .await;
     assert!(shutdown.signal_error().is_some());
 
     descendants.abort_after_graceful_timeout();
@@ -728,46 +699,17 @@ async fn initiating_signal_uses_abort_allowance_without_self_abort() {
     descendants.spawn_initiating_shutdown_signal_on_for_tests(&supervisor.runtime, async move {
         let _ = release_rx.await;
     });
-    let driver = supervisor.shutdown_report(
-        RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
-            .expect("zero grace with an abort allowance is valid"),
-    );
+    let driver = supervisor.shutdown_report(abort_budget());
     let mut report = tokio::spawn(driver);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !descendants.graceful_abort_started_for_tests() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement enters the abort allowance");
-    assert!(
-        descendants
-            .snapshot()
-            .1
-            .iter()
-            .any(|task| { task.task == "shutdown_signal" && !task.abort_requested })
-    );
+    assert_initiator_survives_grace(&descendants).await;
 
     release_tx.send(()).expect("release initiating signal join");
     let report = tokio::time::timeout(Duration::from_secs(2), &mut report)
         .await
         .expect("report completes inside the abort allowance")
         .expect("report waiter joins");
-    assert!(matches!(
-        report.settlement(),
-        RuntimeShutdownSettlement::GracefulTimeout
-    ));
-    assert!(report.unjoined().is_empty());
-    assert!(report.is_cooperatively_stopped());
-    assert!(!report.is_success());
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("initiating signal join is retained");
-    assert!(!signal.abort_requested);
-    assert!(signal.error.is_none());
+    assert_initiator_joined(&report);
 }
 
 #[tokio::test]
@@ -786,60 +728,10 @@ async fn fallible_ok_signal_is_a_clean_requested_trigger() {
     assert!(report.is_cooperatively_stopped());
 }
 
-#[tokio::test]
-async fn application_signal_that_loses_requested_cause_retires_cleanly() {
+async fn assert_losing_signal_retires(budget: RuntimeShutdownBudget) {
     let supervisor = disabled_supervisor();
     let shutdown = supervisor.shutdown.clone();
-    let (entered, entry) = oneshot::channel();
-    let (dropped, destruction) = oneshot::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(PendingDropSignal {
-            entered: Some(entered),
-            dropped: Some(dropped),
-        }),
-        test_budget(),
-    );
-
-    entry.await.expect("application signal is being polled");
-    shutdown.request();
-    destruction
-        .await
-        .expect("losing signal is destroyed cooperatively");
-    let report = driver.await;
-
-    assert_eq!(report.cause(), crate::RuntimeShutdownCause::Requested);
-    assert!(matches!(
-        report.settlement(),
-        RuntimeShutdownSettlement::Settled
-    ));
-    assert!(report.signal_error().is_none());
-    assert!(report.is_success());
-    assert!(report.is_cooperatively_stopped());
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the losing signal join");
-    assert!(!signal.abort_requested);
-    assert!(signal.error.is_none());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn losing_application_signal_retires_within_nonzero_grace_on_multithread_runtime() {
-    let supervisor = disabled_supervisor();
-    let shutdown = supervisor.shutdown.clone();
-    let (entered, entry) = oneshot::channel();
-    let (dropped, destruction) = oneshot::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(PendingDropSignal {
-            entered: Some(entered),
-            dropped: Some(dropped),
-        }),
-        RuntimeShutdownBudget::new(Duration::from_millis(250), Duration::from_secs(1))
-            .expect("nonzero grace and abort allowance are valid"),
-    );
-
-    entry.await.expect("application signal is being polled");
+    let (driver, destruction) = wait_for_pending_signal(supervisor, budget).await;
     shutdown.request();
     destruction
         .await
@@ -853,19 +745,28 @@ async fn losing_application_signal_retires_within_nonzero_grace_on_multithread_r
         report.settlement(),
         RuntimeShutdownSettlement::Settled
     ));
+    assert!(report.signal_error().is_none());
     assert!(report.is_success());
     assert!(report.is_cooperatively_stopped());
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the losing signal join");
+    let signal = signal_record(&report);
     assert!(!signal.abort_requested);
     assert!(signal.error.is_none());
     assert!(matches!(
         report.classify(),
         crate::RuntimeSettlement::Clean(_)
     ));
+}
+
+#[tokio::test]
+async fn application_signal_that_loses_requested_cause_retires_cleanly() {
+    assert_losing_signal_retires(test_budget()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_application_signal_retires_within_nonzero_grace_on_multithread_runtime() {
+    let budget = RuntimeShutdownBudget::new(Duration::from_millis(250), Duration::from_secs(1))
+        .expect("nonzero grace and abort allowance are valid");
+    assert_losing_signal_retires(budget).await;
 }
 
 async fn wait_for_queued_report(driver: &RuntimeShutdownDriver) {
@@ -917,17 +818,12 @@ async fn dropping_while_waiting_for_signal_keeps_first_stop_clock() {
     let _capture = capture_logs(&log);
     let supervisor = disabled_supervisor();
     let shutdown = supervisor.shutdown.clone();
-    let (entered, entry) = oneshot::channel();
-    let (dropped, destruction) = oneshot::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(PendingDropSignal {
-            entered: Some(entered),
-            dropped: Some(dropped),
-        }),
+    let (driver, destruction) = wait_for_pending_signal(
+        supervisor,
         RuntimeShutdownBudget::new(Duration::from_millis(25), Duration::from_secs(5))
             .expect("test cancellation budget is valid"),
-    );
-    entry.await.expect("owner is waiting for external signal");
+    )
+    .await;
     let first = tokio::time::Instant::now() - Duration::from_millis(50);
     shutdown.request_since(first, crate::RuntimeShutdownCause::Requested);
     drop(driver);
@@ -956,52 +852,14 @@ async fn dropping_while_waiting_for_signal_keeps_first_stop_clock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_driver_during_abort_join_keeps_owner_settlement_alive() {
-    let supervisor = disabled_supervisor();
-    let shutdown = supervisor.shutdown.clone();
-    let descendants = supervisor.descendants.clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let (dropped_tx, dropped_rx) = oneshot::channel();
-    let driver = supervisor.run_until_shutdown_report(
-        RuntimeShutdownSignal::infallible(BlockingPollSignal {
-            entered: Some(entered_tx),
-            release: release_rx,
-            dropped: Some(dropped_tx),
-            panic_on_drop: false,
-        }),
-        RuntimeShutdownBudget::new(Duration::ZERO, Duration::from_secs(1))
-            .expect("zero grace with an abort allowance is valid"),
-    );
-
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("signal poll blocks before external stop");
-    })
-    .await
-    .expect("poll observer joins");
-
-    shutdown.request();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let (_, unjoined) = descendants.snapshot();
-            if unjoined
-                .iter()
-                .any(|task| task.task == "shutdown_signal" && task.abort_requested)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement enters abort/join before driver drop");
-
-    let report = driver.drop_and_retain_report_for_tests();
-    release_tx
+    let abort = begin_signal_abort(false).await;
+    let report = abort.driver.drop_and_retain_report_for_tests();
+    abort
+        .release
         .send(())
         .expect("release abort-phase signal destruction");
-    dropped_rx
+    abort
+        .dropped
         .await
         .expect("driver drop does not cancel guarded destruction");
     let report = report
@@ -1013,11 +871,7 @@ async fn dropping_driver_during_abort_join_keeps_owner_settlement_alive() {
         report.settlement(),
         RuntimeShutdownSettlement::GracefulTimeout
     ));
-    let signal = report
-        .descendants()
-        .iter()
-        .find(|record| record.task == "shutdown_signal")
-        .expect("retain the abort-phase signal join");
+    let signal = signal_record(&report);
     assert!(signal.abort_requested);
     assert!(
         signal
