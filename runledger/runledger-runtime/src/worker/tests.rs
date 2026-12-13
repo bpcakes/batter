@@ -157,6 +157,7 @@ struct SlowRunningObserver {
     calls: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Default)]
 struct OrderedLifecycleObserver {
     events: Arc<Mutex<Vec<&'static str>>>,
     running_started: Arc<Notify>,
@@ -510,6 +511,38 @@ impl JobLifecycleObserver for SlowRunningObserver {
     }
 }
 
+impl OrderedLifecycleObserver {
+    async fn queue_success(tasks: &TerminalObserverTasks) -> Self {
+        let observer = Self::default();
+        let observers = JobLifecycleObservers::from_observer(observer.clone());
+        let job = observer_task_observed_job();
+        let mut running = JobRunningNotification::spawn(observers.clone(), job.clone());
+        timeout(
+            Duration::from_millis(500),
+            observer.running_started.notified(),
+        )
+        .await
+        .expect("running observer should start");
+        notify_success(&mut running, tasks, observers, job).await;
+        assert!(running.handle.is_none());
+        observer
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.events
+            .lock()
+            .expect("ordered observer events lock")
+            .clone()
+    }
+
+    async fn release_and_wait(&self) {
+        self.release_running.notify_one();
+        timeout(Duration::from_millis(500), self.terminal_seen.notified())
+            .await
+            .expect("terminal observer should run after the running observer completes");
+    }
+}
+
 #[async_trait::async_trait]
 impl JobLifecycleObserver for OrderedLifecycleObserver {
     async fn on_job_running(&self, _event: JobRunningEvent) {
@@ -716,12 +749,7 @@ async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jo
 }
 
 fn observer_task_test_job() -> JobObserverLogContext {
-    JobObserverLogContext {
-        job_id: uuid::Uuid::nil(),
-        job_type: "jobs.test.observer_task_cap".to_string(),
-        run_number: 1,
-        attempt: 1,
-    }
+    JobObserverLogContext::from_observed_job(&observer_task_observed_job())
 }
 
 fn observer_task_observed_job() -> ObservedJob {

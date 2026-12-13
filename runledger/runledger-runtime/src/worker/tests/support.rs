@@ -315,3 +315,56 @@ where
     teardown_ephemeral_pool(pool, database).await;
     observation
 }
+
+pub(super) fn success_event(job: ObservedJob, duration: Duration) -> TerminalJobObserverEvent {
+    TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
+        job,
+        duration,
+        progress_done: None,
+        progress_total: None,
+    })
+}
+
+pub(super) async fn notify_success(
+    running: &mut JobRunningNotification,
+    tasks: &TerminalObserverTasks,
+    observers: JobLifecycleObservers,
+    job: ObservedJob,
+) {
+    running
+        .spawn_terminal_observer(
+            tasks,
+            observers,
+            success_event(job, Duration::from_millis(1)),
+        )
+        .await;
+}
+
+pub(super) async fn occupy_terminal_slots(
+    tasks: &TerminalObserverTasks,
+    count: usize,
+) -> watch::Sender<bool> {
+    let started = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = watch::channel(false);
+    let job = observer_task_test_job();
+    for _ in 0..count {
+        let started = started.clone();
+        let mut release_rx = release_rx.clone();
+        let admitted = tasks
+            .spawn_terminal(
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.wait_for(|released| *released).await;
+                },
+                &job,
+            )
+            .await;
+        assert!(admitted, "terminal observer should be admitted");
+    }
+    assert!(
+        wait_for_counter_at_least(&started, count, Duration::from_millis(500)).await,
+        "terminal observers should start"
+    );
+    assert_eq!(tasks.in_flight_count().await, count);
+    release_tx
+}
