@@ -6,7 +6,7 @@ use crate::jobs::rows::JobEnqueueIntentRecordRow;
 use crate::jobs::types::{
     JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter, JobEnqueueIntentMetricsRecord,
     JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
-    JobEnqueueIntentStatus, JobReadScope,
+    JobEnqueueIntentStatus,
 };
 use crate::{DbPool, Error, Result};
 
@@ -26,17 +26,7 @@ pub async fn list_job_enqueue_intents(
     pool: &DbPool,
     filter: &JobEnqueueIntentListFilter<'_>,
 ) -> Result<Vec<JobEnqueueIntentRecord>> {
-    list_job_enqueue_intents_with_scope(
-        pool,
-        &JobEnqueueIntentReadListFilter {
-            scope: JobReadScope::from_legacy(filter.organization_id),
-            status: filter.status,
-            job_type_query: filter.job_type_query,
-            limit: filter.limit,
-            offset: filter.offset,
-        },
-    )
-    .await
+    list_job_enqueue_intents_with_scope(pool, &filter.scoped).await
 }
 
 pub async fn list_job_enqueue_intents_with_scope(
@@ -100,16 +90,7 @@ pub async fn get_job_enqueue_intent_metrics(
     pool: &DbPool,
     filter: &JobEnqueueIntentMetricsFilter<'_>,
 ) -> Result<Vec<JobEnqueueIntentMetricsRecord>> {
-    get_job_enqueue_intent_metrics_with_scope(
-        pool,
-        &JobEnqueueIntentReadMetricsFilter {
-            scope: JobReadScope::from_legacy(filter.organization_id),
-            job_type: filter.job_type,
-            limit: filter.limit,
-            offset: filter.offset,
-        },
-    )
-    .await
+    get_job_enqueue_intent_metrics_with_scope(pool, &filter.scoped).await
 }
 
 pub async fn get_job_enqueue_intent_metrics_with_scope(

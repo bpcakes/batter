@@ -60,7 +60,7 @@ const _: () = assert!(
 const JOB_ENQUEUE_INTENT_RETENTION_BATCH_LIMIT_MAX: usize = 1_000;
 
 struct PreparedIntent<'a> {
-    enqueue: JobEnqueue<'a>,
+    enqueue: &'a JobEnqueue<'a>,
     execution_resource_key: Option<&'a str>,
     keyed: PreparedKeyedEnqueue<'a>,
 }
@@ -116,7 +116,7 @@ async fn record_job_enqueue_intent_read_committed_tx<T: PgTransactionalExecutor 
     tx: &mut ReadCommittedExecutor<'_, T>,
     prepared: &PreparedIntent<'_>,
 ) -> Result<JobEnqueueIntentOutcome> {
-    let enqueue = &prepared.enqueue;
+    let enqueue = prepared.enqueue;
     for resolution_attempt in 0..2 {
         if let Some(row) = insert_intent_if_absent(tx, prepared).await? {
             return intent_outcome(&row, JobEnqueueIntentDisposition::Inserted);
@@ -151,7 +151,7 @@ macro_rules! intent_insert {
             prepared: &PreparedIntent<'_>,
             $($organization_id: Uuid,)?
         ) -> sqlx::Result<Option<JobEnqueueIntentOutcomeRow>> {
-            let enqueue = &prepared.enqueue;
+            let enqueue = prepared.enqueue;
             sqlx::query_as!(
                 JobEnqueueIntentOutcomeRow,
                 "INSERT INTO job_enqueue_intents (
@@ -214,7 +214,7 @@ async fn load_conflicting_intent_outcome<T: PgTransactionalExecutor + ?Sized>(
     prepared: &PreparedIntent<'_>,
     resolution_attempt: i32,
 ) -> Result<Option<JobEnqueueIntentOutcome>> {
-    let enqueue = &prepared.enqueue;
+    let enqueue = prepared.enqueue;
     let existing = load_existing_intent_with_key_share(tx, prepared).await?;
     let Some(existing) = existing else {
         if resolution_attempt == 0 {
@@ -239,7 +239,7 @@ async fn load_existing_intent_with_key_share<T: PgTransactionalExecutor + ?Sized
     let result = super::super::scoped_read::keyed_lookup!(
         JobEnqueueIntentOutcomeRow,
         tx.as_tx().executor(),
-        &prepared.enqueue,
+        prepared.enqueue,
         &prepared.keyed,
         "SELECT
                 id,
@@ -434,7 +434,7 @@ impl IntentFence {
     }
 }
 
-fn prepare_intent<'a>(intent: &JobEnqueueIntent<'a>) -> Result<PreparedIntent<'a>> {
+fn prepare_intent<'a>(intent: &'a JobEnqueueIntent<'_>) -> Result<PreparedIntent<'a>> {
     let enqueue = intent.as_job_enqueue();
     JobType::try_new(enqueue.job_type.as_str()).map_err(|_| invalid_intent_job_type_error())?;
     let idempotency_key = enqueue
@@ -448,7 +448,7 @@ fn prepare_intent<'a>(intent: &JobEnqueueIntent<'a>) -> Result<PreparedIntent<'a
         return Err(invalid_intent_timeout_error());
     }
     let execution_resource_key = intent.execution_resource_key();
-    let keyed = PreparedKeyedEnqueue::new(&enqueue, idempotency_key, execution_resource_key)?;
+    let keyed = PreparedKeyedEnqueue::new(enqueue, idempotency_key, execution_resource_key)?;
     Ok(PreparedIntent {
         enqueue,
         execution_resource_key,
