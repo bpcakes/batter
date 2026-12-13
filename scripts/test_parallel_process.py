@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import subprocess
 import sys
@@ -455,6 +456,84 @@ class MatrixTests(unittest.TestCase):
 
 
 class CargoShardTests(unittest.TestCase):
+    def test_shared_postgres_limits_concurrency_without_overriding_an_explicit_setting(self):
+        commands = [["cargo", "test", "--test", name] for name in ("jobs", "queue")]
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(matrix, "default_jobs", return_value=4):
+            self.assertEqual(matrix.limit_shared_postgres(commands), commands)
+            os.environ["RUNLEDGER_TEST_ADMIN_DATABASE_URL"] = "postgres://localhost/postgres"
+            self.assertEqual(matrix.limit_shared_postgres(commands),
+                             [["env", "RUST_TEST_THREADS=4", *command] for command in commands])
+            self.assertEqual(matrix.limit_shared_postgres(commands[:1]), commands[:1])
+            os.environ["RUST_TEST_THREADS"] = "2"
+            self.assertEqual(matrix.limit_shared_postgres(commands), commands)
+
+    def test_quiet_totals_exclude_filtered_child_processes(self):
+        summary = runpy.run_path(str(matrix.ROOT / "scripts/test.py"))["summary"]
+        result = (b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n"
+                  b"test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n")
+        log = io.StringIO()
+        with redirect_stdout(log):
+            summary(["local-tests"], [ProcessOutcome(0, result, b"", 1, False, False, True, True, ())])
+        self.assertIn("2 passed, 1 ignored", log.getvalue())
+
+    def test_default_selection_includes_doctests_but_not_benches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "rust-toolchain.toml").write_bytes((matrix.ROOT / "rust-toolchain.toml").read_bytes())
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="local-suite"\nversion="0.0.0"\nedition="2024"\n'
+                '[features]\nselected=[]\n'
+                '[[bench]]\nname="standalone"\nharness=false\n')
+            for folder in ("src", "tests", "benches"):
+                (root / folder).mkdir()
+            library = root / "src/lib.rs"
+            library.write_text(
+                '#[doc = "```rust\nassert!(local_suite::SELECTED);\n```"]\n'
+                'pub const SELECTED: bool = cfg!(feature="selected");\n'
+                '#[test] fn unit() { assert!(SELECTED); }\n')
+            (root / "tests/selected.rs").write_text(
+                '#[test] fn external() { assert!(local_suite::SELECTED); }\n')
+            (root / "benches/standalone.rs").write_text('fn main() { panic!("unexpected bench"); }\n')
+            command = ["cargo", "test", "--offline", "-p", "local-suite", "--features", "selected"]
+
+            def execute(flags, jobs, expected, quiet=False):
+                log = io.StringIO()
+                report = runpy.run_path(str(matrix.ROOT / "scripts/test.py"))["summary"] if quiet else None
+                with mock.patch.object(matrix, "ROOT", root), redirect_stdout(log), redirect_stderr(log):
+                    status = matrix.run_part([(["local-tests"], [[*command, *flags]])], jobs, report=report)
+                self.assertEqual(status, expected, log.getvalue())
+                return log.getvalue()
+
+            for jobs in (1, 4):
+                output = execute([], jobs, 0)
+                for marker in ("test unit ... ok", "test external ... ok", "Doc-tests local_suite", "src/lib.rs - SELECTED"):
+                    self.assertEqual(output.count(marker), 1, output)
+            quiet = execute([], 4, 0, quiet=True)
+            self.assertIn("3 passed, 0 ignored", quiet)
+            self.assertNotIn("test external ... ok", quiet)
+            library.write_text(library.read_text().replace("assert!(local_suite", "assert!(!local_suite"))
+            self.assertIn("doctest failed", execute([], 4, 1, quiet=True))
+            self.assertNotIn("Doc-tests", execute(["--tests"], 4, 0))
+
+    def test_plain_binary_only_packages_use_cargos_default_selection(self):
+        command = ["cargo", "test", "-p", "cli", "--locked"]
+        artifact = json.dumps({"reason": "compiler-artifact", "package_id": "cli",
+                               "target": {"kind": ["bin"], "name": "cli"},
+                               "profile": {"test": True}, "executable": "cli"})
+        self.assertEqual(matrix.test_shards(command, artifact, 4), [command])
+
+    def test_repeated_explicit_test_selectors_are_not_carried_into_other_shards(self):
+        command = ["cargo", "test", "-p", "suite", "--test", "first",
+                   "--all-features", "--test", "second", "--locked"]
+        artifacts = "\n".join(json.dumps({
+            "reason": "compiler-artifact", "package_id": "suite",
+            "target": {"kind": ["test"], "name": name},
+            "profile": {"test": True}, "executable": name,
+        }) for name in ("first", "second"))
+        base = ["cargo", "test", "-p", "suite", "--all-features", "--locked"]
+        self.assertCountEqual(matrix.test_shards(command, artifacts, 4),
+                              [[*base, "--test", name] for name in ("first", "second")])
+
     def test_cargo_runs_each_selected_target_once_and_retains_a_failing_shard(self):
         # A bin as both a normal integration-test dependency and a test artifact,
         # two packages with the same test target name, and a harness-free bench.

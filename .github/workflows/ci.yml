@@ -120,7 +120,7 @@ jobs:
         run: cargo check --workspace --all-features --all-targets --locked
       - name: Exercise Unix subprocess and scheduling contracts
         if: steps.reuse.outcome == 'skipped'
-        run: cargo test -p batter-core --test non_yielding --test scheduling --test process_ownership --test component_ownership --test panic_hook --locked
+        run: python3 scripts/test.py -p batter-core --test non_yielding --test scheduling --test process_ownership --test component_ownership --test panic_hook
       - name: Exercise report doctests and database-independent lifecycle exits
         if: steps.reuse.outcome == 'skipped'
         run: |
@@ -131,7 +131,7 @@ jobs:
       - name: Exercise HTTP adapter and live readiness contracts
         if: steps.reuse.outcome == 'skipped'
         run: |
-          cargo test -p batter-axum --all-targets --locked
+          python3 scripts/test.py -p batter-axum --all-targets
           cargo test -p batter --features axum --example http_service --locked
       - name: Build and smoke-test the HTTP example
         if: steps.reuse.outcome == 'skipped'
