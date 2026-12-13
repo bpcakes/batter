@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::identifiers::{JobType, StepKey, StepKeyName, WorkflowType};
 use super::super::status::JobStage;
+use super::errors::WorkflowDagValidationError;
 use super::step_validation::{DagStep, validate_dependencies, validate_step_dependency_shape};
 use super::types::{WorkflowRunEnqueue, WorkflowStepExecutionKind};
 
@@ -85,63 +86,6 @@ impl<'a> WorkflowDagStepValidationInput<'a> {
         self.execution_resource_key = resource_key;
         self
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WorkflowDagValidationError {
-    EmptySteps,
-    BlankWorkflowType,
-    BlankStepKey {
-        step_index: usize,
-    },
-    BlankStepJobType {
-        step_key: String,
-    },
-    BlankIdempotencyKey,
-    BlankActiveKey,
-    /// The reusable workflow active key exceeded 512 bytes.
-    ActiveKeyTooLong,
-    BlankResultStepKey,
-    UnknownResultStepKey {
-        step_key: String,
-    },
-    NonPositiveStepMaxAttempts {
-        step_key: String,
-        max_attempts: i32,
-    },
-    NonPositiveStepTimeoutSeconds {
-        step_key: String,
-        timeout_seconds: i32,
-    },
-    /// A job step execution-resource key was blank or exceeded 512 bytes.
-    InvalidStepExecutionResourceKey {
-        step_key: String,
-    },
-    ExternalStepJobTypeNotAllowed {
-        step_key: String,
-    },
-    ExternalStepQueueSettingsNotAllowed {
-        step_key: String,
-    },
-    BlankDependencyStepKey {
-        step_key: String,
-    },
-    DuplicateStepKey {
-        step_key: String,
-    },
-    MissingDependency {
-        step_key: String,
-        prerequisite_step_key: String,
-    },
-    SelfDependency {
-        step_key: String,
-    },
-    DuplicateDependency {
-        step_key: String,
-        prerequisite_step_key: String,
-    },
-    CycleDetected,
 }
 
 fn is_acyclic(mut indegree: Vec<usize>, adjacency: &[Vec<usize>]) -> bool {
