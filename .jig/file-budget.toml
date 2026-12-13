@@ -17,7 +17,6 @@ exclude = [
   "runledger/runledger-postgres/tests/migrations.rs",
   "runledger/runledger-postgres/tests/succeeded_job_replay.rs",
   "runledger/runledger-postgres/tests/workflow_recovery.rs",
-  "runledger/runledger-runtime/src/reaper.rs",
   "runledger/runledger-runtime/src/settlement/report.rs",
   "runledger/runledger-runtime/src/settlement.rs",
   "runledger/runledger-runtime/src/supervisor.rs",
@@ -121,15 +120,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 839
-
-[[rules]]
-id = "runledger-import-20"
-category = "source"
-include = ["runledger/runledger-runtime/src/reaper.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1177
 
 [[rules]]
 id = "runledger-import-22"

@@ -1,36 +1,11 @@
 use super::super::{HookMetadata, TerminalHookFanout, log_join_failed_hook};
 use super::*;
 use crate::dead_letter_hook::DeadLetterHookOutcome;
+use crate::reaper::tests::panicking_registry;
 use crate::test_logs::{
     LogBuffer, PANIC_SENTINEL, SentinelPayload, cancelled_join_error, capture_logs,
     panicked_join_error,
 };
-
-struct PanickingDeadLetterHandler(SentinelPayload);
-
-#[async_trait::async_trait]
-impl JobHandler for PanickingDeadLetterHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(HOOK_JOB_TYPE)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        Ok(JobCompletion::success())
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        self.0.raise();
-    }
-}
 
 fn hook_metadata() -> HookMetadata {
     HookMetadata {
@@ -46,8 +21,7 @@ async fn terminal_hook_panic_logs_omit_the_payload() {
     for payload in SentinelPayload::ALL {
         let log = LogBuffer::default();
         let _capture = capture_logs(&log);
-        let mut registry = JobRegistry::new();
-        registry.register(PanickingDeadLetterHandler(payload));
+        let registry = panicking_registry(payload);
         let jobs = vec![reaped_terminal_lease(
             Uuid::now_v7(),
             None,
