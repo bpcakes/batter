@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use runledger_core::jobs::{JobStage, JobType, JobTypeName};
+use runledger_core::jobs::JobType;
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -28,7 +28,7 @@ use super::super::types::{
 };
 use super::enqueue::{
     IntentEnqueueResolution, JOB_ENQUEUE_REQUEST_VERSION, PreparedKeyedEnqueue,
-    canonical_job_enqueue_request_v1, enqueue_job_from_intent_tx, validate_execution_resource_key,
+    enqueue_job_from_intent_tx,
 };
 
 const RECORD_OPERATION: &str = "record job enqueue intent";
@@ -74,96 +74,7 @@ const PROMOTION_BATCH_LIMIT_MAX: i64 = 24;
 struct PreparedIntent<'a> {
     enqueue: JobEnqueue<'a>,
     execution_resource_key: Option<&'a str>,
-    stage: &'static str,
     keyed: PreparedKeyedEnqueue<'a>,
-}
-
-struct IntentPromotionRequest {
-    job_type: JobTypeName,
-    organization_id: Option<Uuid>,
-    payload: Value,
-    priority: Option<i32>,
-    max_attempts: Option<i32>,
-    timeout_seconds: Option<i32>,
-    next_run_at: Option<DateTime<Utc>>,
-    idempotency_key: String,
-    stage: JobStage,
-    execution_resource_key: Option<String>,
-}
-
-impl IntentPromotionRequest {
-    fn as_job_enqueue(&self) -> JobEnqueue<'_> {
-        JobEnqueue {
-            job_type: self.job_type.as_borrowed(),
-            organization_id: self.organization_id,
-            payload: &self.payload,
-            priority: self.priority,
-            max_attempts: self.max_attempts,
-            timeout_seconds: self.timeout_seconds,
-            next_run_at: self.next_run_at,
-            idempotency_key: Some(&self.idempotency_key),
-            stage: Some(self.stage),
-        }
-    }
-}
-
-struct PreparedIntentPromotion {
-    id: Uuid,
-    request: IntentPromotionRequest,
-    current_enqueue_request: Value,
-}
-
-impl PreparedIntentPromotion {
-    fn try_from_row(row: SupportedJobEnqueueIntentPromotionRow) -> Result<Self> {
-        let request = IntentPromotionRequest {
-            job_type: parse_job_type_name(row.job_type)?,
-            organization_id: row.organization_id,
-            payload: row.payload,
-            priority: row.priority,
-            max_attempts: row.max_attempts,
-            timeout_seconds: row.timeout_seconds,
-            next_run_at: row.next_run_at,
-            idempotency_key: row.idempotency_key,
-            stage: parse_job_stage(row.stage)?,
-            execution_resource_key: row.execution_resource_key,
-        };
-        validate_execution_resource_key(request.execution_resource_key.as_deref())?;
-
-        let enqueue = request.as_job_enqueue();
-        let current_enqueue_request = canonical_job_enqueue_request_v1(
-            &enqueue,
-            request.stage.as_db_value(),
-            request.execution_resource_key.as_deref(),
-        )?;
-
-        Ok(Self {
-            id: row.id,
-            request,
-            current_enqueue_request,
-        })
-    }
-}
-
-enum IntentPromotionCandidate {
-    Ready(PreparedIntentPromotion),
-    Invalid { id: Uuid, error: Error },
-}
-
-impl IntentPromotionCandidate {
-    fn from_row(row: SupportedJobEnqueueIntentPromotionRow) -> Self {
-        let id = row.id;
-        match PreparedIntentPromotion::try_from_row(row) {
-            Ok(prepared) => Self::Ready(prepared),
-            Err(error) => Self::Invalid { id, error },
-        }
-    }
-
-    fn id(&self) -> Uuid {
-        match self {
-            Self::Ready(prepared) => prepared.id,
-            Self::Invalid { id, .. } => *id,
-        }
-    }
 }
 
 struct JobEnqueueIntentMetricsRow {
@@ -356,7 +267,7 @@ macro_rules! intent_insert {
                 enqueue.timeout_seconds,
                 enqueue.next_run_at,
                 prepared.keyed.idempotency_key,
-                prepared.stage,
+                enqueue.stage_db_value(),
                 JOB_ENQUEUE_REQUEST_VERSION,
                 &prepared.keyed.enqueue_request,
                 prepared.execution_resource_key,
@@ -712,7 +623,13 @@ async fn promote_job_enqueue_intents_read_committed_tx(
     allowed_job_types: &[String],
     limit: i64,
 ) -> Result<JobEnqueueIntentPromotionReport> {
-    prepare_job_enqueue_intent_promotion_critical_section_tx(tx).await?;
+    cap_local_transaction_timeout_tx(
+        tx.as_tx(),
+        JOB_ENQUEUE_INTENT_PROMOTION_TRANSACTION_TIMEOUT,
+        "cap transaction timeout for job enqueue intent promotion",
+    )
+    .await?;
+    IntentFence::Promotion.acquire(tx.as_tx()).await?;
 
     let candidates =
         claim_pending_intent_promotion_candidates(tx, allowed_job_types, limit).await?;
@@ -730,8 +647,8 @@ async fn claim_pending_intent_promotion_candidates(
     tx: &mut ReadCommittedTx<'_, '_>,
     allowed_job_types: &[String],
     limit: i64,
-) -> Result<Vec<IntentPromotionCandidate>> {
-    let rows = sqlx::query_as!(
+) -> Result<Vec<SupportedJobEnqueueIntentPromotionRow>> {
+    sqlx::query_as!(
         SupportedJobEnqueueIntentPromotionRow,
         "SELECT
             intent.id,
@@ -762,19 +679,14 @@ async fn claim_pending_intent_promotion_candidates(
     )
     .fetch_all(&mut **tx.as_tx())
     .await
-    .map_err(|error| Error::from_query_sqlx_with_context("claim job enqueue intents", error))?;
-
-    Ok(rows
-        .into_iter()
-        .map(IntentPromotionCandidate::from_row)
-        .collect())
+    .map_err(|error| Error::from_query_sqlx_with_context("claim job enqueue intents", error))
 }
 
 async fn promote_intent_with_savepoint(
     tx: &mut ReadCommittedTx<'_, '_>,
-    candidate: IntentPromotionCandidate,
+    candidate: SupportedJobEnqueueIntentPromotionRow,
 ) -> Result<IntentPromotionDisposition> {
-    let intent_id = candidate.id();
+    let intent_id = candidate.id;
     sqlx::query("SAVEPOINT promote_intent_row")
         .execute(&mut **tx.as_tx())
         .await
@@ -841,19 +753,10 @@ fn log_intent_promotion_report(report: &JobEnqueueIntentPromotionReport) {
     }
 }
 
-async fn promote_intent_candidate_tx(
-    tx: &mut ReadCommittedTx<'_, '_>,
-    candidate: IntentPromotionCandidate,
-) -> Result<IntentPromotionDisposition> {
-    match candidate {
-        IntentPromotionCandidate::Ready(prepared) => promote_prepared_intent_tx(tx, prepared).await,
-        IntentPromotionCandidate::Invalid { error, .. } => Err(error),
-    }
-}
-
 async fn ensure_intent_snapshot_matches_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
-    prepared: &PreparedIntentPromotion,
+    intent_id: Uuid,
+    current_enqueue_request: &Value,
 ) -> Result<()> {
     // Compare against the already-locked source rows so the persisted snapshots
     // never leave PostgreSQL. Rust `Value` equality does not model PostgreSQL
@@ -863,8 +766,8 @@ async fn ensure_intent_snapshot_matches_tx(
          FROM job_enqueue_intents
          WHERE id = $1",
     )
-    .bind(prepared.id)
-    .bind(&prepared.current_enqueue_request)
+    .bind(intent_id)
+    .bind(current_enqueue_request)
     .fetch_one(&mut **tx.as_tx())
     .await
     .map_err(|error| {
@@ -874,31 +777,33 @@ async fn ensure_intent_snapshot_matches_tx(
     if matches {
         Ok(())
     } else {
-        Err(intent_snapshot_mismatch_error(prepared.id))
+        Err(intent_snapshot_mismatch_error(intent_id))
     }
 }
 
-async fn promote_prepared_intent_tx(
+async fn promote_intent_candidate_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
-    prepared: PreparedIntentPromotion,
+    row: SupportedJobEnqueueIntentPromotionRow,
 ) -> Result<IntentPromotionDisposition> {
-    ensure_intent_snapshot_matches_tx(tx, &prepared).await?;
-    let enqueue = prepared.request.as_job_enqueue();
-    let keyed = PreparedKeyedEnqueue {
-        idempotency_key: &prepared.request.idempotency_key,
-        enqueue_request: prepared.current_enqueue_request,
+    let job_type = parse_job_type_name(row.job_type)?;
+    let enqueue = JobEnqueue {
+        job_type: job_type.as_borrowed(),
+        organization_id: row.organization_id,
+        payload: &row.payload,
+        priority: row.priority,
+        max_attempts: row.max_attempts,
+        timeout_seconds: row.timeout_seconds,
+        next_run_at: row.next_run_at,
+        idempotency_key: Some(&row.idempotency_key),
+        stage: Some(parse_job_stage(row.stage)?),
     };
+    let execution_resource_key = row.execution_resource_key.as_deref();
+    let keyed = PreparedKeyedEnqueue::new(&enqueue, &row.idempotency_key, execution_resource_key)?;
+    ensure_intent_snapshot_matches_tx(tx, row.id, &keyed.enqueue_request).await?;
 
-    match enqueue_job_from_intent_tx(
-        tx,
-        &enqueue,
-        keyed,
-        prepared.request.execution_resource_key.as_deref(),
-    )
-    .await?
-    {
+    match enqueue_job_from_intent_tx(tx, &enqueue, keyed, execution_resource_key).await? {
         IntentEnqueueResolution::Enqueued(outcome) => {
-            mark_intent_promoted_tx(tx, prepared.id, outcome.job_id).await?;
+            mark_intent_promoted_tx(tx, row.id, outcome.job_id).await?;
             Ok(match outcome.disposition {
                 JobEnqueueDisposition::Inserted => IntentPromotionDisposition::Inserted,
                 JobEnqueueDisposition::Existing => IntentPromotionDisposition::Existing,
@@ -906,16 +811,16 @@ async fn promote_prepared_intent_tx(
         }
         IntentEnqueueResolution::DefinitionUnavailable { code } => {
             let diagnostics = SanitizedQueryErrorDiagnostics::from_code(code);
-            log_intent_promotion_failure(prepared.id, diagnostics, "definition_became_unavailable");
+            log_intent_promotion_failure(row.id, diagnostics, "definition_became_unavailable");
             Ok(IntentPromotionDisposition::DefinitionBecameUnavailable)
         }
         IntentEnqueueResolution::Conflict {
             code,
             client_message,
         } => {
-            mark_intent_conflicted_tx(tx, prepared.id, code, client_message).await?;
+            mark_intent_conflicted_tx(tx, row.id, code, client_message).await?;
             let diagnostics = SanitizedQueryErrorDiagnostics::from_code(code);
-            log_intent_promotion_failure(prepared.id, diagnostics, "conflicted");
+            log_intent_promotion_failure(row.id, diagnostics, "conflicted");
             Ok(IntentPromotionDisposition::Conflicted)
         }
     }
@@ -1178,13 +1083,15 @@ async fn delete_promoted_job_enqueue_intents_in_retention_critical_section_tx(
         "cap statement timeout for job enqueue intent retention",
     )
     .await?;
-    let previous_lock_timeout =
-        cap_job_enqueue_intent_retention_fence_lock_timeout_tx(tx.as_tx()).await?;
-
-    lock_job_enqueue_intent_retention_exclusive_tx(tx.as_tx()).await?;
+    let previous_lock_timeout = IntentFence::Retention.acquire(tx.as_tx()).await?;
     // Once the exclusive fence is held, no promotion can extend this section.
     // Restore the shorter per-lock budget before touching intent or job rows.
-    cap_job_enqueue_intent_retention_lock_timeout_tx(tx.as_tx()).await?;
+    cap_local_lock_timeout_tx(
+        tx.as_tx(),
+        JOB_ENQUEUE_INTENT_RETENTION_LOCK_TIMEOUT,
+        "cap lock timeout for job enqueue intent retention critical section",
+    )
+    .await?;
 
     let result = sqlx::query!(
         "DELETE FROM job_enqueue_intents
@@ -1206,7 +1113,12 @@ async fn delete_promoted_job_enqueue_intents_in_retention_critical_section_tx(
     // without cycling against retention.
     lock_retained_jobs_tx(tx.as_tx(), job_ids).await?;
 
-    restore_job_enqueue_intent_lock_timeout_tx(tx.as_tx(), &previous_lock_timeout).await?;
+    set_local_lock_timeout_tx(
+        tx.as_tx(),
+        &previous_lock_timeout,
+        "restore lock timeout after job enqueue intent retention critical section",
+    )
+    .await?;
     set_local_statement_timeout_tx(
         tx.as_tx(),
         &previous_statement_timeout,
@@ -1253,84 +1165,38 @@ async fn lock_retained_jobs_tx(tx: &mut DbTx<'_>, job_ids: &[Uuid]) -> Result<()
     Ok(())
 }
 
-async fn cap_job_enqueue_intent_promotion_lock_timeout_tx(tx: &mut DbTx<'_>) -> Result<String> {
-    cap_local_lock_timeout_tx(
-        tx,
-        JOB_ENQUEUE_INTENT_PROMOTION_LOCK_TIMEOUT,
-        "cap lock timeout for job enqueue intent promotion",
-    )
-    .await
+enum IntentFence {
+    Promotion,
+    Retention,
 }
 
-async fn cap_job_enqueue_intent_retention_fence_lock_timeout_tx(
-    tx: &mut DbTx<'_>,
-) -> Result<String> {
-    cap_local_lock_timeout_tx(
-        tx,
-        JOB_ENQUEUE_INTENT_RETENTION_FENCE_LOCK_TIMEOUT,
-        "cap lock timeout for job enqueue intent retention fence",
-    )
-    .await
-}
-
-async fn cap_job_enqueue_intent_retention_lock_timeout_tx(tx: &mut DbTx<'_>) -> Result<String> {
-    cap_local_lock_timeout_tx(
-        tx,
-        JOB_ENQUEUE_INTENT_RETENTION_LOCK_TIMEOUT,
-        "cap lock timeout for job enqueue intent retention critical section",
-    )
-    .await
-}
-
-async fn restore_job_enqueue_intent_lock_timeout_tx(
-    tx: &mut DbTx<'_>,
-    previous_lock_timeout: &str,
-) -> Result<()> {
-    set_local_lock_timeout_tx(
-        tx,
-        previous_lock_timeout,
-        "restore lock timeout after job enqueue intent retention critical section",
-    )
-    .await
-}
-
-async fn prepare_job_enqueue_intent_promotion_critical_section_tx(
-    tx: &mut ReadCommittedTx<'_, '_>,
-) -> Result<()> {
-    cap_local_transaction_timeout_tx(
-        tx.as_tx(),
-        JOB_ENQUEUE_INTENT_PROMOTION_TRANSACTION_TIMEOUT,
-        "cap transaction timeout for job enqueue intent promotion",
-    )
-    .await?;
-    cap_job_enqueue_intent_promotion_lock_timeout_tx(tx.as_tx()).await?;
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock_shared($1, $2)
+impl IntentFence {
+    async fn acquire(self, tx: &mut DbTx<'_>) -> Result<String> {
+        let (timeout, cap_context, sql, lock_context) = match self {
+            Self::Promotion => (
+                JOB_ENQUEUE_INTENT_PROMOTION_LOCK_TIMEOUT,
+                "cap lock timeout for job enqueue intent promotion",
+                "SELECT pg_advisory_xact_lock_shared($1, $2)
          /* runledger:lock_job_enqueue_intent_promotion */",
-    )
-    .bind(RUNLEDGER_ADVISORY_LOCK_NAMESPACE)
-    .bind(JOB_ENQUEUE_INTENT_RETENTION_LOCK)
-    .execute(&mut **tx.as_tx())
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("lock job enqueue intent promotion", error)
-    })?;
-    Ok(())
-}
-
-async fn lock_job_enqueue_intent_retention_exclusive_tx(tx: &mut DbTx<'_>) -> Result<()> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock($1, $2)
+                "lock job enqueue intent promotion",
+            ),
+            Self::Retention => (
+                JOB_ENQUEUE_INTENT_RETENTION_FENCE_LOCK_TIMEOUT,
+                "cap lock timeout for job enqueue intent retention fence",
+                "SELECT pg_advisory_xact_lock($1, $2)
          /* runledger:lock_job_enqueue_intent_retention */",
-    )
-    .bind(RUNLEDGER_ADVISORY_LOCK_NAMESPACE)
-    .bind(JOB_ENQUEUE_INTENT_RETENTION_LOCK)
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("lock job enqueue intent retention", error)
-    })?;
-    Ok(())
+                "lock job enqueue intent retention",
+            ),
+        };
+        let previous = cap_local_lock_timeout_tx(tx, timeout, cap_context).await?;
+        sqlx::query(sql)
+            .bind(RUNLEDGER_ADVISORY_LOCK_NAMESPACE)
+            .bind(JOB_ENQUEUE_INTENT_RETENTION_LOCK)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| Error::from_query_sqlx_with_context(lock_context, error))?;
+        Ok(previous)
+    }
 }
 
 fn prepare_intent<'a>(intent: &JobEnqueueIntent<'a>) -> Result<PreparedIntent<'a>> {
@@ -1347,15 +1213,10 @@ fn prepare_intent<'a>(intent: &JobEnqueueIntent<'a>) -> Result<PreparedIntent<'a
         return Err(invalid_intent_timeout_error());
     }
     let execution_resource_key = intent.execution_resource_key();
-    validate_execution_resource_key(execution_resource_key)?;
-
-    let stage = enqueue.stage.unwrap_or(JobStage::Queued).as_db_value();
-    let keyed =
-        PreparedKeyedEnqueue::new(&enqueue, idempotency_key, stage, execution_resource_key)?;
+    let keyed = PreparedKeyedEnqueue::new(&enqueue, idempotency_key, execution_resource_key)?;
     Ok(PreparedIntent {
         enqueue,
         execution_resource_key,
-        stage,
         keyed,
     })
 }
