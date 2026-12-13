@@ -16,9 +16,8 @@ pub struct JobEnqueue<'a> {
     pub priority: Option<i32>,
     pub max_attempts: Option<i32>,
     pub timeout_seconds: Option<i32>,
-    /// For keyed enqueues, this value is part of the stored idempotency request
-    /// snapshot. Retries must pass the same scheduled time as the original
-    /// enqueue instead of recomputing a fresh timestamp.
+    /// Optional earliest eligible run time; keyed enqueue retries must reuse the exact
+    /// timestamp from the initial request.
     pub next_run_at: Option<DateTime<Utc>>,
     pub idempotency_key: Option<&'a str>,
     pub stage: Option<JobStage>,
@@ -47,12 +46,8 @@ pub enum JobEnqueueDisposition {
     Existing,
 }
 
-/// Stable job state returned from a transactional enqueue.
-///
-/// Keyed existing rows are held under a mutation-ready row lock until the
-/// caller's transaction ends, so `status` and `run_number` describe the row
-/// protected by that transaction rather than a later unlocked lookup. This
-/// lock composes with a later mutation of the same row in the transaction.
+/// Outcome of a transactional enqueue.
+/// Keyed existing rows remain row-locked for the remainder of the caller's transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobEnqueueOutcome {
     pub job_id: Uuid,
@@ -61,22 +56,11 @@ pub struct JobEnqueueOutcome {
     pub disposition: JobEnqueueDisposition,
 }
 
-/// A durable request to enqueue a job after its definition becomes available.
-///
-/// Recording an intent does not read `job_definitions` and does not create a
-/// queue row. Every intent is strictly idempotent; retries must preserve every
-/// requested enqueue field.
+/// A durable enqueue request. Recording skips job definitions and creates no queue row.
+/// Every retry must preserve the original key and all requested enqueue fields.
 #[derive(Clone, Debug)]
 pub struct JobEnqueueIntent<'a> {
-    job_type: JobType<'a>,
-    organization_id: Option<Uuid>,
-    payload: &'a Value,
-    priority: Option<i32>,
-    max_attempts: Option<i32>,
-    timeout_seconds: Option<i32>,
-    next_run_at: Option<DateTime<Utc>>,
-    idempotency_key: &'a str,
-    stage: Option<JobStage>,
+    enqueue: JobEnqueue<'a>,
     execution_resource_key: Option<&'a str>,
 }
 
@@ -84,52 +68,54 @@ impl<'a> JobEnqueueIntent<'a> {
     #[must_use]
     pub fn new(job_type: JobType<'a>, payload: &'a Value, idempotency_key: &'a str) -> Self {
         Self {
-            job_type,
-            organization_id: None,
-            payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key,
-            stage: None,
+            enqueue: JobEnqueue {
+                job_type,
+                organization_id: None,
+                payload,
+                priority: None,
+                max_attempts: None,
+                timeout_seconds: None,
+                next_run_at: None,
+                idempotency_key: Some(idempotency_key),
+                stage: None,
+            },
             execution_resource_key: None,
         }
     }
 
     #[must_use]
     pub fn with_organization_id(mut self, organization_id: Uuid) -> Self {
-        self.organization_id = Some(organization_id);
+        self.enqueue.organization_id = Some(organization_id);
         self
     }
 
     #[must_use]
     pub fn with_priority(mut self, priority: i32) -> Self {
-        self.priority = Some(priority);
+        self.enqueue.priority = Some(priority);
         self
     }
 
     #[must_use]
     pub fn with_max_attempts(mut self, max_attempts: i32) -> Self {
-        self.max_attempts = Some(max_attempts);
+        self.enqueue.max_attempts = Some(max_attempts);
         self
     }
 
     #[must_use]
     pub fn with_timeout_seconds(mut self, timeout_seconds: i32) -> Self {
-        self.timeout_seconds = Some(timeout_seconds);
+        self.enqueue.timeout_seconds = Some(timeout_seconds);
         self
     }
 
     #[must_use]
     pub fn with_next_run_at(mut self, next_run_at: DateTime<Utc>) -> Self {
-        self.next_run_at = Some(next_run_at);
+        self.enqueue.next_run_at = Some(next_run_at);
         self
     }
 
     #[must_use]
     pub fn with_stage(mut self, stage: JobStage) -> Self {
-        self.stage = Some(stage);
+        self.enqueue.stage = Some(stage);
         self
     }
 
@@ -139,18 +125,8 @@ impl<'a> JobEnqueueIntent<'a> {
         self
     }
 
-    pub(crate) fn as_job_enqueue(&self) -> JobEnqueue<'a> {
-        JobEnqueue {
-            job_type: self.job_type,
-            organization_id: self.organization_id,
-            payload: self.payload,
-            priority: self.priority,
-            max_attempts: self.max_attempts,
-            timeout_seconds: self.timeout_seconds,
-            next_run_at: self.next_run_at,
-            idempotency_key: Some(self.idempotency_key),
-            stage: self.stage,
-        }
+    pub(crate) fn as_job_enqueue(&self) -> &JobEnqueue<'a> {
+        &self.enqueue
     }
 
     pub(crate) fn execution_resource_key(&self) -> Option<&'a str> {
@@ -425,50 +401,41 @@ impl JobEnqueueIntentRecord {
     }
 }
 
-/// Legacy filters for listing durable enqueue intents.
-///
-/// Without an organization ID, reads include global and all organization-owned
-/// intents. Prefer [`JobEnqueueIntentReadListFilter`] for explicit visibility.
+/// Legacy filter for all scopes or a single organization.
+/// Prefer [`JobEnqueueIntentReadListFilter`] for explicit visibility.
 #[derive(Clone, Debug)]
 pub struct JobEnqueueIntentListFilter<'a> {
-    pub(crate) organization_id: Option<Uuid>,
-    pub(crate) status: Option<JobEnqueueIntentStatus>,
-    pub(crate) job_type_query: Option<&'a str>,
-    pub(crate) limit: i64,
-    pub(crate) offset: i64,
+    pub(in crate::jobs) scoped: JobEnqueueIntentReadListFilter<'a>,
 }
 
 impl<'a> JobEnqueueIntentListFilter<'a> {
     #[must_use]
     pub const fn new(limit: i64, offset: i64) -> Self {
         Self {
-            organization_id: None,
-            status: None,
-            job_type_query: None,
-            limit,
-            offset,
+            scoped: JobEnqueueIntentReadListFilter::new(
+                JobReadScope::from_legacy(None),
+                limit,
+                offset,
+            ),
         }
     }
 
     #[must_use]
     pub const fn with_organization_id(mut self, organization_id: Uuid) -> Self {
-        self.organization_id = Some(organization_id);
+        self.scoped.scope = JobReadScope::from_legacy(Some(organization_id));
         self
     }
 
     #[must_use]
     pub const fn with_status(mut self, status: JobEnqueueIntentStatus) -> Self {
-        self.status = Some(status);
+        self.scoped = self.scoped.with_status(status);
         self
     }
 
-    /// Filters by a case-insensitive job-type substring.
-    ///
-    /// PostgreSQL `ILIKE` metacharacters in `job_type_query` retain their
-    /// normal wildcard meaning, matching the crate's other admin filters.
+    /// Filters job types by case-insensitive substring, including PostgreSQL `ILIKE` wildcards.
     #[must_use]
     pub const fn with_job_type_query(mut self, job_type_query: &'a str) -> Self {
-        self.job_type_query = Some(job_type_query);
+        self.scoped = self.scoped.with_job_type_query(job_type_query);
         self
     }
 }
@@ -500,10 +467,7 @@ impl<'a> JobEnqueueIntentReadListFilter<'a> {
         self
     }
 
-    /// Filters by a case-insensitive job-type substring.
-    ///
-    /// PostgreSQL `ILIKE` metacharacters in `job_type_query` retain their
-    /// normal wildcard meaning, matching the crate's other admin filters.
+    /// Filters job types by case-insensitive substring, including PostgreSQL `ILIKE` wildcards.
     #[must_use]
     pub const fn with_job_type_query(mut self, job_type_query: &'a str) -> Self {
         self.job_type_query = Some(job_type_query);
@@ -511,37 +475,34 @@ impl<'a> JobEnqueueIntentReadListFilter<'a> {
     }
 }
 
-/// Bounded filters for durable enqueue-intent metrics grouped by job type.
-/// Legacy metrics filter: no organization selects all scopes.
-/// Use [`JobEnqueueIntentReadMetricsFilter`] for explicit visibility.
+/// Legacy metrics filter for all scopes or a single organization.
+/// Prefer [`JobEnqueueIntentReadMetricsFilter`] for explicit visibility.
 #[derive(Clone, Debug)]
 pub struct JobEnqueueIntentMetricsFilter<'a> {
-    pub(crate) organization_id: Option<Uuid>,
-    pub(crate) job_type: Option<JobType<'a>>,
-    pub(crate) limit: i64,
-    pub(crate) offset: i64,
+    pub(in crate::jobs) scoped: JobEnqueueIntentReadMetricsFilter<'a>,
 }
 
 impl<'a> JobEnqueueIntentMetricsFilter<'a> {
     #[must_use]
     pub const fn new(limit: i64, offset: i64) -> Self {
         Self {
-            organization_id: None,
-            job_type: None,
-            limit,
-            offset,
+            scoped: JobEnqueueIntentReadMetricsFilter::new(
+                JobReadScope::from_legacy(None),
+                limit,
+                offset,
+            ),
         }
     }
 
     #[must_use]
     pub const fn with_organization_id(mut self, organization_id: Uuid) -> Self {
-        self.organization_id = Some(organization_id);
+        self.scoped.scope = JobReadScope::from_legacy(Some(organization_id));
         self
     }
 
     #[must_use]
     pub const fn with_job_type(mut self, job_type: JobType<'a>) -> Self {
-        self.job_type = Some(job_type);
+        self.scoped = self.scoped.with_job_type(job_type);
         self
     }
 }
@@ -590,11 +551,8 @@ pub struct JobEnqueueIntentPromotionReport {
     pub inserted_jobs: u64,
     pub existing_jobs: u64,
     pub conflicted: u64,
-    /// Intents whose enabled definition became unavailable after selection.
-    ///
-    /// Missing, disabled, unsupported-version, and unregistered intent rows are
-    /// not eligible for a promotion pass and therefore are not counted here.
-    /// Monitor pending count and age for those populations.
+    /// Intents whose enabled definition became unavailable after selection; excludes
+    /// ineligible rows that were never selected for promotion.
     pub definition_became_unavailable: u64,
     pub retry_deferred: u64,
     pub total_promoted: u64,
@@ -612,10 +570,8 @@ impl JobEnqueueIntentPromotionReport {
     }
 }
 
-/// Exact global or tenant scope for job mutations and payload lookups.
-///
-/// This selects rows, not authorization. Applications must authorize the chosen
-/// scope. There is no admin wildcard: payload keys are unique only within a scope.
+/// Exact global or tenant scope for job mutations and payload lookups (no admin wildcard).
+/// Selects rows only; applications must authorize the chosen scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobScope {
     Global,
@@ -761,16 +717,8 @@ pub struct CompareAndRequeueJob<'a> {
 }
 
 impl<'a> CompareAndRequeueJob<'a> {
-    /// Builds a compare-and-requeue request from an observed terminal job.
-    ///
-    /// The job's exact tenant scope, identifier, status, and run number are
-    /// copied into the request so callers cannot accidentally turn a scoped
-    /// observation into a wildcard or lose the optimistic-concurrency fence.
-    ///
-    /// # Errors
-    /// Returns [`NonRequeueableJobStatusError`] unless the observation is
-    /// canceled or dead-lettered. Successful jobs require a separate replay
-    /// policy and pending or leased jobs are not recovery candidates.
+    /// Builds a compare-and-requeue request from an observed job's scope, ID, status, and run.
+    /// Returns [`NonRequeueableJobStatusError`] unless the job is canceled or dead-lettered.
     pub fn from_observed_job(
         observed: &JobQueueRecord,
         state_policy: JobRequeueStatePolicy,
@@ -804,9 +752,8 @@ pub enum CompareAndRequeueJobOutcome {
     ExpectationMismatch {
         actual: Box<JobQueueRecord>,
     },
-    /// Cancellation fenced a live handler, but its original lease window has
-    /// not passed yet. Retrying before `retry_after` could overlap the new run
-    /// with the canceled handler's external side effects.
+    /// Cancellation fenced a live handler whose lease has not expired; retrying before
+    /// `retry_after` risks overlapping external side effects.
     CancellationNotQuiesced {
         actual: Box<JobQueueRecord>,
         retry_after: DateTime<Utc>,

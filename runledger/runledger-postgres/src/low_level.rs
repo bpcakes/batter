@@ -1,11 +1,8 @@
 use crate::{PgSessionProfile, RunledgerDatabase};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-/// Connect a standalone native database, directly probing profile configuration.
-/// Migration: `RunledgerDatabase::connect` moved here. Protected applications use
-/// `batter_sqlx::pool_in` then [`RunledgerDatabase::from_profiled`]. This constructor
-/// registers no finalizer; the caller owns failure cleanup and awaited closure
-/// after every dependent stops. No runtime-death guarantee is implied.
+/// Connects a standalone native database, probing profile configuration.
+/// Caller owns failure cleanup and awaited close; prefer [`RunledgerDatabase::from_profiled`].
 pub async fn connect_database(
     options: PgConnectOptions,
     profile: PgSessionProfile,
@@ -14,11 +11,8 @@ pub async fn connect_database(
     RunledgerDatabase::connect(options, profile, max_connections).await
 }
 
-/// Construct a lazy standalone database with caller-owned cleanup.
-/// Migration: `RunledgerDatabase::connect_lazy` moved here. Prefer protected
-/// `batter_sqlx::pool_in` then [`RunledgerDatabase::from_profiled`]. Reserve cleanup
-/// before this call and register close without yielding: SQLx may start minimum
-/// connection maintenance immediately. Session hooks remain profile-owned.
+/// Constructs a lazy standalone database; prefer [`RunledgerDatabase::from_profiled`].
+/// Reserve cleanup before calling and register close without yielding.
 pub fn connect_database_lazy(
     options: PgConnectOptions,
     profile: PgSessionProfile,

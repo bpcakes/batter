@@ -103,17 +103,29 @@ class WorkspaceContractTests(unittest.TestCase):
             put("examples/direct/src/lib.rs", 'pub static M: () = sqlx::migrate!("./migrations");\n')
             put("examples/direct/migrations/1_init.sql", "SELECT 1;\n")
             put("examples/direct/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
-            put(
-                "examples/hybrid/Cargo.toml",
-                '[package]\nname = "hybrid"\nversion = "0.1.0"\n\n[build-dependencies]\nbatter-migrations.workspace = true\n',
-            )
-            put(
-                "examples/hybrid/build.rs",
-                'fn main() { batter_migrations::embed("migrations", "hybrid", "out").unwrap(); }\n',
-            )
-            put("examples/hybrid/src/lib.rs", 'pub static M: () = sqlx::migrate!("./migrations");\n')
-            put("examples/hybrid/migrations/1_init.sql", "SELECT 1;\n")
-            put("examples/hybrid/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
+            generated = 'include!(concat!(env!("OUT_DIR"), "/{name}.rs"))'
+            incomplete = {
+                "hybrid": 'sqlx::migrate!("./migrations")',
+                "raw": 'sqlx::migrate!(r"./migrations")',
+                "hashed": 'sqlx::migrate!(r#"migrations"#)',
+                "bracketed": 'sqlx::migrate!["./migrations"]',
+                "both": f'({generated}, sqlx::migrate! {{ r"migrations" }})',
+                "unused": "()",
+            }
+            for name, expression in {**incomplete, "rawreader": generated}.items():
+                path = 'r#"./migrations"#' if name == "rawreader" else '"migrations"'
+                put(
+                    f"examples/{name}/Cargo.toml",
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n'
+                    "[build-dependencies]\nbatter-migrations.workspace = true\n",
+                )
+                put(
+                    f"examples/{name}/build.rs",
+                    f'fn main() {{ batter_migrations::embed({path}, "{name}", "out").unwrap(); }}\n',
+                )
+                put(f"examples/{name}/src/lib.rs", f"pub static M: _ = {expression.replace('{name}', name)};\n")
+                put(f"examples/{name}/migrations/1_init.sql", "SELECT 1;\n")
+                put(f"examples/{name}/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
             git("add", ".")
             git("-c", "user.name=Test", "-c", "user.email=test@localhost",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
@@ -169,18 +181,26 @@ class WorkspaceContractTests(unittest.TestCase):
                 ["examples/direct/migrations/1_init.sql: published migration changed; add a forward migration"],
             )
 
-            calls.clear()
             git("checkout", "--", "examples/direct")
-            (repo / "examples/hybrid/migrations/1_init.sql").unlink()
-            errors = history_errors(repo, "HEAD", verify_adopted=accept)
-            self.assertEqual(calls, [])
-            self.assertEqual(
-                errors,
-                ["examples/hybrid/migrations/1_init.sql: published migration changed; add a forward migration"],
-            )
+            for name in incomplete:
+                with self.subTest(reader=name):
+                    calls.clear()
+                    (repo / f"examples/{name}/migrations/1_init.sql").unlink()
+                    errors = history_errors(repo, "HEAD", verify_adopted=accept)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(
+                        errors,
+                        [f"examples/{name}/migrations/1_init.sql: published migration changed; add a forward migration"],
+                    )
+                    git("checkout", "--", f"examples/{name}")
 
             calls.clear()
-            git("checkout", "--", "examples/hybrid")
+            (repo / "examples/rawreader/migrations/1_init.sql").unlink()
+            self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+            self.assertEqual(calls, [("examples/rawreader/migrations", "HEAD", None)])
+
+            calls.clear()
+            git("checkout", "--", "examples/rawreader")
             (repo / "runledger/migrations/1_init.sql").unlink()
             put("runledger/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
             errors = history_errors(repo, "HEAD", verify_adopted=accept)

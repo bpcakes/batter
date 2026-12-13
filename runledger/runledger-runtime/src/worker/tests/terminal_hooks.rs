@@ -3,100 +3,80 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 
-#[tokio::test]
-async fn process_claimed_job_survives_terminal_failure_hook_panic() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_panic", 8).await;
-    record_postgres_server_version(&pool, "worker terminal-hook panic policy").await;
-
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.terminal_hook_panic"),
-        1,
-        json!({"kind":"terminal-hook-panic"}),
-        "worker-terminal-hook-panic",
-    )
-    .await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let terminal_failures = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(TerminalHookPanicHandler {
-        runs: runs.clone(),
-        terminal_failures: terminal_failures.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
-
-    let persisted = persisted_job(&pool, job_id).await;
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-
-    teardown_ephemeral_pool(pool, database).await;
+#[derive(Clone, Copy)]
+enum HookCase {
+    Panic,
+    Timeout,
+    AbortParent,
 }
 
-#[tokio::test]
-async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_hang", 8).await;
-    record_postgres_server_version(&pool, "worker terminal-hook timeout policy").await;
-
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.terminal_hook_hang"),
-        1,
-        json!({"kind":"terminal-hook-hang"}),
-        "worker-terminal-hook-hang",
-    )
-    .await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let terminal_failures = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(TerminalHookHangHandler {
-        runs: runs.clone(),
-        terminal_failures: terminal_failures.clone(),
-    });
-
-    timeout(
-        Duration::from_secs(2),
-        process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30),
-    )
-    .await
-    .expect("process_claimed_job should return even when terminal hook hangs");
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
-
-    let persisted = persisted_job(&pool, job_id).await;
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-
-    teardown_ephemeral_pool(pool, database).await;
+struct TerminalHookHandler {
+    case: HookCase,
+    runs: AtomicUsize,
+    calls: AtomicUsize,
+    started: Notify,
+    drops: Arc<AtomicUsize>,
 }
 
-#[tokio::test]
-async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_aborted() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_hook_cancel", 8).await;
+#[async_trait::async_trait]
+impl JobHandler for TerminalHookHandler {
+    fn job_type(&self) -> JobType<'static> {
+        JobType::new("jobs.test.terminal_hook")
+    }
 
-    let (_job_id, claimed_job) = enqueue_and_claim_job(
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Err(JobFailure::terminal(
+            "job.test.terminal_failure",
+            "terminal failure for hook isolation",
+        ))
+    }
+
+    async fn on_dead_letter(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+        _dead_letter: JobDeadLetterInfo,
+    ) {
+        let _drop_notify = DropNotify {
+            drops: self.drops.clone(),
+        };
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        match self.case {
+            HookCase::Panic => panic!("panic from worker terminal failure hook"),
+            HookCase::Timeout | HookCase::AbortParent => pending().await,
+        }
+    }
+}
+
+async fn assert_terminal_hook_isolated(label: &str, case: HookCase) {
+    let (pool, database) = setup_ephemeral_pool(label, 8).await;
+    record_postgres_server_version(&pool, label).await;
+
+    let handler = Arc::new(TerminalHookHandler {
+        case,
+        runs: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        started: Notify::new(),
+        drops: Arc::default(),
+    });
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.hanging_dead_letter_hook"),
+        handler.job_type(),
         1,
-        json!({"kind":"dead-letter-hook-cancel"}),
-        "worker-dead-letter-hook-cancel",
+        json!({"kind": label}),
+        "worker-terminal-hook",
     )
     .await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let hook_started = Arc::new(Notify::new());
-    let hook_drops = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(HangingDeadLetterFailureHandler {
-        runs: runs.clone(),
-        started: hook_started.clone(),
-        drops: hook_drops.clone(),
-    });
-
+    registry
+        .try_register_boxed(handler.clone())
+        .expect("unique terminal hook");
     let job_task = tokio::spawn(process_claimed_job(
         pool.clone(),
         Arc::new(registry),
@@ -104,20 +84,50 @@ async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_ab
         30,
     ));
 
-    timeout(Duration::from_millis(500), hook_started.notified())
+    // The worker persists the dead letter before starting its hook timeout.
+    timeout(Duration::from_secs(10), handler.started.notified())
         .await
         .expect("dead-letter hook should start");
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    job_task.abort();
-    let _ = job_task.await;
-
-    assert!(
-        wait_for_counter_at_least(&hook_drops, 1, Duration::from_millis(500)).await,
-        "dead-letter hook future should be dropped when the parent job task is aborted"
-    );
-
+    match case {
+        HookCase::AbortParent => {
+            assert_eq!(handler.drops.load(Ordering::SeqCst), 0);
+            job_task.abort();
+            assert!(
+                job_task
+                    .await
+                    .expect_err("parent must be aborted")
+                    .is_cancelled()
+            );
+        }
+        HookCase::Panic | HookCase::Timeout => {
+            timeout(Duration::from_secs(2), job_task)
+                .await
+                .expect("terminal hook must not stall the worker")
+                .expect("terminal hook must not unwind the worker");
+        }
+    }
+    assert_eq!(handler.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.drops.load(Ordering::SeqCst), 1);
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::DeadLettered);
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_survives_terminal_failure_hook_panic() {
+    assert_terminal_hook_isolated("jobs_worker_terminal_hook_panic", HookCase::Panic).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
+    assert_terminal_hook_isolated("jobs_worker_terminal_hook_hang", HookCase::Timeout).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_aborted() {
+    assert_terminal_hook_isolated("jobs_worker_dead_letter_hook_cancel", HookCase::AbortParent)
+        .await;
 }
 
 #[tokio::test]

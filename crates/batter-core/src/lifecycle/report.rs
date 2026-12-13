@@ -1,18 +1,8 @@
 use super::{ManagedRecord, ShutdownCause, TaskOutcome, TaskRecord};
 use crate::{cleanup::CleanupReport, periodic::PeriodicRecord};
 
-/// Complete process report, including teardown failures and unreaped work.
-/// Awaiting a raw driver outcome does not by itself establish successful shutdown.
-/// Owned drivers expose checked completion for ordinary applications through
-/// [`super::RunningSupervisor::wait_checked`] and
-/// [`super::RunningSupervisor::shutdown_checked`]. Their raw report methods
-/// return a [`super::SharedShutdownReport`] on coordinator success; binding or
-/// explicitly dropping that raw report bypasses the `must_use` lint.
-/// Debug and Display are redacted: retained task and cleanup errors are reachable
-/// only through the public fields, never through formatting.
-///
-/// This struct gains fields as the foundation grows and is constructed only by
-/// the coordinator; match it with `..` rather than exhaustively.
+/// Process shutdown report retaining teardown failures and unreaped work. `Debug` and
+/// `Display` are redacted; inspect public fields directly and match with `..`.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -30,9 +20,8 @@ pub struct ShutdownReport {
     /// Native initialization and descendant settlement retained independently of
     /// direct wrapper joins. Pending settlement prevents dependency cleanup.
     pub managed: Vec<ManagedRecord>,
-    /// Bounded periodic-maintenance history, retained independently of each
-    /// runner. Recoverable run failures recorded here do not by themselves make
-    /// this report unsuccessful; a terminal run failure appears in `tasks`.
+    /// Bounded periodic-maintenance history; recoverable run failures here do not by
+    /// themselves fail the report (terminal failures appear in `tasks`).
     pub periodic: Vec<PeriodicRecord>,
     /// Successful finite tasks are counted instead of retained individually.
     pub completed_process_tasks: u64,

@@ -65,12 +65,8 @@ impl PoolSettings {
             timeout,
         )
     }
-    /// Build native options used directly by `connect_with` or fixture ConnectionPlan.
-    ///
-    /// This section-level probe escape hatch does not register a pool. A caller
-    /// creating a live process resource must reserve cleanup before construction,
-    /// register awaited `Pool::close`, and inspect the complete cleanup report.
-    /// The protected service path uses `PreparedServing` instead.
+    /// Build SQLx pool options without connecting (probe escape hatch; production uses
+    /// `PreparedServing`). Callers creating a live pool own cleanup reservation and `Pool::close`.
     pub fn pool_options(&self) -> PgPoolOptions {
         PgPoolOptions::new()
             .max_connections(self.max)

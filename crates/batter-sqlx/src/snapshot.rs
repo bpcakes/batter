@@ -5,13 +5,8 @@ use crate::{
 use sqlx::{Executor, PgConnection, PgPool, Postgres};
 use std::{error::Error, fmt};
 
-/// Owned read-only inspection on one REPEATABLE READ snapshot.
-///
-/// Acquires a fresh lease, normalizes it to idle, begins the transaction and
-/// returns the inspection result only after rollback is acknowledged. All query
-/// names and domain compatibility decisions remain the inspecting library's
-/// responsibility. PostgreSQL catalog cache functions and external state do not
-/// necessarily obey an MVCC snapshot: use direct qualified catalog reads.
+/// Owned read-only inspection on a single `REPEATABLE READ` snapshot, returning only after
+/// rollback is acknowledged. Use direct qualified catalog reads rather than cache helpers.
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -69,9 +64,8 @@ pub enum PgSnapshotError<E> {
 }
 
 impl PgReadOnlySnapshot {
-    /// Run one inspection; every completion path retires the owned connection.
-    /// Acquisition resets inherited session state. No caller-owned
-    /// transaction is accepted or rolled back by this API.
+    /// Acquire a fresh lease, reset session state, and run one read-only inspection; every
+    /// completion path retires the connection.
     pub async fn inspect<T, E>(
         pool: &PgPool,
         inspect: impl AsyncFnOnce(&mut PgReadOnlySql<'_>) -> Result<T, E>,

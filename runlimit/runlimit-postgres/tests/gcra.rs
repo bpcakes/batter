@@ -5,7 +5,7 @@
     clippy::disallowed_types,
     reason = "tests provision and inspect database state with their own SQL"
 )]
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use runlimit_core::{
     AdmissionOutcome, BatchDecisionView, BatchError, Check, ConsumptionStatus, DecisionView,
@@ -17,7 +17,7 @@ use runlimit_postgres::{
 };
 use sqlx::postgres::PgPoolOptions;
 use support::{
-    IsolatedSchema, key_in_capacity_shard,
+    IsolatedSchema as Database, key_in_capacity_shard,
     observer::{Event, RecordingObserver},
 };
 use tokio::sync::Barrier;
@@ -28,16 +28,6 @@ mod clock;
 mod lock_timeout;
 mod support;
 
-struct Database(IsolatedSchema);
-
-impl Deref for Database {
-    type Target = IsolatedSchema;
-
-    fn deref(&self) -> &IsolatedSchema {
-        &self.0
-    }
-}
-
 impl Database {
     async fn new() -> Self {
         let db = Self::unmigrated().await;
@@ -46,15 +36,20 @@ impl Database {
     }
 
     async fn unmigrated() -> Self {
-        Self(IsolatedSchema::create("gcra", 40).await)
+        Self::create("gcra", 40).await
     }
 
     fn limiter(&self) -> PostgresGcraLimiter {
         PostgresGcraLimiter::new(self.pool.clone(), self.limiter_schema())
     }
 
-    async fn teardown(self) {
-        self.0.teardown().await;
+    async fn lock_first_shard(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut blocker = self.pool.begin().await.expect("begin shard lock blocker");
+        sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
+            .fetch_one(&mut *blocker)
+            .await
+            .expect("hold shard 0 lock");
+        blocker
     }
 
     async fn freeze_time(&self) -> u64 {
@@ -64,6 +59,13 @@ impl Database {
 
     async fn row_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM runlimit_gcra")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn counter_expiry(&self) -> i64 {
+        sqlx::query_scalar("SELECT expires_at_ms FROM runlimit_gcra")
             .fetch_one(&self.pool)
             .await
             .unwrap()
@@ -342,11 +344,7 @@ async fn bounded_cleanup_releases_slots_and_skips_busy_shards() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    let blocker = db.lock_first_shard().await;
     assert_eq!(limiter.cleanup_expired(2).await.unwrap(), 0);
     blocker.rollback().await.unwrap();
     assert_eq!(limiter.cleanup_expired(2).await.unwrap(), 2);
@@ -374,12 +372,7 @@ async fn committed_database_clock_watermark_survives_clock_regression() {
     assert!(
         matches!(decision.view(), DecisionView::Denied { denial: Denial::QuotaExceeded(quota) } if clock::delay_within_elapsed_bound(quota.retry_after().duration(), Duration::from_secs(1), elapsed_bound) && quota.retry_after().duration() < Duration::from_secs(1))
     );
-    let observed: i64 = sqlx::query_scalar(
-        "SELECT observed_at_ms FROM runlimit_gcra_shards WHERE capacity_shard = 0",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let observed = db.watermark().await;
     assert_eq!(u64::try_from(observed).unwrap(), now);
     db.teardown().await;
 }
@@ -390,12 +383,7 @@ async fn cleanup_preserves_its_clock_observation_after_forgetting_quota_state() 
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
     db.seed_historical_counter(&policy).await;
-    let before_cleanup: i64 = sqlx::query_scalar(
-        "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::BIGINT",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let before_cleanup = clock::database_wall_time(&db).await;
     let limiter = db.limiter();
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 1);
     assert_eq!(db.row_count().await, 0);
@@ -406,10 +394,7 @@ async fn cleanup_preserves_its_clock_observation_after_forgetting_quota_state() 
     );
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     assert!(limiter.check(&check).await.unwrap().permits_request());
-    let expiry: i64 = sqlx::query_scalar("SELECT expires_at_ms FROM runlimit_gcra")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let expiry = db.counter_expiry().await;
     assert!(
         expiry >= observed + 1000,
         "a recreated counter starts from at least cleanup's logical time"
@@ -430,10 +415,7 @@ async fn cleanup_clamps_regressing_clock_and_recreated_counter_cannot_refill_twi
     assert_eq!(u64::try_from(db.watermark().await).unwrap(), logical_time);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     assert!(limiter.check(&check).await.unwrap().permits_request());
-    let expiry: i64 = sqlx::query_scalar("SELECT expires_at_ms FROM runlimit_gcra")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let expiry = db.counter_expiry().await;
     assert_eq!(u64::try_from(expiry).unwrap(), logical_time + 1000);
     assert!(!limiter.check(&check).await.unwrap().permits_request());
     db.teardown().await;
@@ -508,11 +490,7 @@ async fn logical_expiry_cleanup_skips_busy_shards_and_preserves_other_shards_clo
     .execute(&db.pool)
     .await
     .unwrap();
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    let blocker = db.lock_first_shard().await;
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 1);
     let remaining: Vec<i16> =
         sqlx::query_scalar("SELECT capacity_shard FROM runlimit_gcra ORDER BY capacity_shard")
@@ -621,11 +599,7 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
             .with_operation_timeout(Duration::from_millis(70))
             .unwrap(),
     );
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    let blocker = db.lock_first_shard().await;
     let error = limiter.check(&check).await.unwrap_err();
     support::timeout::assert_lock_deadline(&error);
     blocker.rollback().await.unwrap();
@@ -718,11 +692,7 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
 async fn cancellation_before_admission_cannot_late_commit() {
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    let blocker = db.lock_first_shard().await;
     let limiter = db.limiter();
     let pending = tokio::spawn(async move {
         limiter

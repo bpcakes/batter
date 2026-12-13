@@ -2,30 +2,9 @@ use std::{fmt, sync::Arc};
 
 use thiserror::Error;
 
-/// The ordinary schema that holds a limiter's tables.
-///
-/// Every limiter transaction first checks this schema and then pins the
-/// transaction's `search_path` to it, followed by `pg_temp`. `pg_catalog` is
-/// still searched first because it is not listed. Functions, operators, types
-/// and tables therefore resolve in `pg_catalog` and this schema, then in the
-/// session's own temporary objects, and in no other schema on the
-/// `search_path` the pool's sessions use. [`PostgresLimiter::migrate`]
-/// installs the tables here under the same path. The limiter does not inspect
-/// a session's temporary objects: the pool's sessions must not hold a
-/// temporary table named like a limiter table, which would stand in for one
-/// missing from this schema.
-///
-/// The schema must exist, the limiter's role must hold `USAGE` on it, and
-/// `PUBLIC` must not hold `CREATE` on it: an object created there by any role
-/// could otherwise replace a catalog function or operator for the limiter's
-/// queries. Each operation checks this before it does any work and fails with
-/// [`SchemaPolicyError`]. Granting `CREATE` on the schema to an individual
-/// untrusted role is the deployment's responsibility; that cannot be told
-/// apart from a trusted migration role.
-///
-/// The name follows the rules of Batter's `PgSessionProfile`: 1 to 63 bytes,
-/// no NUL, and not `pg_*`, `information_schema` or `$user`. It is matched
-/// exactly, so `Quotas` and `quotas` are different schemas.
+/// Validated schema holding a limiter's tables; every transaction checks that it exists,
+/// the role has `USAGE`, and `PUBLIC` lacks `CREATE` before pinning `search_path`.
+/// Names are 1..=63 bytes, non-NUL, case-sensitive, and not reserved (`pg_*`, `$user`).
 ///
 /// ```
 /// use runlimit_postgres::PostgresSchema;
@@ -35,8 +14,6 @@ use thiserror::Error;
 /// assert!(PostgresSchema::new("pg_catalog").is_err());
 /// # Ok::<(), runlimit_postgres::PostgresSchemaError>(())
 /// ```
-///
-/// [`PostgresLimiter::migrate`]: crate::PostgresLimiter::migrate
 #[derive(Clone, Eq, PartialEq)]
 pub struct PostgresSchema(Arc<Names>);
 
@@ -48,14 +25,12 @@ struct Names {
 }
 
 impl PostgresSchema {
-    /// Validates `name` as the limiter's schema.
+    /// Validates `name` as a limiter schema. Returns [`PostgresSchemaError::InvalidIdentifier`]
+    /// or [`PostgresSchemaError::Reserved`] on invalid or reserved names.
     ///
     /// # Errors
     ///
-    /// Returns [`PostgresSchemaError::InvalidIdentifier`] for an empty name,
-    /// one longer than 63 bytes or one containing NUL, and
-    /// [`PostgresSchemaError::Reserved`] for `pg_*`, `information_schema` and
-    /// `$user`.
+    /// Returns [`PostgresSchemaError::InvalidIdentifier`] or [`PostgresSchemaError::Reserved`] on invalid names.
     pub fn new(name: impl Into<String>) -> Result<Self, PostgresSchemaError> {
         let name = name.into();
         if name.is_empty() || name.len() > 63 || name.contains('\0') {
@@ -117,9 +92,7 @@ pub enum SchemaPolicyError {
     /// The limiter's role does not hold `USAGE` on the schema.
     #[error("the limiter role lacks USAGE on the limiter schema")]
     UsageDenied,
-    /// `PUBLIC` holds `CREATE` on the schema, so any role could add objects
-    /// that the limiter's queries would resolve. Run
-    /// `REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC`.
+    /// `PUBLIC` holds `CREATE` on the schema; run `REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC`.
     #[error("PUBLIC may create objects in the limiter schema")]
     PublicCreateAllowed,
 }

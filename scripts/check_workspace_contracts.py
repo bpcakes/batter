@@ -181,6 +181,15 @@ def strip_rust_comments(text):
     return "".join(out)
 
 
+def rust_string(group):
+    return rf'(?:"(?P<{group}>[^"]*)"|r(?P<{group}_hashes>#*)"(?P<{group}_raw>.*?)"(?P={group}_hashes))'
+
+
+def string_value(match, group):
+    plain = match[group]
+    return plain if plain is not None else match[f"{group}_raw"]
+
+
 def is_package_manifest(manifest_bytes):
     parsed = load_toml(manifest_bytes)
     if parsed is not None:
@@ -271,26 +280,32 @@ def has_embedded_reader(root, rev, bundle):
         return False
     expected = normalize_rel(bundle.relative_to(crate_dir).as_posix())
     build_code = strip_rust_comments(build_bytes.decode("utf-8", errors="ignore"))
-    embedded = [
-        normalize_rel(match[1])
-        for match in re.finditer(r'\bbatter_migrations\s*::\s*embed\s*\(\s*"([^"]+)"', build_code)
-    ]
+    call = r"\bbatter_migrations\s*::\s*embed"
     if re.search(r"\buse\s+batter_migrations\s*::\s*(?:\{[^}]*\bembed\b[^}]*\}|embed\b)", build_code):
-        embedded.extend(
-            normalize_rel(match[1])
-            for match in re.finditer(r'\bembed\s*\(\s*"([^"]+)"', build_code)
-        )
-    if expected not in embedded:
+        call = r"\bembed"
+    arguments = rf"{call}\s*\(\s*{rust_string('path')}\s*,\s*{rust_string('name')}"
+    names = {
+        string_value(match, "name")
+        for match in re.finditer(arguments, build_code, re.DOTALL)
+        if normalize_rel(string_value(match, "path")) == expected
+    }
+    if not names:
         return False
+    direct = rf"\bmigrate\s*!\s*[(\[{{]\s*(?:{rust_string('path')}\s*)?[)\]}}]"
+    included = False
     for rel, source in iter_crate_rust_sources(root, rev, crate_dir):
         if rel == build_rel:
             continue
         code = strip_rust_comments(source)
-        for match in re.finditer(r'\b(?:sqlx\s*::\s*)?migrate!\s*\(\s*(?:"([^"]*)"\s*)?\)', code):
-            target = normalize_rel(match[1] if match[1] is not None else "migrations")
-            if target == expected:
+        for match in re.finditer(direct, code, re.DOTALL):
+            target = string_value(match, "path")
+            if normalize_rel("migrations" if target is None else target) == expected:
                 return False
-    return True
+        # The generated expression must replace the direct macro, as the reader README shows.
+        included = included or any(
+            re.search(rf'\binclude\s*!\s*\([^;]*"/{re.escape(name)}\.rs"', code) for name in names
+        )
+    return included
 
 
 def is_adopted_bundle(root, base, bundle, at=None):

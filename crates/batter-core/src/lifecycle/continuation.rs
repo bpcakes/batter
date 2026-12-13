@@ -2,14 +2,8 @@ use super::{OperationAdmission, Readiness, ShutdownSignal, state::Shared};
 use crate::operation::{OperationContext, OperationOwner, RootDeadline};
 use std::sync::Arc;
 
-/// Lower-level adapter seam: admit one operation exactly as
-/// [`OperationAdmission::admit_root`] does, and also return the proof that
-/// lets the adapter start work continuing it.
-///
-/// It is not the protected path. The proof leaves the caller obligations that
-/// [`OperationContinuation`] lists; an application starts work with
-/// `admit_root`, and a response body that outlives its handler goes through
-/// its adapter, such as Axum's `AdmittedRequest::into_streaming_response`.
+/// Lower-level adapter seam: admit a root operation like [`OperationAdmission::admit_root`]
+/// and return an [`OperationContinuation`] to launch follow-on work.
 pub fn admit_root_with_continuation(
     admission: &OperationAdmission,
     deadline: RootDeadline,
@@ -19,28 +13,9 @@ pub fn admit_root_with_continuation(
     Ok((owner, continuation))
 }
 
-/// Proof that lifecycle admission let an operation in, with authority to start
-/// work that continues it under its own deadline.
-///
-/// Lower-level adapter seam. Only a successful
-/// [`admit_root_with_continuation`] creates one, so holding it means the
-/// readiness decision was already made. [`Self::start`] therefore does not
-/// read readiness again: a response body that begins while the process drains
-/// belongs to a request admitted before drain, and drain stops admission
-/// without cancelling admitted work.
-///
-/// The continuation is not a child of the admitted operation. It has its own
-/// deadline, which may be later, and it outlives the operation's own
-/// cancellation. It inherits only process forced cancellation, exactly as the
-/// admitted root did. One proof starts at most one root: it is not `Clone`,
-/// and [`Self::start`] consumes it, so a holder cannot keep starting work after
-/// drain. A start after the admitted operation was cancelled or passed its
-/// deadline returns an already-cancelled owner. The caller owns what the proof
-/// cannot observe: an admitted owner abandoned without cancellation stays live
-/// until its deadline, so when the continued work starts, and that it ends,
-/// remain the holder's obligations. A supported adapter keeps the proof
-/// private to one admitted request and starts it only while that request is
-/// still being answered.
+/// Single-use adapter proof authorizing one continued root under its own deadline.
+/// Inherits only process forced cancellation (not the admitted operation's completion);
+/// starting after the admitted operation ends or cancels returns an already-cancelled owner.
 ///
 /// ```
 /// use batter_core::{
@@ -73,9 +48,6 @@ pub fn admit_root_with_continuation(
 /// # Ok::<(), batter_core::ConfigurationError>(())
 /// ```
 ///
-/// A spent proof cannot start a second root, and it cannot be copied first.
-/// Each snippet below fails only for that reason:
-///
 /// ```compile_fail,E0382
 /// use batter_core::{lifecycle::low_level::OperationContinuation, operation::RootDeadline};
 ///
@@ -92,9 +64,6 @@ pub fn admit_root_with_continuation(
 ///     continuation.clone()
 /// }
 /// ```
-///
-/// Admission is the only source. Each forgery below is otherwise well typed,
-/// so privacy is its only error (stable rustdoc does not check the codes):
 ///
 /// ```compile_fail,E0624
 /// use batter_core::lifecycle::low_level::OperationContinuation;
@@ -121,14 +90,8 @@ impl OperationContinuation {
         Self { shared, admitted }
     }
 
-    /// Start a root for the continued work, cancelled by process forced
-    /// cancellation and by its returned owner, never by the admitted
-    /// operation's own completion.
-    ///
-    /// It consumes the proof, so each admission continues into one root. A
-    /// past deadline is accepted and fails at the operation boundary. After
-    /// forced cancellation, or once the admitted operation was cancelled or
-    /// passed its deadline, the returned context is already cancelled.
+    /// Start one continued root under `deadline`, subject only to process forced cancellation.
+    /// Returns an already-cancelled owner after forced cancellation or admitted-root completion.
     pub fn start(self, deadline: RootDeadline) -> OperationOwner {
         self.try_start(deadline).unwrap_or_else(|| {
             let owner = OperationOwner::at(deadline);
@@ -137,12 +100,8 @@ impl OperationContinuation {
         })
     }
 
-    /// Consume the proof and start continued work if the admitted operation
-    /// is still live and process forced cancellation has not been published.
-    /// The published instant closes admission even before the operation token
-    /// notifies its children. `None` records refusal at this check. A returned owner
-    /// remains subject to forced cancellation and its own deadline.
-    /// See [the continuation example](Self).
+    /// Start continued work under `deadline` if the admitted root is live and forced cancellation
+    /// has not been published, returning `None` otherwise.
     pub fn try_start(self, deadline: RootDeadline) -> Option<OperationOwner> {
         // The forced transition is published before its token wakes waiters.
         // Spending a proof during that notification must see the same cutoff

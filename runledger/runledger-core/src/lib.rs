@@ -1,45 +1,10 @@
-//! Core durable-execution contracts shared by Runledger storage, runtime, and
-//! application crates.
-//!
-//! Use this crate for the storage-agnostic pieces of the job system:
-//! - [`jobs::JobHandler`] and [`jobs::JobHandlerRegistry`] for handler contracts
-//! - [`jobs::JobContext`], [`jobs::JobCompletion`], and [`jobs::JobFailure`] for
-//!   execution-time state, successful bounded continuation, and
-//!   handler-selected retry lower bounds
-//! - workflow enqueue builders and validation helpers such as
-//!   [`jobs::WorkflowDagBuilder`], [`jobs::WorkflowRunEnqueueBuilder`], and
-//!   [`jobs::validate_workflow_run_enqueue`], including active-workflow keys,
-//!   execution resources, result steps, and per-step continuation opt-in
-//!
-//! Use workflow builders when work has dependencies, fan-out/fan-in, external
-//! gates, or workflow-level idempotency. A single direct job is appropriate only
-//! for one independent unit of retried work.
-//!
-//! This crate does not provide persistence or worker loops. Pair it with
-//! `runledger-postgres` for PostgreSQL-backed storage and `runledger-runtime`
-//! for worker, scheduler, and reaper execution.
-//!
-//! # Copy-Paste Examples
-//!
-//! - [Enqueue one job](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/enqueue_job.rs)
-//! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
-//! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
-//! - [Run a worker binary](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
-//! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//!
-//! # Prelude
-//!
-//! Import the common contracts with:
+//! Core storage-agnostic job and workflow contracts for Runledger.
+//! Provides handler traits (`jobs::JobHandler`), execution context, and workflow DAG builders.
+//! Pair with `runledger-postgres` for storage and `runledger-runtime` for worker execution.
 //!
 //! ```rust
 //! use runledger_core::prelude::*;
 //! ```
-//!
-//! The prelude intentionally exports contract types and builders, not storage or
-//! runtime APIs. Pair it with `runledger_postgres::prelude::*` and
-//! `runledger_runtime::prelude::*` in integration crates.
-//!
-//! # Build A Job Handler
 //!
 //! ```rust
 //! use runledger_core::prelude::*;
@@ -62,8 +27,6 @@
 //!     }
 //! }
 //! ```
-//!
-//! # Build A Workflow DAG
 //!
 //! ```rust
 //! use runledger_core::prelude::*;

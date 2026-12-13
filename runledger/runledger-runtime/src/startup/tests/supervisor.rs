@@ -1,5 +1,6 @@
 use crate::{
     RuntimeStartup, RuntimeStartupStopped, Supervisor, config::JobsConfig, registry::JobRegistry,
+    supervisor::test_budget,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{future::ready, time::Duration};
@@ -24,11 +25,6 @@ fn config() -> JobsConfig {
         schedule_poll_interval: Duration::from_secs(1),
         reaper_retry_delay_ms: 1_000,
     }
-}
-
-fn test_budget() -> crate::RuntimeShutdownBudget {
-    crate::RuntimeShutdownBudget::new(Duration::from_secs(1), Duration::from_secs(1))
-        .expect("valid test budget")
 }
 
 #[tokio::test]

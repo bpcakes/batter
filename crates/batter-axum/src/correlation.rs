@@ -63,15 +63,8 @@ pub(crate) fn server_correlation(extensions: &Extensions) -> Option<CorrelationI
         .map(|scope| scope.0.clone())
 }
 
-/// Server-generated UUID correlation, never authentication or authorization.
-///
-/// [`operational_http`] replaces incoming headers and identity extensions before
-/// inserting this opaque value. Admitted handlers read it through
-/// [`AdmittedRequest::correlation_id`](crate::AdmittedRequest::correlation_id),
-/// and renderers find it in the request metadata they receive; pass it
-/// explicitly to nested application operations or metadata. A cloned ID can
-/// identify related work; it grants no authority and does not extend its lifetime.
-/// It is neither parsed from inbound trace context nor accepted from a proxy.
+/// Server-generated UUID correlation ID inserted by [`operational_http`], never parsed from
+/// inbound headers or granting auth; read via `AdmittedRequest::correlation_id`.
 #[derive(Clone, Debug)]
 pub struct CorrelationId(RequestId);
 
@@ -91,24 +84,9 @@ impl std::fmt::Display for CorrelationId {
     }
 }
 
-/// Opt into server correlation and one HTTP response-construction observation.
-///
-/// Apply with `middleware::from_fn(operational_http)` **after** assembling all
-/// routes, probes and fallback; [`crate::HttpBoundary`] does this. Admission,
-/// deadlines, authentication and other rejecting middleware must be inside
-/// this wrapper if their responses and dropped futures require generated
-/// correlation. In particular, [`crate::low_level::request_admission`] belongs
-/// inside `operational_http`. A nested `operational_http` adds no second
-/// observation or correlation. Later-added routes bypass this wrapper, as with
-/// native `Router::layer`.
-///
-/// Replaces all x-request-id header values, Tower's RequestId and any previous
-/// CorrelationId extension. Inner response IDs are also replaced. No other
-/// incoming identity or trace headers are interpreted. The generated ID belongs
-/// to the HTTP completion event even when INFO spans are disabled; nested native
-/// tracing uses the request span and remains subject to subscriber filtering.
-/// Full inner destruction retains the entry dispatch. Streaming bodies and
-/// detached tasks are outside this response-construction lifetime.
+/// Apply server correlation and emit one HTTP completion event per request. Must wrap all routes,
+/// probes, fallbacks, and [`crate::low_level::request_admission`] outermost; replaces inbound
+/// `x-request-id` and `RequestId`/`CorrelationId` extensions with a fresh [`CorrelationId`].
 ///
 /// ```
 /// use axum::{Extension, Router, middleware, routing::get};
@@ -119,33 +97,13 @@ impl std::fmt::Display for CorrelationId {
 ///     }))
 ///     .layer(middleware::from_fn(operational_http));
 /// ```
-/// The request span has INFO level and target `batter::request`. A filter such as
-/// `info,batter=warn,batter::request=info` retains nested request correlation while
-/// suppressing Batter INFO completion events. HTTP events retain their typed ID
-/// even when all INFO spans are disabled.
-///
-/// Migration: `batter_axum::operational_http` moved to
-/// `batter_axum::low_level::operational_http` with the same caller obligations.
-///
-/// Migration: `batter_axum::low_level::observe_http`, the plain observer
-/// without correlation, is removed. This wrapper emits the same single
-/// completion event and also replaces any inbound `x-request-id` with a
-/// generated [`CorrelationId`]; carry an application's own request identity in
-/// another extension or header.
 pub async fn operational_http(request: Request, next: Next) -> Response {
     operational_http_inner(request, next, QuotaRecording::Disabled).await
 }
 
-/// Opt into one retained quota record alongside the existing HTTP observation.
-///
-/// Quota adapters take [`crate::quota_observation::QuotaRecorder`] before
-/// application code, start immediately before the native check, and consume
-/// the started writer with a terminal native fact. The outermost Batter HTTP
-/// observer owns the only completion event, while a quota wrapper in either
-/// supported nesting order publishes into its shared retained state. Completion
-/// therefore retains quota facts even when admission or handler futures are
-/// dropped. Fresh quota wrappers replace previously supplied records. No quota
-/// backend, authentication, or admission is installed by this middleware alone.
+/// Enable one retained [`crate::quota_observation::QuotaRecorder`] record on the outermost HTTP
+/// completion event, retaining facts even if futures drop. Installs no auth, admission, or
+/// quota backend; apply with the same ordering as `operational_http`.
 ///
 /// ```
 /// use axum::{Router, middleware, routing::get};
@@ -153,9 +111,6 @@ pub async fn operational_http(request: Request, next: Next) -> Response {
 /// let app: Router = Router::new().route("/live", get(|| async { "live" }))
 ///     .layer(middleware::from_fn(operational_http_with_quota));
 /// ```
-///
-/// Migration: `batter_axum::operational_http_with_quota` moved to
-/// `batter_axum::low_level::operational_http_with_quota` with the same caller obligations.
 pub async fn operational_http_with_quota(request: Request, next: Next) -> Response {
     operational_http_inner(request, next, QuotaRecording::Enabled).await
 }
@@ -229,16 +184,8 @@ struct InfrastructureBody<'a> {
     request_id: Option<&'a str>,
 }
 
-/// Opt-in standard infrastructure JSON, also usable by application mappings.
-///
-/// The wire contract is `{code: string, message: string, request_id: string|null}`,
-/// application/json with Cache-Control: no-store and [`HttpFailure::status`].
-/// Codes use [`HttpFailure::code`]; messages below are fixed sanitized English.
-/// A missing typed ID renders null, never a header-derived identity. The
-/// operational wrapper sets the response ID header. Domain errors remain owned
-/// by the application; this function never accepts or formats a cause.
-/// Existing `HttpFailure::into_response` Problem JSON is unchanged.
-/// See `http_service` for handler and admission use of the same envelope.
+/// Render `{code, message, request_id}` JSON with `Cache-Control: no-store` and
+/// [`HttpFailure::status`], using [`HttpFailure::code`] and `null` when `id` is `None`.
 pub fn render_infrastructure_failure(failure: HttpFailure, id: Option<&CorrelationId>) -> Response {
     let message = match failure {
         HttpFailure::Unavailable => "The service is unavailable",

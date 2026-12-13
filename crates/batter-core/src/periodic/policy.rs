@@ -1,11 +1,8 @@
 use crate::{ConfigurationError, validation};
 use std::time::Duration;
 
-/// When a periodic component acknowledges its registered startup.
-///
-/// The value is opaque and validated: an allowance is rejected before
-/// registration rather than at the first run. Acknowledging immediately states
-/// that the loop is initialized, not that maintenance succeeded.
+/// Validated policy for when a periodic component acknowledges registered startup.
+/// Acknowledging immediately marks the loop initialized, not maintenance success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeriodicStartup {
     allowance: Option<Duration>,
@@ -17,14 +14,8 @@ impl PeriodicStartup {
         Self { allowance: None }
     }
 
-    /// Acknowledge only after one run succeeds, within a validated positive
-    /// total allowance.
-    ///
-    /// The allowance is measured from the component's first live execution and
-    /// includes failed runs and the interval waits between them. Each
-    /// initialization run is additionally capped by whichever of the run budget
-    /// and this allowance expires first. Expiry before a success is a retained
-    /// library initialization failure and initiates drain.
+    /// Acknowledge after the first successful run within a positive total `allowance`.
+    /// Measured from first live execution including retries/waits; expiry initiates drain.
     pub fn after_first_success(allowance: Duration) -> Result<Self, ConfigurationError> {
         validation::positive(allowance, "periodic initialization allowance")?;
         Ok(Self {
@@ -38,27 +29,18 @@ impl PeriodicStartup {
     }
 }
 
-/// Which library-owned stopping class a periodic component belongs to.
-///
-/// There are exactly two, and [`PeriodicPolicy::new`] requires one. Neither is
-/// an application-managed token, join protocol, inter-component dependency
-/// graph, or a third independent shutdown timer.
+/// Library-owned stopping class for a periodic component, required by [`PeriodicPolicy::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeriodicShutdown {
     /// Stop admitting runs and destroy an active run when the process drains.
     StopAtDrain,
-    /// Keep running bounded work during drain while ordinary direct components,
-    /// admitted finite work and descendants, or native settlement still need
-    /// it. The coordinator owns that stopping point; it is never later than the
-    /// existing global forced-cancellation boundary.
+    /// Keep running bounded work during drain while direct components, finite work, or
+    /// settlement still need it, up to the global forced-cancellation boundary.
     SupportThroughDrain,
 }
 
-/// A validated periodic schedule, per-run budget, startup and stopping class.
-///
-/// Timing is validated once, before registration, so an invalid schedule cannot
-/// reach execution. A run budget longer than the interval is valid: it bounds
-/// one run without implying overlap, because invocations remain serial.
+/// Validated periodic schedule, per-run budget, startup, and shutdown policy.
+/// Invocations remain serial even when the run budget exceeds the interval.
 ///
 /// ```
 /// use batter_core::periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup};
@@ -74,8 +56,6 @@ pub enum PeriodicShutdown {
 /// assert!(policy.run_budget() > policy.interval());
 /// # Ok::<(), batter_core::ConfigurationError>(())
 /// ```
-///
-/// A zero interval or budget is rejected here, not at the first tick:
 ///
 /// ```
 /// use batter_core::{ConfigurationError, periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup}};
@@ -100,11 +80,8 @@ pub struct PeriodicPolicy {
 }
 
 impl PeriodicPolicy {
-    /// Validate a positive, representable interval and per-run budget.
-    ///
-    /// Both values are also bounded by the shared representable-duration limit,
-    /// so later elapsed-time and next-tick arithmetic cannot overflow or enqueue
-    /// catch-up work.
+    /// Validate a positive interval and per-run budget within the runtime's
+    /// representable-duration limit.
     pub fn new(
         interval: Duration,
         run_budget: Duration,

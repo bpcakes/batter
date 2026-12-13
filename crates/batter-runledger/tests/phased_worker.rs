@@ -1,10 +1,4 @@
-//! A real [`PhasedJob`] under the native worker, against the Docker-provisioned
-//! PostgreSQL 18 of `runledger-test-support`: a work phase the adapter
-//! interrupts (a panic, or a pending future destroyed at its deadline) reaches
-//! the native callback-interruption history and the conservative stop
-//! classification, exactly like a native handler panic or timeout; a work
-//! phase that returned an error does not. The durable outcome is the
-//! application's `failed` classification in every case.
+//! Integration tests for [`PhasedJob`] under the native worker against PostgreSQL 18.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -82,8 +76,6 @@ fn config() -> JobsConfig {
     }
 }
 
-/// Run one job to its durable outcome before any stop is requested, then stop
-/// and classify. Returns the stop classification.
 async fn run_one_job_then_stop(work: Work) -> RuntimeSettlement {
     let (pool, database) = setup_ephemeral_pool("batter_phased_worker", 4).await;
     let mut tx = pool.begin().await.unwrap();

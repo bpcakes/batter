@@ -11,14 +11,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The transaction was already rolled back after a fail-fast SQL rejection.
-///
-/// The original error was returned by that SQL call. If the body catches it,
-/// subsequent SQL calls return this evidence through the consumer's `From`
-/// implementation; returning `Ok` from the body does the same. A caught error
-/// cannot restore work or commit authority. This is acknowledged rollback, not
-/// uncertainty or permission to replay. Nontransactional/external effects are
-/// not reversed. The evidence cannot be constructed by consumers.
+/// Unconstructible evidence that a fail-fast SQL rejection already triggered acknowledged
+/// whole-transaction rollback; never authorizes replay or future commit.
 ///
 /// ```compile_fail,E0451
 /// let fabricated = batter_sqlx::PgScopeRolledBack { _confirmed: todo!() };
@@ -40,20 +34,9 @@ impl fmt::Display for PgScopeRolledBack {
 }
 impl Error for PgScopeRolledBack {}
 
-/// Execute with fail-fast SQL: an ordinary SQL/body rejection acknowledges
-/// rollback of the whole transaction before returning its consumer error.
-///
-/// `scope.sql(...)` does not create a per-operation savepoint. One private guard
-/// is created at transaction birth so failed SQL cannot hide a replaced boundary.
-/// Boundary/validation loss, interruption and failed cleanup remain terminal and
-/// uncertain. Success still requires acknowledged commit. Use
-/// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
-/// [`super::run_atomic_with`] for the existing recoverable default.
-///
-/// `P::Error: From<PgScopeRolledBack>` handles attempts to continue after a caught
-/// rejection. The required uncertainty policy is unchanged. Application-created
-/// savepoints persist across successful fast calls, until transaction completion
-/// or rejection; use a recoverable scope when savepoint confinement is needed.
+/// Run an atomic workflow in fail-fast mode: any rejection rolls back the whole transaction
+/// and converts subsequent work via `From<PgScopeRolledBack>`. Use
+/// [`PgPolicyScope::recoverable_sql`] or [`super::run_atomic_with`] for savepoint recovery.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgFailurePolicy, PgScopeRolledBack};
@@ -71,7 +54,7 @@ impl Error for PgScopeRolledBack {}
 ///     }).await
 /// }
 /// ```
-/// Caught rejection handling must be selected at construction:
+///
 /// ```compile_fail,E0277
 /// async fn missing<P: batter_sqlx::PgFailurePolicy<()>>(pool: &sqlx::PgPool, policy: &P) {
 ///     batter_sqlx::run_atomic_fail_fast_with(pool, policy, async |_| Ok(())).await;

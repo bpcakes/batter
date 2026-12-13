@@ -5,11 +5,7 @@ use runledger_core::jobs::{JobFailureKind, JobRetryTiming, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-/// Exact identity of a live job lease.
-///
-/// Lifecycle mutations use every field to fence an operation to one claimed
-/// attempt. Reusing this value avoids accidentally pairing a job identifier
-/// with the run, attempt, or worker from another lease.
+/// Exact identity of a live job lease used to fence lifecycle mutations to one attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JobLeaseIdentity<'a> {
     pub job_id: Uuid,
@@ -75,10 +71,8 @@ pub struct JobCompletionUpdate<'a> {
 
 #[derive(Clone, Debug)]
 pub struct JobContinuationUpdate<'a> {
-    /// How long to wait before the next run becomes claimable. Zero means the
-    /// next run is immediately eligible. Delays whose resulting timestamp is
-    /// outside the persistence driver's representable range are rejected with
-    /// `job.invalid_continuation_delay`.
+    /// Delay before the next run becomes claimable (`0` means immediate); out-of-range
+    /// timestamps fail with `job.invalid_continuation_delay`.
     pub delay: Duration,
     pub progress_done: Option<i64>,
     pub progress_total: Option<i64>,

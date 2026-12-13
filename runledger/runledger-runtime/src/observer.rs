@@ -125,11 +125,8 @@ impl JobContinuedEvent {
     }
 }
 
-/// The failure transition that was durably committed before observer delivery.
-///
-/// This is authoritative for the effective retry schedule. The timing retained
-/// on [`JobFailedEvent::failure`] is the handler's request, which may be ignored
-/// when the failure is dead-lettered.
+/// Durably committed failure transition, authoritative for the effective retry schedule
+/// (whereas [`JobFailedEvent::failure`] holds the handler's request, ignored if dead-lettered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobFailureDisposition {

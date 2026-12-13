@@ -11,12 +11,8 @@ pub enum JobDeadLetterReason {
 }
 
 /// Runtime component that dead-lettered the job and is invoking the hook.
-///
-/// Every dead-letter hook receives the durable attempt's worker identity in
-/// [`JobContext::worker_id`](crate::jobs::JobContext::worker_id), whichever
-/// component delivers it. The origin is the typed way to tell the two
-/// deliveries apart; it is not encoded in the worker identity and is not
-/// implied by [`JobDeadLetterReason`].
+/// Disambiguates origin independently of [`JobDeadLetterReason`] and
+/// [`JobContext::worker_id`](crate::jobs::JobContext::worker_id).
 ///
 /// ```
 /// use runledger_core::jobs::{
@@ -47,11 +43,9 @@ pub enum JobDeadLetterOrigin {
     Reaper,
 }
 
-/// A terminal job failure and the component delivering its dead-letter hook.
+/// Terminal job failure context and the delivering `origin` component.
+/// Set `origin` to the actual hook-delivery component rather than inferring it.
 ///
-/// Migration: `JobDeadLetterInfo` struct literals now require `origin`;
-/// exhaustive patterns must bind it or use `..`. Choose the actual hook-delivery
-/// component, not a value inferred from the failure reason or worker identity.
 /// ```
 /// use runledger_core::jobs::{
 ///     JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason, JobFailure,

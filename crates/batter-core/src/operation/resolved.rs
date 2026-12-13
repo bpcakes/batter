@@ -2,13 +2,8 @@ use super::{OperationContext, OperationError, TrackedOperationError};
 use crate::telemetry::{Boundary, Outcome};
 use std::{fmt, future::Future};
 
-/// A terminal classification carrying the value returned by an adapter.
-///
-/// Use with [`run_resolved_value`] when even an interrupted operation produces
-/// a value, such as a rendered response. The variant and value travel together;
-/// no separate retained-value slot or later completion call is needed.
-/// A dropped operation has no resolved value and cannot be constructed here.
-/// Formatting never visits the payload.
+/// Terminal classification paired with an adapter value for [`run_resolved_value`],
+/// allowing interrupted operations to still return a value. Formatting skips the payload.
 ///
 /// ```compile_fail,E0599
 /// use batter_core::operation::low_level::ResolvedOutcome;
@@ -58,22 +53,9 @@ impl<T> fmt::Debug for ResolvedOutcome<T> {
     }
 }
 
-/// Drive an operation and observe a classified adapter value before returning it.
-///
-/// This lower-level seam has [`OperationContext::run_resolved`]'s execution,
-/// cancellation/deadline precedence, child cancellation and resolver obligations.
-/// Prefer that method for ordinary `Result` outputs, or a supported adapter's
-/// protected path. This seam supports adapters whose terminal value must survive
-/// an interruption classification without a separate mutable storage slot.
-///
-/// The synchronous resolver runs once after work-future destruction, within the
-/// first-poll dispatch and operation span. It must classify authoritative local
-/// or application-retained evidence; this API cannot establish remote outcomes.
-/// It neither extends the deadline nor awaits cleanup. An unpolled call invokes
-/// neither callback. Dropping a pending call destroys captures under the saved
-/// dispatch, records `dropped`, and does not invoke the resolver. Panics propagate.
-/// The execution boundary still owns only the factory's returned future, not
-/// detached tasks or streams returned as values. Non-yielding code is not preempted.
+/// Lower-level variant of [`OperationContext::run_resolved`] returning a classified value
+/// even when interrupted. The synchronous `resolve` runs once after future destruction
+/// without extending the deadline; dropping the outer future skips it and records `dropped`.
 ///
 /// ```
 /// use batter_core::operation::{OperationError, OperationOwner,

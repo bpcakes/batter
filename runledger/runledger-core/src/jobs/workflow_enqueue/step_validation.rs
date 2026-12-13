@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use super::super::identifiers::{JobType, StepKey};
 use super::super::status::JobStage;
-use super::dag_validation::{WorkflowDagStepValidationInput, WorkflowDagValidationError};
-use super::errors::WorkflowBuildError;
+use super::dag_validation::WorkflowDagStepValidationInput;
+use super::errors::{WorkflowBuildError, WorkflowDagValidationError};
 use super::types::{
     WorkflowJobStepExecution, WorkflowStepDependencySpec, WorkflowStepEnqueue,
     WorkflowStepExecution, WorkflowStepExecutionKind,

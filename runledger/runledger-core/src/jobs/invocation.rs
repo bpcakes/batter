@@ -57,20 +57,9 @@ impl Shared {
     }
 }
 
-/// Exclusive owner of one handler invocation's exit signal.
-///
-/// A runtime creates one owner for each handler invocation, exposes
-/// [`Self::invocation`] through its [`super::JobExecutionServices`], and ends
-/// the owner when that invocation exits: explicitly with [`Self::end`], or by
-/// dropping it, including when the task driving the invocation is aborted or
-/// destroyed. Ending wakes every [`JobInvocation::ended`] waiter and then runs
-/// every registered exit hook once, in registration order. Each waiter wake or
-/// hook panic is contained independently, so later notifications still run.
-///
-/// The owner is not `Clone`, and no observation can reach it, so handlers,
-/// observers and detached tasks cannot end an invocation. A runtime that ends
-/// it before the invocation exits, keeps it after the invocation exits, or
-/// shares one owner between invocations breaks the observation contract.
+/// Exclusive owner of one handler invocation's exit signal, exposed via [`Self::invocation`].
+/// Drop or call [`Self::end`] once when the invocation exits to wake [`JobInvocation::ended`]
+/// waiters and run exit hooks; panics are contained per callback.
 ///
 /// ```
 /// use runledger_core::jobs::JobInvocationOwner;
@@ -106,12 +95,8 @@ impl JobInvocationOwner {
         }
     }
 
-    /// End the invocation now and return the waiter-wake and exit-hook panics
-    /// it contained.
-    ///
-    /// Dropping the owner ends the invocation the same way, but has nowhere to
-    /// report contained panics. Containment catches unwinding panics; it does
-    /// not suppress the panic hook or catch panics that abort the process.
+    /// Ends the invocation now and returns any unwinding panics contained in waiter wakes or
+    /// exit hooks. Dropping the owner also ends the invocation without returning panics.
     pub fn end(self) -> JobInvocationHookPanics {
         self.shared.end()
     }
@@ -138,15 +123,7 @@ impl fmt::Debug for JobInvocationOwner {
 }
 
 /// Cloneable, read-only observation of one handler invocation's exit.
-///
-/// The invocation ends when its runtime-owned execution exits, whatever the
-/// cause: a returned result, a panic, the runtime deadline, lease loss, or the
-/// runtime destroying the invocation. Clones and late observers see the same
-/// signal; observing it after the end completes immediately. It carries no
-/// authority to end the invocation, and dropping it changes nothing.
-///
-/// The end is a notification, not a join: it does not wait for work the
-/// handler detached, undo external effects, or decide the durable outcome.
+/// Signals exit immediately to late observers; does not join detached work or undo effects.
 ///
 /// ```compile_fail,E0599
 /// fn cannot_end(invocation: runledger_core::jobs::JobInvocation) {
@@ -171,14 +148,9 @@ impl JobInvocation {
         }
     }
 
-    /// Run `hook` exactly once when the invocation ends.
-    ///
-    /// The owner runs registered hooks synchronously, in registration order, on
-    /// the thread that ends the invocation, which can be inside a destructor
-    /// during task abort. Keep a hook brief, non-blocking and panic-free: the
-    /// owner contains and reports unwinding panics. If the invocation has already
-    /// ended, `hook` runs immediately on the caller's thread and a panic propagates.
-    /// Each registration is retained until the invocation ends.
+    /// Runs `hook` synchronously once when the invocation ends, on the ending thread.
+    /// Keep hooks brief, non-blocking, and panic-free (contained on end). If the invocation
+    /// has already ended, `hook` runs immediately on the caller's thread and panics propagate.
     pub fn on_end<F>(&self, hook: F)
     where
         F: FnOnce() + Send + 'static,
@@ -202,9 +174,7 @@ impl fmt::Debug for JobInvocation {
 }
 
 /// Future returned by [`JobInvocation::ended`].
-///
-/// Waker cloning, replacement and removal run their callbacks outside the
-/// invocation's state lock, so they may read the invocation without deadlocking.
+/// Waker callbacks run outside the state lock so they can inspect the invocation.
 #[must_use = "futures do nothing unless polled"]
 pub struct JobInvocationEnded {
     shared: Arc<Shared>,
@@ -265,15 +235,9 @@ impl fmt::Debug for JobInvocationEnded {
     }
 }
 
-/// Notification panics contained by [`JobInvocationOwner::end`]: waiter wakes
-/// first, then exit hooks in registration order. Each one means that callback's
-/// notification may not have completed. The existing type name is retained for
-/// compatibility; formatting reports only the count.
-///
-/// Inspect payloads through [`Self::payloads`]. Dropping this report releases
-/// string payloads but intentionally retains every other payload allocation:
-/// an opaque `panic_any` payload can itself panic, even recursively, on drop.
-/// This also applies when an owner is dropped without a report recipient.
+/// Notification panics contained by [`JobInvocationOwner::end`] (waiters, then hooks).
+/// Inspect via [`Self::payloads`]; dropping retains non-string `panic_any` payloads
+/// to avoid recursive panics on drop.
 #[must_use = "a contained notification panic means an observer may not have been notified"]
 pub struct JobInvocationHookPanics(Vec<Box<dyn Any + Send>>);
 
@@ -302,11 +266,8 @@ impl JobInvocationHookPanics {
         self.0.iter().map(Box::as_ref)
     }
 
-    /// Transfer the original payloads through a low-level ownership escape hatch.
-    ///
-    /// The caller now owns their disposal: dropping an opaque payload may execute
-    /// arbitrary application code and panic. Prefer [`Self::payloads`] for
-    /// diagnostics that should retain the report's disposal policy.
+    /// Transfers ownership of the raw panic payloads; dropping opaque payloads may panic.
+    /// Prefer [`Self::payloads`] to preserve safe disposal.
     #[must_use]
     pub fn into_payloads(mut self) -> Vec<Box<dyn Any + Send>> {
         std::mem::take(&mut self.0)
