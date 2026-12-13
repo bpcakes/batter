@@ -409,6 +409,13 @@ impl SupervisorShutdown {
 }
 
 #[cfg(test)]
+pub(crate) fn test_budget() -> crate::RuntimeShutdownBudget {
+    use std::time::Duration;
+    crate::RuntimeShutdownBudget::new(Duration::from_secs(1), Duration::from_secs(1))
+        .expect("valid test budget")
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -876,11 +883,6 @@ mod tests {
             ]
         );
         abort_supervisor_tasks(all_enabled).await;
-    }
-
-    pub(super) fn test_budget() -> crate::RuntimeShutdownBudget {
-        crate::RuntimeShutdownBudget::new(Duration::from_secs(1), Duration::from_secs(1))
-            .expect("valid test budget")
     }
 
     pub(super) fn disabled_supervisor() -> Supervisor {

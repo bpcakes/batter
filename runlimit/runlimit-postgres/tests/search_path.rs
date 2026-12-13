@@ -25,12 +25,12 @@ use runlimit_core::{
     },
 };
 use runlimit_postgres::{
-    CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresGcraLimiter,
-    PostgresLimiter, PostgresSchema, SchemaPolicyError,
+    CheckError, MaintenanceError, MigrateError, PostgresGcraLimiter, PostgresLimiter,
+    PostgresSchema, SchemaPolicyError,
     attempts::{PgAttemptClaimResult, PostgresAttemptLimiter, low_level},
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
-use support::{admin_pool, key_in_capacity_shard};
+use support::{admin_pool, key_in_capacity_shard, test_config};
 
 fn unique(label: &str) -> String {
     let nanos = SystemTime::now()
@@ -208,12 +208,6 @@ async fn session_path(pool: &PgPool) -> String {
         .expect("read the session's search_path")
 }
 
-fn config() -> PostgresConfig {
-    PostgresConfig::new()
-        .with_operation_timeout(Duration::from_secs(10))
-        .expect("test timeout is valid")
-}
-
 fn fixed_window_policy() -> FixedWindowPolicy {
     FixedWindowPolicy::new(
         PolicyId::new(unique("search_path.fixed")).unwrap(),
@@ -283,7 +277,7 @@ async fn exercise_every_operation(pool: &PgPool, schema: &PostgresSchema, path: 
 }
 
 async fn fixed_window_operations(pool: &PgPool, schema: &PostgresSchema) {
-    let fixed = PostgresLimiter::new(pool.clone(), schema.clone()).with_config(config());
+    let fixed = PostgresLimiter::new(pool.clone(), schema.clone()).with_config(test_config());
     let policy = fixed_window_policy();
     let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
     assert!(
@@ -337,7 +331,7 @@ async fn fixed_window_operations(pool: &PgPool, schema: &PostgresSchema) {
 }
 
 async fn gcra_operations(pool: &PgPool, schema: &PostgresSchema) {
-    let gcra = PostgresGcraLimiter::new(pool.clone(), schema.clone()).with_config(config());
+    let gcra = PostgresGcraLimiter::new(pool.clone(), schema.clone()).with_config(test_config());
     let policy = gcra_policy();
     let check = Check::new(key_in_capacity_shard(&policy, 3, 3).bind(&policy));
     assert!(
@@ -357,7 +351,8 @@ async fn gcra_operations(pool: &PgPool, schema: &PostgresSchema) {
 }
 
 async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
-    let attempts = PostgresAttemptLimiter::new(pool.clone(), schema.clone()).with_config(config());
+    let attempts =
+        PostgresAttemptLimiter::new(pool.clone(), schema.clone()).with_config(test_config());
     let policy = attempt_policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
