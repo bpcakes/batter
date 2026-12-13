@@ -175,10 +175,7 @@ async fn installation_is_opt_in_and_preserves_unrelated_migrations() {
         .unwrap();
     assert!(absent);
     db.limiter().migrate().await.unwrap();
-    runlimit_postgres::PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
-        .migrate()
-        .await
-        .unwrap();
+    db.fixed_window_limiter().migrate().await.unwrap();
     db.limiter().migrate().await.unwrap();
     db.teardown().await;
 }
