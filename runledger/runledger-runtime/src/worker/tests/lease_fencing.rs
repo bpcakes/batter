@@ -186,7 +186,7 @@ async fn heartbeat_rejects_lease_that_expires_while_waiting_for_job_lock() {
         .await
     });
 
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
+    wait_for_blocked_heartbeats(&pool, 1).await;
     sleep(Duration::from_millis(1_200)).await;
     lock_tx.rollback().await.expect("release job row lock");
 

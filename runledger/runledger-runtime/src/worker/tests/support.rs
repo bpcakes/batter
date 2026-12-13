@@ -63,32 +63,35 @@ pub(super) async fn expire_job_lease(pool: &PgPool, job_id: uuid::Uuid) {
     .expect("expire leased job");
 }
 
-pub(super) async fn wait_for_heartbeat_to_block_on_job_lock(pool: &PgPool) {
+pub(super) async fn wait_for_blocked_heartbeats(pool: &PgPool, expected: usize) {
+    let mut last_start = None;
+    let mut observed = 0;
     for _ in 0..100 {
-        let waiting = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                 SELECT 1
-                 FROM pg_stat_activity
-                 WHERE datname = current_database()
-                   AND pid <> pg_backend_pid()
-                   AND wait_event_type = 'Lock'
-                   AND query LIKE '%UPDATE job_queue%'
-                   AND query LIKE '%make_interval%'
-                   AND query NOT LIKE '%pg_stat_activity%'
-             )",
+        let started = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT query_start FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> pg_backend_pid()
+               AND wait_event_type = 'Lock'
+               AND query LIKE '%UPDATE job_queue%'
+               AND query LIKE '%make_interval%'
+               AND query NOT LIKE '%pg_stat_activity%'",
         )
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
         .expect("query waiting heartbeat activity");
 
-        if waiting {
-            return;
+        // A retry on the same connection has a new query_start but keeps the same PID.
+        if started.is_some() && started != last_start {
+            last_start = started;
+            observed += 1;
+            if observed == expected {
+                return;
+            }
         }
-
         sleep(Duration::from_millis(50)).await;
     }
 
-    panic!("heartbeat did not block on the job-row lock");
+    panic!("observed {observed} of {expected} expected heartbeat waits on the job-row lock");
 }
 
 pub(super) async fn wait_for_status(
