@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobType;
 
 use super::super::super::errors::validate_pagination;
@@ -9,6 +10,32 @@ use super::super::super::types::{
     JobDefinitionListFilter, JobDefinitionRecord, JobDefinitionUpdate, JobDefinitionUpsert,
 };
 use crate::{DbPool, DbTx, Error, Result};
+
+struct JobDefinitionRow {
+    job_type: String,
+    version: i32,
+    max_attempts: i32,
+    default_timeout_seconds: i32,
+    default_priority: i32,
+    is_enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl JobDefinitionRow {
+    fn into_record(self) -> Result<JobDefinitionRecord> {
+        Ok(JobDefinitionRecord {
+            job_type: parse_job_type_name(self.job_type)?,
+            version: self.version,
+            max_attempts: self.max_attempts,
+            default_timeout_seconds: self.default_timeout_seconds,
+            default_priority: self.default_priority,
+            is_enabled: self.is_enabled,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
 
 /// Creates or updates a job definition inside an existing transaction.
 ///
@@ -151,7 +178,8 @@ pub async fn list_job_definitions(
 
     let escaped_job_type = filter.job_type.map(escape_ilike_pattern);
 
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        JobDefinitionRow,
         "SELECT
             job_type,
             version,
@@ -175,18 +203,7 @@ pub async fn list_job_definitions(
     .map_err(|error| Error::from_query_sqlx_with_context("list job definitions", error))?;
 
     rows.into_iter()
-        .map(|row| {
-            Ok(JobDefinitionRecord {
-                job_type: parse_job_type_name(row.job_type)?,
-                version: row.version,
-                max_attempts: row.max_attempts,
-                default_timeout_seconds: row.default_timeout_seconds,
-                default_priority: row.default_priority,
-                is_enabled: row.is_enabled,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-        })
+        .map(JobDefinitionRow::into_record)
         .collect()
 }
 
@@ -226,7 +243,8 @@ pub async fn get_job_definition_by_type(
     pool: &DbPool,
     job_type: JobType<'_>,
 ) -> Result<Option<JobDefinitionRecord>> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobDefinitionRow,
         "SELECT
             job_type,
             version,
@@ -245,19 +263,7 @@ pub async fn get_job_definition_by_type(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("get job definition by type", error))?;
 
-    row.map(|row| {
-        Ok(JobDefinitionRecord {
-            job_type: parse_job_type_name(row.job_type)?,
-            version: row.version,
-            max_attempts: row.max_attempts,
-            default_timeout_seconds: row.default_timeout_seconds,
-            default_priority: row.default_priority,
-            is_enabled: row.is_enabled,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-    })
-    .transpose()
+    row.map(JobDefinitionRow::into_record).transpose()
 }
 
 /// Updates mutable operator-owned fields on a job definition.
@@ -295,7 +301,8 @@ async fn apply_job_definition_update_tx(
     job_type: JobType<'_>,
     payload: &JobDefinitionUpdate,
 ) -> Result<Option<JobDefinitionRecord>> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobDefinitionRow,
         "UPDATE job_definitions
          SET max_attempts = COALESCE($2, max_attempts),
              default_timeout_seconds = COALESCE($3, default_timeout_seconds),
@@ -322,17 +329,5 @@ async fn apply_job_definition_update_tx(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("update job definition", error))?;
 
-    row.map(|row| {
-        Ok(JobDefinitionRecord {
-            job_type: parse_job_type_name(row.job_type)?,
-            version: row.version,
-            max_attempts: row.max_attempts,
-            default_timeout_seconds: row.default_timeout_seconds,
-            default_priority: row.default_priority,
-            is_enabled: row.is_enabled,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-    })
-    .transpose()
+    row.map(JobDefinitionRow::into_record).transpose()
 }

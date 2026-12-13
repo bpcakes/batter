@@ -83,80 +83,64 @@ pub struct PgPolicyIntentScope<'a, T, P: PgFailurePolicy<T>> {
     inner: PgPolicyScope<'a, T, P>,
 }
 
+macro_rules! forward_query {
+    ($method:ident, $output:ty) => {
+        pub async fn $method<Q: batter_sqlx::PgNativeQuery>(
+            &mut self,
+            query: Q,
+        ) -> Result<$output, P::Error>
+        where
+            P::Error: From<sqlx::Error>,
+        {
+            self.inner.$method(query).await
+        }
+    };
+}
+
+macro_rules! policy_scope_methods {
+    () => {
+        /// Reads a payload-free snapshot under the selected failure policy.
+        /// See [`super::PgIntentScope::reconcile_job_enqueue_intent`] for scope and retry semantics.
+        pub async fn reconcile_job_enqueue_intent(
+            &mut self,
+            scope: crate::jobs::JobScope,
+            intent_id: sqlx::types::Uuid,
+        ) -> Result<super::IntentReconciliation, P::Error>
+        where
+            P::Error: From<Error>,
+        {
+            self.inner
+                .sql(async |sql| Ok(super::reconciliation::read(sql, scope, intent_id).await?))
+                .await
+        }
+
+        /// Run application SQL with the runner-selected behavior and fixed error type.
+        /// Arbitrary SQL must not bypass the named operations' lock ordering.
+        pub async fn sql<U>(
+            &mut self,
+            work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
+        ) -> Result<U, P::Error> {
+            self.inner.sql(work).await
+        }
+
+        forward_query!(fetch_one, Q::Output);
+        forward_query!(fetch_optional, Option<Q::Output>);
+        forward_query!(fetch_all, Vec<Q::Output>);
+        forward_query!(execute, sqlx::postgres::PgQueryResult);
+
+        /// Recover this SQL operation with its own savepoint, even in a fail-fast
+        /// workflow. A previous fail-fast rejection still refuses further work.
+        pub async fn recoverable_sql<U>(
+            &mut self,
+            work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
+        ) -> Result<U, P::Error> {
+            self.inner.recoverable_sql(work).await
+        }
+    };
+}
+
 impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
-    /// Read one snapshot of intent/job/definition metadata without payload access.
-    /// See [`super::PgIntentScope::reconcile_job_enqueue_intent`] for migration,
-    /// visibility and uncertainty semantics. Failure follows the selected policy.
-    pub async fn reconcile_job_enqueue_intent(
-        &mut self,
-        scope: crate::jobs::JobScope,
-        intent_id: sqlx::types::Uuid,
-    ) -> Result<super::IntentReconciliation, P::Error>
-    where
-        P::Error: From<Error>,
-    {
-        self.inner
-            .sql(async |sql| Ok(super::reconciliation::read(sql, scope, intent_id).await?))
-            .await
-    }
-
-    /// Run application SQL with the runner-selected behavior and fixed error type.
-    /// Arbitrary SQL must not bypass the named operations' lock ordering.
-    pub async fn sql<U>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
-    ) -> Result<U, P::Error> {
-        self.inner.sql(work).await
-    }
-
-    pub async fn fetch_one<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Q::Output, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_one(query).await
-    }
-
-    pub async fn fetch_optional<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Option<Q::Output>, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_optional(query).await
-    }
-
-    pub async fn fetch_all<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Vec<Q::Output>, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_all(query).await
-    }
-
-    pub async fn execute<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<sqlx::postgres::PgQueryResult, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.execute(query).await
-    }
-
-    /// Recover this SQL operation with its own savepoint, even in a fail-fast
-    /// workflow. A previous fail-fast rejection still refuses further work.
-    pub async fn recoverable_sql<U>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
-    ) -> Result<U, P::Error> {
-        self.inner.recoverable_sql(work).await
-    }
+    policy_scope_methods!();
 
     pub async fn record_required_job_enqueue_intent(
         &mut self,
@@ -166,12 +150,7 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         P::Error: From<RequiredIntentError>,
     {
         self.inner
-            .sql(async |sql| {
-                let outcome = crate::jobs::record_job_enqueue_intent_in_transaction(sql, intent)
-                    .await
-                    .map_err(RequiredIntentError::Storage)?;
-                Ok(AcceptedIntentOutcome::require(outcome)?)
-            })
+            .sql(async |sql| Ok(AcceptedIntentOutcome::record(sql, intent).await?))
             .await
     }
 
@@ -213,77 +192,7 @@ pub struct PgPolicyQueueScope<'a, T, P: PgFailurePolicy<T>> {
 }
 
 impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
-    /// Read one snapshot of intent/job/definition metadata without payload access.
-    /// See [`super::PgIntentScope::reconcile_job_enqueue_intent`] for migration,
-    /// visibility and uncertainty semantics. Failure follows the selected policy.
-    pub async fn reconcile_job_enqueue_intent(
-        &mut self,
-        scope: crate::jobs::JobScope,
-        intent_id: sqlx::types::Uuid,
-    ) -> Result<super::IntentReconciliation, P::Error>
-    where
-        P::Error: From<Error>,
-    {
-        self.inner
-            .sql(async |sql| Ok(super::reconciliation::read(sql, scope, intent_id).await?))
-            .await
-    }
-
-    pub async fn sql<U>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
-    ) -> Result<U, P::Error> {
-        self.inner.sql(work).await
-    }
-
-    pub async fn fetch_one<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Q::Output, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_one(query).await
-    }
-
-    pub async fn fetch_optional<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Option<Q::Output>, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_optional(query).await
-    }
-
-    pub async fn fetch_all<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<Vec<Q::Output>, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.fetch_all(query).await
-    }
-
-    pub async fn execute<Q: batter_sqlx::PgNativeQuery>(
-        &mut self,
-        query: Q,
-    ) -> Result<sqlx::postgres::PgQueryResult, P::Error>
-    where
-        P::Error: From<sqlx::Error>,
-    {
-        self.inner.execute(query).await
-    }
-
-    /// Recover this SQL operation with its own savepoint, even in a fail-fast
-    /// workflow. A previous fail-fast rejection still refuses further work.
-    pub async fn recoverable_sql<U>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
-    ) -> Result<U, P::Error> {
-        self.inner.recoverable_sql(work).await
-    }
+    policy_scope_methods!();
 
     pub async fn enqueue_job(
         &mut self,
