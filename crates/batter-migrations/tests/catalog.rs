@@ -296,3 +296,84 @@ fn rejects_links() {
         "reject linked metadata"
     );
 }
+
+#[test]
+fn rejects_valid_pack_substituted_under_original_digest() {
+    let dir = packed();
+    let root = dir.path();
+    let original = Catalog::load(root).expect("load packed bundle");
+    let pack = root.join("history").join(original.packs()[0].filename());
+
+    let other = release();
+    fs::write(other.path().join("10_coffee.sql"), "SELECT 99;\n").expect("edit replacement");
+    let replacement = Catalog::plain(other.path()).expect("read replacement");
+    let alternate = replacement
+        .prepare_pack(&replacement, REV)
+        .expect("prepare canonical replacement pack");
+    assert_eq!(
+        alternate.pack.files,
+        original.packs()[0].files,
+        "keep identical member count"
+    );
+    assert_ne!(
+        alternate.pack.sha256,
+        original.packs()[0].sha256,
+        "produce distinct digest"
+    );
+
+    fs::write(&pack, alternate.bytes).expect("substitute valid canonical pack");
+    let error = Catalog::load(root).expect_err("reject substituted pack");
+    assert!(
+        error.to_string().contains("digest mismatch"),
+        "expected digest mismatch, got {error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_linked_roots_with_trailing_separators() {
+    let parent = tempdir().expect("create workspace");
+    let target = parent.path().join("real");
+    fs::create_dir(&target).expect("create target bundle");
+    fs::write(target.join("1_init.sql"), "SELECT 1;\n").expect("write migration");
+    let link = parent.path().join("migrations");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink bundle root");
+
+    let spellings = [
+        link.clone(),
+        std::path::PathBuf::from(format!("{}/", link.display())),
+        link.join("."),
+    ];
+    for root in &spellings {
+        assert!(
+            Catalog::plain(root).is_err(),
+            "reject linked root {}",
+            root.display()
+        );
+        assert!(
+            Catalog::init(root).is_err(),
+            "refuse init on linked root {}",
+            root.display()
+        );
+        assert!(
+            !target.join("history.json").exists(),
+            "init must leave target untouched for {}",
+            root.display()
+        );
+    }
+
+    Catalog::init(&target).expect("init real bundle");
+    let out = tempdir().expect("create build output");
+    for root in &spellings {
+        assert!(
+            Catalog::load(root).is_err(),
+            "reject adopted linked root {}",
+            root.display()
+        );
+        assert!(
+            embed(root, "linked", out.path()).is_err(),
+            "refuse embed on linked root {}",
+            root.display()
+        );
+    }
+}

@@ -98,10 +98,17 @@ fn archived_git_inspection_validates_the_reserved_root() {
     #[cfg(unix)]
     {
         fs::remove_file(&history).unwrap();
-        std::os::unix::fs::symlink("history.json", history).unwrap();
+        std::os::unix::fs::symlink("history.json", &history).unwrap();
         commit(root);
         rejected(root, args, "regular files");
     }
+    fs::remove_file(&history).unwrap();
+    let inventory = root.join("migrations/history.json");
+    fs::remove_file(&inventory).unwrap();
+    fs::create_dir(&inventory).unwrap();
+    fs::write(inventory.join("placeholder"), b"").unwrap();
+    commit(root);
+    rejected(root, args, "history.json must be a regular file");
 }
 
 #[test]
