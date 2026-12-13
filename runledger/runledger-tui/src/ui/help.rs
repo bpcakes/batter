@@ -1,11 +1,10 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 pub fn draw(f: &mut Frame) {
-    let area = centered_rect(70, 80, f.area());
+    let area = super::centered_popup(f.area(), 70, 80);
     f.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled(
@@ -50,23 +49,4 @@ pub fn draw(f: &mut Frame) {
             .style(Style::new().add_modifier(Modifier::REVERSED)),
     );
     f.render_widget(block, area);
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let popup_layout = ratatui::layout::Layout::default()
-        .direction(ratatui::layout::Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    ratatui::layout::Layout::default()
-        .direction(ratatui::layout::Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
 }
