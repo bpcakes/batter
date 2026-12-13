@@ -25,7 +25,7 @@
 //! the same; `batter-ctk7.22` tracks evaluating against an instant that never
 //! decreases.
 use crate::{
-    CheckError, CheckPhase, MigrateError, PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
+    CheckError, CheckPhase, MigrateError,
     base::{BundledHistory, PgLimiterBase},
     protocol::{ATTEMPT_LOCK_NAMESPACE, capacity_shard, shard_admits_new_row},
     statements::attempts as sql,
@@ -40,8 +40,8 @@ use runlimit_core::{
         AttemptState, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
     },
 };
-use sqlx::{PgPool, Row, migrate::Migrator, postgres::PgRow};
-use std::{fmt, sync::Arc, time::Duration};
+use sqlx::{Row, migrate::Migrator, postgres::PgRow};
+use std::time::Duration;
 
 mod row;
 
@@ -49,7 +49,7 @@ mod row;
 ///
 /// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
 /// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
+/// their [`crate::PostgresSchema`], then `pg_temp` (for example
 /// `SET search_path = "quotas", pg_temp`), so the tables are created where
 /// they read.
 #[expect(
@@ -61,7 +61,7 @@ pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations")
 ///
 /// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
 /// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
+/// their [`crate::PostgresSchema`], then `pg_temp` (for example
 /// `SET search_path = "quotas", pg_temp`), so the tables are created where
 /// they read.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
@@ -104,82 +104,40 @@ impl std::fmt::Debug for PgAttemptReceipt {
 }
 
 /// Replica-safe attempt limiter with bounded acquisition and transaction budgets.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
+/// use sqlx::postgres::PgPoolOptions;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
+/// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
+///
+/// let schema = PostgresSchema::new("public")?;
+/// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
+///
+/// assert_eq!(limiter.config(), config);
+/// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct PostgresAttemptLimiter {
     base: PgLimiterBase<dyn AttemptObserver>,
 }
-impl fmt::Debug for PostgresAttemptLimiter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.base.fmt_debug("PostgresAttemptLimiter", formatter)
-    }
-}
+
+crate::base::impl_limiter!(PostgresAttemptLimiter, AttemptObserver);
+
 impl PostgresAttemptLimiter {
-    /// Creates a limiter over the tables in `schema`; install its isolated
-    /// migration before serving requests. Every operation the limiter owns
-    /// runs under a `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresAttemptLimiter::new(pool)` became `PostgresAttemptLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
-    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
-        Self {
-            base: PgLimiterBase::new(pool, schema),
-        }
-    }
-    /// Sets timeouts and the operational per-shard row bound.
-    #[must_use]
-    pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.base.set_config(config);
-        self
-    }
-    /// Caps new reservations before pool acquisition. Completing a receipt uses no permit.
-    #[must_use]
-    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
-        self.base.set_admission_limit(limit);
-        self
-    }
-    /// Installs a panic-isolated lifecycle observer.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
-        self.base.set_observer(observer);
-        self
-    }
-    /// Pool that transaction-owning application adapters must use for completion.
-    pub const fn pool(&self) -> &PgPool {
-        self.base.pool()
-    }
-    /// Returns the runtime configuration.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    ///
-    /// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
-    /// use sqlx::postgres::PgPoolOptions;
-    ///
-    /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// // A lazy pool opens no connection until the limiter is used.
-    /// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
-    /// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
-    ///
-    /// let schema = PostgresSchema::new("public")?;
-    /// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
-    ///
-    /// assert_eq!(limiter.config(), config);
-    /// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub const fn config(&self) -> PostgresConfig {
-        self.base.config()
-    }
     /// Installs attempt tables. Shared application migrators must also ignore
     /// missing migrations, or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
     ///
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// The migration runs in the limiter's [`crate::PostgresSchema`] on one
     /// connection pinned to it, which is always closed afterwards, so neither
     /// the pinned path nor a migration advisory lock reaches the pool.
     ///
