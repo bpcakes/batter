@@ -624,21 +624,6 @@ impl JobLifecycleObserver for CommitCheckingSucceededObserver {
     }
 }
 
-struct RetryDelayOverrideObservation {
-    status: JobStatus,
-    next_run_at: DateTime<Utc>,
-    retry_event_delay_ms: Option<i64>,
-    retry_event_requested_retry_at: Option<DateTime<Utc>>,
-    retry_event_count: usize,
-    failed_event_error_code: Option<String>,
-    attempt_outcome: Option<String>,
-    attempt_retry_delay_ms: Option<i32>,
-    default_retry_delay_ms: i32,
-    db_now_before: DateTime<Utc>,
-    db_now_after: DateTime<Utc>,
-    runs: usize,
-}
-
 async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
     claim_with_lease_ttl(pool, worker_id, 30).await
 }
