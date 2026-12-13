@@ -7,7 +7,7 @@ use runledger_test_support::{
 use serde_json::json;
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 use support::{enqueue_test_job, register_test_job_definition};
 

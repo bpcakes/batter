@@ -7,7 +7,7 @@ use runledger_postgres::{DbPool, jobs::*};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 
-mod support;
+use crate::support;
 
 fn report(label: &str, mut samples: Vec<f64>) {
     samples.sort_by(f64::total_cmp);

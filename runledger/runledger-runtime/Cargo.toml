@@ -1,4 +1,6 @@
 [package]
+# Group related cases so each binary can share its Postgres server and sealed templates.
+autotests = false
 publish = ["crates-io"]
 name = "runledger-runtime"
 version = "0.13.0"
@@ -61,3 +63,21 @@ path = "examples/producer_worker/producer.rs"
 name = "worker"
 path = "examples/producer_worker/worker.rs"
 test = true
+
+[[test]]
+name = "native_entrypoints"
+
+[[test]]
+name = "runtime_api"
+
+[[test]]
+name = "scheduling_jobs"
+
+[[test]]
+name = "supervision"
+
+[[test]]
+name = "workers"
+
+[[test]]
+name = "workflow_runtime"

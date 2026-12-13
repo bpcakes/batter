@@ -7,7 +7,7 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 #[tokio::test]
 async fn batch_preserves_json_null_payloads_for_job_and_external_steps() {

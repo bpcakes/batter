@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sqlx::{Row, types::Uuid};
 use tokio::sync::Barrier;
 
-mod support;
+use crate::support;
 
 use support::{claim_one_job, register_test_job_definition};
 

@@ -1,6 +1,4 @@
-#[path = "support/jobs.rs"]
-mod test_jobs;
-use test_jobs::{queued_job, register_jobs};
+use crate::test_jobs::{queued_job, register_jobs};
 
 use std::future::Future;
 use std::time::Duration;

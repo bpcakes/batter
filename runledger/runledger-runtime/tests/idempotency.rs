@@ -15,19 +15,16 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::sync::Barrier;
 
+use crate::support::{external_step, gate_success, query_error_code, register_job_definition};
 use runledger_test_support::{
     assert_postgres_18, setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
     teardown_ephemeral_pool,
 };
-use support::{external_step, gate_success, query_error_code, register_job_definition};
 
 #[path = "support/queued.rs"]
 mod queued;
-mod support;
+use crate::transactions::{hold_release_lock, repeatable_read};
 use queued::queued_job;
-#[path = "support/transactions.rs"]
-mod transactions;
-use transactions::{hold_release_lock, repeatable_read};
 
 fn assert_error_does_not_expose(error: &runledger_postgres::Error, sensitive: &str) {
     assert_public_error_does_not_expose(error, sensitive);

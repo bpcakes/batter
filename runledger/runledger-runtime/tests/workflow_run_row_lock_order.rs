@@ -1,12 +1,9 @@
+use crate::support::{gate_success, query_error_code};
 use runledger_core::jobs::WorkflowStepStatus;
 use runledger_postgres::jobs::{complete_external_workflow_step_tx, list_workflow_steps};
 use runledger_test_support::teardown_ephemeral_pool;
-use support::{gate_success, query_error_code};
 
-mod support;
-#[path = "support/workflow_locks.rs"]
-mod workflow_locks;
-use workflow_locks::{await_spawned_task, setup_case, spawn_cancel, wait_for_lock_activity};
+use crate::workflow_locks::{await_spawned_task, setup_case, spawn_cancel, wait_for_lock_activity};
 
 #[tokio::test]
 async fn external_completion_conflicts_when_cancel_waits_on_the_run_row() {

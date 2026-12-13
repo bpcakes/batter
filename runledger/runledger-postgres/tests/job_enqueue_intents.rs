@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::time::{sleep, timeout};
 
-mod support;
+use crate::support;
 
 use support::register_test_job_definition;
 

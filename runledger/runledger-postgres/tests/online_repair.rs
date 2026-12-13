@@ -7,10 +7,9 @@ use runledger_postgres::{
 };
 use sqlx::{AssertSqlSafe, PgPool};
 
-mod online_support;
-#[path = "online_transport_failures/wire.rs"]
-mod online_wire;
-mod support;
+use crate::online_support;
+use crate::online_wire;
+use crate::support;
 
 use online_support::{
     Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, raw_apply_through, sqlx_history,

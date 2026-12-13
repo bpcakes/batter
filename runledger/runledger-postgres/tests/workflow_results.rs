@@ -255,38 +255,20 @@ async fn workflow_handle_oversized_poll_interval_times_out_without_panic() {
 
 #[tokio::test]
 async fn workflow_handle_deadline_poll_observes_result_without_listener() {
-    let (pool, database) = setup_ephemeral_pool("workflow_handle_deadline_poll", 1).await;
-    let handle = enqueue_job_workflow(&pool, Some("result")).await;
-
-    let job = claim_result_job(&pool, "worker-deadline-poll").await;
-    let expected_output = json!({"artifact_id": "artifact_deadline_poll"});
-    let output_for_task = expected_output.clone();
-    let completion_pool = pool.clone();
-    let completion = tokio::spawn(async move {
-        sleep(Duration::from_millis(100)).await;
-        complete_result_job(&completion_pool, &job, &output_for_task, Some(1)).await;
-    });
-
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        handle.get_result(WorkflowRunWaitOptions {
-            timeout: Some(Duration::from_millis(500)),
-            poll_interval: Duration::from_secs(30),
-        }),
-    )
-    .await
-    .expect("deadline poll wait should not stall")
-    .expect("deadline poll should observe completed result");
-    completion.await.expect("completion task should join");
-
-    assert_eq!(result.result, expected_output);
-
-    teardown_ephemeral_pool(pool, database).await;
+    assert_poll_result("workflow_handle_deadline_poll", Duration::from_secs(30)).await;
 }
 
 #[tokio::test]
 async fn workflow_handle_pre_deadline_poll_timeout_runs_final_probe() {
-    let (pool, database) = setup_ephemeral_pool("workflow_handle_final_probe_after_poll", 1).await;
+    assert_poll_result(
+        "workflow_handle_final_probe_after_poll",
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+async fn assert_poll_result(prefix: &str, poll_interval: Duration) {
+    let (pool, database) = setup_ephemeral_pool(prefix, 1).await;
     let handle = enqueue_job_workflow(&pool, Some("result")).await;
 
     let job = claim_result_job(&pool, "worker-final-probe-poll").await;
@@ -297,7 +279,7 @@ async fn workflow_handle_pre_deadline_poll_timeout_runs_final_probe() {
         pool.acquire().await.expect("hold connection before poll")
     };
 
-    let output = final_probe_output(&handle, Duration::from_secs(2), block_poll).await;
+    let output = final_probe_output(&handle, poll_interval, block_poll).await;
     assert_eq!(output, expected_output);
     teardown_ephemeral_pool(pool, database).await;
 }

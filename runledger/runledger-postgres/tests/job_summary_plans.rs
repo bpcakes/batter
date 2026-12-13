@@ -5,7 +5,7 @@ use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_
 use serde_json::Value;
 use sqlx::{Connection, types::Uuid};
 
-mod support;
+use crate::support;
 
 fn has_cursor_index_condition(value: &Value, require_id: bool) -> bool {
     match value {

@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use runledger_postgres::{
-    OnlineIndexPhase, OnlineIndexProblem, SchemaCompatibilityError,
-    prepare_online_indexes_for_external_migrator,
-};
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, build_waits_for_writers,
     hold_writer_lock, index_catalog, raw_apply_through, sqlx_history, wait_for,
+};
+use runledger_postgres::{
+    OnlineIndexPhase, OnlineIndexProblem, SchemaCompatibilityError,
+    prepare_online_indexes_for_external_migrator,
 };
 use sqlx::migrate::MigrateError;
 use support::profiled_database;
@@ -54,8 +54,7 @@ async fn preparation_refuses_a_recorded_migration_with_a_foreign_checksum() {
 
 #[tokio::test]
 async fn preparation_refuses_a_failed_recorded_migration() {
-    let harness = Harness::fresh("online_prep_dirty").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_prep_dirty", LAST_VERSION_BEFORE_CUTOVER).await;
     sqlx::query("UPDATE _sqlx_migrations SET success = false WHERE version = $1")
         .bind(LAST_VERSION_BEFORE_CUTOVER)
         .execute(&harness.pool)
@@ -86,8 +85,7 @@ async fn preparation_refuses_a_failed_recorded_migration() {
 
 #[tokio::test]
 async fn preparation_rebuilds_an_invalid_adoptable_leftover() {
-    let harness = Harness::fresh("online_prep_invalid").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_prep_invalid", LAST_VERSION_BEFORE_CUTOVER).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let mut builder = harness.pool.acquire().await.expect("builder connection");
     sqlx::raw_sql("SET statement_timeout = '300ms'")
@@ -131,8 +129,7 @@ async fn preparation_rebuilds_an_invalid_adoptable_leftover() {
 
 #[tokio::test]
 async fn preparation_refuses_a_foreign_index_under_an_adoptable_name() {
-    let harness = Harness::fresh("online_prep_foreign").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_prep_foreign", LAST_VERSION_BEFORE_CUTOVER).await;
     sqlx::raw_sql(
         "CREATE INDEX idx_workflow_runs_missing_enqueue_request_snapshot ON workflow_runs (id)",
     )
@@ -176,8 +173,7 @@ async fn preparation_refuses_a_foreign_index_under_an_adoptable_name() {
 
 #[tokio::test]
 async fn failed_preparation_retains_the_native_cause_without_recording_a_migration() {
-    let harness = Harness::fresh("online_prep_build_error").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
+    let harness = Harness::through("online_prep_build_error", LAST_VERSION_BEFORE_CUTOVER).await;
     let history = sqlx_history(&harness.pool).await;
     let writer = hold_writer_lock(&harness.pool).await;
     let pool = harness.pool.clone();
@@ -247,8 +243,11 @@ async fn failed_preparation_retains_the_native_cause_without_recording_a_migrati
 async fn preparation_refuses_nonadoptable_occupied_names_without_mutation() {
     use online_support::LAST_VERSION_BEFORE_SUMMARY_PAGINATION;
     use sqlx::AssertSqlSafe;
-    let harness = Harness::fresh("online_prep_nonadoptable").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_prep_nonadoptable",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let history = sqlx_history(&harness.pool).await;
     let canonical = "CREATE INDEX idx_job_queue_created_id ON job_queue(created_at DESC,id DESC)";
     let foreign = "CREATE INDEX idx_job_queue_created_id ON job_queue(id)";
@@ -312,8 +311,11 @@ async fn preparation_refuses_nonadoptable_occupied_names_without_mutation() {
 #[tokio::test]
 async fn preparation_defers_active_nonadoptable_build_without_touching_it() {
     use online_support::LAST_VERSION_BEFORE_SUMMARY_PAGINATION;
-    let harness = Harness::fresh("online_prep_nonadoptable_active").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    let harness = Harness::through(
+        "online_prep_nonadoptable_active",
+        LAST_VERSION_BEFORE_SUMMARY_PAGINATION,
+    )
+    .await;
     let history = sqlx_history(&harness.pool).await;
     let writer = hold_writer_lock(&harness.pool).await;
     let pool = harness.pool.clone();

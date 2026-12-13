@@ -5,7 +5,7 @@ use serde_json::Value;
 use sqlx::Connection;
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 const JOB_TYPE: &str = "jobs.test.read_plans";
 
