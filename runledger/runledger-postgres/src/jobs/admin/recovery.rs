@@ -39,7 +39,7 @@ async fn classify_missing_job_cancellation(
     scope: JobCancellationScope,
     job_id: Uuid,
 ) -> Result<Error> {
-    let (is_admin, organization_id) = cancellation_scope_predicate(scope);
+    let (is_admin, organization_id) = scope.visibility_predicate();
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS (
             SELECT 1
@@ -61,14 +61,6 @@ async fn classify_missing_job_cancellation(
     } else {
         invalid_job_state_error()
     })
-}
-
-const fn cancellation_scope_predicate(scope: JobCancellationScope) -> (bool, Option<Uuid>) {
-    match scope {
-        JobCancellationScope::Global => (false, None),
-        JobCancellationScope::Organization(organization_id) => (false, Some(organization_id)),
-        JobCancellationScope::Admin => (true, None),
-    }
 }
 
 /// Cancels a pending or leased job within an explicit authorization scope.
@@ -123,10 +115,7 @@ pub async fn cancel_job(
     job_id: Uuid,
     reason: Option<&str>,
 ) -> Result<JobQueueRecord> {
-    let scope = match organization_id {
-        Some(organization_id) => JobCancellationScope::Organization(organization_id),
-        None => JobCancellationScope::Admin,
-    };
+    let scope = JobCancellationScope::from_legacy(organization_id);
     cancel_job_with_scope(pool, scope, job_id, reason).await
 }
 
@@ -204,7 +193,7 @@ async fn update_canceled_job_tx(
     job_id: Uuid,
     reason: Option<&str>,
 ) -> Result<Option<JobQueueRecord>> {
-    let (is_admin, organization_id) = cancellation_scope_predicate(scope);
+    let (is_admin, organization_id) = scope.visibility_predicate();
     // Preserve a live lease's original expiry as a cancellation-quiescence
     // marker. Status fencing rejects every subsequent worker write immediately,
     // while compare-and-requeue waits until this marker has passed before it

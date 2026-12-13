@@ -3,11 +3,12 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    WorkflowRunDbRecord, WorkflowRunReadCountFilter, WorkflowRunReadListFilter,
-    WorkflowRunReadScope, count_workflow_runs, count_workflow_runs_with_scope,
-    count_workflow_step_dependencies_with_scope, count_workflow_steps_with_scope,
-    enqueue_workflow_run, get_latest_workflow_run_by_type_with_scope,
-    get_workflow_run_by_id_with_scope, list_workflow_runs, list_workflow_runs_with_scope,
+    WorkflowRunCountFilter, WorkflowRunDbRecord, WorkflowRunListFilter, WorkflowRunReadCountFilter,
+    WorkflowRunReadListFilter, WorkflowRunReadScope, count_workflow_runs,
+    count_workflow_runs_with_scope, count_workflow_step_dependencies_with_scope,
+    count_workflow_steps_with_scope, enqueue_workflow_run,
+    get_latest_workflow_run_by_type_with_scope, get_workflow_run_by_id_with_scope,
+    list_workflow_runs, list_workflow_runs_with_scope,
     list_workflow_step_dependencies_page_with_scope, list_workflow_step_dependencies_with_scope,
     list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
 };
@@ -18,33 +19,20 @@ use std::collections::BTreeSet;
 
 const WORKFLOW_TYPE: &str = "workflow.test.read_scope";
 
-macro_rules! assert_read_len {
-    ($query:expr, $expected:expr, $message:literal) => {
-        assert_eq!(($query).await.expect($message).len(), $expected, $message,);
-    };
-}
-
-macro_rules! assert_read_count {
-    ($query:expr, $expected:expr, $message:literal) => {
-        assert_eq!(($query).await.expect($message), $expected, $message);
-    };
-}
-
 async fn enqueue_scoped_workflow(
     pool: &DbPool,
     organization_id: Option<Uuid>,
     label: &str,
 ) -> WorkflowRunDbRecord {
-    let payload = json!({"scope": label});
-    let metadata = json!({"scope": label});
-    let root = WorkflowStepEnqueueBuilder::new_external(StepKey::new("root"), &payload)
+    let data = json!({"scope": label});
+    let root = WorkflowStepEnqueueBuilder::new_external(StepKey::new("root"), &data)
         .try_build()
         .expect("build root external step");
-    let dependent = WorkflowStepEnqueueBuilder::new_external(StepKey::new("dependent"), &payload)
+    let dependent = WorkflowStepEnqueueBuilder::new_external(StepKey::new("dependent"), &data)
         .depends_on_terminal(&[StepKey::new("root")])
         .try_build()
         .expect("build dependent external step");
-    let builder = WorkflowRunEnqueueBuilder::new(WorkflowType::new(WORKFLOW_TYPE), &metadata);
+    let builder = WorkflowRunEnqueueBuilder::new(WorkflowType::new(WORKFLOW_TYPE), &data);
     let builder = match organization_id {
         Some(organization_id) => builder.organization_id(organization_id),
         None => builder,
@@ -60,570 +48,180 @@ async fn enqueue_scoped_workflow(
         .expect("enqueue scoped workflow")
 }
 
-fn run_ids(runs: Vec<WorkflowRunDbRecord>) -> BTreeSet<Uuid> {
-    runs.into_iter().map(|run| run.id).collect()
-}
-
-fn list_filter(scope: WorkflowRunReadScope) -> WorkflowRunReadListFilter<'static> {
-    WorkflowRunReadListFilter {
+async fn assert_run_reads(pool: &DbPool, scope: WorkflowRunReadScope, expected: &[Uuid]) {
+    let filter = WorkflowRunReadListFilter {
         scope,
         status: None,
         workflow_type: Some(WORKFLOW_TYPE),
         limit: 10,
         offset: 0,
-    }
-}
-
-fn count_filter(scope: WorkflowRunReadScope) -> WorkflowRunReadCountFilter<'static> {
-    WorkflowRunReadCountFilter {
-        scope,
-        status: None,
-        workflow_type: Some(WORKFLOW_TYPE),
-    }
-}
-
-struct WorkflowReadScopeFixture {
-    global_run: WorkflowRunDbRecord,
-    organization_run: WorkflowRunDbRecord,
-    other_organization_run: WorkflowRunDbRecord,
-    global: WorkflowRunReadScope,
-    organization: WorkflowRunReadScope,
-    wrong_organization: WorkflowRunReadScope,
-    admin: WorkflowRunReadScope,
-}
-
-async fn setup_workflow_read_scope_fixture(pool: &DbPool) -> WorkflowReadScopeFixture {
-    let organization_id = Uuid::from_u128(22_001);
-    let other_organization_id = Uuid::from_u128(22_002);
-    let wrong_organization_id = Uuid::from_u128(22_003);
-    WorkflowReadScopeFixture {
-        global_run: enqueue_scoped_workflow(pool, None, "global").await,
-        organization_run: enqueue_scoped_workflow(pool, Some(organization_id), "organization")
-            .await,
-        other_organization_run: enqueue_scoped_workflow(
-            pool,
-            Some(other_organization_id),
-            "other-organization",
-        )
-        .await,
-        global: WorkflowRunReadScope::Global,
-        organization: WorkflowRunReadScope::Organization(organization_id),
-        wrong_organization: WorkflowRunReadScope::Organization(wrong_organization_id),
-        admin: WorkflowRunReadScope::Admin,
-    }
-}
-
-async fn assert_scoped_workflow_gets(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_eq!(
-        get_workflow_run_by_id_with_scope(pool, global, global_run.id)
-            .await
-            .expect("load global run")
-            .map(|run| run.id),
-        Some(global_run.id),
-        "global scope reads only the exact global run"
-    );
-    assert!(
-        get_workflow_run_by_id_with_scope(pool, global, organization_run.id)
-            .await
-            .expect("reject organization run from global scope")
-            .is_none(),
-        "global scope must not read an organization run"
-    );
-    assert_eq!(
-        get_workflow_run_by_id_with_scope(pool, organization, organization_run.id)
-            .await
-            .expect("load organization run")
-            .map(|run| run.id),
-        Some(organization_run.id),
-        "organization scope reads its exact organization run"
-    );
-    assert!(
-        get_workflow_run_by_id_with_scope(pool, wrong_organization, organization_run.id)
-            .await
-            .expect("reject wrong organization")
-            .is_none(),
-        "wrong organization scope must not read another organization run"
-    );
-    assert_eq!(
-        get_workflow_run_by_id_with_scope(pool, admin, organization_run.id)
-            .await
-            .expect("admin loads organization run")
-            .map(|run| run.id),
-        Some(organization_run.id),
-        "admin scope reads organization runs"
-    );
-
-    assert_eq!(
-        get_latest_workflow_run_by_type_with_scope(pool, global, WorkflowType::new(WORKFLOW_TYPE))
-            .await
-            .expect("load latest global run")
-            .map(|run| run.id),
-        Some(global_run.id),
-        "latest global read is exact"
-    );
-    assert_eq!(
-        get_latest_workflow_run_by_type_with_scope(
-            pool,
-            organization,
-            WorkflowType::new(WORKFLOW_TYPE),
-        )
+    };
+    let runs = list_workflow_runs_with_scope(pool, &filter)
         .await
-        .expect("load latest organization run")
-        .map(|run| run.id),
-        Some(organization_run.id),
-        "latest organization read is exact"
+        .expect("list runs");
+    let ids = runs.iter().map(|run| run.id).collect::<BTreeSet<_>>();
+    assert_eq!(ids, expected.iter().copied().collect(), "list {scope:?}");
+    assert_eq!(runs.len(), expected.len(), "list length {scope:?}");
+    let count = count_workflow_runs_with_scope(
+        pool,
+        &WorkflowRunReadCountFilter {
+            scope,
+            status: filter.status,
+            workflow_type: filter.workflow_type,
+        },
+    )
+    .await
+    .expect("count runs");
+    assert_eq!(count, expected.len() as i64, "count {scope:?}");
+    let latest =
+        get_latest_workflow_run_by_type_with_scope(pool, scope, WorkflowType::new(WORKFLOW_TYPE))
+            .await
+            .expect("latest run");
+    assert_eq!(
+        latest.map(|run| run.id),
+        runs.first().map(|run| run.id),
+        "latest {scope:?}"
     );
-    assert!(
-        get_latest_workflow_run_by_type_with_scope(
-            pool,
-            wrong_organization,
-            WorkflowType::new(WORKFLOW_TYPE),
-        )
+}
+
+async fn assert_run_contents(pool: &DbPool, scope: WorkflowRunReadScope, id: Uuid, visible: bool) {
+    let context = format!("{scope:?} reading {id}");
+    let found = get_workflow_run_by_id_with_scope(pool, scope, id)
         .await
-        .expect("reject latest wrong organization")
-        .is_none(),
-        "wrong organization has no latest run"
+        .expect("load run");
+    assert_eq!(found.map(|run| run.id), visible.then_some(id), "{context}");
+
+    let steps = list_workflow_steps_with_scope(pool, scope, id)
+        .await
+        .expect("list steps");
+    let count = count_workflow_steps_with_scope(pool, scope, id)
+        .await
+        .expect("count steps");
+    assert_eq!(steps.len(), if visible { 2 } else { 0 }, "steps {context}");
+    assert_eq!(count, steps.len() as i64, "step count {context}");
+    assert!(
+        steps.iter().all(|step| step.workflow_run_id == id),
+        "{context}"
+    );
+
+    let dependencies = list_workflow_step_dependencies_with_scope(pool, scope, id)
+        .await
+        .expect("list dependencies");
+    let count = count_workflow_step_dependencies_with_scope(pool, scope, id)
+        .await
+        .expect("count dependencies");
+    assert_eq!(
+        dependencies.len(),
+        usize::from(visible),
+        "dependencies {context}"
+    );
+    assert_eq!(
+        count,
+        dependencies.len() as i64,
+        "dependency count {context}"
     );
     assert!(
-        get_latest_workflow_run_by_type_with_scope(pool, admin, WorkflowType::new(WORKFLOW_TYPE))
+        dependencies.iter().all(|dep| dep.workflow_run_id == id),
+        "{context}"
+    );
+
+    for (limit, offset) in [(10, 0), (1, 0), (1, 1), (1, 2)] {
+        let page = list_workflow_steps_page_with_scope(pool, scope, id, limit, offset)
             .await
-            .expect("admin loads a latest run")
-            .is_some(),
-        "admin can read across organizations"
-    );
-}
-
-async fn assert_scoped_workflow_lists_and_counts(
-    pool: &DbPool,
-    fixture: &WorkflowReadScopeFixture,
-) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_eq!(
-        run_ids(
-            list_workflow_runs_with_scope(pool, &list_filter(global))
-                .await
-                .expect("list global workflow runs"),
-        ),
-        BTreeSet::from([global_run.id]),
-        "global list is exact"
-    );
-    assert_eq!(
-        run_ids(
-            list_workflow_runs_with_scope(pool, &list_filter(organization))
-                .await
-                .expect("list organization workflow runs"),
-        ),
-        BTreeSet::from([organization_run.id]),
-        "organization list is exact"
-    );
-    assert_eq!(
-        run_ids(
-            list_workflow_runs_with_scope(pool, &list_filter(admin))
-                .await
-                .expect("list workflow runs as admin"),
-        ),
-        BTreeSet::from([
-            global_run.id,
-            organization_run.id,
-            other_organization_run.id
-        ]),
-        "admin list spans global and organization runs"
-    );
-    assert!(
-        list_workflow_runs_with_scope(pool, &list_filter(wrong_organization))
+            .expect("page steps");
+        assert_eq!(
+            page.iter().map(|step| step.id).collect::<Vec<_>>(),
+            steps
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|step| step.id)
+                .collect::<Vec<_>>(),
+            "step page {limit}/{offset} for {context}"
+        );
+        let page = list_workflow_step_dependencies_page_with_scope(pool, scope, id, limit, offset)
             .await
-            .expect("list workflow runs for wrong organization")
-            .is_empty(),
-        "wrong organization list must be empty"
-    );
-
-    assert_read_count!(
-        count_workflow_runs_with_scope(pool, &count_filter(global)),
-        1,
-        "global count is exact"
-    );
-    assert_read_count!(
-        count_workflow_runs_with_scope(pool, &count_filter(organization)),
-        1,
-        "organization count is exact"
-    );
-    assert_read_count!(
-        count_workflow_runs_with_scope(pool, &count_filter(admin)),
-        3,
-        "admin count spans global and organization runs"
-    );
-    assert_read_count!(
-        count_workflow_runs_with_scope(pool, &count_filter(wrong_organization)),
-        0,
-        "wrong organization count is empty"
-    );
-}
-
-async fn assert_scoped_workflow_step_full_lists(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_len!(
-        list_workflow_steps_with_scope(pool, global, global_run.id),
-        2,
-        "global scope lists global steps"
-    );
-    assert_read_len!(
-        list_workflow_steps_with_scope(pool, global, organization_run.id),
-        0,
-        "global scope rejects organization steps"
-    );
-    assert_read_len!(
-        list_workflow_steps_with_scope(pool, organization, organization_run.id),
-        2,
-        "organization scope lists its steps"
-    );
-    assert_read_len!(
-        list_workflow_steps_with_scope(pool, admin, organization_run.id),
-        2,
-        "admin scope lists organization steps"
-    );
-    assert_read_len!(
-        list_workflow_steps_with_scope(pool, wrong_organization, organization_run.id),
-        0,
-        "wrong organization cannot list steps"
-    );
-}
-
-async fn assert_scoped_workflow_step_pages(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_len!(
-        list_workflow_steps_page_with_scope(pool, global, global_run.id, 10, 0),
-        2,
-        "global scope lists a global step page"
-    );
-    assert_read_len!(
-        list_workflow_steps_page_with_scope(pool, global, organization_run.id, 10, 0),
-        0,
-        "global scope rejects an organization step page"
-    );
-    assert_read_len!(
-        list_workflow_steps_page_with_scope(pool, organization, organization_run.id, 10, 0),
-        2,
-        "organization scope lists its step page"
-    );
-    assert_read_len!(
-        list_workflow_steps_page_with_scope(pool, admin, organization_run.id, 10, 0),
-        2,
-        "admin scope lists an organization step page"
-    );
-    assert_read_len!(
-        list_workflow_steps_page_with_scope(pool, wrong_organization, organization_run.id, 10, 0,),
-        0,
-        "wrong organization cannot list a step page"
-    );
-}
-
-async fn assert_scoped_workflow_step_lists(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    assert_scoped_workflow_step_full_lists(pool, fixture).await;
-    assert_scoped_workflow_step_pages(pool, fixture).await;
-}
-
-async fn assert_scoped_workflow_step_counts(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_count!(
-        count_workflow_steps_with_scope(pool, global, global_run.id),
-        2,
-        "global scope counts global steps"
-    );
-    assert_read_count!(
-        count_workflow_steps_with_scope(pool, global, organization_run.id),
-        0,
-        "global scope rejects organization step count"
-    );
-    assert_read_count!(
-        count_workflow_steps_with_scope(pool, organization, organization_run.id),
-        2,
-        "organization scope counts its steps"
-    );
-    assert_read_count!(
-        count_workflow_steps_with_scope(pool, admin, organization_run.id),
-        2,
-        "admin scope counts organization steps"
-    );
-    assert_read_count!(
-        count_workflow_steps_with_scope(pool, wrong_organization, organization_run.id),
-        0,
-        "wrong organization cannot count steps"
-    );
-}
-
-async fn assert_scoped_workflow_steps(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    assert_scoped_workflow_step_lists(pool, fixture).await;
-    assert_scoped_workflow_step_counts(pool, fixture).await;
-}
-
-async fn assert_scoped_workflow_dependency_full_lists(
-    pool: &DbPool,
-    fixture: &WorkflowReadScopeFixture,
-) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_len!(
-        list_workflow_step_dependencies_with_scope(pool, global, global_run.id),
-        1,
-        "global scope lists global dependencies"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_with_scope(pool, global, organization_run.id),
-        0,
-        "global scope rejects organization dependencies"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_with_scope(pool, organization, organization_run.id),
-        1,
-        "organization scope lists its dependencies"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_with_scope(pool, admin, organization_run.id),
-        1,
-        "admin scope lists organization dependencies"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_with_scope(pool, wrong_organization, organization_run.id),
-        0,
-        "wrong organization cannot list dependencies"
-    );
-}
-
-async fn assert_scoped_workflow_dependency_pages(
-    pool: &DbPool,
-    fixture: &WorkflowReadScopeFixture,
-) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_len!(
-        list_workflow_step_dependencies_page_with_scope(pool, global, global_run.id, 10, 0),
-        1,
-        "global scope lists a global dependency page"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_page_with_scope(pool, global, organization_run.id, 10, 0),
-        0,
-        "global scope rejects an organization dependency page"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_page_with_scope(
-            pool,
-            organization,
-            organization_run.id,
-            10,
-            0,
-        ),
-        1,
-        "organization scope lists its dependency page"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_page_with_scope(pool, admin, organization_run.id, 10, 0),
-        1,
-        "admin scope lists an organization dependency page"
-    );
-    assert_read_len!(
-        list_workflow_step_dependencies_page_with_scope(
-            pool,
-            wrong_organization,
-            organization_run.id,
-            10,
-            0,
-        ),
-        0,
-        "wrong organization cannot list a dependency page"
-    );
-}
-
-async fn assert_scoped_workflow_dependency_lists(
-    pool: &DbPool,
-    fixture: &WorkflowReadScopeFixture,
-) {
-    assert_scoped_workflow_dependency_full_lists(pool, fixture).await;
-    assert_scoped_workflow_dependency_pages(pool, fixture).await;
-}
-
-async fn assert_scoped_workflow_dependency_counts(
-    pool: &DbPool,
-    fixture: &WorkflowReadScopeFixture,
-) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run: _,
-        global,
-        organization,
-        wrong_organization,
-        admin,
-    } = fixture;
-    let (global, organization, wrong_organization, admin) =
-        (*global, *organization, *wrong_organization, *admin);
-
-    assert_read_count!(
-        count_workflow_step_dependencies_with_scope(pool, global, global_run.id),
-        1,
-        "global scope counts global dependencies"
-    );
-    assert_read_count!(
-        count_workflow_step_dependencies_with_scope(pool, global, organization_run.id),
-        0,
-        "global scope rejects organization dependency count"
-    );
-    assert_read_count!(
-        count_workflow_step_dependencies_with_scope(pool, organization, organization_run.id),
-        1,
-        "organization scope counts its dependencies"
-    );
-    assert_read_count!(
-        count_workflow_step_dependencies_with_scope(pool, admin, organization_run.id),
-        1,
-        "admin scope counts organization dependencies"
-    );
-    assert_read_count!(
-        count_workflow_step_dependencies_with_scope(pool, wrong_organization, organization_run.id),
-        0,
-        "wrong organization cannot count dependencies"
-    );
-}
-
-async fn assert_scoped_workflow_dependencies(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    assert_scoped_workflow_dependency_lists(pool, fixture).await;
-    assert_scoped_workflow_dependency_counts(pool, fixture).await;
-}
-
-async fn assert_legacy_workflow_scope_wildcards(pool: &DbPool, fixture: &WorkflowReadScopeFixture) {
-    let WorkflowReadScopeFixture {
-        global_run,
-        organization_run,
-        other_organization_run,
-        global: _,
-        organization: _,
-        wrong_organization: _,
-        admin: _,
-    } = fixture;
-
-    assert_eq!(
-        run_ids(
-            list_workflow_runs(
-                pool,
-                &runledger_postgres::jobs::WorkflowRunListFilter {
-                    organization_id: None,
-                    status: None,
-                    workflow_type: Some(WORKFLOW_TYPE),
-                    limit: 10,
-                    offset: 0,
-                },
+            .expect("page dependencies");
+        let edge = |dep: &runledger_postgres::jobs::WorkflowStepDependencyDbRecord| {
+            (
+                dep.workflow_run_id,
+                dep.prerequisite_step_id,
+                dep.dependent_step_id,
             )
-            .await
-            .expect("legacy list workflow runs"),
-        ),
-        BTreeSet::from([
-            global_run.id,
-            organization_run.id,
-            other_organization_run.id
-        ]),
+        };
+        assert_eq!(
+            page.iter().map(edge).collect::<Vec<_>>(),
+            dependencies
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(edge)
+                .collect::<Vec<_>>(),
+            "dependency page {limit}/{offset} for {context}"
+        );
+    }
+}
+
+async fn assert_legacy_workflow_scope_wildcards(pool: &DbPool, expected: [Uuid; 3]) {
+    let runs = list_workflow_runs(
+        pool,
+        &WorkflowRunListFilter {
+            organization_id: None,
+            status: None,
+            workflow_type: Some(WORKFLOW_TYPE),
+            limit: 10,
+            offset: 0,
+        },
+    )
+    .await
+    .expect("legacy list workflow runs");
+    assert_eq!(
+        runs.into_iter().map(|run| run.id).collect::<BTreeSet<_>>(),
+        BTreeSet::from(expected),
         "legacy None list remains an admin wildcard"
     );
-    assert_read_count!(
-        count_workflow_runs(
-            pool,
-            &runledger_postgres::jobs::WorkflowRunCountFilter {
-                organization_id: None,
-                status: None,
-                workflow_type: Some(WORKFLOW_TYPE),
-            },
-        ),
-        3,
-        "legacy None count remains an admin wildcard"
-    );
+    let count = count_workflow_runs(
+        pool,
+        &WorkflowRunCountFilter {
+            organization_id: None,
+            status: None,
+            workflow_type: Some(WORKFLOW_TYPE),
+        },
+    )
+    .await
+    .expect("legacy count workflow runs");
+    assert_eq!(count, 3, "legacy None count remains an admin wildcard");
 }
 
 #[tokio::test]
 async fn workflow_read_scope_is_exact_for_get_list_and_count_apis() {
     let (pool, database) = setup_ephemeral_pool("postgres_workflow_read_scope", 4).await;
     assert_postgres_18(&pool, "workflow read-scope regression").await;
-    let fixture = setup_workflow_read_scope_fixture(&pool).await;
-
-    assert_scoped_workflow_gets(&pool, &fixture).await;
-    assert_scoped_workflow_lists_and_counts(&pool, &fixture).await;
-    assert_scoped_workflow_steps(&pool, &fixture).await;
-    assert_scoped_workflow_dependencies(&pool, &fixture).await;
-    assert_legacy_workflow_scope_wildcards(&pool, &fixture).await;
-
+    let org = Uuid::from_u128(22_001);
+    let other = Uuid::from_u128(22_002);
+    let global = enqueue_scoped_workflow(&pool, None, "global").await.id;
+    let first = enqueue_scoped_workflow(&pool, Some(org), "organization")
+        .await
+        .id;
+    let second = enqueue_scoped_workflow(&pool, Some(other), "other-organization")
+        .await
+        .id;
+    let all = [global, first, second];
+    for (scope, expected) in [
+        (WorkflowRunReadScope::Global, &[global][..]),
+        (WorkflowRunReadScope::Organization(org), &[first]),
+        (WorkflowRunReadScope::Organization(other), &[second]),
+        (
+            WorkflowRunReadScope::Organization(Uuid::from_u128(22_003)),
+            &[],
+        ),
+        (WorkflowRunReadScope::Admin, &all),
+    ] {
+        assert_run_reads(&pool, scope, expected).await;
+        for id in all {
+            assert_run_contents(&pool, scope, id, expected.contains(&id)).await;
+        }
+    }
+    assert_legacy_workflow_scope_wildcards(&pool, all).await;
     teardown_ephemeral_pool(pool, database).await;
 }
