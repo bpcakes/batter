@@ -8,7 +8,9 @@ use runledger_postgres::jobs::{
     JobEnqueueIntent, JobEnqueueIntentDisposition, record_job_enqueue_intent,
 };
 use runledger_postgres::{CommitUnconfirmed, Error};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::json;
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -147,19 +149,7 @@ fn contains_protocol_frame(buffer: &[u8], frame: &[u8]) -> bool {
 #[tokio::test]
 async fn durable_commit_without_acknowledgement_remains_an_unknown_outcome() {
     let (pool, database) = setup_ephemeral_pool("postgres_commit_ack_lost", 2).await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "commit acknowledgement regression PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(&pool, "commit acknowledgement regression").await;
 
     let proxy = CommitAcknowledgementDropProxy::connect(database.url()).await;
     let payload = json!({"event": "commit-ack-lost"});

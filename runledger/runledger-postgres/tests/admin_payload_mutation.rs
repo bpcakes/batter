@@ -1,12 +1,13 @@
+mod support;
+
 use runledger_core::jobs::{
     JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity,
+    JobEnqueue, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity,
     JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, cancel_job,
     claim_jobs_for_types, complete_job_failure_with_outcome_for_lease, complete_job_success,
     enqueue_job, enqueue_workflow_run, list_workflow_steps, update_job_payload_uuid_array_field,
-    upsert_job_definition_tx,
 };
 use runledger_postgres::{Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -14,6 +15,8 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use sqlx::{PgPool, Row};
 use tokio::time::{Duration, timeout};
+
+use support::{register_test_job_definition, test_job};
 
 const PAYLOAD_FIELD: &str = "target_ids";
 
@@ -61,24 +64,6 @@ fn assert_lock_timeout_error(error: Error) {
     }
 }
 
-async fn register_job_definition(pool: &PgPool, job_type: JobType<'_>) {
-    let mut tx = pool.begin().await.expect("begin setup tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit setup tx");
-}
-
 async fn enqueue_direct_job(
     pool: &PgPool,
     organization_id: Uuid,
@@ -89,15 +74,9 @@ async fn enqueue_direct_job(
     enqueue_job(
         pool,
         &JobEnqueue {
-            job_type,
             organization_id: Some(organization_id),
-            payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
             idempotency_key,
-            stage: None,
+            ..test_job(job_type, payload)
         },
     )
     .await
@@ -167,7 +146,7 @@ async fn admin_payload_update_allows_pending_non_idempotent_direct_job() {
     let (pool, database) = setup_ephemeral_pool("admin_payload_pending", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_pending");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = original_payload();
     let job_id = enqueue_direct_job(&pool, organization_id, job_type, &payload, None).await;
@@ -198,7 +177,7 @@ async fn admin_payload_update_row_lock_wait_is_bounded_without_mutation() {
     let (pool, database) = setup_ephemeral_pool("admin_payload_lock_timeout", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_lock_timeout");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = original_payload();
     let job_id = enqueue_direct_job(&pool, organization_id, job_type, &payload, None).await;
@@ -238,7 +217,7 @@ async fn admin_payload_update_reports_not_found_for_missing_job() {
     let (pool, database) = setup_ephemeral_pool("admin_payload_missing", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_missing");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let replacement = replacement_ids();
     let updated = update_job_payload_uuid_array_field(
@@ -262,7 +241,7 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
     let (pool, database) = setup_ephemeral_pool("admin_payload_state_guards", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_state_guards");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
     let payload = original_payload();
 
     let leased_job_id = enqueue_direct_job(&pool, organization_id, job_type, &payload, None).await;
@@ -380,7 +359,7 @@ async fn admin_payload_update_rejects_idempotent_pending_job_without_snapshot_dr
     let (pool, database) = setup_ephemeral_pool("admin_payload_idempotent", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_idempotent");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = original_payload();
     let job_id = enqueue_direct_job(
@@ -432,7 +411,7 @@ async fn admin_payload_update_rejects_workflow_managed_pending_job() {
     let (pool, database) = setup_ephemeral_pool("admin_payload_workflow", 4).await;
     let job_type = JobType::new("jobs.test.admin_payload_workflow");
     let organization_id = org_id();
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = original_payload();
     let metadata = json!({"test": "admin_payload_update_rejects_workflow_managed_pending_job"});

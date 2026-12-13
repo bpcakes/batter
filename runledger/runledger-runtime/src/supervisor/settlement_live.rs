@@ -6,7 +6,8 @@ use crate::{
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobHandler, JobStatus, JobType};
 use runledger_postgres::jobs::{JobEnqueue, enqueue_job, get_job_by_id};
 use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations, teardown_ephemeral_pool,
+    record_postgres_server_version, setup_ephemeral_pool_with_untracked_migrations,
+    teardown_ephemeral_pool,
 };
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -51,11 +52,7 @@ impl JobLifecycleObserver for HeldCallback {
 async fn native_report_retains_terminal_callback_after_aborted_worker() {
     let (pool, database) =
         setup_ephemeral_pool_with_untracked_migrations("native_settlement", 8).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("server version");
-    eprintln!("native settlement PostgreSQL {version}");
+    record_postgres_server_version(&pool, "native settlement").await;
     let catalog = JobCatalog::new().handler(Succeed);
     catalog
         .sync_definitions(&pool)

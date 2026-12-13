@@ -1,14 +1,18 @@
+mod support;
+
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobEventType, JobStatus, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobQueueRecord, ReapedLeaseDisposition, claim_jobs_for_types,
-    claim_prestart_jobs_for_types, enqueue_job, get_job_by_id, list_job_events,
-    reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
+    JobEnqueue, JobQueueRecord, ReapedLeaseDisposition, claim_jobs_for_types,
+    claim_prestart_jobs_for_types, enqueue_job, list_job_events,
+    reap_expired_leases_with_diagnostics,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
+
+use support::{expire_lease, load_job, register_test_job_definition, test_job};
 
 const TERMINAL_JOB_TYPE: &str = "jobs.test.lease_expiry_metadata.terminal";
 const RETRY_JOB_TYPE: &str = "jobs.test.lease_expiry_metadata.retry";
@@ -21,50 +25,6 @@ const RETRY_DELAY_MS: i32 = 1_234;
 
 type AttemptFailureMetadata = (Option<String>, Option<String>, Option<String>, Option<i32>);
 
-async fn record_postgres_server_version(pool: &DbPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "lease-expiry metadata parity PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "lease-expiry metadata parity must run on PostgreSQL 18"
-    );
-}
-
-async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
-    let mut tx = pool
-        .begin()
-        .await
-        .expect("begin definition setup transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit()
-        .await
-        .expect("commit definition setup transaction");
-}
-
 async fn enqueue_job_with_max_attempts(
     pool: &DbPool,
     job_type: JobType<'static>,
@@ -74,15 +34,8 @@ async fn enqueue_job_with_max_attempts(
     enqueue_job(
         pool,
         &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &payload,
-            priority: None,
             max_attempts: Some(max_attempts),
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(job_type, &payload)
         },
     )
     .await
@@ -111,26 +64,6 @@ async fn claim_prestart_job(
         .expect("claim prestart job")
         .pop()
         .expect("one prestart job should be claimed")
-}
-
-async fn expire_lease(pool: &DbPool, job_id: Uuid) {
-    let result = sqlx::query(
-        "UPDATE job_queue
-         SET lease_expires_at = now() - interval '10 seconds'
-         WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(pool)
-    .await
-    .expect("expire lease");
-    assert_eq!(result.rows_affected(), 1);
-}
-
-async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists")
 }
 
 async fn load_attempt_failure_metadata(
@@ -298,9 +231,9 @@ async fn assert_prestart_lease_expiry(pool: &DbPool, job_id: Uuid, claim: &JobQu
 #[tokio::test]
 async fn lease_expiry_metadata_stays_in_parity_across_queue_attempt_and_audit_rows() {
     let (pool, database) = setup_ephemeral_pool("postgres_lease_expiry_metadata", 6).await;
-    record_postgres_server_version(&pool).await;
+    assert_postgres_18(&pool, "lease-expiry metadata parity").await;
     for job_type in [TERMINAL_JOB_TYPE, RETRY_JOB_TYPE, PRESTART_JOB_TYPE] {
-        register_job_definition(&pool, JobType::new(job_type)).await;
+        register_test_job_definition(&pool, job_type).await;
     }
 
     let terminal_job_id =

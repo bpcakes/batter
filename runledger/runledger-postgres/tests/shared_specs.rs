@@ -4,7 +4,7 @@ use runledger_postgres::jobs::{
     sync_catalog_job_definitions_exact_tx, sync_catalog_job_definitions_tx,
 };
 use runledger_postgres::prelude::enqueue_job_with_outcome;
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -44,15 +44,7 @@ async fn sync(pool: &runledger_postgres::DbPool, spec: JobSpec) {
 #[tokio::test]
 async fn api_only_submission_preserves_snapshot_outcomes_and_operator_disables() {
     let (pool, database) = setup_ephemeral_pool("shared_specs", 3).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("version");
-    eprintln!("shared specs server_version={version}");
-    assert!(
-        version.starts_with("18."),
-        "repository baseline is PostgreSQL 18: {version}"
-    );
+    assert_postgres_18(&pool, "shared specs").await;
     sync(&pool, Send::spec()).await;
     let request = Send::submit(&Payload {
         request_id: "legacy-id".into(),

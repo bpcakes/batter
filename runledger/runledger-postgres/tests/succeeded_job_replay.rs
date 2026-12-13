@@ -339,15 +339,8 @@ async fn successful_replay_preserves_the_source_execution_resource() {
     let source_job_id = enqueue_job_with_execution_resource(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
             organization_id: Some(organization_id),
-            payload: &source_payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..support::test_job(JobType::new(JOB_TYPE), &source_payload)
         },
         EXECUTION_RESOURCE,
     )
@@ -360,15 +353,8 @@ async fn successful_replay_preserves_the_source_execution_resource() {
     let owner_job_id = enqueue_job_with_execution_resource(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
             organization_id: Some(organization_id),
-            payload: &owner_payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..support::test_job(JobType::new(JOB_TYPE), &owner_payload)
         },
         EXECUTION_RESOURCE,
     )

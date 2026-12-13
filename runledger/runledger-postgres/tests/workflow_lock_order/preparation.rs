@@ -1,5 +1,5 @@
 use super::*;
-use runledger_postgres::jobs::{JobEnqueue, enqueue_job, reap_expired_leases_with_diagnostics};
+use runledger_postgres::jobs::{enqueue_job, reap_expired_leases_with_diagnostics};
 use sqlx::postgres::PgPoolOptions;
 
 async fn pair(pool: &DbPool, kind: JobType<'static>, max_attempts: i32) -> (Uuid, [Uuid; 2]) {
@@ -48,29 +48,16 @@ async fn expire(pool: &DbPool, ids: &[Uuid]) {
 }
 
 async fn direct(pool: &DbPool, job_type: JobType<'static>) -> Uuid {
-    enqueue_job(
-        pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
-        },
-    )
-    .await
-    .expect("direct job")
+    enqueue_job(pool, &test_job(job_type, &json!({})))
+        .await
+        .expect("direct job")
 }
 
 #[tokio::test]
 async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
     let (pool, database) = setup_ephemeral_pool("workflow_reaper_busy_run", 4).await;
     let kind = JobType::new("jobs.test.reaper_preparation");
-    register_job_definition(&pool, kind).await;
+    register_test_job_definition(&pool, kind.as_str()).await;
     let (busy, busy_jobs) = pair(&pool, kind, 3).await;
     let (_, healthy_jobs) = pair(&pool, kind, 3).await;
     let direct = direct(&pool, kind).await;
@@ -142,7 +129,7 @@ async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
 async fn first_row_rollback_keeps_the_prepared_run_lock_for_later_rows() {
     let (pool, database) = setup_ephemeral_pool("workflow_reaper_row_rollback", 5).await;
     let kind = JobType::new("jobs.test.reaper_rollback");
-    register_job_definition(&pool, kind).await;
+    register_test_job_definition(&pool, kind.as_str()).await;
     let (run, [first, second]) = pair(&pool, kind, 3).await;
     claim_jobs_for_types(&pool, "rollback-worker", 30, 2, &[kind])
         .await
@@ -222,7 +209,7 @@ async fn first_row_rollback_keeps_the_prepared_run_lock_for_later_rows() {
 async fn competing_reapers_prepare_runs_independently_of_expiry_order() {
     let (pool, database) = setup_ephemeral_pool("workflow_reaper_two_runs", 5).await;
     let kind = JobType::new("jobs.test.reaper_two_runs");
-    register_job_definition(&pool, kind).await;
+    register_test_job_definition(&pool, kind.as_str()).await;
     let (a, aj) = pair(&pool, kind, 1).await;
     let (b, bj) = pair(&pool, kind, 1).await;
     claim_jobs_for_types(&pool, "two-run-worker", 30, 4, &[kind])
@@ -300,7 +287,7 @@ async fn direct_only_reaping_needs_no_workflow_run_grants() {
     use runledger_postgres::grants::{RunledgerOperation, grant_fragment};
     let (pool, database) = setup_ephemeral_pool("reaper_direct_grants", 1).await;
     let kind = JobType::new("jobs.test.reaper_direct_grants");
-    register_job_definition(&pool, kind).await;
+    register_test_job_definition(&pool, kind.as_str()).await;
     let job = direct(&pool, kind).await;
     claim_jobs_for_types(&pool, "restricted-worker", 30, 1, &[kind])
         .await

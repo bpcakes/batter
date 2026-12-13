@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::Value;
 use sqlx::{Acquire, PgConnection, PgPool};
 
@@ -66,23 +66,6 @@ fn baseline_sql(filtered: bool) -> String {
             "TRUE"
         },
     )
-}
-
-async fn record_postgres_18_server_version(pool: &PgPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "claim plan/throughput parity PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(server_version_num / 10_000, 18);
 }
 
 async fn seed_queue(pool: &PgPool, shape: QueueShape) {
@@ -301,7 +284,7 @@ async fn measure_pair(
 #[ignore = "manual PostgreSQL 18 plan/throughput acceptance gate"]
 async fn nullable_filter_claim_plan_and_throughput_match_split_statements() {
     let (pool, database) = setup_ephemeral_pool("postgres_claim_plan_parity", 6).await;
-    record_postgres_18_server_version(&pool).await;
+    assert_postgres_18(&pool, "claim plan/throughput parity").await;
 
     let cardinalities = [
         Vec::<&str>::new(),

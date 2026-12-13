@@ -317,7 +317,9 @@ async fn set_local_operation_timeout_tx(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+    use runledger_test_support::{
+        record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+    };
     use tokio::time::timeout;
 
     use super::{
@@ -350,19 +352,7 @@ mod tests {
     #[tokio::test]
     async fn lock_timeout_cap_preserves_ordering_at_millisecond_boundaries() {
         let (pool, database) = setup_ephemeral_pool("postgres_lock_timeout_boundaries", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "lock timeout boundary PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "lock timeout boundary").await;
 
         let cap = PostgresTimeout::new(Duration::from_millis(1_000));
         let mut tx = pool.begin().await.expect("begin timeout boundary tx");
@@ -400,19 +390,7 @@ mod tests {
     #[tokio::test]
     async fn transaction_timeout_cap_rearms_a_looser_active_timer() {
         let (pool, database) = setup_ephemeral_pool("postgres_transaction_timeout_rearm", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "transaction timeout rearm PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "transaction timeout rearm").await;
 
         sqlx::query("SET SESSION transaction_timeout = '5s'")
             .execute(&pool)
@@ -461,19 +439,7 @@ mod tests {
     async fn combined_timeout_cap_rearms_a_looser_active_transaction_timer() {
         let (pool, database) =
             setup_ephemeral_pool("postgres_combined_transaction_timeout_rearm", 1).await;
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(&pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "combined transaction timeout rearm PostgreSQL server_version={server_version}, \
-             server_version_num={server_version_num}"
-        );
+        record_postgres_server_version(&pool, "combined transaction timeout rearm").await;
 
         sqlx::query("SET SESSION transaction_timeout = '5s'")
             .execute(&pool)

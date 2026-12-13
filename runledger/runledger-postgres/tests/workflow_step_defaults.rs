@@ -8,7 +8,7 @@ use runledger_postgres::jobs::{
     upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 
 const DEFAULTED_JOB_TYPE: &str = "jobs.test.workflow_step_defaults";
@@ -19,27 +19,6 @@ const DEFAULT_TIMEOUT_SECONDS: i32 = 63;
 const OVERRIDE_PRIORITY: i32 = -41;
 const OVERRIDE_MAX_ATTEMPTS: i32 = 2;
 const OVERRIDE_TIMEOUT_SECONDS: i32 = 19;
-
-async fn record_postgres_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "workflow step defaults regression must run on PostgreSQL 18"
-    );
-}
 
 async fn register_defaulted_job_definition(pool: &DbPool) {
     let mut tx = pool.begin().await.expect("begin definition setup");
@@ -160,7 +139,7 @@ fn external_step(payload: &serde_json::Value) -> runledger_core::jobs::WorkflowS
 #[tokio::test]
 async fn initial_step_insertion_resolves_defaults_preserves_overrides_and_external_nullability() {
     let (pool, database) = setup_ephemeral_pool("workflow_initial_step_defaults", 4).await;
-    record_postgres_server_version(&pool, "initial workflow step defaults regression").await;
+    assert_postgres_18(&pool, "initial workflow step defaults regression").await;
     register_defaulted_job_definition(&pool).await;
 
     let metadata = json!({"path": "initial-defaults"});
@@ -189,7 +168,7 @@ async fn initial_step_insertion_resolves_defaults_preserves_overrides_and_extern
 #[tokio::test]
 async fn appended_step_insertion_resolves_defaults_preserves_overrides_and_external_nullability() {
     let (pool, database) = setup_ephemeral_pool("workflow_appended_step_defaults", 4).await;
-    record_postgres_server_version(&pool, "append workflow step defaults regression").await;
+    assert_postgres_18(&pool, "append workflow step defaults regression").await;
     register_defaulted_job_definition(&pool).await;
 
     let metadata = json!({"path": "append-defaults"});
@@ -235,7 +214,7 @@ async fn appended_step_insertion_resolves_defaults_preserves_overrides_and_exter
 #[tokio::test]
 async fn definition_prevalidation_prevents_partial_initial_and_append_step_rows() {
     let (pool, database) = setup_ephemeral_pool("workflow_step_defaults_prevalidation", 4).await;
-    record_postgres_server_version(&pool, "workflow step defaults prevalidation regression").await;
+    assert_postgres_18(&pool, "workflow step defaults prevalidation regression").await;
     register_defaulted_job_definition(&pool).await;
 
     let metadata = json!({"path": "definition-prevalidation"});

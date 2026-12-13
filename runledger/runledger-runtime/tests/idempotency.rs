@@ -19,32 +19,12 @@ use sqlx::types::Uuid;
 use tokio::sync::Barrier;
 
 use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
+    assert_postgres_18, setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 use support::{query_error_code, register_job_definition};
 
 mod support;
-
-async fn record_postgres_18_server_version(pool: &sqlx::PgPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "{diagnostic} validation must run on PostgreSQL 18"
-    );
-}
 
 fn assert_error_does_not_expose(error: &runledger_postgres::Error, sensitive: &str) {
     assert!(
@@ -1220,7 +1200,7 @@ async fn append_workflow_steps_rejects_conflicting_retry() {
 #[tokio::test]
 async fn append_workflow_steps_matches_legacy_persisted_request_shape() {
     let (pool, database) = setup_ephemeral_pool("workflow_append_legacy_retry", 8).await;
-    record_postgres_18_server_version(&pool, "workflow append legacy retry").await;
+    assert_postgres_18(&pool, "workflow append legacy retry").await;
 
     let organization_id = Uuid::now_v7();
     let workflow_type = WorkflowType::new("workflow.test.append_legacy_retry");

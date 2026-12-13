@@ -20,7 +20,9 @@ use runledger_postgres::jobs::{
     update_job_ordinary_progress, upsert_job_definition_tx,
 };
 use runledger_test_support::{
-    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
+    record_postgres_server_version,
+    setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -1010,21 +1012,6 @@ async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jo
         .await
         .expect("claim jobs");
     claimed.pop().expect("expected one claimed job")
-}
-
-async fn record_postgres_server_version(pool: &PgPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
 }
 
 fn observer_task_test_job() -> JobObserverLogContext {

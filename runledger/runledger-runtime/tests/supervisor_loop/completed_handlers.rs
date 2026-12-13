@@ -67,11 +67,8 @@ impl JobExecutionHandler for CompletedHandler {
 
 async fn exercise(outcome: Outcome, during_shutdown: bool) {
     let (pool, database) = setup_ephemeral_pool("runtime_completed_handler", 6).await;
-    let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(&pool)
-        .await
-        .expect("PostgreSQL version");
-    eprintln!("completed handler settlement: PostgreSQL {version}");
+    runledger_test_support::record_postgres_server_version(&pool, "completed handler settlement")
+        .await;
     let mut tx = pool.begin().await.expect("definition transaction");
     upsert_job_definition_tx(
         &mut tx,

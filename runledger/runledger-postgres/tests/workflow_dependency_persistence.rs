@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,18 +10,20 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, CompleteExternalWorkflowStepInput,
-    ExternalWorkflowStepTerminalOutcome, JobDefinitionUpsert, append_workflow_steps,
-    claim_jobs_for_types, complete_external_workflow_step, complete_external_workflow_step_tx,
-    complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
-    list_workflow_step_dependencies, list_workflow_steps, upsert_job_definition_tx,
+    ExternalWorkflowStepTerminalOutcome, append_workflow_steps, claim_jobs_for_types,
+    complete_external_workflow_step, complete_external_workflow_step_tx, complete_job_success,
+    enqueue_or_get_active_workflow, enqueue_workflow_run, list_workflow_step_dependencies,
+    list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::postgres::PgListener;
 use sqlx::types::Uuid;
 use tokio::sync::Barrier;
 use tokio::time::timeout;
+
+use support::register_test_job_definition;
 
 const WORKFLOW_RUN_TERMINAL_CHANNEL: &str = "runledger_workflow_run_terminal";
 
@@ -43,45 +47,6 @@ struct DurableWorkflowSnapshot {
     active_claims: Vec<ActiveClaimSnapshot>,
     job_count: i64,
     event_count: i64,
-}
-
-async fn record_postgres_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "workflow dependency regression must run on PostgreSQL 18"
-    );
-}
-
-async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
-    let mut tx = pool.begin().await.expect("begin job definition setup");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert workflow job definition");
-    tx.commit().await.expect("commit job definition setup");
 }
 
 async fn durable_workflow_snapshot(pool: &DbPool) -> DurableWorkflowSnapshot {
@@ -196,7 +161,7 @@ async fn assert_cross_run_completion_rejected(
 #[tokio::test]
 async fn dependency_writes_preserve_edge_orientation_and_release_modes_for_appended_steps() {
     let (pool, database) = setup_ephemeral_pool("workflow_dependency_persistence", 8).await;
-    record_postgres_server_version(&pool, "workflow dependency persistence").await;
+    assert_postgres_18(&pool, "workflow dependency persistence").await;
 
     let payload = json!({"kind": "dependency-persistence"});
     let metadata = json!({"source": "test"});
@@ -301,7 +266,7 @@ async fn dependency_writes_preserve_edge_orientation_and_release_modes_for_appen
 #[tokio::test]
 async fn append_resolves_only_immediately_ready_steps_and_cancels_born_unsatisfied_steps() {
     let (pool, database) = setup_ephemeral_pool("workflow_append_ready_state", 8).await;
-    record_postgres_server_version(&pool, "workflow append ready-state regression").await;
+    assert_postgres_18(&pool, "workflow append ready-state regression").await;
 
     let payload = json!({"kind": "append-ready-state"});
     let metadata = json!({"source": "append-ready-state"});
@@ -423,7 +388,7 @@ async fn append_resolves_only_immediately_ready_steps_and_cancels_born_unsatisfi
 #[tokio::test]
 async fn malformed_cross_run_dependencies_fail_closed_before_dependent_mutation() {
     let (pool, database) = setup_ephemeral_pool("workflow_cross_run_rejection", 8).await;
-    record_postgres_server_version(&pool, "workflow cross-run rejection").await;
+    assert_postgres_18(&pool, "workflow cross-run rejection").await;
 
     let payload = json!({"kind": "cross-run-rejection"});
     let metadata = json!({});
@@ -548,7 +513,7 @@ async fn terminal_propagation_batches_high_fan_out_and_preserves_breadth_first_c
     const FAN_OUT: usize = 64;
 
     let (pool, database) = setup_ephemeral_pool("workflow_dependency_high_fan_out", 8).await;
-    record_postgres_server_version(&pool, "workflow dependency high fan-out").await;
+    assert_postgres_18(&pool, "workflow dependency high fan-out").await;
 
     let payload = json!({"kind": "high-fan-out"});
     let metadata = json!({});
@@ -640,9 +605,9 @@ async fn concurrent_terminal_completions_update_shared_dependents_once_without_d
     const SHARED_DEPENDENTS: usize = 16;
 
     let (pool, database) = setup_ephemeral_pool("workflow_dependency_concurrent_terminal", 8).await;
-    record_postgres_server_version(&pool, "workflow dependency concurrent terminal").await;
+    assert_postgres_18(&pool, "workflow dependency concurrent terminal").await;
     let job_type = JobType::new("jobs.test.workflow_dependency_concurrent_terminal");
-    register_job_definition(&pool, job_type).await;
+    register_test_job_definition(&pool, job_type.as_str()).await;
 
     let payload = json!({"kind": "concurrent-terminal"});
     let metadata = json!({});
