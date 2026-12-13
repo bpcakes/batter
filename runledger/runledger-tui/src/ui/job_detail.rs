@@ -11,8 +11,8 @@ use runledger_postgres::jobs::{
 use crate::app::{App, JobDetailPane, JobDetailViewport};
 use crate::data::JobDetailData;
 use crate::format::{
-    format_optional_timestamp, format_timestamp, job_payload_lines, job_payload_raw_lines,
-    job_status_label, short_uuid, truncate_str,
+    format_optional_timestamp, format_timestamp, job_payload_lines, job_status_label, short_uuid,
+    truncate_str,
 };
 use crate::ui::render::{
     CellAlign, TableColumn, TableEnterAction, TableRow, TableSelection, draw_table,
@@ -379,11 +379,7 @@ fn draw_payload(
     data: &JobDetailData,
     viewport: JobDetailViewport,
 ) -> JobDetailViewport {
-    let lines = if app.payload_raw {
-        job_payload_raw_lines(&data.job.payload)
-    } else {
-        job_payload_lines(&data.job.payload)
-    };
+    let lines = job_payload_lines(&data.job.payload, app.payload_raw);
     let visible_rows = usize::from(area.height.saturating_sub(2));
     let searched: Vec<_> = lines
         .iter()

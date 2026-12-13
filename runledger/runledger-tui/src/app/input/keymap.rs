@@ -56,7 +56,7 @@ impl App {
                 Some(false)
             }
             KeyCode::Char('w') if matches!(self.current_frame.screen, Screen::Workflows) => {
-                self.begin_workflow_filter_input();
+                self.begin_type_filter_input();
                 Some(false)
             }
             KeyCode::Char(':') => {
@@ -112,26 +112,15 @@ impl App {
     }
 
     fn begin_type_filter_input(&mut self) {
-        let target = if matches!(
-            self.current_frame.screen,
-            Screen::Workflows | Screen::WorkflowDetail { .. }
-        ) {
-            FilterTarget::Workflow
-        } else {
-            FilterTarget::Job
+        let (target, filter) = match self.current_frame.screen {
+            Screen::Workflows | Screen::WorkflowDetail { .. } => {
+                (FilterTarget::Workflow, &self.workflow_type_filter)
+            }
+            _ => (FilterTarget::Job, &self.job_type_filter),
         };
-        let text = if target == FilterTarget::Workflow {
-            self.workflow_type_filter.clone().unwrap_or_default()
-        } else {
-            self.job_type_filter.clone().unwrap_or_default()
-        };
-        self.active_input = ActiveInput::Filter { target, text };
-    }
-
-    fn begin_workflow_filter_input(&mut self) {
         self.active_input = ActiveInput::Filter {
-            target: FilterTarget::Workflow,
-            text: self.workflow_type_filter.clone().unwrap_or_default(),
+            target,
+            text: filter.clone().unwrap_or_default(),
         };
     }
 
@@ -233,7 +222,7 @@ impl App {
         }
     }
 
-    fn job_detail_payload_pane_active(&self) -> bool {
+    pub(super) fn job_detail_payload_pane_active(&self) -> bool {
         matches!(
             (
                 &self.current_frame.screen,

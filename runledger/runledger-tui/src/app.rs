@@ -13,7 +13,7 @@ pub(crate) mod fetch;
 mod input;
 mod search;
 
-use self::fetch::{FetchOutcome, FetchRequest, FetchStatus};
+use self::fetch::{FetchOutcome, FetchRequest, FetchStatus, FetchedData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopScreen {
@@ -412,28 +412,24 @@ impl App {
         false
     }
 
-    pub fn push_job_detail(&mut self, job_id: Uuid) {
-        let previous = std::mem::replace(
-            &mut self.current_frame,
-            ScreenFrame::new(Screen::JobDetail { job_id }),
-        );
+    fn push_screen(&mut self, frame: ScreenFrame) {
+        let previous = std::mem::replace(&mut self.current_frame, frame);
         self.screen_stack.push(previous);
+    }
+
+    pub fn push_job_detail(&mut self, job_id: Uuid) {
+        self.push_screen(ScreenFrame::new(Screen::JobDetail { job_id }));
         self.job_detail = None;
     }
 
     pub fn push_workflow_detail(&mut self, run_id: Uuid) {
-        let next_state = ViewState {
-            list_selection: 0,
-            ..self.current_frame.state
-        };
-        let previous = std::mem::replace(
-            &mut self.current_frame,
-            ScreenFrame {
-                screen: Screen::WorkflowDetail { run_id },
-                state: next_state,
+        self.push_screen(ScreenFrame {
+            screen: Screen::WorkflowDetail { run_id },
+            state: ViewState {
+                list_selection: 0,
+                ..self.current_frame.state
             },
-        );
-        self.screen_stack.push(previous);
+        });
         self.workflow_detail = None;
     }
 
@@ -492,64 +488,42 @@ impl App {
 
     pub(crate) fn apply_fetch(&mut self, outcome: FetchOutcome) -> bool {
         let refreshed = match outcome {
-            FetchOutcome::Dashboard(Ok(data)) => {
-                self.dashboard = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::Jobs(Ok(data)) => {
-                self.jobs = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::JobDetail(Ok(data)) if matches!(&self.current_frame.screen, Screen::JobDetail { job_id } if *job_id == data.job.id) =>
-            {
-                self.job_detail = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::Workflows(Ok(data)) => {
-                self.workflows = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::WorkflowDetail(Ok(data))
-                if matches!(
-                    &self.current_frame.screen,
-                    Screen::WorkflowDetail { run_id } if *run_id == data.run.id
-                ) =>
-            {
-                self.workflow_detail = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::Definitions(Ok(data)) => {
-                self.definitions = Some(*data);
-                self.last_error = None;
-                true
-            }
-            FetchOutcome::Dashboard(Err(e))
-            | FetchOutcome::Jobs(Err(e))
-            | FetchOutcome::JobDetail(Err(e))
-            | FetchOutcome::Workflows(Err(e))
-            | FetchOutcome::WorkflowDetail(Err(e))
-            | FetchOutcome::Definitions(Err(e)) => {
-                self.last_error = Some(e);
+            Ok(data) => self.update_cache(data),
+            Err(error) => {
+                self.last_error = Some(error);
                 false
             }
-            _ => false,
         };
         self.clamp_selection();
         refreshed
     }
 
-    pub(super) fn clamp_selection(&mut self) {
-        let len = self.list_len();
-        if len == 0 {
-            self.current_frame.state.list_selection = 0;
-        } else if self.current_frame.state.list_selection >= len {
-            self.current_frame.state.list_selection = len - 1;
+    fn update_cache(&mut self, data: FetchedData) -> bool {
+        match (&self.current_frame.screen, data) {
+            (_, FetchedData::Dashboard(data)) => self.dashboard = Some(*data),
+            (_, FetchedData::Jobs(data)) => self.jobs = Some(*data),
+            (_, FetchedData::Workflows(data)) => self.workflows = Some(*data),
+            (_, FetchedData::Definitions(data)) => self.definitions = Some(*data),
+            (Screen::JobDetail { job_id }, FetchedData::JobDetail(data))
+                if *job_id == data.job.id =>
+            {
+                self.job_detail = Some(*data);
+            }
+            (Screen::WorkflowDetail { run_id }, FetchedData::WorkflowDetail(data))
+                if *run_id == data.run.id =>
+            {
+                self.workflow_detail = Some(*data);
+            }
+            (_, FetchedData::JobDetail(_) | FetchedData::WorkflowDetail(_)) => return false,
         }
+        self.last_error = None;
+        true
+    }
+
+    pub(super) fn clamp_selection(&mut self) {
+        let last = self.list_len().saturating_sub(1);
+        let selected = &mut self.current_frame.state.list_selection;
+        *selected = (*selected).min(last);
     }
 }
 
@@ -728,6 +702,26 @@ mod tests {
         app.definitions = Some(DefinitionsData {
             definitions: Vec::new(),
         });
+    }
+
+    #[test]
+    fn only_a_matching_detail_refresh_clears_the_previous_error() {
+        let mut app = test_app();
+        let current = workflow_detail_with_step(None);
+        let run_id = current.run.id;
+        app.push_workflow_detail(run_id);
+        assert!(!app.apply_fetch(Err("offline".to_owned())));
+        app.current_frame.state.list_selection = 9;
+
+        let stale = workflow_detail_with_step(None);
+        assert!(!app.apply_fetch(Ok(FetchedData::WorkflowDetail(Box::new(stale)))));
+        assert_eq!(app.last_error.as_deref(), Some("offline"));
+        assert_eq!(app.current_frame.state.list_selection, 0);
+        assert!(app.workflow_detail.is_none());
+
+        assert!(app.apply_fetch(Ok(FetchedData::WorkflowDetail(Box::new(current)))));
+        assert_eq!(app.last_error, None);
+        assert_eq!(app.workflow_detail.expect("current run").run.id, run_id);
     }
 
     #[test]

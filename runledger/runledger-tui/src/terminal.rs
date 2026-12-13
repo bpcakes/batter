@@ -183,13 +183,14 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::app::fetch::FetchedData;
     use crate::data::JobsData;
     use crate::test_support::{key, test_app};
 
     fn error_result(generation: u64, duration: Duration) -> FetchResult {
         FetchResult {
             generation,
-            outcome: FetchOutcome::Dashboard(Err("fetch failed".to_owned())),
+            outcome: Err("fetch failed".to_owned()),
             duration,
         }
     }
@@ -197,7 +198,7 @@ mod tests {
     fn success_result(generation: u64, duration: Duration) -> FetchResult {
         FetchResult {
             generation,
-            outcome: FetchOutcome::Jobs(Ok(Box::new(JobsData { jobs: Vec::new() }))),
+            outcome: Ok(FetchedData::Jobs(Box::new(JobsData { jobs: Vec::new() }))),
             duration,
         }
     }
