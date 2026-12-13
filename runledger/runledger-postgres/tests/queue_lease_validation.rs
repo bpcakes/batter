@@ -147,6 +147,26 @@ async fn claim_entrypoints_reject_non_positive_lease_duration_without_mutating_p
 }
 
 #[tokio::test]
+async fn empty_type_filters_validate_the_lease_but_do_not_acquire_a_connection() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+
+    for result in [
+        claim_jobs_for_types(&pool, "worker", 0, 1, &[]).await,
+        claim_prestart_jobs_for_types(&pool, "worker", -1, 1, &[]).await,
+    ] {
+        assert_invalid_lease_duration_error(result.expect_err("invalid lease"));
+    }
+    for result in [
+        claim_jobs_for_types(&pool, "worker", 30, 1, &[]).await,
+        claim_prestart_jobs_for_types(&pool, "worker", 30, 1, &[]).await,
+    ] {
+        assert!(result.expect("no connection needed").is_empty());
+    }
+}
+
+#[tokio::test]
 async fn claim_rolls_back_all_phase_writes_when_event_recording_fails() {
     let (pool, database) = setup_ephemeral_pool("postgres_claim_transaction_rollback", 4).await;
     register_test_job_definition(&pool, JOB_TYPE).await;
