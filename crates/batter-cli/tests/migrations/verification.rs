@@ -44,6 +44,18 @@ fn valid_ancestor_must_match_the_pack_membership() {
 }
 
 #[test]
+fn pack_cannot_claim_an_older_release_than_its_members() {
+    let dir = repo();
+    let root = dir.path();
+    fs::write(root.join("migrations/11_b.sql"), "select 'c';").unwrap();
+    commit(root);
+    git(root, &["tag", "-f", "published"]);
+    let before_11 = git(root, &["rev-parse", "HEAD^"]);
+    misattribute(root, &before_11);
+    rejected(root, COMMITTED, "pack contains files absent from release");
+}
+
+#[test]
 fn deleting_reader_inventory_cannot_turn_an_adopted_bundle_into_a_legacy_one() {
     let dir = repo();
     let root = dir.path();

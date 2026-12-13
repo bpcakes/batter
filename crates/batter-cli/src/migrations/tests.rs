@@ -1,4 +1,4 @@
-use super::{discard_verified, retire_loose, write_sql};
+use super::{discard_verified, publish, retire_loose, write_sql};
 use crate::private_directory;
 use batter_migrations::Catalog;
 use std::{fs, io};
@@ -25,6 +25,47 @@ fn changed_file_claimed_before_comparison_survives_cleanup() -> anyhow::Result<(
         "{err}"
     );
     assert_eq!(fs::read(saved)?, b"SELECT 2;", "retain the replacement");
+    Ok(())
+}
+
+#[test]
+fn pack_published_after_loading_stops_a_stale_packer() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let root = parent.path().join("migrations");
+    let release = parent.path().join("release");
+    for bundle in [&root, &release] {
+        fs::create_dir(bundle)?;
+        Catalog::init(bundle)?;
+        fs::write(bundle.join("1_initial.sql"), b"SELECT 1;")?;
+    }
+    fs::write(root.join("2_next.sql"), b"SELECT 2;")?;
+    let original = Catalog::load(&root)?;
+    let stale = original.prepare_pack(&original, &"2".repeat(40))?;
+    let concurrent = original.prepare_pack(&Catalog::load(&release)?, &"1".repeat(40))?;
+    fs::remove_dir_all(release)?;
+    publish(&root, &original, &concurrent)?;
+
+    let err = publish(&root, &original, &stale).expect_err("stale inventory");
+    assert!(
+        err.to_string().contains("inventory changed during packing"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(root.join("history.json"))?,
+        concurrent.inventory,
+        "keep the concurrent inventory"
+    );
+    assert_eq!(
+        Catalog::load(&root)?.packs(),
+        [concurrent.pack],
+        "publish no second pack"
+    );
+    assert_eq!(
+        fs::read(root.join("2_next.sql"))?,
+        b"SELECT 2;",
+        "keep loose"
+    );
+    assert_eq!(fs::read_dir(parent.path())?.count(), 1, "leave no staging");
     Ok(())
 }
 
