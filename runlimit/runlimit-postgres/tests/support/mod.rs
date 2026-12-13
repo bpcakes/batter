@@ -13,7 +13,7 @@ use std::{
 };
 
 use runlimit_core::{RateLimitPolicy, SubjectKey};
-use runlimit_postgres::PostgresSchema;
+use runlimit_postgres::{PostgresLimiter, PostgresSchema, attempts::PostgresAttemptLimiter};
 use sqlx::{
     AssertSqlSafe, PgPool,
     error::DatabaseError,
@@ -114,6 +114,14 @@ impl IsolatedSchema {
 
     pub fn limiter_schema(&self) -> PostgresSchema {
         PostgresSchema::new(self.schema.clone()).expect("fixture schema names are valid")
+    }
+
+    pub fn fixed_window_limiter(&self) -> PostgresLimiter {
+        PostgresLimiter::new(self.pool.clone(), self.limiter_schema())
+    }
+
+    pub fn attempt_limiter(&self) -> PostgresAttemptLimiter {
+        PostgresAttemptLimiter::new(self.pool.clone(), self.limiter_schema())
     }
 
     pub async fn additional_pool(&mut self, maximum_connections: u32) -> PgPool {

@@ -1,12 +1,9 @@
 use super::{database, policy, receipt};
 use runlimit_core::{
-    BatchDecisionView, Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId, SubjectKey,
+    BatchDecisionView, Check, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey,
     attempts::{AttemptCompletionResult, AttemptOutcome},
 };
-use runlimit_postgres::{
-    BatchCheckError, CheckError, PostgresAdmissionLimit, PostgresLimiter,
-    attempts::PostgresAttemptLimiter,
-};
+use runlimit_postgres::{BatchCheckError, CheckError, PostgresAdmissionLimit, PostgresLimiter};
 use std::{
     future::Future,
     pin::pin,
@@ -23,14 +20,12 @@ async fn pool_wait_holds_shared_admission_but_allows_completion_and_cleanup() {
     let fixed =
         PostgresLimiter::new(pool.clone(), db.limiter_schema()).with_admission_limit(limit.clone());
     fixed.migrate().await.unwrap();
-    let cleaner = PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
+    let cleaner = db
+        .fixed_window_limiter()
         .with_admission_limit(limit.clone());
-    let attempts = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
-        .with_admission_limit(limit);
+    let attempts = db.attempt_limiter().with_admission_limit(limit);
     let attempt_policy = policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&attempt_policy, "user");
+    let subject = super::user(&attempt_policy);
     let reservation = receipt(attempts.admit(subject).await.unwrap());
     let quota = FixedWindowPolicy::new(
         PolicyId::new("quota").unwrap(),

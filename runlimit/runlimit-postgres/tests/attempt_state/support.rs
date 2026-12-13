@@ -7,7 +7,6 @@ use runlimit_core::{
     },
 };
 use runlimit_memory::Clock;
-use runlimit_postgres::attempts::PostgresAttemptLimiter;
 use std::{
     ops::Deref,
     sync::{
@@ -108,10 +107,7 @@ impl Deref for Database {
 impl Database {
     pub async fn new() -> Self {
         let schema = IsolatedSchema::create("attempt_state", 2).await;
-        PostgresAttemptLimiter::new(schema.pool.clone(), schema.limiter_schema())
-            .migrate()
-            .await
-            .unwrap();
+        schema.attempt_limiter().migrate().await.unwrap();
         Self(schema)
     }
     pub async fn advance(&self, minutes: i64) {

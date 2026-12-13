@@ -1,8 +1,8 @@
-use std::{fmt, future::Future, sync::Arc};
+use std::future::Future;
 
 use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra};
 use sqlx::{
-    PgPool, Row,
+    Row,
     migrate::Migrator,
     postgres::PgRow,
     types::chrono::{DateTime, Utc},
@@ -10,7 +10,7 @@ use sqlx::{
 
 use crate::{
     BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
-    PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
+    PostgresConfig,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
@@ -26,7 +26,7 @@ use crate::{
 ///
 /// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
 /// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
+/// their [`crate::PostgresSchema`], then `pg_temp` (for example
 /// `SET search_path = "quotas", pg_temp`), so the tables are created where
 /// they read.
 pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
@@ -43,7 +43,7 @@ pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
 ///
 /// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
 /// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
+/// their [`crate::PostgresSchema`], then `pg_temp` (for example
 /// `SET search_path = "quotas", pg_temp`), so the tables are created where
 /// they read.
 #[expect(
@@ -75,62 +75,13 @@ pub struct PostgresGcraLimiter {
     base: PgLimiterBase<dyn Observer>,
 }
 
-impl fmt::Debug for PostgresGcraLimiter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.base.fmt_debug("PostgresGcraLimiter", formatter)
-    }
-}
+crate::base::impl_limiter!(PostgresGcraLimiter, Observer);
 
 impl PostgresGcraLimiter {
-    /// Creates a limiter over the tables in `schema` with default
-    /// operational bounds. Migrate before use. Every operation runs under a
-    /// `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresGcraLimiter::new(pool)` became `PostgresGcraLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
-    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
-        Self {
-            base: PgLimiterBase::new(pool, schema),
-        }
-    }
-
-    /// Uses explicit operational bounds without changing policy semantics.
-    #[must_use]
-    pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.base.set_config(config);
-        self
-    }
-
-    /// Caps concurrent checks before pool acquisition. Saturation returns [`CheckError::Overloaded`].
-    #[must_use]
-    pub fn with_admission_limit(mut self, limit: PostgresAdmissionLimit) -> Self {
-        self.base.set_admission_limit(limit);
-        self
-    }
-
-    /// Installs a low-cardinality observer; callback panics are isolated.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.base.set_observer(observer);
-        self
-    }
-
-    /// Returns the underlying pool.
-    pub const fn pool(&self) -> &PgPool {
-        self.base.pool()
-    }
-
-    /// Returns the runtime configuration.
-    pub const fn config(&self) -> PostgresConfig {
-        self.base.config()
-    }
-
     /// Applies only the independent GCRA migrations.
     ///
     /// Every migrator sharing `SQLx` history must ignore unrelated versions.
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// The migration runs in the limiter's [`crate::PostgresSchema`] on one
     /// connection pinned to it, which is always closed afterwards.
     ///
     /// # Errors
@@ -147,7 +98,7 @@ impl PostgresGcraLimiter {
     /// Checks and consumes one GCRA quota. Denials consume nothing.
     ///
     /// # Errors
-    /// If the configured [`PostgresAdmissionLimit`] is full, the check returns
+    /// If the configured [`crate::PostgresAdmissionLimit`] is full, the check returns
     /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
     /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
     pub async fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, CheckError> {
