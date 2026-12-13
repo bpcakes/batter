@@ -1,14 +1,11 @@
-use runledger_core::jobs::{
-    JobEventType, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
-    WorkflowStepEnqueueBuilder, WorkflowType,
-};
+use runledger_core::jobs::{JobEventType, JobStatus, JobType, StepKey, WorkflowStepEnqueueBuilder};
 use runledger_postgres::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueueDisposition, JobFailureUpdate,
     JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRequeueStatePolicy,
     JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
     compare_and_requeue_job_tx, complete_job_failure_with_outcome_for_lease,
-    enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id, heartbeat_job,
-    list_job_events, list_workflow_steps, update_job_ordinary_progress,
+    enqueue_job_with_outcome_tx, get_job_by_id, heartbeat_job, list_job_events,
+    update_job_ordinary_progress,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -19,7 +16,9 @@ use tokio::time::timeout;
 
 use crate::support;
 
-use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
+use support::{
+    claim_one_job, enqueue_single_step_workflow, enqueue_test_job, register_test_job_definition,
+};
 
 const JOB_TYPE: &str = "jobs.test.compare_and_requeue";
 const KEYED_RECOVERY_IDEMPOTENCY_KEY: &str = "keyed-enqueue-recovery";
@@ -855,26 +854,10 @@ async fn workflow_managed_job_is_rejected_from_the_locked_candidate() {
     let payload = json!({"key": "workflow-job"});
     let metadata = json!({"test": "compare-and-requeue-workflow"});
     let step =
-        WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload)
-            .try_build()
-            .expect("build workflow step");
-    let workflow = WorkflowRunEnqueueBuilder::new(
-        WorkflowType::new("workflow.test.compare-and-requeue"),
-        &metadata,
-    )
-    .step(step)
-    .try_build()
-    .expect("build workflow");
-    let run = enqueue_workflow_run(&pool, &workflow)
-        .await
-        .expect("enqueue workflow");
-    let job_id = list_workflow_steps(&pool, None, run.id)
-        .await
-        .expect("list workflow steps")
-        .into_iter()
-        .next()
-        .and_then(|step| step.job_id)
-        .expect("workflow step job should be released");
+        WorkflowStepEnqueueBuilder::new(StepKey::new("step"), JobType::new(JOB_TYPE), &payload);
+    let (_, job_id) =
+        enqueue_single_step_workflow(&pool, "workflow.test.compare-and-requeue", &metadata, step)
+            .await;
     cancel_job(&pool, None, job_id, Some("cancel workflow step job"))
         .await
         .expect("cancel workflow-managed job");

@@ -3,11 +3,14 @@
     reason = "each integration-test crate uses a different subset of this shared support module"
 )]
 
-use runledger_core::jobs::{JobEventType, JobType};
+use runledger_core::jobs::{
+    JobEventType, JobType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowType,
+};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobLeaseIdentity, JobQueueRecord, claim_jobs, enqueue_job,
-    get_job_by_id, list_job_events, upsert_job_definition_tx,
+    JobDefinitionUpsert, JobEnqueue, JobLeaseIdentity, JobQueueRecord, WorkflowStepDbRecord,
+    claim_jobs, enqueue_job, enqueue_workflow_run, get_job_by_id, list_job_events,
+    list_workflow_steps, upsert_job_definition_tx,
 };
 use serde_json::Value;
 use sqlx::types::Uuid;
@@ -113,6 +116,34 @@ pub async fn enqueue_test_job(
     )
     .await
     .expect("enqueue test job")
+}
+
+pub async fn enqueue_single_step_workflow(
+    pool: &DbPool,
+    workflow_type: &str,
+    metadata: &Value,
+    step: WorkflowStepEnqueueBuilder<'_>,
+) -> (WorkflowStepDbRecord, Uuid) {
+    let step = step.try_build().expect("build workflow step");
+    let key = step.step_key();
+    let continuation = step.allows_handler_continuation();
+    let workflow = WorkflowRunEnqueueBuilder::new(WorkflowType::new(workflow_type), metadata)
+        .step(step)
+        .try_build()
+        .expect("build workflow");
+    let run = enqueue_workflow_run(pool, &workflow)
+        .await
+        .expect("enqueue workflow");
+    let [stored] = list_workflow_steps(pool, None, run.id)
+        .await
+        .expect("list workflow steps")
+        .try_into()
+        .expect("one workflow step");
+    assert_eq!(stored.workflow_run_id, run.id);
+    assert_eq!(stored.step_key.as_str(), key.as_str());
+    assert_eq!(stored.allow_handler_continuation, continuation);
+    let job_id = stored.job_id.expect("workflow step job should be released");
+    (stored, job_id)
 }
 
 pub async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
