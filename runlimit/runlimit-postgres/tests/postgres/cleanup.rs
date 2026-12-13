@@ -198,7 +198,7 @@ SELECT EXISTS (
     fixture.teardown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn pool_wait_does_not_spend_admission_or_cleanup_operation_budget() {
     let fixture = isolated_fixed_window(1).await;
@@ -229,7 +229,10 @@ async fn pool_wait_does_not_spend_admission_or_cleanup_operation_budget() {
             .await
             .is_pending()
     );
-    sleep(pool_wait).await;
+    // With the only connection held, no PostgreSQL I/O can race the virtual clock.
+    tokio::time::pause();
+    tokio::time::advance(pool_wait).await;
+    tokio::time::resume();
     drop(held_connection);
 
     let decision = tokio::time::timeout(Duration::from_secs(10), admission)
@@ -266,7 +269,9 @@ WHERE
             .await
             .is_pending()
     );
-    sleep(pool_wait).await;
+    tokio::time::pause();
+    tokio::time::advance(pool_wait).await;
+    tokio::time::resume();
     drop(held_connection);
 
     let removed = tokio::time::timeout(Duration::from_secs(10), cleanup)

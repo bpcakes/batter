@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 
+include!("../../../test-support/process/spawn.rs");
+
 const PROCESS_OWNER_LABEL: &str = "org.runledger.test-process";
 const PROCESS_OWNER_ENV: &str = "RUNLEDGER_TEST_CONTAINER_OWNER";
 const PROBE_CHILD_ENV: &str = "RUNLEDGER_TEST_CONTAINER_LIFECYCLE_PROBE";
@@ -23,8 +25,8 @@ const PROBE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
-// Each parent test starts its own PostgreSQL container. Keep those probes from
-// overwhelming a constrained shared Docker daemon in CI.
+// Only the hanging CLI probe may overlap another container. Most of its
+// lifetime is spent waiting for the optional reaper's readiness timeout.
 static LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
@@ -69,7 +71,6 @@ fn shared_container_starts_without_a_docker_cli_for_the_optional_reaper() {
 
 #[test]
 fn shared_container_starts_when_optional_reaper_cli_hangs() {
-    let _guard = lifecycle_test_guard();
     if docker_lifecycle_assertions_are_unavailable() {
         return;
     }
@@ -215,7 +216,7 @@ impl ProbeProcess {
         if let Some(docker_cli) = docker_cli {
             command.env(DOCKER_CLI_ENV, docker_cli);
         }
-        let mut child = command.spawn().expect("spawn lifecycle probe child");
+        let mut child = with_spawn_lock(|| command.spawn()).expect("spawn lifecycle probe child");
         let stdin = child.stdin.take().expect("pipe lifecycle probe stdin");
         let stdout = child.stdout.take().expect("pipe lifecycle probe stdout");
         let stderr = child.stderr.take().expect("pipe lifecycle probe stderr");
@@ -502,13 +503,13 @@ fn try_docker_output_with_timeout<const N: usize>(
     args: [&str; N],
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut child = Command::new(docker_cli())
+    let mut command = Command::new(docker_cli());
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
+        .stderr(Stdio::piped());
+    let mut child = with_spawn_lock(|| command.spawn()).map_err(|error| error.to_string())?;
     let status = wait_for_child(&mut child, timeout)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| {

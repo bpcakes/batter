@@ -8,8 +8,8 @@ use sqlx::migrate::Migrate;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::task::JoinHandle;
 
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{Harness, hold_writer_lock, sqlx_history, wait_for};
 use support::{migrate_profiled, verify_profiled};
 

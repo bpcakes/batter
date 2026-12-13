@@ -2,13 +2,9 @@
 mod counting;
 use counting::CountingHandler;
 
-#[path = "support/worker.rs"]
-mod worker_fixture;
-use self::worker_fixture::{persisted_job, worker_config};
+use crate::worker_fixture::{persisted_job, worker_config};
 
-#[path = "support/jobs.rs"]
-mod test_jobs;
-use test_jobs::{queued_job, register_jobs};
+use crate::test_jobs::{queued_job, register_jobs};
 
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
@@ -21,6 +17,7 @@ use std::time::Duration;
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobStatus, JobType};
 use runledger_postgres::jobs::{
     JobEnqueue, JobEnqueueIntent, JobEnqueueIntentStatus, enqueue_job, record_job_enqueue_intent,
+    record_job_enqueue_intent_tx,
 };
 use runledger_runtime::RuntimeLoopExit;
 use runledger_runtime::config::{IntentPromoterConfig, JobsConfig};
@@ -253,27 +250,31 @@ async fn full_intent_batches_drain_without_poll_interval_delay() {
     register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "full-batch"});
-    for index in 0..25 {
+    // Storage caps a promotion transaction at 24 even when the caller requests 1,000.
+    const FULL_BATCH: i64 = 24;
+    let mut tx = pool.begin().await.expect("begin intent setup");
+    for index in 0..=FULL_BATCH {
         let idempotency_key = format!("full-batch-{index}");
-        let outcome = record_job_enqueue_intent(
-            &pool,
+        let outcome = record_job_enqueue_intent_tx(
+            &mut tx,
             &JobEnqueueIntent::new(job_type, &payload, &idempotency_key),
         )
         .await
         .expect("record full-batch intent");
         assert_eq!(outcome.status(), JobEnqueueIntentStatus::Pending);
     }
+    tx.commit().await.expect("publish pending intents");
 
     let (registry, _) = counting_registry(job_type);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let promoter_task = tokio::spawn(run_intent_promoter_loop_with_config(
         pool.clone(),
         registry,
-        IntentPromoterConfig::new(Duration::from_secs(3), 1_000),
+        IntentPromoterConfig::new(Duration::from_secs(30), 1_000),
         shutdown_rx,
     ));
 
-    timeout(Duration::from_secs(2), async {
+    let wait_for_promotions = async |minimum: i64| {
         loop {
             let promoted = sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM job_enqueue_intents WHERE status = 'PROMOTED'",
@@ -281,14 +282,20 @@ async fn full_intent_batches_drain_without_poll_interval_delay() {
             .fetch_one(&pool)
             .await
             .expect("count promoted intents");
-            if promoted == 25 {
-                break;
+            if promoted >= minimum {
+                break promoted;
             }
             sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("a full batch must trigger an immediate follow-up pass");
+    };
+    // Measure the follow-up from the first visible commit, after the 24-row transaction.
+    timeout(Duration::from_secs(10), wait_for_promotions(FULL_BATCH))
+        .await
+        .expect("first promotion batch must commit");
+    let promoted = timeout(Duration::from_secs(2), wait_for_promotions(FULL_BATCH + 1))
+        .await
+        .expect("a full batch must trigger an immediate follow-up pass");
+    assert_eq!(promoted, FULL_BATCH + 1);
 
     shutdown_tx.send(true).expect("send promoter shutdown");
     assert_eq!(

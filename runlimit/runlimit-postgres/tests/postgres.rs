@@ -263,9 +263,10 @@ SELECT EXISTS (
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn single_quota_denial_and_anchored_reset() {
     let pool = test_pool(4).await;
-    let limiter = test_limiter(pool);
-    let policy = unique_policy("single", 2, Duration::from_millis(250));
-    let check = Check::new(key(1).bind(&policy));
+    let limiter = test_limiter(pool.clone());
+    let policy = unique_policy("single", 2, Duration::from_secs(60));
+    let subject = key(1);
+    let check = Check::new(subject.bind(&policy));
 
     let first = limiter.check(&check).await.expect("first check succeeds");
     assert!(first.permits_request());
@@ -290,7 +291,26 @@ async fn single_quota_denial_and_anchored_reset() {
     assert!(!retry_after.is_zero());
     assert!(retry_after <= policy.window().duration());
 
-    sleep(retry_after + Duration::from_millis(20)).await;
+    // Age both endpoints by the advertised wait without racing the database clock.
+    let wait = retry_after + Duration::from_millis(20);
+    let shifted = sqlx::query(
+        r"
+UPDATE runlimit_fixed_windows
+SET
+    window_started_at = window_started_at - $3::bigint * INTERVAL '1 millisecond',
+    window_expires_at = window_expires_at - $3::bigint * INTERVAL '1 millisecond'
+WHERE
+    config_fingerprint = $1
+    AND subject_key = $2
+",
+    )
+    .bind(policy.fingerprint().as_bytes().as_slice())
+    .bind(subject.as_bytes().as_slice())
+    .bind(i64::try_from(wait.as_millis()).expect("wait fits in milliseconds"))
+    .execute(&pool)
+    .await
+    .expect("age the anchored window");
+    assert_eq!(shifted.rows_affected(), 1);
     let reset = limiter
         .check(&check)
         .await

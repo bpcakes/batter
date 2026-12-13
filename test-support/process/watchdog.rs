@@ -8,6 +8,8 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(10);
 
+include!("spawn.rs");
+
 #[derive(Clone, Copy, Debug)]
 pub enum ExpectedExit {
     Success,
@@ -81,7 +83,7 @@ struct FixtureChild {
 
 impl FixtureChild {
     fn spawn(scenario: &str) -> io::Result<Self> {
-        let (input, parent_pipe) = io::pipe()?;
+        let (input, parent_pipe) = with_spawn_lock(io::pipe)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.args(launch::CHILD_ARGS).stdin(input);
         let mut child = Self::spawn_command(scenario, command, Some(parent_pipe))?;
@@ -98,14 +100,14 @@ impl FixtureChild {
         mut command: Command,
         parent_pipe: Option<io::PipeWriter>,
     ) -> io::Result<Self> {
-        let (reader, writer) = io::pipe()?;
+        let (reader, writer) = with_spawn_lock(io::pipe)?;
         command
             .env("RUST_BACKTRACE", "0")
             .stdout(writer.try_clone()?)
             .stderr(writer);
         let capture = Capture::start(reader)?;
         let started = Instant::now();
-        let spawned = command.spawn();
+        let spawned = with_spawn_lock(|| command.spawn());
         // Command retains its pipe writers after spawn, including on errors.
         // Drop it before joining the capture thread, or EOF cannot arrive.
         drop(command);

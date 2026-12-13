@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+include!("../../../test-support/process/spawn.rs");
+
 const CHILD_MODE: &str = "BATTER_PROTECTED_SIGNAL_CHILD";
 const REPEATED_CLEANUP_TOTAL: Duration = Duration::from_secs(3);
 const REPEATED_SIGNAL_DELAY: Duration = Duration::from_millis(1500);
@@ -46,12 +48,8 @@ impl ManagedSettlement for NativeReport {
 }
 
 fn cleanup_budget() -> CleanupBudget {
-    CleanupBudget::new(
-        Duration::from_secs(1),
-        Duration::from_secs(1),
-        Duration::from_secs(1),
-    )
-    .unwrap()
+    let second = Duration::from_secs(1);
+    CleanupBudget::new(second, second, second).unwrap()
 }
 
 fn context(seconds: u64) -> OperationContext {
@@ -218,11 +216,16 @@ fn configured_signals_cover_start_return_running_and_explicit_opt_out() {
     assert!(output.contains("reserved-name-rejected"), "{output:?}");
     let output = run_child_to_completion("owner-loss");
     assert!(output.contains("owner-loss-cleanup"), "{output:?}");
+}
 
-    for (first, repeated) in [("TERM", "INT"), ("INT", "TERM")] {
-        let output = run_repeated_signals_during_cleanup(first, repeated);
-        assert!(output.contains("repeat-cleanup-timed-out"), "{output:?}");
-    }
+#[test]
+fn interrupt_during_termination_cleanup_preserves_deadline() {
+    run_repeated_signals_during_cleanup("TERM", "INT");
+}
+
+#[test]
+fn termination_during_interrupt_cleanup_preserves_deadline() {
+    run_repeated_signals_during_cleanup("INT", "TERM");
 }
 
 #[test]
@@ -294,7 +297,13 @@ fn run_repeated_cleanup_child() {
                             )
                             .unwrap();
                             called.fetch_add(1, Ordering::SeqCst);
-                            *started.lock().unwrap() = Some(Instant::now());
+                            *started.lock().unwrap() =
+                                Some((Instant::now(), tokio::time::Instant::now()));
+                            // Keep the clock live for OS signal delivery. Auto-advancing
+                            // while the parent is sending the signal would race the timeout.
+                            tokio::time::pause();
+                            tokio::time::advance(REPEATED_SIGNAL_DELAY).await;
+                            tokio::time::resume();
                             println!("repeat-cleanup-started");
                             std::io::stdout().flush().unwrap();
                             tokio::select! {
@@ -303,6 +312,7 @@ fn run_repeated_cleanup_child() {
                             }
                             println!("repeat-signal-observed");
                             std::io::stdout().flush().unwrap();
+                            tokio::time::pause();
                             std::future::pending::<Result<(), batter_core::BoxError>>().await
                         });
                     println!("repeat-ready");
@@ -320,7 +330,8 @@ fn run_repeated_cleanup_child() {
         assert_eq!(report.cleanup.records.len(), 1);
         assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::TimedOut);
         assert!(!report.cleanup.is_success());
-        let elapsed = (*cleanup_started.lock().unwrap()).unwrap().elapsed();
+        let (wall, clock) = (*cleanup_started.lock().unwrap()).unwrap();
+        let elapsed = clock.elapsed().max(wall.elapsed());
         assert!(
             elapsed <= REPEATED_CLEANUP_MAX_ELAPSED,
             "cleanup exceeded its original allowance: {elapsed:?}"
@@ -574,7 +585,7 @@ fn run_default_termination_child(configured: SignalConfiguration) {
 
 fn run_signaled_child(mode: &str, signal: &str, survives: SignalExpectation) -> String {
     let survives = survives == SignalExpectation::Survives;
-    let mut child = CapturedChild::spawn(mode, ChildInput::Piped);
+    let child = CapturedChild::spawn(mode, ChildInput::Piped);
     let marker_deadline = Instant::now() + Duration::from_secs(5);
     let expected = match mode {
         "running" => "running-ready",
@@ -598,13 +609,7 @@ fn run_signaled_child(mode: &str, signal: &str, survives: SignalExpectation) -> 
             }
         }
     }
-    assert!(
-        Command::new("/bin/kill")
-            .args([format!("-{signal}"), child.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    let mut child = send_signal(child, signal);
     let release_error = survives
         .then(|| child.child.stdin.take().unwrap().write_all(b"x").err())
         .flatten();
@@ -635,12 +640,11 @@ fn run_signaled_child(mode: &str, signal: &str, survives: SignalExpectation) -> 
     output.stdout
 }
 
-fn run_repeated_signals_during_cleanup(first: &str, repeated: &str) -> String {
+fn run_repeated_signals_during_cleanup(first: &str, repeated: &str) {
     let child = CapturedChild::spawn("repeat-cleanup", ChildInput::Null);
     let child = wait_for_child_marker(child, "repeat-ready");
     let child = send_signal(child, first);
     let child = wait_for_child_marker(child, "repeat-cleanup-started");
-    std::thread::sleep(REPEATED_SIGNAL_DELAY);
     let child = send_signal(child, repeated);
     let child = wait_for_child_marker(child, "repeat-signal-observed");
     let output = child.finish(Instant::now() + Duration::from_secs(5));
@@ -655,7 +659,8 @@ fn run_repeated_signals_during_cleanup(first: &str, repeated: &str) -> String {
         output.stdout,
         output.stderr
     );
-    output.stdout
+    let stdout = output.stdout;
+    assert!(stdout.contains("repeat-cleanup-timed-out"), "{stdout:?}");
 }
 
 fn wait_for_child_marker(child: CapturedChild, expected: &str) -> CapturedChild {
@@ -739,7 +744,7 @@ impl CapturedChild {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
+        let mut child = with_spawn_lock(|| command.spawn()).unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (line_tx, lines) = mpsc::channel();

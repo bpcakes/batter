@@ -28,6 +28,14 @@ def eligible(path: Path, root: Path) -> bool:
     named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
     if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
         return True
+    if (
+        len(relative.parts) >= 2
+        and relative.parts[-2] == "history"
+        and path.name.endswith(".tar.zst")
+    ):
+        inventory = path.parent.parent / "history.json"
+        if not inventory.is_symlink() and inventory.is_file():
+            return True
     return path.name != "SHA256SUMS" and (path.suffix in allowed or path.name in named)
 
 

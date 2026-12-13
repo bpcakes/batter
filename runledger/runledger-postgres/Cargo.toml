@@ -1,4 +1,6 @@
 [package]
+# Group related cases so each binary can share its Postgres server and sealed templates.
+autotests = false
 publish = ["crates-io"]
 name = "runledger-postgres"
 version = "0.13.0"
@@ -50,3 +52,30 @@ tracing = { workspace = true }
 static_assertions = "1.1.0"
 runledger-test-support = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "test-util"] }
+
+[[test]]
+name = "intents"
+
+[[test]]
+name = "jobs"
+
+[[test]]
+name = "migrations"
+
+[[test]]
+name = "online_migrations"
+
+[[test]]
+name = "online_recovery"
+
+[[test]]
+name = "queue"
+
+[[test]]
+name = "transactions"
+
+[[test]]
+name = "workflow_results"
+
+[[test]]
+name = "workflows"

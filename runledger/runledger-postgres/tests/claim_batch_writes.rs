@@ -10,7 +10,7 @@ use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 
-mod support;
+use crate::support;
 
 const JOB_TYPE: &str = "jobs.test.claim_batch";
 const WORKER: &str = "claim-batch-worker";

@@ -70,3 +70,71 @@ class WorkspaceContractTests(unittest.TestCase):
             put(inventory, json.dumps({"old.sql": "different-digest"}))
             errors = history_errors(repo, "HEAD")
             self.assertEqual({line.split(":")[0] for line in errors}, {*names, inventory})
+
+    def test_adopted_bundles_delegate_history_changes_to_catalog_verifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+            def put(name, data):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data)
+                return path
+
+            git("init", "-q")
+            put("runledger/migrations/1_init.sql", "SELECT 1;\n")
+            put("examples/app/migrations/1_init.sql", "SELECT 1;\n")
+            put("examples/app/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
+            pack_name = "examples/app/migrations/history/" + "a" * 64 + ".tar.zst"
+            put(pack_name, "pack-bytes")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@localhost",
+                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
+
+            calls = []
+
+            def accept(root, bundle, base):
+                calls.append((bundle.as_posix(), base))
+                return None
+
+            put("examples/app/migrations/2_next.sql", "SELECT 2;\n")
+            self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+            self.assertEqual(calls, [])
+
+            (repo / "examples/app/migrations/1_init.sql").unlink()
+            put("examples/app/migrations/history.json", json.dumps({"format": 1, "packs": [{"files": 1}]}) + "\n")
+            self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+            self.assertEqual(calls, [("examples/app/migrations", "HEAD")])
+
+            calls.clear()
+            errors = history_errors(
+                repo,
+                "HEAD",
+                verify_adopted=lambda root, bundle, base: f"{bundle.as_posix()}: mismatch",
+            )
+            self.assertEqual(errors, ["examples/app/migrations: mismatch"])
+
+            git("checkout", "--", "examples/app/migrations")
+            put(pack_name, "tampered")
+            self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+            self.assertEqual(calls, [("examples/app/migrations", "HEAD")])
+
+            calls.clear()
+            git("checkout", "--", "examples/app/migrations")
+            (repo / "examples/app/migrations/history.json").unlink()
+            self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+            self.assertEqual(calls, [("examples/app/migrations", "HEAD")])
+
+            calls.clear()
+            git("checkout", "--", "examples/app/migrations")
+            (repo / "runledger/migrations/1_init.sql").unlink()
+            put("runledger/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
+            errors = history_errors(
+                repo,
+                "HEAD",
+                verify_adopted=lambda root, bundle, base: f"{bundle.as_posix()}: missing 1_init.sql",
+            )
+            self.assertEqual(errors, ["runledger/migrations: missing 1_init.sql"])

@@ -18,19 +18,16 @@ use sqlx::types::Uuid;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::support::{external_step, gate_success, query_error_code, register_job_definition};
 use runledger_test_support::{
     EphemeralDatabase, setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
     teardown_ephemeral_pool,
 };
-use support::{external_step, gate_success, query_error_code, register_job_definition};
 
-mod support;
-#[path = "support/workflow_locks.rs"]
-mod workflow_locks;
-use workflow_locks::{await_spawned_task, setup_case, spawn_cancel, wait_for_lock_activity};
-#[path = "support/transactions.rs"]
-mod transactions;
-use transactions::{hold_release_lock, repeatable_read};
+use crate::transactions::{hold_release_lock, repeatable_read};
+use crate::workflow_locks::{
+    self, await_spawned_task, setup_case, spawn_cancel, wait_for_lock_activity,
+};
 
 async fn hold_job(pool: &sqlx::PgPool, job_id: Uuid) -> DbTx<'static> {
     let mut tx = pool.begin().await.expect("begin held job tx");

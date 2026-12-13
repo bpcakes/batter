@@ -2,9 +2,13 @@ use super::*;
 use std::process::Stdio;
 
 fn unlaunched_child() -> FixtureChild {
-    let (input, parent_pipe) = io::pipe().unwrap();
+    unlaunched_with_args(launch::CHILD_ARGS)
+}
+
+fn unlaunched_with_args(args: &[&str]) -> FixtureChild {
+    let (input, parent_pipe) = with_spawn_lock(io::pipe).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(launch::CHILD_ARGS).stdin(input);
+    command.args(args).stdin(input);
     FixtureChild::spawn_command("unlaunched", command, Some(parent_pipe)).unwrap()
 }
 
@@ -36,27 +40,34 @@ fn startup_polled_after_the_child_panic_reaches_final_validation() {
 
 #[test]
 fn blocked_runtime_wait_uses_the_captured_drain_deadline() {
-    for scenario in ["blocked-current-thread", "blocked-request-failure"] {
-        let mut child = FixtureChild::spawn(scenario).unwrap();
-        let started = child.started;
-        let run = child.wait_for_scenario().unwrap();
-        let drain = run.output.observed("drain-requested").unwrap();
-        assert_eq!(
-            started + run.deadline_after_start,
-            drain + OBSERVATION_LIMIT,
-            "{run:?}"
-        );
-        assert!(killed_status(run.status), "{run:?}");
-        assert!(
-            run.kill_requested_at
-                .is_some_and(|at| at >= run.deadline_after_start),
-            "{run:?}"
-        );
-        assert!(
-            run.kill_requested_at.unwrap() < run.deadline_after_start + OBSERVATION_LIMIT,
-            "watchdog kill was late: {run:?}"
-        );
-    }
+    assert_drain_deadline("blocked-current-thread");
+}
+
+#[test]
+fn blocked_request_failure_uses_the_captured_drain_deadline() {
+    assert_drain_deadline("blocked-request-failure");
+}
+
+fn assert_drain_deadline(scenario: &str) {
+    let mut child = FixtureChild::spawn(scenario).unwrap();
+    let started = child.started;
+    let run = child.wait_for_scenario().unwrap();
+    let drain = run.output.observed("drain-requested").unwrap();
+    assert_eq!(
+        started + run.deadline_after_start,
+        drain + OBSERVATION_LIMIT,
+        "{run:?}"
+    );
+    assert!(killed_status(run.status), "{run:?}");
+    assert!(
+        run.kill_requested_at
+            .is_some_and(|at| at >= run.deadline_after_start),
+        "{run:?}"
+    );
+    assert!(
+        run.kill_requested_at.unwrap() < run.deadline_after_start + OBSERVATION_LIMIT,
+        "watchdog kill was late: {run:?}"
+    );
 }
 
 #[test]
@@ -124,17 +135,38 @@ fn parent_pipe_closure_ends_blocked_runtime_without_cleanup() {
         .unwrap();
 }
 
+const PROBE_LIMIT: Duration = Duration::from_secs(2);
+const PROBE_ARGS: &[&str] = &[
+    "--exact",
+    "watchdog::tests::emergency_child_fixture",
+    "--nocapture",
+    "--test-threads=1",
+];
+
+#[test]
+fn emergency_child_fixture() {
+    if let Some(scenario) = launch::scenario_with_deadline(PROBE_ARGS, PROBE_LIMIT) {
+        super::super::fixture::run(&scenario);
+    }
+}
+
 #[test]
 fn emergency_deadline_covers_blocked_work_and_incomplete_launch() {
-    let mut blocked = FixtureChild::spawn("stuck-before-runtime").unwrap();
-    let mut unlaunched = unlaunched_child();
+    let mut blocked = unlaunched_with_args(PROBE_ARGS);
+    writeln!(
+        blocked.parent_pipe.as_mut().unwrap(),
+        "batter-fixture-v1 {} stuck-before-runtime",
+        blocked.child.id()
+    )
+    .unwrap();
+    let mut unlaunched = unlaunched_with_args(PROBE_ARGS);
     blocked.wait_for_event("fixture-entered");
     let entered = blocked
         .capture
         .snapshot()
         .observed("fixture-entered")
         .unwrap();
-    let exit_after_arming = launch::EMERGENCY_LIMIT + EXIT_LIMIT;
+    let exit_after_arming = PROBE_LIMIT + EXIT_LIMIT;
     let guards = [
         entered.duration_since(blocked.started) + exit_after_arming,
         super::super::timing::STARTUP_LIMIT + exit_after_arming,
@@ -143,7 +175,7 @@ fn emergency_deadline_covers_blocked_work_and_incomplete_launch() {
         let run = child.wait(guard).unwrap();
         run.validate(ExpectedExit::Code(launch::EMERGENCY_DEADLINE), &[], &[])
             .unwrap();
-        assert!(run.elapsed >= launch::EMERGENCY_LIMIT, "{run:?}");
+        assert!(run.elapsed >= PROBE_LIMIT, "{run:?}");
         assert!(child.parent_pipe.is_some());
     }
     assert!(
@@ -206,8 +238,8 @@ fn natural_exits_remain_distinct_after_a_later_kill_request() {
     // Force the exit-before-kill interleaving without relying on scheduling a
     // process inside the 10 ms polling window. Kill must preserve these reaped
     // OS statuses even after the normal watchdog deadline has elapsed.
-    std::thread::sleep(EXIT_LIMIT.saturating_sub(failure.started.elapsed()));
     for (child, code) in [(&mut success, 0), (&mut failure, 7)] {
+        child.started = Instant::now() - EXIT_LIMIT;
         assert_eq!(child.kill_and_reap().unwrap().code(), Some(code));
         let run = child.wait(EXIT_LIMIT).unwrap();
         assert!(run.kill_requested() && run.elapsed >= EXIT_LIMIT, "{run:?}");
@@ -245,7 +277,7 @@ fn watchdog_rejects_a_kill_before_its_deadline() {
 fn watchdog_rejects_a_kill_before_an_extended_observation_deadline() {
     let mut child = FixtureChild::spawn("stuck-before-runtime").unwrap();
     child.wait_for_event("fixture-entered");
-    std::thread::sleep(EXIT_LIMIT.saturating_sub(child.started.elapsed()));
+    child.started = Instant::now() - EXIT_LIMIT;
     child.kill_and_reap().unwrap();
     let deadline = EXIT_LIMIT + OBSERVATION_LIMIT;
     let run = child.wait(deadline).unwrap();

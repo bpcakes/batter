@@ -7,7 +7,7 @@ use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_
 use serde_json::json;
 use sqlx::types::Uuid;
 
-mod support;
+use crate::support;
 
 const JOB_TYPE: &str = "jobs.test.read_scope";
 

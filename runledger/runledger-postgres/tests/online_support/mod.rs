@@ -11,7 +11,8 @@ use runledger_postgres::{
     SchemaCompatibilityError,
 };
 use runledger_test_support::{
-    EphemeralDatabase, setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool,
+    EphemeralDatabase, setup_ephemeral_pool_through, setup_unmigrated_ephemeral_pool,
+    teardown_ephemeral_pool,
 };
 use sqlx::migrate::Migrate;
 use sqlx::{Connection, PgPool, Row};
@@ -36,6 +37,11 @@ pub struct Harness {
 impl Harness {
     pub async fn fresh(prefix: &str) -> Self {
         let (pool, database) = setup_unmigrated_ephemeral_pool(prefix, 4).await;
+        Self { pool, database }
+    }
+
+    pub async fn through(prefix: &str, version: i64) -> Self {
+        let (pool, database) = setup_ephemeral_pool_through(prefix, 4, version).await;
         Self { pool, database }
     }
 

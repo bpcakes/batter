@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Enforce local native Runlimit identities, ownership and immutable import assets."""
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -152,6 +153,26 @@ def validate_published(archives, records):
                                          f'record {name} in {member.name}')
 
 
+@contextmanager
+def package_scratch(target):
+    # Cargo extracts local packages under the build directory. Only move the
+    # compiled artifacts between runs so every archive still builds in isolation.
+    cache = Path(target) / 'runlimit-package-debug'
+    with tempfile.TemporaryDirectory(prefix='runlimit-package-') as directory:
+        scratch = Path(directory)
+        artifacts = scratch / 'debug'
+        # Concurrent gates and cross-device temporary directories can run cold.
+        if cache.is_dir() and not cache.is_symlink():
+            with suppress(OSError):
+                cache.rename(artifacts)
+        try:
+            yield scratch
+        finally:
+            with suppress(OSError):
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                artifacts.rename(cache)
+
+
 def package_archives(root, directory):
     """Package and verify every native crate, returning the archives Cargo built.
 
@@ -175,9 +196,12 @@ def package_archives(root, directory):
     # against their local archives, as publishing them first would.
     packages = ['-p', 'batter-test-support', '-p', 'batter-core',
                 *(argument for suffix in NATIVE for argument in ('-p', 'runlimit-' + suffix))]
-    environment = {**os.environ, 'PWD': str(directory)}
+    environment = {**os.environ, 'PWD': str(directory), 'CARGO_BUILD_BUILD_DIR': str(directory)}
+    environment.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
+    # The all-feature metadata pass fetched the lockfile graph. Otherwise Cargo
+    # refreshes the index separately for each archive and each verification.
     for features in ([], ['--all-features']):
-        command = ['cargo', 'package', '--allow-dirty', '--locked', '--target-dir',
+        command = ['cargo', 'package', '--allow-dirty', '--locked', '--offline', '--target-dir',
                    str(directory), *features, *packages]
         result = subprocess.run(command, cwd=root, env=environment, capture_output=True,
                                 text=True)
@@ -194,6 +218,6 @@ if __name__ == '__main__':
     validate_graph(metadata, ROOT)
     validate_assets(ROOT)
     expected = json.loads((ROOT / 'runlimit' / 'upstream-assets.json').read_text())
-    with tempfile.TemporaryDirectory(prefix='runlimit-package-') as scratch:
+    with package_scratch(metadata['target_directory']) as scratch:
         validate_published(package_archives(ROOT, scratch), record_contents(ROOT, expected))
     print('Runlimit: five publishable local identities, native ownership and imported SQL/licenses verified')
