@@ -20,7 +20,6 @@ exclude = [
   "runledger/runledger-runtime/src/reaper.rs",
   "runledger/runledger-runtime/src/settlement/report.rs",
   "runledger/runledger-runtime/src/settlement.rs",
-  "runledger/runledger-runtime/src/supervisor/driver/tests.rs",
   "runledger/runledger-runtime/src/supervisor.rs",
   "runledger/runledger-runtime/src/task_group/report/tests.rs",
   "runledger/runledger-runtime/src/worker/tests/completion_and_retry.rs",
@@ -149,15 +148,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 825
-
-[[rules]]
-id = "runledger-import-24"
-category = "source"
-include = ["runledger/runledger-runtime/src/supervisor/driver/tests.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1473
 
 [[rules]]
 id = "runledger-import-25"
