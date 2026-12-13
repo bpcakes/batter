@@ -33,6 +33,116 @@ fn workflow_step_dependency_db_record_from_lookup_row(
     })
 }
 
+struct RunList<Row, Record> {
+    all: (&'static str, &'static str),
+    page: (&'static str, &'static str),
+    decode: fn(Row) -> Result<Record>,
+}
+
+macro_rules! run_list {
+    ($context:literal, $decode:path, $sql:literal $(,)?) => {
+        RunList {
+            all: ($sql, $context),
+            page: (
+                concat!($sql, "\n         LIMIT $4 OFFSET $5"),
+                concat!($context, " page"),
+            ),
+            decode: $decode,
+        }
+    };
+}
+
+impl<Row, Record> RunList<Row, Record>
+where
+    Row: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
+    async fn fetch(
+        &self,
+        pool: &DbPool,
+        scope: WorkflowRunReadScope,
+        run_id: Uuid,
+        page: Option<(i64, i64)>,
+    ) -> Result<Vec<Record>> {
+        let (sql, context) = match page {
+            Some((limit, offset)) => {
+                validate_pagination(limit, offset)?;
+                self.page
+            }
+            None => self.all,
+        };
+        let (is_admin, organization_id) = scope.visibility_predicate();
+        let query = sqlx::query_as::<_, Row>(sql)
+            .bind(run_id)
+            .bind(is_admin)
+            .bind(organization_id);
+        let query = match page {
+            Some((limit, offset)) => query.bind(limit).bind(offset),
+            None => query,
+        };
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .map_err(|error| crate::Error::from_query_sqlx_with_context(context, error))?;
+        rows.into_iter().map(self.decode).collect()
+    }
+}
+
+const STEPS: RunList<WorkflowStepRow, WorkflowStepDbRecord> = run_list!(
+    "list workflow steps",
+    WorkflowStepRow::into_record,
+    "SELECT
+            ws.id,
+            ws.workflow_run_id,
+            ws.step_key,
+            ws.execution_kind::text AS execution_kind,
+            ws.job_type,
+            ws.organization_id,
+            ws.payload,
+            ws.priority,
+            ws.max_attempts,
+            ws.timeout_seconds,
+            ws.stage,
+            ws.allow_handler_continuation,
+            ws.execution_resource_key,
+            ws.status::text AS status,
+            ws.job_id,
+            ws.released_at,
+            ws.started_at,
+            ws.finished_at,
+            ws.dependency_count_total,
+            ws.dependency_count_pending,
+            ws.dependency_count_unsatisfied,
+            ws.status_reason,
+            ws.last_error_code,
+            ws.last_error_message,
+            ws.output,
+            ws.created_at,
+            ws.updated_at
+         FROM workflow_steps ws
+         JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
+         WHERE ws.workflow_run_id = $1
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
+         ORDER BY ws.created_at ASC, ws.id ASC",
+);
+
+const DEPENDENCIES: RunList<WorkflowStepDependencyLookupRow, WorkflowStepDependencyDbRecord> = run_list!(
+    "list workflow step dependencies",
+    workflow_step_dependency_db_record_from_lookup_row,
+    "SELECT
+            wsd.workflow_run_id,
+            wsd.prerequisite_step_id,
+            wsd.dependent_step_id,
+            wsd.release_mode::text AS release_mode,
+            wsd.created_at
+         FROM workflow_step_dependencies wsd
+         JOIN workflow_runs wr ON wr.id = wsd.workflow_run_id
+         WHERE wsd.workflow_run_id = $1
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
+         ORDER BY
+           wsd.prerequisite_step_id ASC,
+           wsd.dependent_step_id ASC",
+);
+
 /// Loads a workflow run by ID, returning `None` if it is absent or outside `scope`.
 pub async fn get_workflow_run_by_id_with_scope(
     pool: &DbPool,
@@ -122,50 +232,7 @@ pub async fn list_workflow_steps_with_scope(
     scope: WorkflowRunReadScope,
     workflow_run_id: Uuid,
 ) -> Result<Vec<WorkflowStepDbRecord>> {
-    let (is_admin, organization_id) = scope.visibility_predicate();
-    let rows = sqlx::query_as::<_, WorkflowStepRow>(
-        "SELECT
-            ws.id,
-            ws.workflow_run_id,
-            ws.step_key,
-            ws.execution_kind::text AS execution_kind,
-            ws.job_type,
-            ws.organization_id,
-            ws.payload,
-            ws.priority,
-            ws.max_attempts,
-            ws.timeout_seconds,
-            ws.stage,
-            ws.allow_handler_continuation,
-            ws.execution_resource_key,
-            ws.status::text AS status,
-            ws.job_id,
-            ws.released_at,
-            ws.started_at,
-            ws.finished_at,
-            ws.dependency_count_total,
-            ws.dependency_count_pending,
-            ws.dependency_count_unsatisfied,
-            ws.status_reason,
-            ws.last_error_code,
-            ws.last_error_message,
-            ws.output,
-            ws.created_at,
-            ws.updated_at
-         FROM workflow_steps ws
-         JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
-         WHERE ws.workflow_run_id = $1
-           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
-         ORDER BY ws.created_at ASC, ws.id ASC",
-    )
-    .bind(workflow_run_id)
-    .bind(is_admin)
-    .bind(organization_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| crate::Error::from_query_sqlx_with_context("list workflow steps", error))?;
-
-    rows.into_iter().map(WorkflowStepRow::into_record).collect()
+    STEPS.fetch(pool, scope, workflow_run_id, None).await
 }
 
 /// Lists a page of workflow steps using the legacy nullable visibility scope.
@@ -197,57 +264,9 @@ pub async fn list_workflow_steps_page_with_scope(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<WorkflowStepDbRecord>> {
-    validate_pagination(limit, offset)?;
-
-    let (is_admin, organization_id) = scope.visibility_predicate();
-    let rows = sqlx::query_as::<_, WorkflowStepRow>(
-        "SELECT
-            ws.id,
-            ws.workflow_run_id,
-            ws.step_key,
-            ws.execution_kind::text AS execution_kind,
-            ws.job_type,
-            ws.organization_id,
-            ws.payload,
-            ws.priority,
-            ws.max_attempts,
-            ws.timeout_seconds,
-            ws.stage,
-            ws.allow_handler_continuation,
-            ws.execution_resource_key,
-            ws.status::text AS status,
-            ws.job_id,
-            ws.released_at,
-            ws.started_at,
-            ws.finished_at,
-            ws.dependency_count_total,
-            ws.dependency_count_pending,
-            ws.dependency_count_unsatisfied,
-            ws.status_reason,
-            ws.last_error_code,
-            ws.last_error_message,
-            ws.output,
-            ws.created_at,
-            ws.updated_at
-         FROM workflow_steps ws
-         JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
-         WHERE ws.workflow_run_id = $1
-           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
-         ORDER BY ws.created_at ASC, ws.id ASC
-         LIMIT $4 OFFSET $5",
-    )
-    .bind(workflow_run_id)
-    .bind(is_admin)
-    .bind(organization_id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| {
-        crate::Error::from_query_sqlx_with_context("list workflow steps page", error)
-    })?;
-
-    rows.into_iter().map(WorkflowStepRow::into_record).collect()
+    STEPS
+        .fetch(pool, scope, workflow_run_id, Some((limit, offset)))
+        .await
 }
 
 /// Counts workflow steps using the legacy nullable visibility scope.
@@ -473,34 +492,7 @@ pub async fn list_workflow_step_dependencies_with_scope(
     scope: WorkflowRunReadScope,
     workflow_run_id: Uuid,
 ) -> Result<Vec<WorkflowStepDependencyDbRecord>> {
-    let (is_admin, organization_id) = scope.visibility_predicate();
-    let rows = sqlx::query_as::<_, WorkflowStepDependencyLookupRow>(
-        "SELECT
-            wsd.workflow_run_id,
-            wsd.prerequisite_step_id,
-            wsd.dependent_step_id,
-            wsd.release_mode::text AS release_mode,
-            wsd.created_at
-         FROM workflow_step_dependencies wsd
-         JOIN workflow_runs wr ON wr.id = wsd.workflow_run_id
-         WHERE wsd.workflow_run_id = $1
-           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
-         ORDER BY
-           wsd.prerequisite_step_id ASC,
-           wsd.dependent_step_id ASC",
-    )
-    .bind(workflow_run_id)
-    .bind(is_admin)
-    .bind(organization_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| {
-        crate::Error::from_query_sqlx_with_context("list workflow step dependencies", error)
-    })?;
-
-    rows.into_iter()
-        .map(workflow_step_dependency_db_record_from_lookup_row)
-        .collect()
+    DEPENDENCIES.fetch(pool, scope, workflow_run_id, None).await
 }
 
 /// Lists a page of workflow step dependencies using the legacy nullable
@@ -533,39 +525,9 @@ pub async fn list_workflow_step_dependencies_page_with_scope(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<WorkflowStepDependencyDbRecord>> {
-    validate_pagination(limit, offset)?;
-
-    let (is_admin, organization_id) = scope.visibility_predicate();
-    let rows = sqlx::query_as::<_, WorkflowStepDependencyLookupRow>(
-        "SELECT
-            wsd.workflow_run_id,
-            wsd.prerequisite_step_id,
-            wsd.dependent_step_id,
-            wsd.release_mode::text AS release_mode,
-            wsd.created_at
-         FROM workflow_step_dependencies wsd
-         JOIN workflow_runs wr ON wr.id = wsd.workflow_run_id
-         WHERE wsd.workflow_run_id = $1
-           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
-         ORDER BY
-           wsd.prerequisite_step_id ASC,
-           wsd.dependent_step_id ASC
-         LIMIT $4 OFFSET $5",
-    )
-    .bind(workflow_run_id)
-    .bind(is_admin)
-    .bind(organization_id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| {
-        crate::Error::from_query_sqlx_with_context("list workflow step dependencies page", error)
-    })?;
-
-    rows.into_iter()
-        .map(workflow_step_dependency_db_record_from_lookup_row)
-        .collect()
+    DEPENDENCIES
+        .fetch(pool, scope, workflow_run_id, Some((limit, offset)))
+        .await
 }
 
 /// Counts workflow step dependencies using the legacy nullable visibility
