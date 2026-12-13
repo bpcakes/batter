@@ -3,14 +3,8 @@ use url::Url;
 
 mod public_address;
 
-/// One provider's scheme, host and port.
-///
-/// Requests built from a [`crate::Client`] can only target paths below its
-/// origin. HTTPS is the only network scheme. Plain HTTP is accepted only for a
-/// literal loopback socket address through [`Origin::loopback`], which serves
-/// local fixtures and tests and cannot leave the host.
-///
-/// `Debug` shows the scheme kind only, never the host.
+/// Validated scheme, host, and port for a single provider (HTTPS, or loopback HTTP via
+/// [`Origin::loopback`]). `Debug` prints only the scheme kind, never the host.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Origin {
     url: Url,
@@ -49,17 +43,9 @@ impl Origin {
         })
     }
 
-    /// Accept an HTTPS origin restricted to public unicast destinations.
-    ///
-    /// Rejects non-public literal IPs now and filters DNS answers immediately
-    /// before dialing, using those same addresses without a second lookup.
-    /// Local, private, shared, documentation, benchmarking, multicast and
-    /// reserved IPv4 ranges are excluded, as are special-purpose AS112 and AMT
-    /// blocks. IPv6 is limited to 2000::/3 excluding special-use 2001::/23,
-    /// documentation, 6to4 and AS112 2620:4f:8000::/48; mapped and NAT64
-    /// addresses are excluded. This conservative policy does not prove that a
-    /// remote host is trustworthy or publicly routed by the operating system.
-    /// Use [`Self::https`] for deliberately private HTTPS services.
+    /// Accept an HTTPS origin restricted to public unicast IPs, rejecting non-public literals
+    /// and filtering DNS results right before dialing without re-resolving. Excludes private,
+    /// local, multicast, NAT64, and reserved ranges; use [`Self::https`] for private hosts.
     ///
     /// ```
     /// use batter_outbound_http::{Origin, OriginError};

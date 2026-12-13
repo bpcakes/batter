@@ -18,18 +18,9 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::Instrument;
 
-/// Inert work-and-finalization specification with one original total deadline.
-///
-/// The work callback receives only its shortened context. After its future is
-/// destroyed, the library retains its complete outcome and supplies it to the
-/// finalizer. Early `?`, work cancellation and work panic cannot skip this
-/// transition. Finalization can use time saved by early work completion.
-///
-/// Dropping the running owner cancels only work; its coordinator continues
-/// finalization on the live runtime. Parent cancellation interrupts both phases,
-/// as does their own deadline. Neither factory runs when its context is already
-/// interrupted. No async-drop, remote rollback, scheduling or detached-task join
-/// guarantee is made. An outer cancelled waiter cannot claim completion.
+/// Inert work-and-finalization specification sharing one total deadline.
+/// Work receives the shortened context and its outcome passes to finalization even on error,
+/// work cancellation, or work panic; parent cancellation or deadline interrupts both phases.
 ///
 /// ```
 /// use batter_core::operation::{OperationOwner, PhasedOperation};
@@ -62,7 +53,6 @@ use tracing::Instrument;
 /// # Ok(()) }
 /// ```
 ///
-/// Work cannot access the finalization context:
 /// ```compile_fail,E0599
 /// use batter_core::operation::{OperationContext, PhasedOperation};
 /// fn invalid(parent: &OperationContext) {
@@ -71,7 +61,7 @@ use tracing::Instrument;
 ///         async |_finalization| Ok::<_, ()>(()));
 /// }
 /// ```
-/// The specification has no context accessor or separately callable finalizer:
+///
 /// ```compile_fail,E0599
 /// use batter_core::operation::{OperationContext, PhasedOperation};
 /// fn early(parent: &OperationContext) {
@@ -80,7 +70,7 @@ use tracing::Instrument;
 ///     spec.finalization();
 /// }
 /// ```
-/// A callback that retains thread-local state across an await is rejected:
+///
 /// ```compile_fail,E0277
 /// use batter_core::operation::{OperationContext, PhasedOperation};
 /// fn local(parent: &OperationContext) {
@@ -90,8 +80,6 @@ use tracing::Instrument;
 ///         async |_finalization| Ok::<_, ()>(()));
 /// }
 /// ```
-/// Captured root handles, arbitrary spawning and application policy remain the
-/// application's responsibility. [`OperationPhases`] is the weaker manual path.
 #[must_use = "start this inert specification or explicitly abandon it"]
 pub struct PhasedOperation<W, F> {
     phases: OperationPhases,
@@ -100,11 +88,8 @@ pub struct PhasedOperation<W, F> {
 }
 
 impl<W, F> PhasedOperation<W, F> {
-    /// Reserve positive finalization time and store both inert callbacks.
-    ///
-    /// # Errors
-    /// Returns a configuration error if the reserve is invalid or leaves no
-    /// work time. The absolute deadlines start here, never at first poll.
+    /// Create an inert phased operation, reserving positive finalization time from `parent`.
+    /// Absolute deadlines start now; errors if `reserve` is invalid or leaves no work time.
     pub fn new<T, E, U, G>(
         parent: &OperationContext,
         reserve: Duration,
@@ -124,17 +109,8 @@ impl<W, F> PhasedOperation<W, F> {
             .into_operation(work, finalization))
     }
 
-    /// Start one owned coordinator, without installing signal listeners.
-    ///
-    /// Reuses the command driver's phase polling, panic handling and destruction
-    /// rules. The runtime must remain alive through completion. A borrowed
-    /// waiter may be cancelled freely; dropping the owner cancels work only.
-    /// Work completion cancels its context and descendants before finalization,
-    /// whose sibling context stays live unless its parent or deadline ends it.
-    /// Cancellation does not join arbitrary tasks using those contexts.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime. Its time driver must be enabled.
+    /// Start an owned coordinator on the current Tokio runtime (panics without time driver).
+    /// Dropping the returned owner cancels only work; descendants are not joined.
     pub fn start<T, E, U, G>(self) -> RunningPhasedOperation<T, E, U, G>
     where
         W: PhaseAction<OperationContext, T, E>,
@@ -229,12 +205,8 @@ where
 }
 
 impl OperationPhases {
-    /// Transfer an existing phase pair into library-owned sequential execution.
-    ///
-    /// Use this for phases derived from a native invocation, retaining its exact
-    /// deadlines and cancellation lineage, including a zero reserve. The pair
-    /// is consumed. Previously extracted contexts remain a lower-level escape
-    /// hatch; do not extract them when choosing this protected path.
+    /// Convert an existing phase pair (including zero-reserve) into a `PhasedOperation`,
+    /// preserving its deadlines and cancellation lineage.
     ///
     /// ```
     /// use batter_core::operation::OperationOwner;

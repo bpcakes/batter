@@ -12,9 +12,7 @@ const PANICKED: &str = "panicked";
 
 const OUTCOME_VALUES: usize = OUTCOME_LABELS.len() + 1;
 
-/// Values of the `outcome` label on operation and attempt metrics: the
-/// tracing outcome spellings plus `panicked`, which distinguishes a boundary
-/// destroyed during unwinding from one abandoned by its caller.
+/// Valid `outcome` label values for operation and attempt metrics, including `panicked`.
 pub const OUTCOMES: [&str; OUTCOME_VALUES] = {
     let mut values = [PANICKED; OUTCOME_VALUES];
     let mut index = 0;
@@ -59,11 +57,8 @@ closed_domain! {
 }
 
 closed_domain! {
-    /// `decision` values for `admission="bulkhead"`. `dropped` and `panicked`
-    /// are polled `run`, `run_resolved` or `run_blocking` futures destroyed before their
-    /// decision. For `run_blocking`, `admitted` is recorded after its context
-    /// recheck, immediately before the closure is handed to Tokio, and
-    /// `cancelled`/`deadline_exceeded` include that recheck.
+    /// Valid `decision` label values for `admission="bulkhead"`, including `dropped` and
+    /// `panicked`. For `run_blocking`, recorded after the context recheck before handoff.
     pub BULKHEAD_DECISIONS, fn bulkhead(value: End<Result<(), &AdmissionError>>) {
         End::Finished(Ok(())) => "admitted",
         End::Finished(Err(AdmissionError::Overloaded)) => "overloaded",
@@ -88,9 +83,8 @@ closed_domain! {
 }
 
 closed_domain! {
-    /// `decision` values for `admission="root"`, the lifecycle gate of
-    /// [`crate::lifecycle::OperationAdmission::admit_root`]: the observed
-    /// readiness, which admits only when ready.
+    /// Valid `decision` label values for `admission="root"` in
+    /// [`crate::lifecycle::OperationAdmission::admit_root`].
     pub ROOT_DECISIONS, fn root(value: Readiness) {
         Readiness::Ready => "admitted",
         Readiness::Starting => "starting",
@@ -120,10 +114,8 @@ closed_domain! {
 }
 
 closed_domain! {
-    /// Values of the `outcome` label on [`super::CLEANUP_HOOKS`]. `abandoned`
-    /// counts a hook taken by a close driver destroyed before observing it (it
-    /// may have started); `dropped` counts registered hooks that never ran
-    /// because their stack was destroyed.
+    /// Valid `outcome` label values for [`super::CLEANUP_HOOKS`]: `abandoned` for taken
+    /// hooks whose close driver dropped, `dropped` for unclosed stacks.
     pub CLEANUP_OUTCOMES, fn cleanup(value: CleanupHook) {
         CleanupHook::Observed(CleanupOutcome::Succeeded) => "succeeded",
         CleanupHook::Observed(CleanupOutcome::Failed) => "failed",
@@ -150,9 +142,7 @@ closed_domain! {
 }
 
 closed_domain! {
-    /// Values of the `result` label on shutdown metrics: a completed report's
-    /// success, or a driver destroyed (`dropped`) or unwound (`panicked`)
-    /// before its report.
+    /// Valid `result` label values for shutdown metrics (`dropped`, `panicked`, or outcome).
     pub SHUTDOWN_RESULTS, fn shutdown_result(value: End<bool>) {
         End::Finished(true) => "success",
         End::Finished(false) => "failure",

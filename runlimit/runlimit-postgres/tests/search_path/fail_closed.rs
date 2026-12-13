@@ -30,7 +30,7 @@ async fn a_schema_public_may_create_in_fails_closed() {
     let name = unique("rl_public_create");
     administer(&admin, format!("CREATE SCHEMA {name}")).await;
     let schema = PostgresSchema::new(name.clone()).unwrap();
-    let gcra = PostgresGcraLimiter::new(admin.clone(), schema.clone()).with_config(config());
+    let gcra = PostgresGcraLimiter::new(admin.clone(), schema.clone()).with_config(test_config());
     gcra.migrate()
         .await
         .expect("migrate while PUBLIC cannot create");

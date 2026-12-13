@@ -1,65 +1,6 @@
-//! PostgreSQL limiters whose expired-row cleanup is a registered component.
-//!
-//! Native PostgreSQL storage keeps an expired counter, and its capacity slot,
-//! until a bounded `cleanup_expired` call deletes it. [`register_in`] is the
-//! canonical way to construct a supervised PostgreSQL limiter: it registers that
-//! cleanup as a periodic component through the supplied registration authority
-//! and only then returns the [`MaintainedLimiter`] the application serves with,
-//! so the protected path cannot produce a PostgreSQL limiter whose storage is
-//! never cleaned.
-//!
-//! [`crate::postgres::PostgresLimiter`] and
-//! [`crate::postgres::PostgresGcraLimiter`] remain reachable as the native,
-//! **unmaintained** low-level form. A store built from them alone keeps every
-//! expired row until its caller schedules cleanup itself, and a full capacity
-//! shard then denies new keys. Use them directly only for setup such as
-//! migration, for a finite command, or under a cleanup schedule the caller owns.
-//!
-//! # What runs
-//!
-//! Each run calls the native `cleanup_expired` once, on the limiter's own pool,
-//! login and configuration, deleting at most
-//! [`ExpiryMaintenance::maximum_rows`] expired rows. Runs follow
-//! [`batter_core::periodic`] semantics: one serial schedule, an immediate first
-//! run, missed ticks skipped, and drain observed between and during runs. Every
-//! native maintenance failure is retained as a recoverable failure and the next
-//! scheduled run still happens; maintenance never escalates to a process drain.
-//! Removed-row counts reach a native observer installed with `with_observer`.
-//!
-//! Each run's budget is derived, never chosen: the limiter's pool-acquisition
-//! timeout plus its operation timeout plus one second. Native cleanup applies
-//! both of those bounds itself, so during ordinary running a slow acquisition
-//! or statement reports its native [`MaintenanceError`] before that budget
-//! expires. An earlier startup allowance or shutdown boundary can still destroy
-//! the run before native classification; initialization expiry and stopping
-//! retain the existing [`batter_core::periodic`] outcomes instead.
-//!
-//! Every stopping class ends before finalizers run, so maintenance registered
-//! here has stopped, and an active run has been destroyed, before a pool closed
-//! by a cleanup finalizer such as `batter_sqlx::pool_in` begins to close.
-//!
-//! # Grants
-//!
-//! Maintenance runs under the limiter's login. That login needs the admission
-//! selection and the expiry-cleanup selection of its store from
-//! [`crate::grants`]: `FixedWindowAdmission` with `FixedWindowExpiryCleanup`, or
-//! `GcraAdmission` with `GcraExpiryCleanup`. Neither cleanup selection needs
-//! relation-level `SELECT`. A cleanup transaction checks its privileges even
-//! when nothing has expired, so [`PeriodicStartup::after_first_success`] withholds
-//! readiness until one cleanup has committed under that login. With
-//! [`PeriodicStartup::immediate`], a missing grant is retained only as recurring
-//! recoverable failures while the process serves.
-//!
-//! # Limits
-//!
-//! Registration proves neither that the schema is installed nor that rows were
-//! removed: cleanup is bounded per run, skips rows locked by concurrent
-//! admission, and an uncertain commit
-//! ([`MaintenanceError::may_have_removed_rows`]) may or may not have deleted
-//! rows. The row bound limits deletions, not the planner's scan cost; a forced
-//! generic plan can scan the counter table. Throughput is at most `maximum_rows`
-//! per interval. Migrations, pools
-//! and their ownership remain the application's.
+//! PostgreSQL limiters with bounded `cleanup_expired` registered via [`register_in`].
+//! Runs serially under the limiter's login using [`crate::grants`]; failures are recoverable
+//! and never trigger process drain. Pools and migrations remain caller-owned.
 //!
 //! ```no_run
 //! use batter_core::{
@@ -127,14 +68,9 @@ use std::{fmt, future::Future, num::NonZeroU32, time::Duration};
 
 const NATIVE_CLASSIFICATION_MARGIN: Duration = Duration::from_secs(1);
 
-/// A validated cleanup schedule for one maintained PostgreSQL limiter.
-///
-/// The interval, startup and stopping class mean exactly what they mean for
-/// [`PeriodicPolicy`]. The per-run budget is not a field: [`register_in`]
-/// derives it from the limiter's own native configuration.
-///
-/// A zero row bound is unrepresentable. The native call treats zero as "do
-/// nothing", which would register a schedule that never cleans.
+/// Validated periodic cleanup schedule for a maintained PostgreSQL limiter.
+/// Follows [`PeriodicPolicy`] semantics with a nonzero row bound and budget derived by
+/// [`register_in`].
 ///
 /// ```
 /// use batter_core::{
@@ -174,12 +110,8 @@ pub struct ExpiryMaintenance {
 }
 
 impl ExpiryMaintenance {
-    /// Validate a cleanup schedule.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`ConfigurationError`] as [`PeriodicPolicy::new`] for a
-    /// zero or unrepresentable interval.
+    /// Validate a cleanup schedule. Returns [`ConfigurationError`] as [`PeriodicPolicy::new`] does
+    /// for a zero or unrepresentable interval.
     pub fn new(
         interval: Duration,
         maximum_rows: NonZeroU32,
@@ -240,12 +172,7 @@ mod private {
     }
 }
 
-/// A native PostgreSQL limiter whose storage needs bounded expiry cleanup.
-///
-/// This trait is sealed. It is implemented for
-/// [`crate::postgres::PostgresLimiter`] and
-/// [`crate::postgres::PostgresGcraLimiter`], and only names which limiters
-/// [`register_in`] accepts.
+/// Sealed marker for native PostgreSQL limiters accepted by [`register_in`].
 pub trait ExpiringStore: private::Sealed + Limiter + Clone + 'static {}
 
 impl private::Sealed for PostgresLimiter {
@@ -278,16 +205,8 @@ impl private::Sealed for PostgresGcraLimiter {
 
 impl ExpiringStore for PostgresGcraLimiter {}
 
-/// A PostgreSQL limiter whose expiry cleanup is a registered periodic component.
-///
-/// Only [`register_in`] constructs it, so holding one is evidence that cleanup
-/// was registered with the same native limiter. It implements
-/// [`runlimit_core::Limiter`] by delegating each check unchanged, so it serves
-/// through [`crate::Quota::new`] and the HTTP assembly exactly as the native
-/// limiter would. Cloning shares the same storage and registered maintenance.
-///
-/// It is not evidence that maintenance is running or succeeding: read
-/// [`Self::maintenance`] or the process completion report.
+/// PostgreSQL limiter constructed by [`register_in`] with registered periodic cleanup.
+/// Delegates [`runlimit_core::Limiter`] checks; inspect [`Self::maintenance`] for run status.
 #[derive(Clone)]
 pub struct MaintainedLimiter<L> {
     limiter: L,
@@ -295,10 +214,7 @@ pub struct MaintainedLimiter<L> {
 }
 
 impl<L> MaintainedLimiter<L> {
-    /// Read-only evidence of the registered cleanup runs.
-    ///
-    /// The process completion report retains the same evidence, so reading
-    /// this is never required.
+    /// Read-only handle to the registered cleanup schedule's run evidence.
     pub fn maintenance(&self) -> &PeriodicReader {
         &self.maintenance
     }
@@ -333,15 +249,9 @@ impl<L: Limiter> Limiter for MaintainedLimiter<L> {
     }
 }
 
-/// Register a native PostgreSQL limiter's expiry cleanup and return the limiter
-/// to serve with.
-///
-/// Registration is inert and validated exactly as for
-/// [`register_periodic_in`]: an invalid or duplicate name is rejected, and
-/// nothing touches the database until the supervisor starts the component. The
-/// limiter is consumed either way. See the [module documentation](self) for
-/// what each run does, its derived budget, the grants its login needs and the
-/// low-level unmaintained form.
+/// Inertly validate and register expiry cleanup for a PostgreSQL limiter, consuming it.
+/// Returns [`RegistrationError`] on invalid or duplicate names (same as
+/// [`register_periodic_in`]).
 ///
 /// ```
 /// use batter_core::{
@@ -383,10 +293,6 @@ impl<L: Limiter> Limiter for MaintainedLimiter<L> {
 /// let _quota = Quota::new(limiter);
 /// # Ok(()) }
 /// ```
-///
-/// # Errors
-///
-/// Returns [`RegistrationError`] for an invalid or already registered name.
 pub fn register_in<T, L>(
     target: &mut T,
     name: &'static str,

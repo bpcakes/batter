@@ -5,24 +5,10 @@ use tokio::task::JoinError;
 use crate::RuntimeShutdownSignalError;
 use crate::config::JobsConfigValidationError;
 
-/// The primary retained reason a [`RuntimeShutdownReport`] is not a success.
-///
-/// This is classification for logs, alerts and process exit codes. It is not an
-/// authorization: [`RuntimeShutdownReport::classify`] can allow cleanup
-/// while this is present, and only that typed decision decides whether dependency
-/// cleanup may run. The originating report retains every other
-/// observed reason; this names one.
-///
-/// Automatic Debug and Display formatting retain the classification and safe
-/// metadata but never format join sources. A [`JoinError`] formats its panic
-/// payload, so [`Error::source`](std::error::Error::source) does not expose it
-/// either: it returns `None` for [`Self::LoopJoin`] and [`Self::DescendantJoin`],
-/// and reporters that walk the source chain stop there. Those payloads remain
-/// available only through explicit variant matching on their `source` field.
-/// [`Self::Signal`] and [`Self::LoopInvalidConfig`] still expose their sources.
-///
-/// [`RuntimeShutdownReport`]: crate::RuntimeShutdownReport
-/// [`RuntimeShutdownReport::classify`]: crate::RuntimeShutdownReport::classify
+/// Primary failure reason retained in a `RuntimeShutdownReport` for logs and exit codes; use
+/// `RuntimeShutdownReport::classify` to authorize cleanup. `Debug`, `Display`, and
+/// `Error::source` omit `JoinError` panic payloads for `LoopJoin` and `DescendantJoin`;
+/// match the variant's `source` field explicitly to inspect them.
 #[derive(Clone)]
 pub enum RuntimeShutdownFailure {
     Signal {
@@ -44,9 +30,8 @@ pub enum RuntimeShutdownFailure {
         task: &'static str,
         source: Arc<JoinError>,
     },
-    /// A native-owned descendant panicked or was cancelled unexpectedly.
-    /// `source` is reachable only by matching this variant, not through
-    /// `Error::source`.
+    /// A native-owned descendant panicked or was cancelled unexpectedly; inspect `source` by
+    /// matching this variant rather than via `Error::source`.
     DescendantJoin {
         task: &'static str,
         source: Arc<JoinError>,
@@ -63,12 +48,8 @@ pub enum RuntimeShutdownFailure {
     AbortTimeout {
         unjoined: NonZeroUsize,
     },
-    /// The budget could not be represented as a deadline, so no settlement time
-    /// was allowed. [`RuntimeShutdownReport::deadline_error`] retains the
-    /// rejected allowance. Validation at construction cannot prove that the
-    /// same duration fits a stop instant reached much later.
-    ///
-    /// [`RuntimeShutdownReport::deadline_error`]: crate::RuntimeShutdownReport::deadline_error
+    /// Shutdown budget could not form an instant when stop began, so no settlement time was
+    /// allowed; see `RuntimeShutdownReport::deadline_error` for the rejected allowance.
     UnrepresentableDeadline,
     /// The settlement owner ended before establishing a final join boundary.
     /// Retained evidence is partial and never authorizes dependency cleanup.

@@ -30,11 +30,8 @@ pub enum SchemaInitializationError {
     DefinitionCommit(#[source] sqlx::Error),
 }
 
-/// Apply both migration histories and synchronize the delivery job definition.
-///
-/// Safe to call on repeated startup. Existing operator-disabled Runledger job
-/// definitions remain disabled. Handler registration remains a separate inert
-/// runtime-composition step; this function starts no worker.
+/// Idempotently apply both migration histories and synchronize the delivery job definition.
+/// Preserves operator-disabled job definitions and starts no worker.
 pub async fn initialize_schema(
     database: &RunledgerDatabase,
 ) -> Result<(), SchemaInitializationError> {

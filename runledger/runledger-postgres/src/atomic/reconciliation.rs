@@ -3,11 +3,8 @@ use crate::{Error, PgTransactionalExecutor, QueryError, QueryErrorCategory, Resu
 use runledger_core::jobs::{JobStatus, JobTypeName};
 use sqlx::types::Uuid;
 
-/// Point-in-time evidence, not permission to submit or replay work.
-///
-/// `NotFound` also covers a different scope and expired retention. It does not
-/// establish that an earlier transaction rolled back. Reconcile business state
-/// and preserve the original idempotency request before deciding to retry.
+/// Point-in-time intent reconciliation evidence, not permission to submit or replay work.
+/// `NotFound` also covers scope mismatches or expired retention and never proves rollback.
 #[derive(Clone, Debug)]
 pub enum IntentReconciliation {
     NotFound,

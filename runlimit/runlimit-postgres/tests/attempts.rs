@@ -68,6 +68,37 @@ async fn claim_receipt(tx: &mut sqlx::PgConnection, receipt: PgAttemptReceipt) -
     claim
 }
 
+async fn begin_claim(
+    db: &IsolatedSchema,
+    limiter: &PostgresAttemptLimiter,
+    subject: AttemptSubject<'_>,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, PgAttemptClaim) {
+    let receipt = admit(limiter, subject).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    let claim = claim_receipt(&mut tx, receipt).await;
+    (tx, claim)
+}
+
+async fn assert_staged(
+    tx: &mut sqlx::PgConnection,
+    claim: PgAttemptClaim,
+    outcome: AttemptOutcome,
+) {
+    let StagedAttemptCompletion::Applied(done) =
+        low_level::finish_in(tx, claim, outcome).await.unwrap()
+    else {
+        panic!("expected {outcome:?} to be staged")
+    };
+    assert_eq!(done.outcome(), outcome);
+}
+
+async fn expire_leases<'e>(executor: impl sqlx::PgExecutor<'e>) {
+    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
+        .execute(executor)
+        .await
+        .unwrap();
+}
+
 async fn assert_busy(limiter: &PostgresAttemptLimiter, subject: AttemptSubject<'_>) {
     assert!(matches!(
         limiter.admit(subject).await.unwrap(),
@@ -186,19 +217,12 @@ async fn completion_and_application_writes_rollback_together() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = admit(&limiter, s).await;
-    let mut tx = db.pool.begin().await.unwrap();
-    let claim = claim_receipt(&mut tx, r).await;
+    let (mut tx, claim) = begin_claim(&db, &limiter, s).await;
     sqlx::query("INSERT INTO app_events VALUES(1)")
         .execute(&mut *tx)
         .await
         .unwrap();
-    assert!(matches!(
-        low_level::finish_in(&mut *tx, claim, AttemptOutcome::Failure)
-            .await
-            .unwrap(),
-        StagedAttemptCompletion::Applied(_)
-    ));
+    assert_staged(&mut tx, claim, AttemptOutcome::Failure).await;
     tx.rollback().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app_events")
@@ -219,23 +243,11 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = admit(&limiter, s).await;
-    let mut tx = db.pool.begin().await.unwrap();
-    let claim = claim_receipt(&mut tx, r).await;
-    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    assert!(matches!(
-        low_level::finish_in(&mut *tx, claim, AttemptOutcome::Success)
-            .await
-            .unwrap(),
-        StagedAttemptCompletion::Applied(_)
-    ));
+    let (mut tx, claim) = begin_claim(&db, &limiter, s).await;
+    expire_leases(&mut *tx).await;
+    assert_staged(&mut tx, claim, AttemptOutcome::Success).await;
     tx.commit().await.unwrap();
-    let r = admit(&limiter, s).await;
-    let mut tx = db.pool.begin().await.unwrap();
-    let claim = claim_receipt(&mut tx, r).await;
+    let (tx, claim) = begin_claim(&db, &limiter, s).await;
     tx.commit().await.unwrap();
     let mut other = db.pool.begin().await.unwrap();
     assert_eq!(
@@ -286,10 +298,7 @@ async fn capacity_is_bounded_and_quiet_expiry_reclaims_slots() {
         limiter.admit(second).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
     ));
-    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    expire_leases(&db.pool).await;
     drop(admit(&limiter, second).await);
     assert!(
         sqlx::query("UPDATE runlimit_attempts SET capacity_slot=65536")
@@ -351,10 +360,7 @@ async fn claim_checks_expiry_after_waiting_for_the_row_lock() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(observed_wait, "claim never waited for row lock");
-    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    expire_leases(&mut *blocker).await;
     blocker.commit().await.unwrap();
     assert!(matches!(task.await.unwrap(), PgAttemptClaimResult::Stale));
     db.teardown().await;
@@ -367,15 +373,8 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = admit(&limiter, s).await;
-    let mut tx = db.pool.begin().await.unwrap();
-    let claim = claim_receipt(&mut tx, r).await;
-    assert!(matches!(
-        low_level::finish_in(&mut *tx, claim, AttemptOutcome::Success)
-            .await
-            .unwrap(),
-        StagedAttemptCompletion::Applied(_)
-    ));
+    let (mut tx, claim) = begin_claim(&db, &limiter, s).await;
+    assert_staged(&mut tx, claim, AttemptOutcome::Success).await;
     drop(tx);
     assert_busy(&limiter, s).await;
     db.teardown().await;
@@ -539,10 +538,7 @@ async fn lowered_capacity_reclaims_expired_rows_across_denied_cleanup_batches() 
     for &subject in &subjects[..33] {
         drop(admit(&broad, subject).await);
     }
-    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    expire_leases(&db.pool).await;
     let fresh = subjects[33];
     assert!(matches!(
         narrow.admit(fresh).await.unwrap(),
@@ -619,16 +615,8 @@ async fn released_savepoint_preserves_claim_and_lock_past_admission_expiry() {
     let mut savepoint = outer.begin().await.unwrap();
     let claim = claim_receipt(&mut savepoint, r).await;
     savepoint.commit().await.unwrap();
-    sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
-        .execute(&mut *outer)
-        .await
-        .unwrap();
-    assert!(matches!(
-        low_level::finish_in(&mut *outer, claim, AttemptOutcome::Success)
-            .await
-            .unwrap(),
-        StagedAttemptCompletion::Applied(_)
-    ));
+    expire_leases(&mut *outer).await;
+    assert_staged(&mut outer, claim, AttemptOutcome::Success).await;
     outer.commit().await.unwrap();
     assert!(
         sqlx::query_scalar::<_, bool>(

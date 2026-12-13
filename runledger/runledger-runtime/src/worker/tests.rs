@@ -3,6 +3,7 @@ mod worker_fixture;
 use self::worker_fixture::{persisted_job, worker_config};
 
 use crate::test_jobs::{queued_job, register_jobs};
+use crate::test_leases::expire_job_lease;
 use std::future::pending;
 use std::sync::{
     Arc, Mutex,
@@ -134,12 +135,6 @@ struct ControlledDeadLetterFailureHandler {
     runs: Arc<AtomicUsize>,
     release: Arc<Notify>,
     dead_letter_notified: Arc<Notify>,
-}
-
-struct HangingDeadLetterFailureHandler {
-    runs: Arc<AtomicUsize>,
-    started: Arc<Notify>,
-    drops: Arc<AtomicUsize>,
 }
 
 struct HangingHandler {
@@ -439,38 +434,6 @@ impl JobHandler for ControlledDeadLetterFailureHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for HangingDeadLetterFailureHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.hanging_dead_letter_hook")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.hanging_dead_letter_hook",
-            "terminal failure for hook cancellation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        let _drop_notify = DropNotify {
-            drops: self.drops.clone(),
-        };
-        self.started.notify_one();
-        pending::<()>().await;
-    }
-}
-
-#[async_trait::async_trait]
 impl JobHandler for HangingHandler {
     fn job_type(&self) -> JobType<'static> {
         JobType::new(self.job_type_name)
@@ -658,89 +621,6 @@ impl JobLifecycleObserver for CommitCheckingSucceededObserver {
             .lock()
             .expect("committed status lock should not be poisoned") = Some(status);
         self.checked.notify_one();
-    }
-}
-
-struct TerminalHookPanicHandler {
-    runs: Arc<AtomicUsize>,
-    terminal_failures: Arc<AtomicUsize>,
-}
-
-struct TerminalHookHangHandler {
-    runs: Arc<AtomicUsize>,
-    terminal_failures: Arc<AtomicUsize>,
-}
-
-struct RetryDelayOverrideObservation {
-    status: JobStatus,
-    next_run_at: DateTime<Utc>,
-    retry_event_delay_ms: Option<i64>,
-    retry_event_requested_retry_at: Option<DateTime<Utc>>,
-    retry_event_count: usize,
-    failed_event_error_code: Option<String>,
-    attempt_outcome: Option<String>,
-    attempt_retry_delay_ms: Option<i32>,
-    default_retry_delay_ms: i32,
-    db_now_before: DateTime<Utc>,
-    db_now_after: DateTime<Utc>,
-    runs: usize,
-}
-
-#[async_trait::async_trait]
-impl JobHandler for TerminalHookHangHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.terminal_hook_hang")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.terminal_failure",
-            "terminal failure for timeout isolation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        self.terminal_failures.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for TerminalHookPanicHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.terminal_hook_panic")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(JobFailure::terminal(
-            "job.test.terminal_failure",
-            "terminal failure for panic isolation test",
-        ))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        _dead_letter: JobDeadLetterInfo,
-    ) {
-        self.terminal_failures.fetch_add(1, Ordering::SeqCst);
-        panic!("panic from worker terminal failure hook");
     }
 }
 

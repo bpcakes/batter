@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::identifiers::{JobType, StepKey, StepKeyName, WorkflowType};
 use super::super::status::JobStage;
+use super::errors::WorkflowDagValidationError;
 use super::step_validation::{DagStep, validate_dependencies, validate_step_dependency_shape};
 use super::types::{WorkflowRunEnqueue, WorkflowStepExecutionKind};
 
@@ -87,63 +88,6 @@ impl<'a> WorkflowDagStepValidationInput<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WorkflowDagValidationError {
-    EmptySteps,
-    BlankWorkflowType,
-    BlankStepKey {
-        step_index: usize,
-    },
-    BlankStepJobType {
-        step_key: String,
-    },
-    BlankIdempotencyKey,
-    BlankActiveKey,
-    /// The reusable workflow active key exceeded 512 bytes.
-    ActiveKeyTooLong,
-    BlankResultStepKey,
-    UnknownResultStepKey {
-        step_key: String,
-    },
-    NonPositiveStepMaxAttempts {
-        step_key: String,
-        max_attempts: i32,
-    },
-    NonPositiveStepTimeoutSeconds {
-        step_key: String,
-        timeout_seconds: i32,
-    },
-    /// A job step execution-resource key was blank or exceeded 512 bytes.
-    InvalidStepExecutionResourceKey {
-        step_key: String,
-    },
-    ExternalStepJobTypeNotAllowed {
-        step_key: String,
-    },
-    ExternalStepQueueSettingsNotAllowed {
-        step_key: String,
-    },
-    BlankDependencyStepKey {
-        step_key: String,
-    },
-    DuplicateStepKey {
-        step_key: String,
-    },
-    MissingDependency {
-        step_key: String,
-        prerequisite_step_key: String,
-    },
-    SelfDependency {
-        step_key: String,
-    },
-    DuplicateDependency {
-        step_key: String,
-        prerequisite_step_key: String,
-    },
-    CycleDetected,
-}
-
 fn is_acyclic(mut indegree: Vec<usize>, adjacency: &[Vec<usize>]) -> bool {
     let mut ready: VecDeque<usize> = indegree
         .iter()
@@ -166,15 +110,8 @@ fn is_acyclic(mut indegree: Vec<usize>, adjacency: &[Vec<usize>]) -> bool {
     visited == indegree.len()
 }
 
-/// Validates a workflow DAG from lightweight validation inputs.
-///
-/// This helper checks workflow shape only. It does not check whether job types
-/// have registered storage definitions or runtime handlers.
-///
-/// # Errors
-/// Returns [`WorkflowDagValidationError`] for blank identifiers, an empty step
-/// list, invalid external-step queue fields, duplicate steps, missing
-/// prerequisites, duplicate dependencies, self-dependencies, or cycles.
+/// Validates workflow DAG shape from lightweight inputs (skips job registration checks).
+/// Returns [`WorkflowDagValidationError`] on empty, invalid, missing, or cyclic graph inputs.
 pub fn validate_workflow_dag(
     workflow_type: WorkflowType<'_>,
     steps: &[WorkflowDagStepValidationInput<'_>],
@@ -295,16 +232,8 @@ pub fn validate_workflow_run_enqueue(
     Ok(())
 }
 
-/// Validates steps that are about to be appended to an existing workflow.
-///
-/// `existing_step_keys` should contain the step keys already persisted for the
-/// workflow. `new_steps` are checked for valid step enqueue fields, duplicate
-/// keys within the append batch, and collisions with existing keys.
-///
-/// # Errors
-/// Returns [`WorkflowDagValidationError`] when the append batch is empty, any new
-/// step is invalid, a new step key duplicates another new step, or a new step key
-/// already exists in the workflow.
+/// Validates `new_steps` being appended to a workflow with `existing_step_keys`.
+/// Returns [`WorkflowDagValidationError`] on empty batches, invalid steps, or duplicate keys.
 pub fn validate_workflow_step_append(
     existing_step_keys: &BTreeSet<StepKeyName>,
     new_steps: &[super::types::WorkflowStepEnqueue<'_>],

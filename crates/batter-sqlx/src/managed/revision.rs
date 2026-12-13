@@ -1,11 +1,7 @@
 use std::fmt;
 
-/// A positive application-declared release order, representable as PostgreSQL bigint.
-///
-/// Revisions order manifests for one ledger. They are not timestamps or SQLx
-/// migration versions. A changed manifest needs a higher revision, including a
-/// deliberate rollback to earlier source. Reusing a revision with different
-/// content is refused. Rust validates the number; PostgreSQL enforces ordering.
+/// Positive `i64` release order for one ledger (not a timestamp or migration version);
+/// changes and rollbacks require a strictly higher revision, enforced by PostgreSQL.
 ///
 /// ```
 /// use batter_sqlx::managed::ManagedRevision;

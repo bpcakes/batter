@@ -2,11 +2,8 @@ use std::fmt;
 
 use super::SchemaCompatibilityError;
 
-/// Both guarded index repair and its explicit rollback failed.
-///
-/// The original refusal or SQL failure and native rollback failure are retained
-/// independently. This does not prove rollback or remote connection termination.
-/// Default formatting redacts both; explicit accessors are for trusted diagnostics.
+/// Both guarded index repair and its explicit rollback failed; neither proves rollback or
+/// connection termination. Default formatting redacts both; use accessors for diagnostics.
 ///
 /// ```rust,no_run
 /// # fn inspect(error: &runledger_postgres::SchemaCompatibilityError) {

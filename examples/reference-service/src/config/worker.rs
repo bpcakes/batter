@@ -14,10 +14,8 @@ pub(super) const NAMES: &[&str] = &[
     "JOBS_REAPER_RETRY_DELAY_MS",
 ];
 
-/// Validated reference worker settings.
-///
-/// The identity is mandatory here. Offline maintenance never parses this type.
-/// Polling uses native validation and does not participate in an execution witness.
+/// Validated reference worker settings with mandatory worker identity.
+/// Excluded from offline maintenance parsing.
 #[derive(Clone)]
 pub struct WorkerSettings(JobsConfig);
 
@@ -56,12 +54,8 @@ impl WorkerSettings {
             .map_err(|e| SettingsError::new("worker", "native validation failed").with_cause(e))?;
         Ok(Self(config))
     }
-    /// Clone all eight native fields after validation during construction.
-    /// The returned native type's Debug exposes its worker identity.
-    /// This section-level probe escape hatch does not register or own native work.
-    /// A direct caller must transfer prepared work through
-    /// [`batter::runledger::register`] and observe its complete managed settlement.
-    /// The protected service path uses `PreparedServing` instead.
+    /// Clone validated worker settings (probe escape hatch; native `Debug` exposes identity).
+    /// Callers starting work must register via [`batter::runledger::register`] and settle it.
     pub fn jobs_config(&self) -> JobsConfig {
         self.0.clone()
     }

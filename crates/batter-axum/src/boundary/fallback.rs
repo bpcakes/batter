@@ -21,28 +21,9 @@ impl RenderedFallback {
 }
 
 impl HttpBoundary {
-    /// Render unmatched paths outside admission, with application status, body and headers.
-    ///
-    /// The renderer receives metadata, including the generated
-    /// [`CorrelationId`](crate::CorrelationId), but no body and none of the
-    /// private request records that
-    /// [`InProcessClient::request`](crate::InProcessClient::request) lists. It
-    /// runs synchronously
-    /// and must not block or perform business work. There is no request deadline
-    /// or streaming-body lifetime guarantee for this renderer, just as for probes.
-    ///
-    /// Only requests unmatched by all native and declared routes reach it.
-    /// Unsupported methods on a matched route remain in that route's group,
-    /// and probes retain their reserved paths. Correlation and the single
-    /// observer surround the response in every lifecycle state. Group request
-    /// and browser policies do not apply: select application response headers
-    /// here, using [`PrivateResponsePolicy::apply`](crate::browser::PrivateResponsePolicy::apply)
-    /// where appropriate. Prefix selection is application policy.
-    ///
-    /// A second renderer is rejected. Assembly also rejects a declared root or
-    /// nested [`GuardedRouter`](super::GuardedRouter) fallback when this renderer
-    /// is configured; existing guarded fallbacks keep their admission semantics.
-    /// An admitted router's own fallback remains unreachable.
+    /// Render unmatched paths outside admission, receiving request metadata (no body) and
+    /// running synchronously without blocking or deadlines. Fails if a second renderer or a
+    /// guarded fallback is configured; group policies do not apply.
     ///
     /// ```
     /// use axum::{http::StatusCode, response::IntoResponse, routing::get};

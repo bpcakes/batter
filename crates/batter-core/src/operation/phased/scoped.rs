@@ -5,13 +5,9 @@ use crate::{
 };
 use std::future::Future;
 
-/// Lower-level adapter protocol for a host-owned, borrowing invocation.
-///
-/// The host must drive both phases until completion or until its authoritative
-/// invocation ends. It must not expose independent cancellation of this driver
-/// as a protected operation. Dropping the driver cancels both contexts and
-/// destroys the current future; it does not run asynchronous finalization.
-/// Use [`super::PhasedOperation`] for independently owned application work.
+/// Lower-level adapter protocol for host-owned, borrowing phased invocations; prefer
+/// [`super::PhasedOperation`] for owned work. Dropping the driver cancels both contexts
+/// and destroys the active future without running asynchronous finalization.
 ///
 /// ```
 /// use batter_core::operation::{OperationContext, PhaseOutcome, low_level::ScopedPhases};
@@ -65,11 +61,8 @@ pub type ScopedPhaseResult<P> = Result<
     >,
 >;
 
-/// Drive a borrowing adapter protocol inside its host-owned invocation.
-///
-/// This is not an owned operation or cancellation shield. The obligations of
-/// [`ScopedPhases`] apply; a supported adapter must control this whole future.
-/// Shares owned command/phase polling, panic capture and destruction semantics.
+/// Drive a borrowing [`ScopedPhases`] protocol inside a host-owned invocation.
+/// Not an owned operation or cancellation shield; the host must control this whole future.
 pub async fn drive_phases<P: ScopedPhases>(
     phases: OperationPhases,
     driver: &mut P,

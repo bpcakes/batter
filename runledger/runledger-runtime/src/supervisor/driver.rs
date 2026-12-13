@@ -10,14 +10,8 @@ use std::{
 use tokio::sync::oneshot;
 use tracing::warn;
 
-/// Waiter for an independently owned terminal settlement operation.
-///
-/// Dropping this value requests stop on the original clock without cancelling
-/// settlement. Each completed or interrupted report is either returned to the
-/// waiter or emitted as one redacted diagnostic when its delivery is abandoned.
-/// The captured Tokio runtime must remain alive and driven for bounded settlement
-/// to execute. Owner destruction produces an interrupted report, never cleanup
-/// permission or a channel-closure panic.
+/// Waiter for bounded terminal settlement; dropping it requests stop without cancelling
+/// settlement and logs a redacted diagnostic. Keep the captured Tokio runtime driven.
 #[must_use = "await the terminal driver to inspect settlement and cleanup eligibility"]
 pub struct RuntimeShutdownDriver {
     report: oneshot::Receiver<UnobservedReport>,

@@ -19,14 +19,9 @@ pub use reconciliation::{
     RetainedIntent,
 };
 
-/// Run application writes and Runledger operations in one owned transaction.
-/// Outputs leave this runner only after acknowledged commit; rejections only
-/// after acknowledged rollback. Uncertainty retains the provisional result.
-/// Cancellation retires the connection and returns no result, not rollback proof.
-///
-/// Record intents in the initial phase, then consume it with [`PgIntentScope::queue`]
-/// before enqueueing. Direct SQL against Runledger tables is a low-level escape
-/// hatch: named operations enforce lock ordering, arbitrary SQL text cannot.
+/// Runs application writes and Runledger operations in one owned transaction.
+/// Outputs return after commit; cancellation retires the connection without rollback proof.
+/// Record intents first, then call [`PgIntentScope::queue`] before enqueueing.
 ///
 /// ```no_run
 /// # async fn example(pool: &runledger_postgres::RunledgerDatabase, intent: &runledger_postgres::jobs::JobEnqueueIntent<'_>) -> Result<(), Box<dyn std::error::Error>> {

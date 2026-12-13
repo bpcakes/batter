@@ -14,9 +14,9 @@ use sqlx::{PgPool, migrate::Migrator};
 use crate::{
     BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresAdmissionLimit,
     PostgresConfig, PostgresSchema,
+    maintenance::Maintenance,
     transaction::{
-        self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, Maintenance,
-        SchemaCheck,
+        self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, SchemaCheck,
     },
 };
 
@@ -139,10 +139,7 @@ impl<O: ?Sized> PgLimiterBase<O> {
     async fn cleanup(
         &self,
         maximum_rows: u32,
-        transaction: impl AsyncFnOnce(
-            &mut BoundedConnection<Maintenance>,
-            u32,
-        ) -> Result<u64, ConnectionOutcome<MaintenanceError>>,
+        operation: Maintenance,
     ) -> Result<u64, MaintenanceError> {
         if maximum_rows == 0 {
             return Ok(0);
@@ -150,7 +147,7 @@ impl<O: ?Sized> PgLimiterBase<O> {
         let mut connection =
             BoundedConnection::<Maintenance>::acquire(&self.pool, self.config, self.schema.clone())
                 .await?;
-        let result = transaction(&mut connection, maximum_rows).await;
+        let result = operation.run(&mut connection, maximum_rows).await;
         connection.finish(result.map(ConnectionOutcome::Reusable))
     }
 }
@@ -200,13 +197,10 @@ impl PgLimiterBase<dyn Observer> {
     pub(crate) async fn observed_cleanup(
         &self,
         maximum_rows: u32,
-        transaction: impl AsyncFnOnce(
-            &mut BoundedConnection<Maintenance>,
-            u32,
-        ) -> Result<u64, ConnectionOutcome<MaintenanceError>>,
+        operation: Maintenance,
     ) -> Result<u64, MaintenanceError> {
         let started = Instant::now();
-        let result = self.cleanup(maximum_rows, transaction).await;
+        let result = self.cleanup(maximum_rows, operation).await;
         self.observe_cleanup(maximum_rows, &result, started.elapsed());
         result
     }
@@ -266,7 +260,7 @@ impl PgLimiterBase<dyn Observer> {
 }
 
 macro_rules! impl_limiter {
-    ($limiter:ident, $observer:ident) => {
+    ($limiter:ident, $observer:ident $(, $policy:ty)?) => {
         impl std::fmt::Debug for $limiter {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 self.base.fmt_debug(stringify!($limiter), formatter)
@@ -314,6 +308,28 @@ macro_rules! impl_limiter {
                 self.base.config()
             }
         }
+
+        $(
+            impl runlimit_core::Limiter for $limiter {
+                type Policy = $policy;
+                type CheckError = $crate::CheckError;
+                type CheckAllError = $crate::BatchCheckError;
+
+                fn check(
+                    &self,
+                    check: &Check<'_, Self::Policy>,
+                ) -> impl Future<Output = Result<Decision, Self::CheckError>> + Send {
+                    $limiter::check(self, check)
+                }
+
+                fn check_all(
+                    &self,
+                    checks: &[Check<'_, Self::Policy>],
+                ) -> impl Future<Output = Result<BatchDecision, Self::CheckAllError>> + Send {
+                    $limiter::check_all(self, checks)
+                }
+            }
+        )?
     };
 }
 

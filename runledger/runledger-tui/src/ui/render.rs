@@ -6,10 +6,8 @@ use ratatui::widgets::{Block, Borders, Cell, HighlightSpacing, Paragraph, Row, T
 use runledger_core::jobs::{JobStatus, WorkflowRunStatus, WorkflowStepStatus};
 
 use crate::app::fetch::FetchStatus;
-use crate::app::{App, Screen};
+use crate::app::{App, Screen, TopScreen};
 use crate::scope::Scope;
-
-pub const TAB_LABELS: [&str; 4] = ["Dashboard", "Queue", "Workflows", "Definitions"];
 
 const TABLE_COLUMN_SPACING: u16 = 1;
 const TABLE_HIGHLIGHT_SYMBOL: &str = "▶ ";
@@ -164,7 +162,7 @@ pub(super) fn draw_tabs_and_status(f: &mut Frame, app: &App, fetch_status: Fetch
         ])
         .split(area);
 
-    let tabs = Tabs::new(TAB_LABELS)
+    let tabs = Tabs::new(TopScreen::ALL.map(TopScreen::title))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -476,7 +474,6 @@ mod tests {
 
     use super::*;
 
-    use crate::app::TopScreen;
     use crate::test_support::{key, test_app};
     use crossterm::event::KeyCode;
 

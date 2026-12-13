@@ -42,26 +42,11 @@ async fn shared_limit_caps_reservations_but_leaves_verification_and_completion_f
         .unwrap();
     assert_eq!(output.completion().outcome(), AttemptOutcome::Success);
 
-    let calls = AtomicUsize::new(0);
-    let result = runner
-        .run(
-            &context(3000),
-            f.base.subject(),
-            |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                ready(Ok::<_, Infallible>(()))
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
+    let error = failure_before_verification(&runner, &context(3000), f.base.subject()).await;
     assert!(matches!(
-        result,
-        Err(AttemptError::Admission(CheckError::Overloaded))
+        error,
+        AttemptError::Admission(CheckError::Overloaded)
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(waiting);
     drop(held);
     f.close().await;
@@ -144,24 +129,9 @@ async fn missing_authoritative_attempts_never_falls_back_to_public() {
         .execute(f.migration.pool())
         .await
         .unwrap();
-    let calls = AtomicUsize::new(0);
-    let result = f
-        .runner()
-        .run(
-            &context(3000),
-            f.subject("missing"),
-            |_| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(())
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
-    assert!(matches!(result, Err(AttemptError::Admission(_))));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let error =
+        failure_before_verification(&f.runner(), &context(3000), f.subject("missing")).await;
+    assert!(matches!(error, AttemptError::Admission(_)));
     assert!(f.events().await.is_empty());
     f.close().await;
 }
@@ -219,24 +189,10 @@ async fn wrong_login_profile_prevents_both_factories() {
             .acquire_timeout(Duration::from_millis(100)),
     )
     .unwrap();
-    let calls = AtomicUsize::new(0);
-    let result = AttemptRunner::new(database.clone())
-        .unwrap()
-        .run(
-            &context(1000),
-            f.subject("wrong-login"),
-            |_| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(())
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
-    assert!(matches!(result, Err(AttemptError::Admission(_))));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let runner = AttemptRunner::new(database.clone()).unwrap();
+    let error =
+        failure_before_verification(&runner, &context(1000), f.subject("wrong-login")).await;
+    assert!(matches!(error, AttemptError::Admission(_)));
     assert!(f.events().await.is_empty());
     database.pool().close().await;
     f.close().await;

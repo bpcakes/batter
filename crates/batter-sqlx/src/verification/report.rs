@@ -14,14 +14,7 @@ pub enum VerificationStatus {
     Incomplete,
 }
 
-/// A stable category for a safe, non-native verification finding.
-///
-/// Migration: exhaustive matches on `FindingKind` must now handle the
-/// managed-object variants, from `MissingManagedObjectLedger` through
-/// `ManagedObjectPublicExecute`; they occur only when a plan selects a
-/// managed-object manifest.
-/// Migration: exhaustive matches on `FindingKind` must also handle
-/// `ManagedObjectRevisionMismatch` for release-fenced managed manifests.
+/// Stable category for a safe, non-native verification finding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FindingKind {
     /// The installed managed release revision differs or has invalid metadata.
@@ -60,9 +53,7 @@ pub enum FindingKind {
     ProtectedParameter,
     /// A declared or required object does not exist in the snapshot.
     MissingObject,
-    /// A requested built-in or required custom parameter lacks observable context.
-    /// Existence may be unknown or separately observed; no missing-object or
-    /// missing-privilege verdict is inferred. The report is Incomplete.
+    /// A requested built-in or required custom parameter lacks observable context (Incomplete).
     ParameterUnobservable,
     /// Effective current role lacks a required catalog privilege.
     MissingPrivilege,
@@ -77,10 +68,7 @@ pub enum FindingKind {
     /// The managed-object ledger relation does not exist, so no managed object
     /// set was applied to this database. `object` is the quoted ledger.
     MissingManagedObjectLedger,
-    /// The managed-object ledger is not the exact relation apply creates: six
-    /// `NOT NULL` columns (`identity`, `kind`, `source_checksum`,
-    /// `rendered_checksum`, `applied_at`, `release_revision`) and an `identity`
-    /// primary key. The earlier five-column ledger reports this finding too.
+    /// Managed-object ledger lacks the expected six `NOT NULL` columns and `identity` primary key.
     ManagedObjectLedgerShape,
     /// A declared managed object has no ledger row. `object` is its identity.
     MissingManagedObject,
@@ -125,14 +113,8 @@ pub enum RoleAttribute {
 pub struct Finding {
     /// Stable category for this observation.
     pub kind: FindingKind,
-    /// Catalog or policy object identity, when the category has one.
-    /// Schema-qualified objects and columns quote each identifier component.
-    /// Declared routines use canonical `RoutineSignature` rendering; security-
-    /// definer configuration findings instead append `#` and the snapshot-local
-    /// routine OID to the quoted schema and name so overloads remain distinct.
-    /// Managed-object findings use the entry's canonical identity, which for a
-    /// trigger is `"name" ON "schema"."table"`, or the quoted ledger.
-    /// Database, parameter and role names retain their category-specific spelling.
+    /// Catalog or policy object identity when applicable, formatted per category.
+    /// Uses `RoutineSignature` for declared routines, `#oid` for definers, or trigger identity.
     pub object: Option<String>,
     /// Reachable role or PUBLIC identity, when the category has one.
     pub subject: Option<String>,
@@ -169,12 +151,7 @@ impl Finding {
     }
 }
 
-/// A PostgreSQL capability whose catalog/ACL semantics are captured by this
-/// generic verifier. Application-specific migration shape and security
-/// policies remain outside this list.
-///
-/// Migration: exhaustive matches on `SupportedSurface` must now handle
-/// `ManagedObjects`.
+/// PostgreSQL catalog/ACL capability proven by this generic verifier.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SupportedSurface {
     /// Required privileges evaluated for current-role INHERIT/PUBLIC authority.
@@ -219,28 +196,15 @@ pub enum SupportedSurface {
 }
 
 /// A requested or known boundary that this generic checker does not prove.
-///
-/// Migration: exhaustive matches on `UnsupportedSurface` must now handle
-/// `UnprotectedManagedObjectLedger`, which always makes a report Incomplete.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum UnsupportedSurface {
-    /// A migration ledger participates in table inheritance in the captured
-    /// snapshot. Combined and migration-only verification return Incomplete.
-    /// Supported standalone ledgers are read with ONLY so a later attachment
-    /// cannot introduce rows from outside that snapshot's relation membership.
+    /// A migration ledger participates in table inheritance, making verification Incomplete.
     InheritedMigrationLedgers,
-    /// Selected temporary namespaces, their objects, or routine argument types.
-    /// Session-dependent namespace authority is outside the supported model.
-    /// Includes `pg_temp`, `pg_temp_*` and `pg_toast_temp_*`; any such request
-    /// returns Incomplete through all verifier entrypoints before ledger reads.
+    /// Selected temporary namespaces (`pg_temp*`, `pg_toast_temp_*`) always return Incomplete.
     TemporaryNamespaces,
-    /// Function bodies, trigger behavior, and execution context are not inferred.
-    /// Stored settings outside an explicit protected schema request are also
-    /// outside the report.
+    /// Function bodies, trigger behavior, execution context, and unrequested schema settings.
     SecurityDefinerBody,
-    /// Extension membership, upgrade behavior and extension-specific
-    /// semantics are not inspected. ACLs for an extension-owned object are
-    /// still checked when the caller declares that object.
+    /// Extension membership and upgrade semantics (caller-declared object ACLs are still checked).
     ExtensionSemantics,
     /// Role defaults and settings outside the inspected protected-parameter
     /// ACLs are not a proof of runtime behavior.
@@ -263,21 +227,14 @@ pub enum UnsupportedSurface {
     Languages,
     /// The connected server is outside the PostgreSQL 18 contract.
     PostgresVersion,
-    /// A requested built-in or required custom parameter lacks observable context.
-    /// This includes restricted pg_settings visibility and NO_SHOW_ALL settings,
-    /// whose existence alone does not establish parameter authority, and custom
-    /// names that may be placeholders, reserved prefixes or hidden definitions.
+    /// A requested built-in or custom parameter lacks observable context in `pg_settings`.
     ParameterVisibility,
-    /// A requested protected ledger could not be coupled to the relation locked
-    /// before the snapshot, including absent-then-created and pre-cursor name-
-    /// replacement races.
+    /// A protected migration ledger could not be coupled to the relation locked before snapshot.
     UnprotectedMigrationLedger,
     /// Current-database ownership catalog evidence had an unknown form and
     /// could not safely be classified.
     OwnershipCatalog,
-    /// The managed-object ledger could not be coupled to the relation locked
-    /// before the snapshot (it appeared or was replaced concurrently), or it
-    /// participates in table inheritance. The report is Incomplete.
+    /// Managed-object ledger could not be coupled to the locked relation or uses inheritance.
     UnprotectedManagedObjectLedger,
 }
 
@@ -420,26 +377,17 @@ impl VerificationReport {
         &self.findings
     }
 
-    /// Return the explicitly bounded surfaces not proven by this checker.
-    ///
-    /// Entries are unique and use [`UnsupportedSurface`] declaration order,
-    /// independent of verification-plan composition or evaluation order.
+    /// Return the bounded surfaces not proven by this checker, in [`UnsupportedSurface`] order.
     pub fn unsupported(&self) -> &[UnsupportedSurface] {
         &self.unsupported
     }
 
-    /// Return the catalog and ACL surfaces evaluated by this report.
-    ///
-    /// Entries are unique and use [`SupportedSurface`] declaration order,
-    /// independent of verification-plan composition or evaluation order.
+    /// Return the catalog and ACL surfaces evaluated, in [`SupportedSurface`] declaration order.
     pub fn supported(&self) -> &[SupportedSurface] {
         &self.supported
     }
 
-    /// Return the initially authenticated PostgreSQL database role.
-    ///
-    /// Verification recovers this identity with transaction-local session
-    /// authorization even when the caller changed `session_user` beforehand.
+    /// Return the initially authenticated PostgreSQL role recovered via transaction-local auth.
     pub fn session_user(&self) -> &str {
         &self.session_user
     }
@@ -473,23 +421,15 @@ impl fmt::Debug for VerificationReport {
 pub enum VerificationError {
     /// A native SQLx query, connection or transaction operation failed.
     Native(SqlxFailure),
-    /// PostgreSQL returned an identifier outside the verifier's bounded
-    /// catalog identity model. The exact structural [`PolicyError`] is retained
-    /// as this error's source without entering fixed Display/Debug output.
+    /// Identifier outside the bounded catalog model; retains [`PolicyError`] as source only.
     CatalogIdentity(PolicyError),
-    /// Catalog discovery could not preserve the verifier's structural policy
-    /// invariants. This is distinct from invalid caller input, which cannot
-    /// reach execution.
+    /// Catalog discovery violated structural policy invariants (retains [`PolicyError`] source).
     CatalogPolicyExpansion(PolicyError),
-    /// The authenticated session identity was not present in the captured
-    /// role catalog. Verification fails closed instead of treating OID zero or
-    /// PUBLIC as the runtime principal.
+    /// Authenticated session identity was absent from the role catalog; fails closed.
     MissingSessionUser,
     /// A catalog query exceeded 10,000 rows or a parameter name exceeded 1,024 bytes.
     CatalogCapacity,
-    /// Captured evaluation exceeded one million visits, 100,000 findings, or
-    /// 16 MiB of finding payload (struct size plus object/subject string bytes).
-    /// No partial report is returned; the owned checkout is retired.
+    /// Evaluation exceeded 1M visits, 100k findings, or 16 MiB payload; checkout is retired.
     EvaluationCapacity,
     /// Checkout retained a SQLx-managed transaction.
     ConnectionState,
@@ -559,11 +499,8 @@ impl std::error::Error for VerificationError {
 }
 
 impl VerificationError {
-    /// Return the inspection failure retained alongside a rollback failure.
-    ///
-    /// [`std::error::Error::source`] exposes this primary cause first; this
-    /// accessor preserves the rollback cause separately when both operations
-    /// fail.
+    /// Return the primary inspection failure retained alongside a rollback failure.
+    /// Exposed first by [`std::error::Error::source`], keeping the rollback error separate.
     pub fn primary(&self) -> Option<&VerificationError> {
         match self {
             Self::Rollback {

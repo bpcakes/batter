@@ -34,19 +34,14 @@ pub struct RuntimeTaskRecord {
     pub id: Id,
     /// A request was issued; a successful join means completion won the race.
     pub abort_requested: bool,
-    /// A cleanup-denying join failure, if one occurred. A runtime-authored
-    /// signal listener whose owner cancelled it after shutdown began is
-    /// accounted separately once its cancellation join completes.
+    /// Unexpected join failure, if any; owner-cancelled runtime signals clear this once joined.
     pub error: Option<Arc<JoinError>>,
     disposition: RuntimeTaskDisposition,
 }
 
 impl RuntimeTaskRecord {
-    /// Whether this descendant ended through cancellation requested by the
-    /// supervisor. An owner-accounted signal has no retained [`Self::error`]
-    /// after guarded destruction completes; other observed cancellation remains
-    /// a join failure. In either case cancellation is a consequence of stopping,
-    /// not a reason for it.
+    /// Returns `true` if the supervisor aborted this task. Owner-accounted signals clear
+    /// [`Self::error`] after guarded destruction completes.
     #[must_use]
     pub fn cancelled_by_abort(&self) -> bool {
         self.cancelled_by_owner()
@@ -57,17 +52,15 @@ impl RuntimeTaskRecord {
                     .is_some_and(|source| source.is_cancelled()))
     }
 
-    /// Whether this task's owner requested cancellation and observed the
-    /// resulting cancellation join. Guarded destruction is therefore complete
-    /// and the cancellation is accounted rather than a descendant failure.
+    /// Returns `true` if the task owner requested cancellation and observed its join,
+    /// accounting for guarded destruction without recording a failure.
     #[must_use]
     pub fn cancelled_by_owner(&self) -> bool {
         self.disposition == RuntimeTaskDisposition::OwnerCancelled
     }
 
-    /// This descendant's join as a classified failure, or `None` when it joined
-    /// successfully. An abort that lost the race to normal completion joins
-    /// successfully and is not a failure.
+    /// Returns this descendant's join as a classified failure, or `None` on normal completion
+    /// (including an abort that lost the race to finish).
     #[must_use]
     pub fn failure(&self) -> Option<report::RuntimeShutdownFailure> {
         self.error

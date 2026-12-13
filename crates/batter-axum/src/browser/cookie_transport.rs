@@ -98,10 +98,7 @@ impl Error for CookieValueError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CookieHeaderPolicy {
     /// Reject any non-empty pair outside Batter's unquoted token/value subset.
-    ///
-    /// This is suitable only when the application controls the whole cookie
-    /// jar. It rejects some RFC-valid input, including quoted cookie values;
-    /// use [`Self::TargetOnly`] when unrelated writers share the host.
+    /// Use [`Self::TargetOnly`] when unrelated writers share the host.
     Strict,
     /// Ignore malformed unrelated pairs while keeping target checks strict.
     TargetOnly,
@@ -220,10 +217,8 @@ impl CookieMaxAge {
     }
 }
 
-/// A fixed host-only, root-path browser cookie policy.
-///
-/// HTTPS origins require a case-sensitive `__Host-` name. Explicit loopback
-/// HTTP origins reject browser-reserved secure prefixes and SameSite None.
+/// Fixed host-only, root-path browser cookie policy. HTTPS origins require a
+/// case-sensitive `__Host-` prefix; loopback HTTP rejects secure prefixes and `SameSite=None`.
 ///
 /// ```
 /// use batter_axum::browser::{
@@ -303,11 +298,8 @@ impl BrowserCookie {
         self.secure
     }
 
-    /// Append a Set-Cookie field without replacing existing response cookies.
-    ///
-    /// This returns [`SetCookieError::DuplicateName`] without changing
-    /// `headers` when a Set-Cookie field already uses the same case-sensitive
-    /// cookie name. Independent cookie names remain appendable.
+    /// Append a `Set-Cookie` header without replacing existing response cookies.
+    /// Returns [`SetCookieError::DuplicateName`] unchanged if the same cookie name is present.
     ///
     /// ```
     /// use axum::http::{HeaderMap, HeaderValue, header};
@@ -354,11 +346,8 @@ impl BrowserCookie {
         append_serialized(headers, builder.build())
     }
 
-    /// Append a matching removal field with zero Max-Age and a past Expires.
-    ///
-    /// Clearing a browser cookie does not revoke application server state. As
-    /// with [`Self::append`], an existing same-name Set-Cookie field is rejected
-    /// without changing `headers`.
+    /// Append a removal `Set-Cookie` header (`Max-Age=0`, past `Expires`), without revoking
+    /// server state. Rejects duplicate cookie names via the same rule as [`Self::append`].
     ///
     /// ```
     /// use axum::http::{HeaderMap, header};

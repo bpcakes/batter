@@ -1,26 +1,9 @@
 use runlimit_core::BatchError;
 use thiserror::Error;
 
-/// A shard mutex was poisoned by a panic and remains unavailable.
-///
-/// It is the only failure a fixed-window [`MemoryStore`] single check,
-/// [`MemoryStore::stats`] or [`MemoryStore::clear`] can report. A
-/// [`GcraStore`] single check reports it as
-/// [`GcraCheckError::PoisonedShard`] and can also fail with
-/// [`GcraCheckError::ArithmeticOverflow`] for a caller-supplied clock, which
-/// recovery does not address. Every operation touching a poisoned shard fails
-/// closed until the store's own recovery, [`MemoryStore::recover_poisoned`]
-/// or [`GcraStore::recover_poisoned`], rebuilds it.
-///
-/// [`MemoryStore`]: crate::MemoryStore
-/// [`GcraStore`]: crate::GcraStore
-/// [`GcraCheckError::PoisonedShard`]: crate::GcraCheckError::PoisonedShard
-/// [`GcraCheckError::ArithmeticOverflow`]: crate::GcraCheckError::ArithmeticOverflow
-///
-/// [`MemoryStore::stats`]: crate::MemoryStore::stats
-/// [`MemoryStore::clear`]: crate::MemoryStore::clear
-/// [`MemoryStore::recover_poisoned`]: crate::MemoryStore::recover_poisoned
-/// [`GcraStore::recover_poisoned`]: crate::GcraStore::recover_poisoned
+/// A shard mutex was poisoned by a panic and remains unavailable, failing closed until
+/// recovered via [`crate::MemoryStore::recover_poisoned`] or
+/// [`crate::GcraStore::recover_poisoned`].
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 #[error("memory-store shard {shard_index} is poisoned and unavailable")]
 pub struct PoisonedShardError {
@@ -28,12 +11,7 @@ pub struct PoisonedShardError {
     pub shard_index: usize,
 }
 
-/// A fail-closed failure of an in-memory atomic batch.
-///
-/// Every variant is reachable from [`MemoryStore::check_all`]; failures that
-/// only a batch can produce never appear on the single-check path.
-///
-/// [`MemoryStore::check_all`]: crate::MemoryStore::check_all
+/// Fail-closed failure of an in-memory atomic batch from [`crate::MemoryStore::check_all`].
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum MemoryBatchError {
     /// The atomic batch violated a backend-independent structural requirement.

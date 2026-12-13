@@ -133,13 +133,8 @@ pub enum RuntimeError {
     /// A supplied environment setting is invalid. Values are never retained.
     #[error(transparent)]
     InvalidEnvironment(#[from] crate::config::JobsEnvironmentError),
-    /// The supervisor builder received an invalid [`JobsConfig`] value. This
-    /// usually means the config was constructed directly instead of through
-    /// [`JobsConfig::from_env`]. Validation is strict for the whole supervisor
-    /// config, even if the loop that would use an invalid field is disabled.
-    ///
-    /// [`JobsConfig`]: crate::config::JobsConfig
-    /// [`JobsConfig::from_env`]: crate::config::JobsConfig::from_env
+    /// The supervisor validates every [`JobsConfig`](crate::config::JobsConfig) field,
+    /// including settings for disabled loops.
     #[error("invalid jobs runtime configuration: {source}")]
     InvalidJobsConfig {
         #[source]

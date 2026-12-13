@@ -1,10 +1,8 @@
 use batter_core::settings::SettingsError;
 use std::time::Duration;
 
-/// Validated periodic and final export allowances.
-/// These bound yielding asynchronous I/O, not synchronous SDK collection or
-/// closure. An in-flight periodic attempt settles before the final allowance
-/// starts. Missed interval ticks coalesce; there is no request queue or retry.
+/// Validated periodic and final export timeouts for yielding asynchronous I/O.
+/// Missed interval ticks coalesce with no request queue or retry.
 #[derive(Clone, Copy, Debug)]
 pub struct Schedule {
     pub(crate) interval: Duration,
@@ -13,10 +11,8 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// Select positive durations representable at construction. If clock
-    /// advancement later makes an extreme allowance unrepresentable, the
-    /// adapter shortens it to a representable deadline. Attempts may exceed
-    /// the interval; elapsed ticks then coalesce instead of accumulating work.
+    /// Construct a schedule from positive, representable durations.
+    /// Unrepresentable extreme deadlines clamp; missed ticks coalesce without queuing.
     pub fn new(
         interval: Duration,
         attempt: Duration,

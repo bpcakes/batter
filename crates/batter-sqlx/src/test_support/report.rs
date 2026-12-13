@@ -2,19 +2,15 @@ use std::{error::Error, fmt, ops::Deref, sync::Arc};
 
 use super::FixtureError;
 
-/// A retained acquisition producer or pre-allocation configuration failure,
-/// even if its waiter was lost or the body handled the delivered error.
-///
-/// Migration: exhaustive matches on `AcquisitionFailure` must handle
-/// [`Self::Configuration`].
+/// Retained acquisition producer or pre-allocation failure, preserved even when the body
+/// drops its waiter or handles the returned error.
 pub enum AcquisitionFailure {
     /// The native cause is shared with the body when it also observed the failure.
     Native(Arc<postgres_test_harness::Error>),
     /// The producer task panicked or was cancelled; no native error is fabricated.
     Task(tokio::task::JoinError),
-    /// A SQLx-typed pre-allocation refusal (such as [`super::AmbientHostAddress`])
-    /// stopped acquisition before any template or lease was allocated. Shared
-    /// with the body's [`FixtureError::PoolAcquire`].
+    /// Pre-allocation `sqlx::Error::Configuration` refusal (such as
+    /// [`super::AmbientHostAddress`]), shared with [`FixtureError::PoolAcquire`].
     Configuration(Arc<sqlx::Error>),
 }
 
@@ -80,22 +76,13 @@ pub struct DatabaseCleanup {
     pub result: Result<(), FixtureError>,
     /// All failed session observations, even if a later explicit retry succeeded.
     pub observation_failures: Vec<Arc<FixtureError>>,
-    /// SQLx-typed pool configuration or connectivity errors retained even when
-    /// the body handled them, including a `LeaseDatabaseMismatch` carried in
-    /// `sqlx::Error::Configuration`. At most one per database: opening stops at
-    /// the first failure, and the error does not identify the failing declaration.
+    /// Retained SQLx pool configuration or connectivity errors (at most one per database,
+    /// stopping at the first failure without identifying the failing declaration).
     pub pool_failures: Vec<Arc<sqlx::Error>>,
 }
 
-/// Complete internal report; formatting hides body and native error contents.
-///
-/// Inspect `body`, every `acquisitions` and `databases` result (including
-/// `pool_failures` and `observation_failures`), and `drain` to retain all
-/// causes. `Error::source` exposes only the first cause; it cannot represent a
-/// branching error report. No native pool-close error is fabricated: close returns unit.
-/// A successful driver join is not a successful fixture: inspect the report or
-/// call [`Self::into_result`]. Accidental discard warns; an explicit discard is
-/// still possible and forfeits failure observation.
+/// Complete body, acquisition, database cleanup, and drain report; `Debug`/`Display` redact
+/// body and native error contents. Inspect fields or call [`Self::into_result`].
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -126,10 +113,8 @@ pub struct FixtureReport<T, E> {
     pub drain: Result<(), FixtureError>,
 }
 
-/// Borrowed result of [`super::FixtureRun::wait`], with the same discard warning
-/// as the owned report. A bare reference does not carry its referent's must-use
-/// diagnostic. This view dereferences to the report for field/cause inspection;
-/// the run retains ownership so observation can be repeated.
+/// Must-use borrowed view of [`super::FixtureRun::wait`]'s report; dereferences to
+/// `FixtureReport` while the run retains ownership for repeated observation.
 ///
 /// ```no_run
 /// # async fn example(mut run: batter_sqlx::test_support::FixtureRun<(), ()>) {

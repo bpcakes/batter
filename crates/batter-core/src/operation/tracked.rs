@@ -3,11 +3,8 @@ use std::{fmt, future::Future};
 use super::{Interruption, OperationContext, OperationError};
 use crate::telemetry::{Boundary, Outcome};
 
-/// Evidence that this operation boundary never invoked its factory.
-///
-/// This is local evidence for one call, not proof that earlier calls, captured
-/// values or independently spawned work caused no effects. Only Batter can
-/// construct it. It grants no retry permission.
+/// Local evidence that this single operation call never invoked its factory.
+/// Does not prove absence of prior or external effects and grants no retry permission.
 ///
 /// ```compile_fail,E0451
 /// use batter_core::operation::{Interruption, NotStarted};
@@ -31,11 +28,8 @@ impl NotStarted {
     }
 }
 
-/// Exhaustive failure evidence from [`OperationContext::run_tracked`].
-///
-/// There are deliberately no `From` conversions: callers must preserve the
-/// distinction between a factory not invoked and interruption after invocation.
-/// Diagnostics omit application error contents; inspect `Failed` explicitly.
+/// Failure evidence from [`OperationContext::run_tracked`], distinguishing uninvoked
+/// refusal from post-invocation interruption. Diagnostics omit `Failed` error contents.
 ///
 /// ```compile_fail,E0277
 /// use batter_core::operation::{Interruption, TrackedOperationError};
@@ -89,20 +83,9 @@ impl<E> TrackedOperationError<E> {
 }
 
 impl OperationContext {
-    /// Run a fresh future, retaining whether this call invoked its factory.
-    ///
-    /// Use this when a protocol needs to distinguish refusal before invocation
-    /// from interruption after invocation. An invoked factory counts as started
-    /// even if its future performs no effects. No result proves remote effects
-    /// or authorizes replay. Creating/dropping an unpolled run invokes nothing
-    /// and returns no evidence.
-    ///
-    /// Like [`Self::run`], cancellation wins over deadline, which wins over
-    /// completion when simultaneously ready. The child scope is cancelled on
-    /// every exit, including drop and panic; descendants are not joined. Panics
-    /// propagate, non-yielding work cannot be preempted, and borrowed factories
-    /// and futures need neither `Send` nor `'static`. Dispatch is captured on
-    /// first poll and retained through destruction.
+    /// Run a future in a child scope, recording whether the factory was invoked.
+    /// Follows [`Self::run`] precedence (cancellation > deadline > completion), cancels the
+    /// child on every exit without joining descendants, and propagates panics.
     ///
     /// ```
     /// use batter_core::operation::{OperationOwner, TrackedOperationError};

@@ -59,15 +59,20 @@ pub(super) struct PreparedKeyedEnqueue<'a> {
     pub(super) enqueue_request: Value,
 }
 
+impl JobEnqueue<'_> {
+    pub(super) fn stage_db_value(&self) -> &'static str {
+        self.stage.unwrap_or(JobStage::Queued).as_db_value()
+    }
+}
+
 impl<'a> PreparedKeyedEnqueue<'a> {
     pub(super) fn new(
         payload: &JobEnqueue<'_>,
         idempotency_key: &'a str,
-        stage: &'static str,
         execution_resource_key: Option<&str>,
     ) -> Result<Self> {
-        let enqueue_request =
-            canonical_job_enqueue_request_v1(payload, stage, execution_resource_key)?;
+        validate_execution_resource_key(execution_resource_key)?;
+        let enqueue_request = canonical_job_enqueue_request_v1(payload, execution_resource_key)?;
 
         Ok(Self {
             idempotency_key,
@@ -77,18 +82,14 @@ impl<'a> PreparedKeyedEnqueue<'a> {
 }
 
 impl<'a> PreparedEnqueue<'a> {
-    fn new(
-        payload: &JobEnqueue<'a>,
-        stage: &'static str,
-        execution_resource_key: Option<&str>,
-    ) -> Result<Self> {
+    fn new(payload: &JobEnqueue<'a>, execution_resource_key: Option<&str>) -> Result<Self> {
         let Some(idempotency_key) = payload.idempotency_key else {
+            validate_execution_resource_key(execution_resource_key)?;
             return Ok(Self::Unkeyed);
         };
         Ok(Self::Keyed(PreparedKeyedEnqueue::new(
             payload,
             idempotency_key,
-            stage,
             execution_resource_key,
         )?))
     }
@@ -119,19 +120,8 @@ pub(super) enum IntentEnqueueResolution {
     },
 }
 
-/// Enqueues a job and returns the existing job id for an identical keyed retry.
-///
-/// Use this for one independent unit of retried work. If the work has
-/// dependencies, fan-out/fan-in, or needs to be canceled as one logical run, use
-/// the workflow DAG APIs instead: build a `WorkflowRunEnqueue` with
-/// `WorkflowRunEnqueueBuilder` and `WorkflowStepEnqueueBuilder`, then call
-/// `enqueue_workflow_run` or `enqueue_workflow_run_tx`.
-///
-/// Idempotency is strict for the submitted request snapshot, including the
-/// requested initial stage and schedule. Later runtime mutations of those
-/// fields do not affect retries because keyed rows compare the stored original
-/// request. Unkeyed rows do not store snapshots, and keyed rows without
-/// snapshots are rejected by the idempotency cutover.
+/// Enqueues a job in `tx` and returns the existing ID for an identical keyed retry.
+/// Idempotency compares the full canonical request snapshot; use workflow APIs for DAGs.
 pub async fn enqueue_job_with_outcome_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -156,18 +146,8 @@ where
     .await
 }
 
-/// Enqueues a job that must exclusively own one durable execution resource
-/// while leased.
-///
-/// Jobs blocked by an existing owner remain pending and consume neither an
-/// attempt nor a returned claim slot. Claim ordering is evaluated within a
-/// worker's allowed job-type set, so workers with different type filters can
-/// choose different heads for the same resource; the resource claim still
-/// enforces mutual exclusion. Keys must be non-blank and at most 512 bytes.
-/// Their scope is global across organizations; namespace them in the
-/// application when tenants must not coordinate. For an idempotently keyed
-/// job, the resource key is part of the canonical enqueue request and cannot
-/// change on retry.
+/// Enqueues a job requiring exclusive ownership of one global execution resource key.
+/// Key must be non-blank, at most 512 bytes, and part of the canonical idempotency request.
 pub async fn enqueue_job_with_execution_resource_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -221,7 +201,6 @@ pub(super) async fn enqueue_job_from_intent_tx(
     prepared: PreparedKeyedEnqueue<'_>,
     execution_resource_key: Option<&str>,
 ) -> Result<IntentEnqueueResolution> {
-    let stage = payload.stage.unwrap_or(JobStage::Queued).as_db_value();
     match enqueue_job_with_existing_lock_tx_inner(
         tx.as_tx(),
         payload,
@@ -229,7 +208,6 @@ pub(super) async fn enqueue_job_from_intent_tx(
         execution_resource_key,
         ExistingJobLock::MutationReady,
         EnqueuedEventPayload::Ordinary,
-        stage,
     )
     .await
     {
@@ -262,9 +240,7 @@ async fn enqueue_job_with_existing_lock_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let stage = payload.stage.unwrap_or(JobStage::Queued).as_db_value();
-    validate_execution_resource_key(execution_resource_key)?;
-    let prepared = PreparedEnqueue::new(payload, stage, execution_resource_key)?;
+    let prepared = PreparedEnqueue::new(payload, execution_resource_key)?;
     if matches!(prepared, PreparedEnqueue::Keyed(_)) {
         require_read_committed(
             tx,
@@ -281,7 +257,6 @@ where
         execution_resource_key,
         existing_job_lock,
         event_payload,
-        stage,
     )
     .await
 }
@@ -293,11 +268,11 @@ async fn enqueue_job_with_existing_lock_tx_inner<T>(
     execution_resource_key: Option<&str>,
     existing_job_lock: ExistingJobLock,
     event_payload: EnqueuedEventPayload<'_>,
-    stage: &'static str,
 ) -> Result<JobEnqueueOutcome>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    let stage = payload.stage_db_value();
     let insert_sql = format!(
         "WITH defaults AS (
             SELECT
@@ -544,9 +519,8 @@ fn validate_existing_idempotent_job(
     }
 }
 
-pub(super) fn canonical_job_enqueue_request_v1(
+fn canonical_job_enqueue_request_v1(
     payload: &JobEnqueue<'_>,
-    stage: &'static str,
     execution_resource_key: Option<&str>,
 ) -> Result<Value> {
     serde_json::to_value(CanonicalJobEnqueueRequest {
@@ -559,7 +533,7 @@ pub(super) fn canonical_job_enqueue_request_v1(
         next_run_at: payload
             .next_run_at
             .map(|next_run_at| next_run_at.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        stage,
+        stage: payload.stage_db_value(),
         execution_resource_key,
     })
     .map_err(|error| {
@@ -572,7 +546,7 @@ pub(super) fn canonical_job_enqueue_request_v1(
     })
 }
 
-pub(super) fn validate_execution_resource_key(execution_resource_key: Option<&str>) -> Result<()> {
+fn validate_execution_resource_key(execution_resource_key: Option<&str>) -> Result<()> {
     let Some(execution_resource_key) = execution_resource_key else {
         return Ok(());
     };
@@ -618,15 +592,8 @@ fn legacy_job_idempotency_snapshot_missing_error(job_type: &str, job_id: Uuid) -
     ))
 }
 
-/// Enqueues a job in its own transaction.
-///
-/// Use this for one independent unit of retried work. For dependent work, use
-/// the workflow DAG APIs instead of polling job state or enqueueing follow-up
-/// jobs from handlers.
-///
-/// Calls without an idempotency key always create a new job. Calls with an
-/// idempotency key return the existing job id only when the canonical request
-/// snapshot matches.
+/// Enqueues a job in its own transaction, reusing existing IDs on matching keyed retries.
+/// Use workflow DAG APIs instead of polling or child-job enqueueing for dependent work.
 pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid> {
     let mut tx = pool
         .begin()
@@ -639,9 +606,8 @@ pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid
     Ok(id)
 }
 
-/// Enqueues a job and commits its own transaction, reporting Inserted/Existing.
-/// Identical keyed requests reuse the existing row; changed requests still fail.
-/// Returned state is an observation at commit, not a lock held after return.
+/// Enqueues a job in its own transaction and reports `Inserted` or `Existing`.
+/// Returned state is a point-in-time observation at commit; changed keyed requests fail.
 pub async fn enqueue_job_with_outcome(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,
@@ -697,18 +663,20 @@ mod idempotency_tests {
             stage: None,
         };
 
-        let prepared = PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-            .expect("prepare keyed enqueue");
+        let prepared = PreparedEnqueue::new(&enqueue, None).expect("prepare keyed enqueue");
         let PreparedEnqueue::Keyed(prepared) = prepared else {
             panic!("keyed enqueue must carry its canonical request");
         };
         assert_eq!(prepared.idempotency_key, "prepared-key");
         assert_eq!(prepared.enqueue_request["payload"], payload);
 
+        assert_eq!(prepared.enqueue_request["stage"], "queued");
+        assert!(PreparedEnqueue::new(&enqueue, Some(" ")).is_err());
+
         enqueue.idempotency_key = None;
+        assert!(PreparedEnqueue::new(&enqueue, Some(" ")).is_err());
         assert!(matches!(
-            PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-                .expect("prepare unkeyed enqueue"),
+            PreparedEnqueue::new(&enqueue, None).expect("prepare unkeyed enqueue"),
             PreparedEnqueue::Unkeyed
         ));
     }
@@ -733,8 +701,7 @@ mod idempotency_tests {
         };
 
         let canonical =
-            canonical_job_enqueue_request_v1(&enqueue, JobStage::Scheduled.as_db_value(), None)
-                .expect("canonicalize job enqueue");
+            canonical_job_enqueue_request_v1(&enqueue, None).expect("canonicalize job enqueue");
 
         assert_eq!(
             canonical,

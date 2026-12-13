@@ -16,44 +16,17 @@ enum ScheduleSyncMode<'a> {
 }
 
 impl JobCatalog {
-    /// Builds an exact-sync scope from schedules registered with [`Self::schedule`].
-    ///
-    /// Use this with [`Self::sync_schedules_exact`] when the registered
-    /// schedules are the source of truth for their owned name set. The helper
-    /// avoids duplicating schedule names in startup code.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::InvalidExactScheduleSyncScope`] when the catalog
-    /// has no registered schedules.
+    /// Builds a `JobCatalogScheduleSyncScope` from schedules registered via [`Self::schedule`].
+    /// Returns [`CatalogError::InvalidExactScheduleSyncScope`] if no schedules are registered.
     pub fn schedule_sync_scope(&self) -> Result<JobCatalogScheduleSyncScope, CatalogError> {
         JobCatalogScheduleSyncScope::schedule_names(
             self.schedules.iter().map(|stored| stored.name.clone()),
         )
     }
 
-    /// Upserts every catalog-registered schedule and applies each spec's
-    /// `is_active` value.
-    ///
-    /// Use this for static schedules registered with [`Self::schedule`] next to
-    /// their handler registration. It does not sync caller-provided startup
-    /// specs; use [`Self::sync_schedules_with`] for those.
-    ///
-    /// Call [`Self::sync_definitions`] before this method so referenced job
-    /// definitions exist. Safe to call repeatedly on worker startup. Existing
-    /// rows keep their `organization_id`, keep `next_fire_at` unless the cron
-    /// expression changes, and have `is_active` overwritten from the registered
-    /// spec on every sync. Use lower-level schedule APIs for schedules whose
-    /// active state should be owned by an admin pause/resume workflow instead of
-    /// startup catalog sync.
-    ///
-    /// Sync applies one schedule upsert at a time so persistence errors can be
-    /// reported with the schedule name that failed. Keep catalog-owned schedule
-    /// sets on the order of dozens, not thousands; use a custom lower-level
-    /// setup path for very large schedule inventories.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when schedule validation fails, a schedule
-    /// references an unknown or disabled catalog job type, or persistence fails.
+    /// Idempotently upserts [`Self::schedule`] specs after [`Self::sync_definitions`], keeping
+    /// `organization_id` and unchanged `next_fire_at` while overwriting `is_active`.
+    /// Errors on invalid specs, unknown/disabled job types, or persistence failures.
     pub async fn sync_schedules(
         &self,
         pool: &DbPool,
@@ -67,27 +40,9 @@ impl JobCatalog {
             .await
     }
 
-    /// Upserts caller-provided schedule specs and applies each spec's
-    /// `is_active` value.
-    ///
-    /// Use this for schedule specs assembled at startup from config, feature
-    /// flags, tenants, or another source outside the builder chain. This syncs
-    /// only `specs`; it does not include schedules registered with
-    /// [`Self::schedule`]. Existing rows keep their `organization_id`, and keep
-    /// `next_fire_at` unless the cron expression changes. Existing rows have
-    /// `is_active` overwritten from the provided spec on every sync.
-    ///
-    /// Use lower-level schedule APIs for schedules whose active state should be
-    /// owned by an admin pause/resume workflow instead of startup catalog sync.
-    /// Sync applies one schedule upsert at a time so persistence errors can be
-    /// reported with the schedule name that failed. Keep catalog-owned schedule
-    /// sets on the order of dozens, not thousands; use a custom lower-level
-    /// setup path for very large schedule inventories.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when schedule validation fails, a schedule
-    /// references an unknown or disabled catalog job type, duplicate names are
-    /// supplied, or persistence fails.
+    /// Upserts caller-provided `specs` (ignoring [`Self::schedule`]), preserving `organization_id`
+    /// and unchanged `next_fire_at` while overwriting `is_active`.
+    /// Errors on invalid specs, duplicate names, unknown/disabled job types, or persistence failure.
     pub async fn sync_schedules_with<'a>(
         &self,
         pool: &DbPool,
@@ -97,28 +52,9 @@ impl JobCatalog {
             .await
     }
 
-    /// Upserts catalog-registered schedules, then deactivates enabled schedules
-    /// in `scope` whose names are absent from the synced spec set.
-    ///
-    /// Use this when registered catalog schedules are the active source of truth
-    /// for a bounded deployment-owned schedule-name scope.
-    ///
-    /// Every registered schedule name must be included in `scope`. Exact sync
-    /// takes a bounded PostgreSQL lock around the upsert/deactivation window so
-    /// overlapping exact syncs cannot interleave their active schedule sets.
-    /// Scheduler claims and fire-cursor updates can also wait briefly behind
-    /// this lock, bounded by the exact-sync transaction settings.
-    /// Exact sync still applies each present schedule's `is_active` value on
-    /// every sync; absent active schedules inside `scope` are deactivated.
-    /// Keep ownership scopes deployment-stable during rolling deploys. For a
-    /// feature-flagged schedule, prefer registering the schedule with
-    /// `is_active: false` over omitting it from the catalog, so exact sync still
-    /// owns and can deactivate the row.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when any schedule is outside `scope`, schedule
-    /// validation fails, a schedule references an unknown or disabled catalog
-    /// job type, lock acquisition fails, or persistence fails.
+    /// Upserts [`Self::schedule`] specs and deactivates absent enabled schedules inside `scope`
+    /// under a bounded table lock (overwriting `is_active` for present rows).
+    /// Fails on out-of-scope schedules, invalid specs, unknown/disabled jobs, lock, or DB errors.
     pub async fn sync_schedules_exact(
         &self,
         pool: &DbPool,
@@ -133,28 +69,9 @@ impl JobCatalog {
             .await
     }
 
-    /// Upserts caller-provided schedule specs, then deactivates enabled
-    /// schedules in `scope` whose names are absent from the synced spec set.
-    ///
-    /// Use this when startup-provided specs are the active source of truth for a
-    /// bounded deployment-owned schedule-name scope.
-    ///
-    /// This exact syncs only `specs`; it does not include schedules registered
-    /// with [`Self::schedule`]. Every provided schedule name must be included in
-    /// `scope`. Passing an empty `specs` slice deactivates every enabled
-    /// schedule in the owned scope. Exact sync still applies each present
-    /// schedule's `is_active` value on every sync. Scheduler claims and
-    /// fire-cursor updates can wait briefly behind the exact-sync table lock,
-    /// bounded by the exact-sync transaction settings.
-    /// Keep ownership scopes deployment-stable during rolling deploys; when a
-    /// dynamic source disables a schedule, keep its name in `scope` if exact
-    /// sync should deactivate the stored row.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when any schedule is outside `scope`, schedule
-    /// validation fails, a schedule references an unknown or disabled catalog
-    /// job type, duplicate names are supplied, lock acquisition fails, or
-    /// persistence fails.
+    /// Upserts `specs` (ignoring [`Self::schedule`]) and deactivates absent enabled schedules in
+    /// `scope` under a bounded table lock (empty `specs` deactivates all in `scope`).
+    /// Fails on out-of-scope/duplicate/invalid specs, disabled jobs, lock, or persistence errors.
     pub async fn sync_schedules_exact_with<'a>(
         &self,
         pool: &DbPool,

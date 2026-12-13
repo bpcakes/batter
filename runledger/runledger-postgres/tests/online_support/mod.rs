@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use runledger_postgres::{
-    MIGRATOR, MigrationTimeoutSetting, PgSessionProfile, PgSessionTimeouts,
+    MIGRATOR, MigrationTimeoutSetting, OnlineIndexProblem, PgSessionProfile, PgSessionTimeouts,
     SchemaCompatibilityError,
 };
 use runledger_test_support::{
@@ -99,6 +99,22 @@ pub async fn sqlx_history(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
         .fetch_all(pool)
         .await
         .expect("sqlx history")
+}
+
+pub fn assert_index_problem(
+    error: SchemaCompatibilityError,
+    index: &str,
+    problem: OnlineIndexProblem,
+) {
+    let SchemaCompatibilityError::OnlineIndex {
+        index: actual,
+        problem: actual_problem,
+    } = error
+    else {
+        panic!("unexpected failure: {error}")
+    };
+    assert_eq!(actual, index);
+    assert_eq!(actual_problem, problem);
 }
 
 pub async fn assert_declared_indexes_valid(pool: &PgPool, context: &str) {

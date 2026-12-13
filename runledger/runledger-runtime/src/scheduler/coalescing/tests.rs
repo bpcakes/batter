@@ -5,16 +5,11 @@ use chrono::{DateTime, Duration, Utc};
 use cron::Schedule;
 use uuid::Uuid;
 
+use super::super::test_support::utc;
 use super::super::{NextFire, next_fire_after_materialization};
 use super::{
     CoalescedSchedule, DROPPED_OCCURRENCE_COUNT_CAP, DroppedOccurrences, count_dropped_occurrences,
 };
-
-fn utc(value: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(value)
-        .expect("fixed timestamp")
-        .with_timezone(&Utc)
-}
 
 fn coalesced(
     cron_expr: &str,

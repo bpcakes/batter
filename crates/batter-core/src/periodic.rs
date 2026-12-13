@@ -1,26 +1,6 @@
-//! Library-owned recurring maintenance as a registered process component.
-//!
-//! Recurring pruning, storage cleanup, lease renewal and progress observation
-//! register through [`register_periodic_in`]. Batter owns the serial schedule,
-//! the per-run budget, startup acknowledgement, shutdown ordering and bounded
-//! diagnostics. The application owns the operation itself and what it means
-//! remotely.
-//!
-//! One registered component owns exactly one serial future: invocations never
-//! overlap, nothing is spawned per run, and there is no second scheduler. The
-//! first invocation is immediate; later ones follow a fixed interval with
-//! missed ticks skipped.
-//!
-//! # Important limits
-//!
-//! Registration authorizes recurrence. It proves no remote rollback, no
-//! idempotence, no successful renewal, no fencing and no absence of a
-//! timed-out effect. Lease-loss and freshness policy, and durable witness
-//! transitions, stay application- or native-owned. A deadline drops a run's
-//! future; it does not undo whatever that run already did remotely. Timers
-//! cannot preempt a factory, poll or destructor that blocks its runtime
-//! thread, and a recoverable failure never triggers an automatic immediate
-//! retry: the next scheduled invocation is the only continuation.
+//! Serial recurring maintenance components registered via [`register_periodic_in`]. Batter
+//! owns scheduling (skipping missed ticks), per-run deadlines, shutdown, and bounded history;
+//! recoverable errors never retry early, and remote semantics remain application-owned.
 //!
 //! ```no_run
 //! use batter_core::{
@@ -77,21 +57,9 @@ use crate::{
 use history::History;
 use std::{future::Future, sync::Arc};
 
-/// Register one serial periodic component through an existing registration
-/// authority.
-///
-/// Registration is inert and validated: the name, interval, per-run budget and
-/// startup allowance are checked before anything can run, and construction, a
-/// rejected registration, an abandoned unstarted supervisor and a never-polled
-/// factory all invoke no application work. The returned [`PeriodicReader`] is
-/// read-only; reading it is never required, because the process completion
-/// report already carries the same bounded evidence.
-///
-/// The work factory receives a library-created [`OperationContext`] whose
-/// deadline is that run's own and whose cancellation descends from process
-/// forced cancellation. Return [`PeriodicFailure::Fatal`] to initiate the
-/// existing drain sequence; `?` on an ordinary application error yields a
-/// retained recoverable failure and keeps the schedule.
+/// Validate and register an inert serial periodic component on `target`.
+/// Each run receives a per-run [`OperationContext`]; returning [`PeriodicFailure::Fatal`]
+/// triggers process drain, while `?` on an ordinary error records a recoverable failure.
 ///
 /// ```
 /// use batter_core::{

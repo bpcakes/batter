@@ -10,18 +10,14 @@ use crate::support::timeout::{TimeoutProbe, assert_timeout_phase};
 #[ignore = "requires disposable PostgreSQL"]
 async fn gcra_shard_lock_timeout_55p03_is_distinguished_from_57014_and_client_timeout() {
     let mut db = Database::new().await;
-    let probe = TimeoutProbe::new(&mut db.0).await;
+    let probe = TimeoutProbe::new(&mut db).await;
 
     let policy = policy(1, 1_000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     let limiter = PostgresGcraLimiter::new(probe.pool.clone(), db.limiter_schema())
         .with_config(TimeoutProbe::config());
 
-    let mut blocker = db.pool.begin().await.expect("begin shard lock blocker");
-    sqlx::query("SELECT 1 FROM runlimit_gcra_shards WHERE capacity_shard = 0 FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .expect("hold shard 0 lock");
+    let blocker = db.lock_first_shard().await;
 
     probe.assert_quota_locks(&limiter, &check).await;
 
