@@ -1,8 +1,9 @@
 use crate::scheduler::materialize_due_schedules;
+use crate::scheduler::test_support::queued_jobs;
+use crate::test_jobs::register_jobs;
 use crate::test_logs::{LogBuffer, capture_logs};
 use crate::{Error, SchedulerError};
 use runledger_core::jobs::JobType;
-use runledger_postgres::jobs::{JobDefinitionUpsert, upsert_job_definition_tx};
 use runledger_test_support::{
     setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
 };
@@ -12,21 +13,7 @@ const JOB_TYPE: &str = "jobs.test.coalescing.delivery";
 const MESSAGE: &str = "coalescing dropped missed occurrences";
 
 async fn overdue_schedule(pool: &sqlx::PgPool) -> Uuid {
-    let mut tx = pool.begin().await.expect("definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("definition");
-    tx.commit().await.expect("definition committed");
+    register_jobs(pool, &[JobType::new(JOB_TYPE)], 3, 60).await;
     sqlx::query_scalar(
         "INSERT INTO job_schedules (name, job_type, cron_expr, next_fire_at)
          VALUES ('coalescing-delivery', $1, '* * * * * * *', now() - interval '1 day')
@@ -36,14 +23,6 @@ async fn overdue_schedule(pool: &sqlx::PgPool) -> Uuid {
     .fetch_one(pool)
     .await
     .expect("overdue schedule")
-}
-
-async fn materialized_count(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM job_queue WHERE job_type = $1")
-        .bind(JOB_TYPE)
-        .fetch_one(pool)
-        .await
-        .expect("durable job count")
 }
 
 #[tokio::test]
@@ -74,7 +53,7 @@ async fn coalescing_warning_follows_successful_materialization_commit() {
             "{text}"
         );
     }
-    assert_eq!(materialized_count(&pool).await, 1);
+    assert_eq!(queued_jobs(&pool, JOB_TYPE).await, 1);
     teardown_ephemeral_pool(pool, database).await;
 }
 
@@ -108,6 +87,6 @@ async fn rejected_commit_emits_no_coalescing_warning() {
         "no durable coalescing: {}",
         log.text()
     );
-    assert_eq!(materialized_count(&pool).await, 0);
+    assert_eq!(queued_jobs(&pool, JOB_TYPE).await, 0);
     teardown_ephemeral_pool(pool, database).await;
 }
