@@ -28,28 +28,24 @@ pub(super) struct StubLimiter {
 }
 
 impl StubLimiter {
-    pub(super) fn returning(decision: Decision) -> Self {
+    fn new(outcome: StubOutcome) -> Self {
         Self {
             calls: Arc::new(AtomicUsize::new(0)),
             subjects: Arc::new(Mutex::new(Vec::new())),
-            outcome: StubOutcome::Decision(decision),
+            outcome,
         }
+    }
+
+    pub(super) fn returning(decision: Decision) -> Self {
+        Self::new(StubOutcome::Decision(decision))
     }
 
     pub(super) fn failing() -> Self {
-        Self {
-            calls: Arc::new(AtomicUsize::new(0)),
-            subjects: Arc::new(Mutex::new(Vec::new())),
-            outcome: StubOutcome::BackendError,
-        }
+        Self::new(StubOutcome::BackendError)
     }
 
     pub(super) fn deciding_from_policy_mode() -> Self {
-        Self {
-            calls: Arc::new(AtomicUsize::new(0)),
-            subjects: Arc::new(Mutex::new(Vec::new())),
-            outcome: StubOutcome::DecisionFromPolicyMode,
-        }
+        Self::new(StubOutcome::DecisionFromPolicyMode)
     }
 }
 
