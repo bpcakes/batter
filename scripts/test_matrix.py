@@ -44,15 +44,18 @@ REFERENCE_RUNNER_TESTS = [sys.executable, "-m", "unittest", "discover", "-s", "s
                           "-p", "test_reference_live.py", "-v"]
 SQLX_RUNNER_TESTS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                      "-p", "test_sqlx_live.py", "-v"]
-RUNLIMIT_FEATURES = [sys.executable, "scripts/check_runlimit_features.py"]
+# Standalone consumers build their own dependency trees outside our workspace
+# profiles. Keep debug assertions but omit debug info from those private builds.
+CONSUMER_PYTHON = ["env", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0", sys.executable]
+RUNLIMIT_FEATURES = [*CONSUMER_PYTHON, "scripts/check_runlimit_features.py"]
 RUNLEDGER_GRAPH = [sys.executable, "scripts/check_runledger_workspace.py"]
 RUNLEDGER_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                       "-p", "test_runledger_workspace.py", "-v"]
-RUNLEDGER_CONSUMER = [sys.executable, "scripts/check_runledger_consumer.py"]
+RUNLEDGER_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_runledger_consumer.py"]
 RUNLEDGER_TOOL_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                           "-p", "test_runledger_tools.py", "-v"]
-RUNLIMIT_CONSUMER = [sys.executable, "scripts/check_runlimit_consumer.py"]
-SINGLE_FACADE_CONSUMER = [sys.executable, "scripts/check_single_facade_consumer.py"]
+RUNLIMIT_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_runlimit_consumer.py"]
+SINGLE_FACADE_CONSUMER = [*CONSUMER_PYTHON, "scripts/check_single_facade_consumer.py"]
 SINGLE_FACADE_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                           "-p", "test_single_facade_consumer.py", "-v"]
 RUNLIMIT_CONSUMER_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
@@ -62,9 +65,9 @@ RUNLIMIT_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "script
                      "-p", "test_runlimit_workspace.py", "-v"]
 RUNLIMIT_DEFAULT = ["cargo", "test", "-p", "runlimit-core", "-p", "runlimit-memory",
                     "-p", "runlimit-postgres", "-p", "runlimit-http", "-p", "runlimit-axum", "--locked"]
-FACADE_FEATURES = [sys.executable, "scripts/check_facade_features.py"]
+FACADE_FEATURES = [*CONSUMER_PYTHON, "scripts/check_facade_features.py"]
 OUTBOUND_MEASUREMENTS = [sys.executable, "scripts/measure_outbound_http.py", "--check"]
-FACADE_CACHE_CONTROLS = [sys.executable, "scripts/test_facade_features.py", "-v"]
+FACADE_CACHE_CONTROLS = [*CONSUMER_PYTHON, "scripts/test_facade_features.py", "-v"]
 
 # Cargo uplifts one debug executable per binary target, and reference-service
 # integration tests spawn it through CARGO_BIN_EXE_*. Cargo releases the build
