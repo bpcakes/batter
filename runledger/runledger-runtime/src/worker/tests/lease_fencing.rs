@@ -289,52 +289,46 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
-#[tokio::test]
-async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without_replay() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_continuation_delay", 8).await;
-
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.invalid_continuation_delay"),
-        3,
-        json!({"kind":"invalid-continuation-delay"}),
-        "worker-invalid-continuation-delay",
+async fn persist_partial_progress(pool: &PgPool, job: &runledger_postgres::jobs::JobQueueRecord) {
+    update_job_ordinary_progress(
+        pool,
+        job.id,
+        job.run_number,
+        job.attempt,
+        job.worker_id.as_deref().expect("claimed job has worker id"),
+        &JobOrdinaryProgressUpdate {
+            progress_done: Some(5),
+            progress_total: Some(10),
+            checkpoint: None,
+        },
     )
-    .await;
+    .await
+    .expect("persist prior progress");
+}
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(InvalidContinuationDelayHandler {
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+async fn assert_terminal_without_replay(
+    pool: &PgPool,
+    job_id: uuid::Uuid,
+    dead_letter: &JobDeadLetterInfo,
+    error_code: &str,
+    replay_worker: &str,
+) {
     assert_eq!(
         dead_letter.reason,
         JobDeadLetterReason::FailureKindNonRetryable
     );
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
-    assert_eq!(dead_letter.failure.code, "job.invalid_continuation_delay");
+    assert_eq!(dead_letter.failure.code, error_code);
     assert_eq!(dead_letter.max_attempts, Some(3));
 
-    let persisted = persisted_job(&pool, job_id).await;
+    let persisted = persisted_job(pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
-    assert_eq!(
-        persisted.last_error_code.as_deref(),
-        Some("job.invalid_continuation_delay")
-    );
+    assert_eq!(persisted.last_error_code.as_deref(), Some(error_code));
     assert!(persisted.worker_id.is_none());
     assert!(persisted.lease_expires_at.is_none());
 
-    let events = list_job_events(&pool, None, job_id, 50, None)
+    let events = list_job_events(pool, None, job_id, 50, None)
         .await
         .expect("list job events");
     assert!(
@@ -342,26 +336,66 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
             event.event_type,
             JobEventType::Requeued | JobEventType::RetryScheduled | JobEventType::Succeeded
         )),
-        "invalid continuation delay must not continue, retry, or succeed"
+        "{error_code} must not continue, retry, or succeed"
     );
     let failed = events
         .iter()
         .find(|event| event.event_type == JobEventType::Failed)
         .expect("failed event should exist");
     assert_eq!(failed.payload.get("kind"), Some(&json!("TERMINAL")));
-    assert_eq!(
-        failed.payload.get("error_code"),
-        Some(&json!("job.invalid_continuation_delay"))
-    );
+    assert_eq!(failed.payload.get("error_code"), Some(&json!(error_code)));
 
-    reap_expired_leases(&pool, 10, 1_000)
+    reap_expired_leases(pool, 10, 1_000)
         .await
-        .expect("reaper should not requeue terminal invalid continuation");
-    let replay_claims = claim_prestart_jobs(&pool, "worker-invalid-continuation-replay", 30, 1)
+        .expect("reap expired leases");
+    let replay_claims = claim_prestart_jobs(pool, replay_worker, 30, 1)
         .await
-        .expect("claim after terminal invalid continuation");
+        .expect("look for replayed jobs");
     assert!(replay_claims.is_empty());
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+fn invalid_progress(
+    completion: JobCompletion,
+    done: i64,
+    total: i64,
+    path: &str,
+) -> Result<JobCompletion, JobFailure> {
+    completion.progress(done, total).map_err(|error| {
+        JobFailure::terminal(
+            "job.invalid_completion_progress",
+            format!("Handler returned invalid {path} progress: {error}"),
+        )
+    })
+}
+
+#[tokio::test]
+async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without_replay() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_continuation_delay", 8).await;
+
+    let job_type = JobType::new("jobs.test.invalid_continuation_delay");
+    let (job_id, claimed_job) = enqueue_and_claim_job(
+        &pool,
+        job_type,
+        3,
+        json!({"kind":"invalid-continuation-delay"}),
+        "worker-invalid-continuation-delay",
+    )
+    .await;
+
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Ok(JobCompletion::continue_after(Duration::from_micros(
+            i64::MAX as u64,
+        )))
+    })
+    .await;
+    assert_terminal_without_replay(
+        &pool,
+        job_id,
+        &dead_letter,
+        "job.invalid_continuation_delay",
+        "worker-invalid-continuation-replay",
+    )
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -370,35 +404,20 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
 async fn handler_validation_terminally_fails_invalid_success_progress_without_replay() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_success_progress", 8).await;
 
+    let job_type = JobType::new("jobs.test.invalid_completion_progress");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.invalid_completion_progress"),
+        job_type,
         3,
         json!({"kind":"invalid-success-progress"}),
         "worker-invalid-success-progress",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(InvalidCompletionProgressHandler {
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
-    assert_eq!(
-        dead_letter.reason,
-        JobDeadLetterReason::FailureKindNonRetryable
-    );
-    assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
-    assert_eq!(dead_letter.failure.code, "job.invalid_completion_progress");
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        invalid_progress(JobCompletion::success(), 2, 1, "success")
+    })
+    .await;
     assert!(
         dead_letter
             .failure
@@ -406,51 +425,14 @@ async fn handler_validation_terminally_fails_invalid_success_progress_without_re
             .contains("Handler returned invalid success progress:")
     );
     assert!(!dead_letter.failure.message.contains("stored progress"));
-    assert_eq!(dead_letter.max_attempts, Some(3));
-
-    let persisted = persisted_job(&pool, job_id).await;
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-    assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
-    assert_eq!(
-        persisted.last_error_code.as_deref(),
-        Some("job.invalid_completion_progress")
-    );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
-
-    let events = list_job_events(&pool, None, job_id, 50, None)
-        .await
-        .expect("list job events");
-    assert!(
-        events
-            .iter()
-            .all(|event| event.event_type != JobEventType::Succeeded),
-        "invalid success completion must not write a succeeded event"
-    );
-    assert!(
-        events
-            .iter()
-            .all(|event| event.event_type != JobEventType::RetryScheduled),
-        "invalid success completion must not schedule a retry"
-    );
-    let failed = events
-        .iter()
-        .find(|event| event.event_type == JobEventType::Failed)
-        .expect("failed event should exist");
-    assert_eq!(failed.payload.get("kind"), Some(&json!("TERMINAL")));
-    assert_eq!(
-        failed.payload.get("error_code"),
-        Some(&json!("job.invalid_completion_progress"))
-    );
-
-    reap_expired_leases(&pool, 10, 1_000)
-        .await
-        .expect("reaper should not requeue terminal invalid completion");
-    let replay_claims = claim_prestart_jobs(&pool, "worker-invalid-success-replay", 30, 1)
-        .await
-        .expect("claim after terminal invalid completion");
-    assert!(replay_claims.is_empty());
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_terminal_without_replay(
+        &pool,
+        job_id,
+        &dead_letter,
+        "job.invalid_completion_progress",
+        "worker-invalid-success-replay",
+    )
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -460,88 +442,30 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
     let (pool, database) =
         setup_ephemeral_pool("jobs_worker_stale_partial_success_progress", 8).await;
 
+    let job_type = JobType::new("jobs.test.partial_invalid_completion_progress");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.partial_invalid_completion_progress"),
+        job_type,
         3,
         json!({"kind":"stale-partial-success-progress"}),
         "worker-stale-partial-success-progress",
     )
     .await;
 
-    let worker_id = claimed_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    update_job_ordinary_progress(
+    persist_partial_progress(&pool, &claimed_job).await;
+
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        invalid_progress(JobCompletion::success(), 20, 10, "success")
+    })
+    .await;
+    assert_terminal_without_replay(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt,
-        &worker_id,
-        &JobOrdinaryProgressUpdate {
-            progress_done: Some(5),
-            progress_total: Some(10),
-            checkpoint: None,
-        },
+        job_id,
+        &dead_letter,
+        "job.invalid_completion_progress",
+        "worker-stale-partial-replay",
     )
-    .await
-    .expect("persist prior progress");
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(InvalidStoredTotalProgressHandler {
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
-    assert_eq!(
-        dead_letter.reason,
-        JobDeadLetterReason::FailureKindNonRetryable
-    );
-    assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
-    assert_eq!(dead_letter.failure.code, "job.invalid_completion_progress");
-
-    let persisted = persisted_job(&pool, job_id).await;
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-    assert_eq!(
-        persisted.last_error_code.as_deref(),
-        Some("job.invalid_completion_progress")
-    );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
-
-    let events = list_job_events(&pool, None, job_id, 50, None)
-        .await
-        .expect("list job events");
-    assert!(
-        events
-            .iter()
-            .all(|event| event.event_type != JobEventType::Succeeded),
-        "invalid coalesced success completion must not write a succeeded event"
-    );
-    assert!(
-        events
-            .iter()
-            .all(|event| event.event_type != JobEventType::RetryScheduled),
-        "invalid coalesced success completion must not schedule a retry"
-    );
-
-    reap_expired_leases(&pool, 10, 1_000)
-        .await
-        .expect("reaper should not requeue terminal invalid completion");
-    let replay_claims = claim_prestart_jobs(&pool, "worker-stale-partial-replay", 30, 1)
-        .await
-        .expect("claim after terminal invalid completion");
-    assert!(replay_claims.is_empty());
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -550,66 +474,37 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
 async fn handler_validation_reports_the_continuation_path() {
     let (pool, database) =
         setup_ephemeral_pool("jobs_worker_stale_partial_continuation_progress", 8).await;
+    let job_type = JobType::new("jobs.test.partial_invalid_continuation_progress");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.partial_invalid_continuation_progress"),
+        job_type,
         3,
         json!({"kind":"stale-partial-continuation-progress"}),
         "worker-stale-partial-continuation-progress",
     )
     .await;
-    let worker_id = claimed_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    update_job_ordinary_progress(
-        &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt,
-        &worker_id,
-        &JobOrdinaryProgressUpdate {
-            progress_done: Some(5),
-            progress_total: Some(10),
-            checkpoint: None,
-        },
-    )
-    .await
-    .expect("persist prior progress");
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(InvalidContinuationProgressHandler {
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
+    persist_partial_progress(&pool, &claimed_job).await;
 
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    assert_eq!(
-        dead_letters[0].failure.code,
-        "job.invalid_completion_progress"
-    );
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        invalid_progress(JobCompletion::continue_now(), 20, 10, "continuation")
+    })
+    .await;
     assert!(
-        dead_letters[0]
+        dead_letter
             .failure
             .message
             .contains("invalid continuation progress:")
     );
-    assert!(!dead_letters[0].failure.message.contains("stored progress"));
-    assert!(!dead_letters[0].failure.message.contains("invalid success"));
-    let persisted = persisted_job(&pool, job_id).await;
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-    assert!(
-        list_job_events(&pool, None, job_id, 20, None)
-            .await
-            .expect("list stale continuation progress events")
-            .iter()
-            .all(|event| event.event_type != JobEventType::Requeued)
-    );
+    assert!(!dead_letter.failure.message.contains("stored progress"));
+    assert!(!dead_letter.failure.message.contains("invalid success"));
+    assert_terminal_without_replay(
+        &pool,
+        job_id,
+        &dead_letter,
+        "job.invalid_completion_progress",
+        "worker-invalid-continuation-progress-replay",
+    )
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }

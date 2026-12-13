@@ -162,13 +162,61 @@ pub(super) fn query_error_code(error: &runledger_postgres::Error) -> Option<&str
     }
 }
 
-pub(super) fn clone_dead_letters(
-    dead_letters: &Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-) -> Vec<JobDeadLetterInfo> {
-    dead_letters
-        .lock()
-        .expect("dead-letter list lock should not be poisoned")
-        .clone()
+struct RecordingDeadLetterHandler {
+    job_type: JobType<'static>,
+    complete: fn() -> Result<JobCompletion, JobFailure>,
+    runs: Arc<AtomicUsize>,
+    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
+}
+
+#[async_trait::async_trait]
+impl JobHandler for RecordingDeadLetterHandler {
+    fn job_type(&self) -> JobType<'static> {
+        self.job_type
+    }
+
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        (self.complete)()
+    }
+
+    async fn on_dead_letter(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+        dead_letter: JobDeadLetterInfo,
+    ) {
+        self.dead_letters
+            .lock()
+            .expect("dead-letter list lock should not be poisoned")
+            .push(dead_letter);
+    }
+}
+
+pub(super) async fn process_and_capture_dead_letter(
+    pool: &PgPool,
+    job_type: JobType<'static>,
+    claimed_job: runledger_postgres::jobs::JobQueueRecord,
+    complete: fn() -> Result<JobCompletion, JobFailure>,
+) -> JobDeadLetterInfo {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let dead_letters = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = JobRegistry::new();
+    registry.register(RecordingDeadLetterHandler {
+        job_type,
+        complete,
+        runs: runs.clone(),
+        dead_letters: dead_letters.clone(),
+    });
+    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let mut letters = dead_letters.lock().expect("dead-letter list lock");
+    assert_eq!(letters.len(), 1);
+    letters.pop().expect("one dead letter")
 }
 
 pub(super) async fn database_now(pool: &PgPool) -> DateTime<Utc> {

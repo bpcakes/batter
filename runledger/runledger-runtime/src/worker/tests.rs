@@ -147,26 +147,6 @@ struct ExpireLeaseThenFailHandler {
     pool: PgPool,
 }
 
-struct InvalidContinuationDelayHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidCompletionProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidStoredTotalProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
-struct InvalidContinuationProgressHandler {
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
-}
-
 struct PanickingHandler {
     runs: Arc<AtomicUsize>,
 }
@@ -179,13 +159,6 @@ struct FixedSuccessHandler {
     job_type_name: &'static str,
     completion: JobCompletion,
     runs: Arc<AtomicUsize>,
-}
-
-struct RecordingDeadLetterHandler {
-    job_type_name: &'static str,
-    failure: JobFailure,
-    runs: Arc<AtomicUsize>,
-    dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
 }
 
 struct CheckpointingDeadLetterHandler {
@@ -437,137 +410,6 @@ impl JobHandler for ExpireLeaseThenFailHandler {
 }
 
 #[async_trait::async_trait]
-impl JobHandler for InvalidContinuationDelayHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.invalid_continuation_delay")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Ok(JobCompletion::continue_after(Duration::from_micros(
-            i64::MAX as u64,
-        )))
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidCompletionProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.invalid_completion_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::success().progress(2, 1).map_err(|error| {
-            JobFailure::terminal(
-                "job.invalid_completion_progress",
-                format!("Handler returned invalid success progress: {error}"),
-            )
-        })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidStoredTotalProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.partial_invalid_completion_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::success().progress(20, 10).map_err(|error| {
-            JobFailure::terminal(
-                "job.invalid_completion_progress",
-                format!("Handler returned invalid success progress: {error}"),
-            )
-        })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for InvalidContinuationProgressHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new("jobs.test.partial_invalid_continuation_progress")
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        JobCompletion::continue_now()
-            .progress(20, 10)
-            .map_err(|error| {
-                JobFailure::terminal(
-                    "job.invalid_completion_progress",
-                    format!("Handler returned invalid continuation progress: {error}"),
-                )
-            })
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
-    }
-}
-
-#[async_trait::async_trait]
 impl JobHandler for PanickingHandler {
     fn job_type(&self) -> JobType<'static> {
         JobType::new("jobs.test.handler_panic")
@@ -612,34 +454,6 @@ impl JobHandler for FixedSuccessHandler {
     ) -> Result<JobCompletion, JobFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         Ok(self.completion.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl JobHandler for RecordingDeadLetterHandler {
-    fn job_type(&self) -> JobType<'static> {
-        JobType::new(self.job_type_name)
-    }
-
-    async fn execute(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        Err(self.failure.clone())
-    }
-
-    async fn on_dead_letter(
-        &self,
-        _context: JobContext,
-        _payload: Value,
-        dead_letter: JobDeadLetterInfo,
-    ) {
-        self.dead_letters
-            .lock()
-            .expect("dead-letter list lock should not be poisoned")
-            .push(dead_letter);
     }
 }
 

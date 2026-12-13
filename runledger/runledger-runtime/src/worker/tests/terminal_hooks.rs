@@ -124,35 +124,24 @@ async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_ab
 async fn process_claimed_job_reports_attempt_exhaustion_to_dead_letter_hook() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_attempts", 8).await;
 
+    let job_type = JobType::new("jobs.test.dead_letter_attempts");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.dead_letter_attempts"),
+        job_type,
         1,
         json!({"kind":"dead-letter-attempts"}),
         "worker-dead-letter-attempts",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.dead_letter_attempts",
-        failure: JobFailure::retryable(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::retryable(
             "job.test.retryable_exhausted",
             "retryable failure should exhaust attempts",
         )
-        .retry_not_before_delay(Duration::ZERO),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        .retry_not_before_delay(Duration::ZERO))
+    })
+    .await;
     assert_eq!(dead_letter.reason, JobDeadLetterReason::AttemptsExhausted);
     assert_eq!(
         dead_letter.origin,
@@ -215,35 +204,24 @@ async fn worker_dead_letter_hook_receives_latest_committed_checkpoint() {
 async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_non_retryable", 8).await;
 
+    let job_type = JobType::new("jobs.test.dead_letter_non_retryable");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.dead_letter_non_retryable"),
+        job_type,
         3,
         json!({"kind":"dead-letter-non-retryable"}),
         "worker-dead-letter-non-retryable",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.dead_letter_non_retryable",
-        failure: JobFailure::terminal(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::terminal(
             "job.test.non_retryable",
             "terminal failure should remain non-retryable",
         )
-        .retry_not_before_delay(Duration::ZERO),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        .retry_not_before_delay(Duration::ZERO))
+    })
+    .await;
     assert_eq!(
         dead_letter.reason,
         JobDeadLetterReason::FailureKindNonRetryable
@@ -261,34 +239,23 @@ async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook()
 async fn process_claimed_job_persists_handler_failure_with_reserved_lease_code() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_reserved_lease_code", 8).await;
 
+    let job_type = JobType::new("jobs.test.reserved_lease_code");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.reserved_lease_code"),
+        job_type,
         3,
         json!({"kind":"reserved-lease-code"}),
         "worker-reserved-lease-code",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.reserved_lease_code",
-        failure: JobFailure::terminal(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::terminal(
             "job.lease_owner_mismatch",
             "handler failure should not be treated as internal lease loss",
-        ),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        ))
+    })
+    .await;
     assert_eq!(
         dead_letter.reason,
         JobDeadLetterReason::FailureKindNonRetryable
