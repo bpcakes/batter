@@ -3,6 +3,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "../../../test-support/dispatch.rs"]
+mod test_dispatch;
+
 pub(crate) const PANIC_SENTINEL: &str = "runledger-private-panic-payload-6d1f";
 
 #[derive(Clone, Default)]
@@ -20,6 +23,20 @@ impl Write for LogBuffer {
 }
 
 impl LogBuffer {
+    pub(crate) fn dispatch(&self, level: tracing::Level) -> tracing::Dispatch {
+        let writer = self.clone();
+        // With only one registered dispatch, an unscoped thread can cache a callsite
+        // as disabled before the capturing thread reaches it.
+        test_dispatch::new(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(level)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
     pub(crate) fn text(&self) -> String {
         String::from_utf8(self.0.lock().expect("log buffer").clone()).expect("UTF-8 tracing")
     }
@@ -35,14 +52,21 @@ impl LogBuffer {
 }
 
 pub(crate) fn capture_logs(log: &LogBuffer) -> tracing::subscriber::DefaultGuard {
-    let writer = log.clone();
-    tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    )
+    tracing::dispatcher::set_default(&log.dispatch(tracing::Level::INFO))
+}
+
+#[test]
+fn an_unscoped_first_warning_preserves_scoped_capture() {
+    fn emit() {
+        tracing::warn!("capture registration");
+    }
+
+    let log = LogBuffer::default();
+    let _capture = capture_logs(&log);
+    std::thread::spawn(emit).join().expect("unscoped emitter");
+    assert!(log.text().is_empty());
+    emit();
+    assert_eq!(log.text().matches("capture registration").count(), 1);
 }
 
 #[derive(Clone, Copy, Debug)]

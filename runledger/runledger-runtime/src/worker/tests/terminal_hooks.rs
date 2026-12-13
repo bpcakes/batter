@@ -424,13 +424,7 @@ async fn process_claimed_job_catches_main_handler_panic() {
     let mut registry = JobRegistry::new();
     registry.register(PanickingHandler { runs: runs.clone() });
 
-    let logs = PanicTestLogs::default();
-    let log_writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || log_writer.clone())
-        .finish();
+    let logs = crate::test_logs::LogBuffer::default();
     let (shutdown, _) = crate::shutdown::ShutdownSignal::channel();
     let settlement = crate::settlement::TaskRegistry::supervised(shutdown.clone());
     shutdown.request();
@@ -442,7 +436,7 @@ async fn process_claimed_job_catches_main_handler_panic() {
         JobLifecycleObservers::empty(),
         TerminalObserverTasks::with_registry(settlement.clone()),
     )
-    .with_subscriber(subscriber)
+    .with_subscriber(logs.dispatch(tracing::Level::INFO))
     .await;
     settlement.wait().await;
 
@@ -450,7 +444,7 @@ async fn process_claimed_job_catches_main_handler_panic() {
 
     assert_handler_panic_records(&pool, job_id, expected_message, secret).await;
 
-    let logs = String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("UTF-8 logs");
+    let logs = logs.text();
     let dead_letter_log = logs
         .lines()
         .find(|line| line.contains("job dead lettered after handler failure"))
@@ -671,18 +665,4 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
         .expect("worker loop should shut down cleanly");
 
     teardown_ephemeral_pool(pool, database).await;
-}
-
-#[derive(Clone, Default)]
-struct PanicTestLogs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for PanicTestLogs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
