@@ -2,36 +2,23 @@ use uuid::Uuid;
 
 use crate::data::QueueStatusFilter;
 
-use super::super::{App, JobDetailPane, Screen, TopScreen};
+use super::super::{App, Screen, TopScreen};
 use super::clipboard::copy_to_terminal_clipboard;
 
 impl App {
     pub(in crate::app) fn move_selection(&mut self, delta: i32) {
-        if matches!(
-            (
-                &self.current_frame.screen,
-                self.current_frame.state.job_detail_pane
-            ),
-            (Screen::JobDetail { .. }, JobDetailPane::Payload)
-        ) {
+        if self.job_detail_payload_pane_active() {
             let max_scroll = self.payload_scroll_max();
             if max_scroll == 0 {
                 return;
             }
-            let next = if delta.is_positive() {
-                self.current_frame
-                    .state
-                    .job_detail_viewport
-                    .scroll
-                    .saturating_add(1)
+            let scroll = &mut self.current_frame.state.job_detail_viewport.scroll;
+            *scroll = if delta.is_positive() {
+                scroll.saturating_add(1)
             } else {
-                self.current_frame
-                    .state
-                    .job_detail_viewport
-                    .scroll
-                    .saturating_sub(1)
-            };
-            self.current_frame.state.job_detail_viewport.scroll = next.min(max_scroll);
+                scroll.saturating_sub(1)
+            }
+            .min(max_scroll);
             return;
         }
 
@@ -39,23 +26,12 @@ impl App {
         if len == 0 {
             return;
         }
-        let step = delta.unsigned_abs() as usize;
-        let next = if delta.is_positive() {
-            self.current_frame.state.list_selection.saturating_add(step)
-        } else {
-            self.current_frame.state.list_selection.saturating_sub(step)
-        };
-        self.current_frame.state.list_selection = next.min(len - 1);
+        let selected = &mut self.current_frame.state.list_selection;
+        *selected = selected.saturating_add_signed(delta as isize).min(len - 1);
     }
 
     pub(in crate::app::input) fn move_to_start(&mut self) {
-        if matches!(
-            (
-                &self.current_frame.screen,
-                self.current_frame.state.job_detail_pane
-            ),
-            (Screen::JobDetail { .. }, JobDetailPane::Payload)
-        ) {
+        if self.job_detail_payload_pane_active() {
             self.current_frame.state.job_detail_viewport.scroll = 0;
         } else {
             self.current_frame.state.list_selection = 0;
@@ -63,13 +39,7 @@ impl App {
     }
 
     pub(in crate::app::input) fn move_to_end(&mut self) {
-        if matches!(
-            (
-                &self.current_frame.screen,
-                self.current_frame.state.job_detail_pane
-            ),
-            (Screen::JobDetail { .. }, JobDetailPane::Payload)
-        ) {
+        if self.job_detail_payload_pane_active() {
             self.current_frame.state.job_detail_viewport.scroll = self.payload_scroll_max();
             return;
         }
@@ -83,11 +53,7 @@ impl App {
         let Some(detail) = &self.job_detail else {
             return 0;
         };
-        let lines = if self.payload_raw {
-            crate::format::job_payload_raw_lines(&detail.job.payload)
-        } else {
-            crate::format::job_payload_lines(&detail.job.payload)
-        };
+        let lines = crate::format::job_payload_lines(&detail.job.payload, self.payload_raw);
         crate::format::job_payload_scroll_max(
             lines.len(),
             self.current_frame.state.job_detail_viewport.visible_rows,

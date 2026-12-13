@@ -1,33 +1,21 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::widgets::Paragraph;
+use ratatui::layout::Constraint;
 
 use crate::app::App;
 use crate::data::JobsData;
 use crate::format::{format_relative_timestamp, job_status_label, short_uuid, truncate_str};
 use crate::ui::render::{
-    CellAlign, TableColumn, TableEnterAction, TableRow, TableSelection, draw_table,
-    job_status_style, scope_banner, table_cell,
+    CellAlign, TableColumn, TableEnterAction, TableRow, TableSelection, draw_filtered_list_header,
+    draw_table, job_status_style, table_cell,
 };
 
 pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &JobsData) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
-    f.render_widget(Paragraph::new(scope_banner(app.scope)), chunks[0]);
-
     let filter_line = format!(
         "Filter: {} | job_type: {}",
         app.queue_filter.label(),
         app.job_type_filter.as_deref().unwrap_or("(any)")
     );
-    f.render_widget(Paragraph::new(filter_line), chunks[1]);
+    let table = draw_filtered_list_header(f, area, app.scope, filter_line);
 
     let columns = [
         TableColumn::left("ID", Constraint::Length(15)),
@@ -65,7 +53,7 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &JobsDa
 
     draw_table(
         f,
-        chunks[2],
+        table,
         " Job queue ",
         &columns,
         rows,
