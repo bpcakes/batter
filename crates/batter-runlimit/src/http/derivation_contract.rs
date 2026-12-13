@@ -1,6 +1,4 @@
-//! A selector cannot replace the boundary deriver's policy or hasher before
-//! deriving: both fields of `SubjectDeriver` are private, so assigning either
-//! fails to compile, whichever field a change might expose.
+//! Compile-fail contract verifying that `SubjectDeriver` keeps its policy and hasher private.
 //!
 //! ```compile_fail,E0616
 //! use batter_runlimit::{ConsumptionError, Quota};

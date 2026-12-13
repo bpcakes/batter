@@ -49,13 +49,8 @@ fn continuation_next_run_at(base_at: DateTime<Utc>, delay_us: i64) -> Result<Dat
         })
 }
 
-/// Successfully closes the current attempt of a direct job and schedules the
-/// same logical job for another run.
-///
-/// The transition applies only while the exact `(job_id, run_number, attempt,
-/// worker_id)` lease is still live. Progress and checkpoint values are retained
-/// across the run boundary, while the failure-attempt budget resets.
-/// Workflow-managed steps that did not opt in are rejected with
+/// Completes an active lease and schedules the same job for a new run, resetting attempts.
+/// Preserves progress/checkpoint; workflow steps without opt-in fail with
 /// `job.workflow_handler_continuation_not_enabled`.
 pub async fn complete_job_continuation(
     pool: &DbPool,

@@ -11,17 +11,10 @@ pub(crate) const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 pub(crate) const SERVER_TIMEOUT_GRACE: Duration = Duration::from_millis(25);
 const MAX_SERVER_TIMEOUT_GRACE: Duration = Duration::from_millis(100);
 const MAX_LOCK_TIMEOUT_HEADROOM: Duration = Duration::from_millis(50);
-/// Number of stable capacity shards used by `PostgreSQL` storage.
-///
-/// The shard derivation is a persistent cross-replica protocol and this value
-/// must not change in place.
+/// Number of persistent capacity shards. Changing it requires a coordinated storage migration.
 pub const CAPACITY_SHARD_COUNT: usize = 256;
 
-/// Database-enforced maximum number of fixed-window rows in one capacity
-/// shard.
-///
-/// The additive cardinality migration enforces this ceiling independently of
-/// the runtime configuration, including for replicas running older code.
+/// Database-enforced maximum number of fixed-window rows per capacity shard.
 pub const HARD_MAX_ROWS_PER_SHARD: u32 = 65_536;
 
 // Keep `55P03` (`lock_not_available`) out of `TimedOutBeforeCommit` so its

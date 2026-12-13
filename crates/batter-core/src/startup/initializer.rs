@@ -3,16 +3,10 @@ use std::{future::Future, pin::Pin};
 
 type InitializerFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
-/// An owned protected-startup initializer returning typed output.
-///
-/// Every owned `Send` async closure (`async move |scope| { ... }`) or `async fn`
-/// taking `&mut ProtectedStartupScope` and returning `Result<T, E>` implements
-/// this trait when its future is `Send` and `T: Send + 'static`. The library
-/// boxes the future; callers never write `Box::pin`. Stable Rust cannot bound an
-/// `AsyncFnOnce` future by `Send` directly, so this trait expresses that bound
-/// and can name an initializer in a return type. It cannot be implemented
-/// manually. The lower-level boxed [`super::StartupFuture`] closures accepted
-/// by [`super::Startup::scoped`] implement it with `Output = ()`.
+/// Sealed trait for owned `Send` async initializers returning `Result<T, E>` with
+/// `T: Send + 'static` from `&mut ProtectedStartupScope`.
+/// Bridges stable-Rust `Send` future bounds; [`super::StartupFuture`] implements it with
+/// `Output = ()`.
 ///
 /// ```
 /// use batter_core::{
@@ -33,8 +27,6 @@ type InitializerFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + S
 /// }
 /// ```
 ///
-/// A future that is not `Send` is rejected when the specification is built:
-///
 /// ```compile_fail,E0277
 /// # use batter_core::{cleanup::CleanupBudget, lifecycle::Supervisor,
 /// #     operation::OperationContext, startup::Startup};
@@ -46,8 +38,6 @@ type InitializerFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + S
 ///     });
 /// }
 /// ```
-///
-/// Output cannot borrow the protected scope:
 ///
 /// ```compile_fail
 /// # use batter_core::{cleanup::CleanupBudget, lifecycle::Supervisor,

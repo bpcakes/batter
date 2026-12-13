@@ -18,10 +18,7 @@ const _: () = assert!(
 );
 
 /// Canonical application ownership and payload-schema context authenticated by an envelope.
-///
-/// Contexts can only be created through a concrete binding factory. The raw
-/// encoding is intentionally not public, so callers cannot replace a required
-/// owner/resource/tenant tuple with an arbitrary byte string.
+/// Created only via binding factories so callers cannot supply arbitrary byte encodings.
 pub struct Context {
     encoded: Zeroizing<Vec<u8>>,
     namespace: Range<usize>,
@@ -29,11 +26,8 @@ pub struct Context {
 }
 
 impl Context {
-    /// Creates a context for a persisted row or logical aggregate.
-    ///
-    /// `owner` and `resource` must be the application's canonical, stable bytes
-    /// for the real owner and resource. `payload_schema` is independent of the
-    /// envelope format version.
+    /// Creates a context for a persisted row or logical aggregate. `owner` and `resource` must
+    /// be canonical, stable bytes; `payload_schema` is independent of the envelope format version.
     pub fn for_row(
         namespace: &str,
         purpose: &str,
@@ -69,10 +63,7 @@ impl Context {
     }
 
     /// Creates a context for a tenant-scoped bearer token or similar capability.
-    ///
-    /// This binding intentionally has no row/resource component: the
-    /// authoritative tenant and payload schema are the complete application
-    /// identity for this class of value.
+    /// Has no row/resource component; the tenant and payload schema form the full identity.
     pub fn for_tenant_token(
         namespace: &str,
         purpose: &str,

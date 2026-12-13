@@ -22,19 +22,16 @@ impl<E> fmt::Debug for CommandCause<E> {
     }
 }
 
-/// Work and cleanup retained together. Successful work may coexist with failed
-/// finalization; neither result replaces the other. Default formatting omits
-/// result/error/panic contents. The runtime must survive to publish this report.
+/// Combined work, interruption, and cleanup outcomes; `Debug` omits result and error contents.
+/// The runtime must outlive cleanup to publish this report.
 #[must_use = "inspect work, interruption and cleanup outcomes"]
 pub struct CommandReport<T, E> {
     /// Last validated callback stage.
     pub stage: &'static str,
     /// The actual work value or failure, including an original returned error.
     pub work: Result<T, CommandCause<E>>,
-    /// A synchronous final poll returned after cancellation/deadline was already
-    /// effective. Retaining its result does not turn that overrun into success.
-    /// Captured before destroying the work future: cancellation/deadline during
-    /// destruction cannot reclassify its completed result.
+    /// Interruption already effective when the final work poll returned, captured before
+    /// destroying the work future so drop-time cancellation cannot reclassify it.
     pub interruption_after_work: Option<Interruption>,
     /// Independent work-future destruction panic, including after a returned error.
     pub destruction_panic: Option<PanicPayload>,
@@ -86,9 +83,8 @@ impl<T, E: Error + 'static> Error for CommandReport<T, E> {
     }
 }
 
-/// Shared complete command report. All clones retain identical values and errors;
-/// observations never prolong command ownership. Binding a must-use value does
-/// not prove inspection; [`check_command`] checks its complete success contract.
+/// Shared command report whose clones retain identical outcomes without owning the command.
+/// Use [`check_command`] to verify the full success contract.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -151,12 +147,8 @@ impl<T: 'static, E: Error + 'static> Error for CommandFailure<T, E> {
     }
 }
 
-/// Check work and all cleanup before returning the retained successful report.
-/// See [`super::Command::start`] for a shared-observation command using this
-/// boundary. To keep the work value without `Clone`, start the command with
-/// [`super::Command::start_with_unix_signals`] or
-/// [`super::Command::start_without_signals`] and call
-/// [`super::CommandOwner::finish`] instead.
+/// Verify work and all cleanup succeeded before returning the shared report.
+/// Use [`super::CommandOwner::finish`] instead to move the work value out without `Clone`.
 pub fn check_command<T, E>(
     outcome: CommandOutcome<T, E>,
 ) -> Result<SharedCommandReport<T, E>, CommandFailure<T, E>> {
@@ -188,16 +180,8 @@ impl<T, E> CommandReport<T, E> {
     }
 }
 
-/// Evidence that the complete command contract succeeded, holding the work
-/// value moved out of its report.
-///
-/// Only [`super::CommandOwner::finish`] creates it, after the same checks as
-/// [`CommandReport::is_success`]: work returned `Ok`, no interruption was
-/// effective when it returned, its future was destroyed without a panic and
-/// every registered finalizer succeeded. Reaching the value needs neither
-/// `expect` nor `Clone`. Default formatting omits the value.
-///
-/// Success evidence cannot be constructed by callers:
+/// Unforgeable evidence that work succeeded without interruption, drop panic, or cleanup error.
+/// Created only by [`super::CommandOwner::finish`]; `Debug` omits the moved-out value.
 ///
 /// ```compile_fail,E0451
 /// use batter_core::{cleanup::CleanupReport, command::CommandSuccess};

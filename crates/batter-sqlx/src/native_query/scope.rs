@@ -3,12 +3,8 @@ use crate::{PgAtomicScope, PgFailurePolicy, PgNativeQuery, PgPolicyScope, PgScop
 use sqlx::postgres::PgQueryResult;
 
 impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
-    /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
-    /// Uses the runner-selected scope behavior and fixed consumer error type.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
-    /// with `scope.fetch_one(query)` in this transaction.
+    /// Fetch one native SQLx row (`sqlx::Error::RowNotFound` if absent); values remain
+    /// provisional until the atomic runner commits.
     ///
     /// ```no_run
     /// async fn read<P: batter_sqlx::PgFailurePolicy<i64>>(
@@ -32,12 +28,8 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         .await
     }
 
-    /// Fetch an optional native SQLx row.
-    /// Uses the runner-selected scope behavior and fixed consumer error type.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
-    /// with `scope.fetch_optional(query)` in this transaction.
+    /// Fetch an optional native SQLx row; values remain provisional until the atomic runner
+    /// commits.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -53,12 +45,8 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         .await
     }
 
-    /// Fetch all native SQLx rows into an in-memory vector.
-    /// Uses the runner-selected scope behavior and fixed consumer error type.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
-    /// with `scope.fetch_all(query)` in this transaction.
+    /// Fetch all native SQLx rows into a `Vec`; values remain provisional until the atomic
+    /// runner commits.
     pub async fn fetch_all<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -74,12 +62,8 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         .await
     }
 
-    /// Execute and discard rows/mappers, returning native affected-row information.
-    /// Uses the runner-selected scope behavior and fixed consumer error type.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
-    /// with `scope.execute(query)` in this transaction.
+    /// Execute a native SQLx query and return affected-row counts; effects remain provisional
+    /// until the atomic runner commits.
     pub async fn execute<Q: PgNativeQuery>(&mut self, query: Q) -> Result<PgQueryResult, P::Error>
     where
         P::Error: From<sqlx::Error>,
@@ -94,12 +78,8 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
 }
 
 impl PgAtomicScope {
-    /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
-    /// Uses the same savepoint recovery as `Self::application`.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
-    /// with `scope.fetch_one(query)` in this transaction.
+    /// Fetch one native SQLx row (`sqlx::Error::RowNotFound` if absent) with `Self::application`
+    /// savepoint recovery; values remain provisional until the atomic runner commits.
     ///
     /// ```no_run
     /// # async fn example(pool: &sqlx::PgPool) -> Result<i64, Box<dyn std::error::Error>> {
@@ -119,12 +99,8 @@ impl PgAtomicScope {
         .await
     }
 
-    /// Fetch an optional native SQLx row.
-    /// Uses the same savepoint recovery as `Self::application`.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
-    /// with `scope.fetch_optional(query)` in this transaction.
+    /// Fetch an optional native SQLx row with `Self::application` savepoint recovery; values
+    /// remain provisional until the atomic runner commits.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -135,12 +111,8 @@ impl PgAtomicScope {
         .await
     }
 
-    /// Fetch all native SQLx rows into an in-memory vector.
-    /// Uses the same savepoint recovery as `Self::application`.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
-    /// with `scope.fetch_all(query)` in this transaction.
+    /// Fetch all native SQLx rows into a `Vec` with `Self::application` savepoint recovery;
+    /// values remain provisional until the atomic runner commits.
     pub async fn fetch_all<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -151,12 +123,8 @@ impl PgAtomicScope {
         .await
     }
 
-    /// Execute and discard rows/mappers, returning native affected-row information.
-    /// Uses the same savepoint recovery as `Self::application`.
-    /// Returned values remain provisional until the atomic runner succeeds.
-    ///
-    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
-    /// with `scope.execute(query)` in this transaction.
+    /// Execute a native SQLx query and return affected-row counts with `Self::application`
+    /// savepoint recovery; effects remain provisional until the atomic runner commits.
     pub async fn execute<Q: PgNativeQuery>(
         &mut self,
         query: Q,

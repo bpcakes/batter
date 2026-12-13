@@ -7,12 +7,8 @@ use crate::{
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::PgPool;
 
-/// Policy-bound atomic work within the parent's existing operation budget.
-///
-/// Retains acknowledged completion before resolving deadline/cancellation, just
-/// like [`crate::run_atomic_in`]. Interruption remains distinct from the policy's
-/// consumer error and does not prove rollback. Scope SQL still returns `P::Error`
-/// directly. No timeout, cancellation, or uncertain outcome authorizes replay.
+/// Policy-bound atomic transaction within the parent operation budget, retaining
+/// acknowledged outcomes like [`crate::run_atomic_in`].
 ///
 /// ```no_run
 /// async fn example<P: batter_sqlx::PgFailurePolicy<()>>(
@@ -45,9 +41,8 @@ pub async fn run_atomic_with_in<T, P: PgFailurePolicy<T>>(
     .await
 }
 
-/// Policy-bound profiled work within one operation budget. The immutable pool
-/// profile establishes authority; completion retention matches
-/// [`run_atomic_with_in`] and [`crate::run_atomic_profiled_in`].
+/// Profiled, policy-bound atomic transaction within one budget, matching [`run_atomic_with_in`]
+/// and [`crate::run_atomic_profiled_in`].
 ///
 /// ```no_run
 /// async fn append<P: batter_sqlx::PgFailurePolicy<i64>>(
@@ -80,9 +75,8 @@ pub async fn run_atomic_profiled_with_in<T, P: PgFailurePolicy<T>>(
     .await
 }
 
-/// Fail-fast counterpart of [`run_atomic_with_in`], preserving acknowledged
-/// whole rollback and refusing success after a caught rejection. Uses the same
-/// original operation budget and retained completion boundary.
+/// Fail-fast counterpart of [`run_atomic_with_in`], rolling back the whole transaction on
+/// rejection and refusing success after a caught error.
 pub async fn run_atomic_fail_fast_with_in<T, P: PgFailurePolicy<T>>(
     pool: &PgPool,
     context: &OperationContext,

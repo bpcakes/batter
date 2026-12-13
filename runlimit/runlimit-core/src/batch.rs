@@ -4,18 +4,12 @@ use thiserror::Error;
 
 use crate::{Check, QuotaMode, RateLimitPolicy};
 
-/// Validates backend-independent structural requirements for an atomic batch.
-///
-/// Duplicate counters are reported in caller order: `duplicate_index` is the
-/// earliest repeated input, and `first_index` is that counter's first input.
+/// Validates an atomic batch is non-empty, at most `maximum` checks, uniform in quota
+/// mode, and free of duplicate counter keys, returning `BatchError` otherwise.
 ///
 /// # Errors
 ///
-/// Returns [`BatchError::EmptyBatch`] for an empty slice and
-/// [`BatchError::BatchTooLarge`] before inspecting keys when the batch exceeds
-/// `maximum`. Otherwise returns [`BatchError::MixedQuotaModes`] for the first
-/// input whose quota mode differs from the first input's, or
-/// [`BatchError::DuplicateKey`] for the first repeated logical counter.
+/// Returns [`BatchError`] if empty, over `maximum`, mixed-mode, or containing duplicate keys.
 pub fn validate_batch<P: RateLimitPolicy>(
     checks: &[Check<'_, P>],
     maximum: usize,
@@ -59,11 +53,7 @@ pub fn validate_batch<P: RateLimitPolicy>(
 /// A backend-independent invalid atomic batch.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum BatchError {
-    /// The batch contained no checks.
-    ///
-    /// An empty batch is rejected rather than vacuously allowed so that a
-    /// caller which filtered every check out fails closed instead of admitting
-    /// the request without evaluating any policy.
+    /// The batch contained no checks; rejected to fail closed instead of admitting unchecked.
     #[error("batch must contain at least one check")]
     EmptyBatch,
     /// The batch included the same logical counter more than once.
@@ -82,12 +72,8 @@ pub enum BatchError {
         /// Configured maximum.
         maximum: usize,
     },
-    /// The batch mixed enforced and shadow quota policies.
-    ///
-    /// A batch is all-or-nothing and a shadow denial consumes nothing, so a
-    /// shadow policy exhausted inside an otherwise enforced batch would stop
-    /// the enforced policies from counting. Shadow one policy of a
-    /// multi-policy batch by checking it separately instead.
+    /// The batch mixed enforced and shadow quota policies (shadow policies must be checked
+    /// separately from atomic enforced batches).
     #[error(
         "batch policy at index {index} uses quota mode {actual:?}, which differs from the first policy's {first:?} mode"
     )]

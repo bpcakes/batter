@@ -1,15 +1,8 @@
 use std::{error::Error, fmt};
 
-/// A periodic run's failure, separating ordinary recurrence from escalation.
-///
-/// Run futures return `Result<(), PeriodicFailure<E>>`. `From<E>` produces
-/// [`Self::Recoverable`], so `?` on an ordinary application error yields a
-/// retained, non-escalating failure and the next scheduled invocation still
-/// happens. Escalation is deliberately asymmetric: [`Self::Fatal`] has no
-/// conversion and must be written out, so an ordinary error cannot implicitly
-/// become a process drain. Debug and Display never format the cause.
-///
-/// A plain application error propagates with `?` and keeps the schedule:
+/// Outcome failure for a periodic run: `From<E>` maps to [`Self::Recoverable`] (retaining
+/// the schedule), while [`Self::Fatal`] must be constructed explicitly to trigger drain.
+/// `Debug` and `Display` never format the underlying error cause.
 ///
 /// ```
 /// use batter_core::periodic::PeriodicFailure;
@@ -20,8 +13,6 @@ use std::{error::Error, fmt};
 /// }
 /// assert!(!prune().unwrap_err().is_fatal());
 /// ```
-///
-/// Escalation must be written out:
 ///
 /// ```
 /// use batter_core::periodic::PeriodicFailure;
@@ -146,9 +137,8 @@ impl<E: Error + 'static> Error for PeriodicFailure<E> {
     }
 }
 
-/// The selected first-success initialization allowance expired before any run
-/// succeeded. This is a library-owned initialization failure, distinct from an
-/// application run failure, and it initiates the existing drain sequence.
+/// First-success initialization allowance expired before any periodic run succeeded;
+/// triggers process drain as a library initialization failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "periodic component {name} did not complete a successful run within its initialization allowance"

@@ -23,12 +23,8 @@ static BUNDLE: LazyLock<MigrationBundle> = LazyLock::new(|| {
     }
 });
 
-/// Inspect the compiled migration bundle without a database or filesystem access.
-///
-/// Use its pipeline fingerprint as one input to an application-owned schema or
-/// test-template fingerprint. Keep the host's own pipeline revision, migration
-/// inputs, and ordering policy in that composition. The fingerprint does not
-/// validate a live database; retain [`crate::ensure_schema_compatible_after_idempotency_cutover`].
+/// Inspects the compiled migration manifest without database or filesystem access.
+/// Prefer [`crate::ensure_schema_compatible_after_idempotency_cutover`] to check a live DB.
 ///
 /// ```
 /// let bundle = runledger_postgres::migration_bundle();
@@ -44,11 +40,8 @@ pub fn migration_bundle() -> &'static MigrationBundle {
     &BUNDLE
 }
 
-/// A read-only manifest of the exact migrations embedded in this crate.
-///
-/// Includes both up and down migrations. It describes available content, not
-/// applied database history or a rollout plan. Existing [`MIGRATOR`] inspection
-/// and startup helpers remain available.
+/// Read-only manifest of embedded up and down migrations (not applied DB history).
+/// Retains [`MIGRATOR`] inspection and startup helpers.
 #[derive(Debug)]
 pub struct MigrationBundle {
     migrations: Vec<&'static Migration>,
@@ -62,47 +55,22 @@ impl MigrationBundle {
         RUNLEDGER_POSTGRES_VERSION
     }
 
-    /// Entries sorted by version ascending, then Simple, ReversibleUp, ReversibleDown.
-    ///
-    /// Each SQLx entry exposes `version`, `description`, `migration_type`, raw
-    /// `checksum` bytes (SQLx SHA-384 of the SQL), `no_tx`, and exact `sql` text.
-    /// This ordering is for identity/inspection; it does not prescribe host DDL
-    /// ordering. Filter with `migration_type.is_up_migration()` for forward DDL.
+    /// Iterates bundled entries sorted by version ascending, then `Simple`, `Up`, and `Down`.
+    /// This order is for identity/inspection; filter with `migration_type.is_up_migration()`.
     pub fn migrations(&self) -> impl ExactSizeIterator<Item = &'static Migration> + Clone + '_ {
         self.migrations.iter().copied()
     }
 
-    /// SHA-256 identity of the complete bundle, independent of library version.
-    ///
-    /// Format v1 hashes, in order:
-    /// - literal bytes `runledger-postgres:migration-bundle:v1\0`;
-    /// - entry count as a big-endian u64;
-    /// - each sorted entry's version (big-endian i64), framed UTF-8 description,
-    ///   type tag (one byte: Simple=0, ReversibleUp=1, ReversibleDown=2), framed
-    ///   raw checksum, and `no_tx` (one byte: false=0, true=1).
-    ///
-    /// `\0` denotes one NUL byte. A frame is a big-endian u64 byte length followed
-    /// by those bytes. SQL is
-    /// represented by its SQLx checksum; timestamps, paths, and crate version
-    /// are excluded. Any future encoding change uses a new domain version.
+    /// Returns the SHA-256 v1 fingerprint of the sorted bundle, excluding crate version and SQL
+    /// paths/timestamps (hashes `runledger-postgres:migration-bundle:v1\0`, count, version,
+    /// description, type tag, SQLx checksum, and `no_tx` with big-endian length framing).
     #[must_use]
     pub const fn bundle_fingerprint(&self) -> [u8; 32] {
         self.bundle_fingerprint
     }
 
-    /// SHA-256 identity of the released migration pipeline, including its bundle.
-    ///
-    /// Format v1 hashes literal bytes `runledger-postgres:migration-pipeline:v1\0`,
-    /// the framed UTF-8 library version, then the 32 raw bundle fingerprint bytes.
-    /// Framing is the same as [`Self::bundle_fingerprint`].
-    ///
-    /// The crate release version identifies Rust helper behavior beyond SQL.
-    /// Every new release invalidates this identity, even with unchanged SQL.
-    /// Helper-only edits in same-version path/patched builds are **not** detected:
-    /// add a host-owned source revision to the composed fingerprint for those
-    /// builds. Also include host migration ordering, configuration, and other
-    /// dependencies that affect template creation. This is not a build hash,
-    /// compatibility guarantee, or replacement for checking live schema state.
+    /// Returns the SHA-256 v1 fingerprint of the library version and [`Self::bundle_fingerprint`].
+    /// Invalidates on release bumps, not patched builds or live schema state.
     #[must_use]
     pub const fn pipeline_fingerprint(&self) -> [u8; 32] {
         self.pipeline_fingerprint

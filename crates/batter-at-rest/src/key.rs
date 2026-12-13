@@ -4,10 +4,8 @@ use zeroize::Zeroizing;
 
 use crate::{Error, MAX_KEY_ID_BYTES, SECRET_KEY_BYTES};
 
-/// An opaque, validated 32-byte master key.
-///
-/// The owned bytes are zeroized on drop. This cannot erase copies retained by
-/// the caller before construction.
+/// An opaque, validated 32-byte master key whose owned bytes are zeroized on drop.
+/// Does not erase copies retained by the caller before construction.
 pub struct SecretKey {
     bytes: Zeroizing<[u8; SECRET_KEY_BYTES]>,
 }
@@ -87,11 +85,8 @@ impl TryFrom<&str> for KeyId {
     }
 }
 
-/// An immutable collection of wrapping master keys with one current key.
-///
-/// Cloning a keyring shares the same secret allocations rather than copying
-/// key bytes. Construction consumes an entry sequence so duplicate IDs can be
-/// rejected before a map would silently overwrite them.
+/// An immutable collection of wrapping master keys with one current key; clones share secret
+/// allocations. Rejects duplicate key IDs during construction.
 #[derive(Clone)]
 pub struct Keyring {
     pub(crate) current_id: KeyId,
@@ -137,10 +132,7 @@ impl Keyring {
         }
     }
 
-    /// Returns a test keyring with the historical key `key_id` removed if present.
-    ///
-    /// # Panics
-    ///
+    /// Returns a test keyring with historical key `key_id` removed if present.
     /// Panics if `key_id` is the current wrapping key.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]

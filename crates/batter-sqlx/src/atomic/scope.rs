@@ -1,25 +1,22 @@
 use super::PgTransactionError;
 use sqlx::{Connection, Executor, PgConnection, Postgres};
 
-/// Native SQL execution confined to a library-owned scope.
-///
-/// No connection reference, completion method or native transaction escapes.
-/// Arbitrary SQL can have irreversible effects (including an explicit COMMIT).
-/// The owner detects broken transaction boundaries before returning usable state;
-/// this capability is not a sandbox against deliberate manipulation of the
-/// library's internal savepoints or database administration.
+/// Library-owned SQL execution scope without exposed connection or completion methods.
+/// Detects broken transaction boundaries before returning, though arbitrary SQL is not
+/// sandboxed against irreversible side effects.
 ///
 /// ```compile_fail,E0616
 /// fn forge(connection: &mut sqlx::PgConnection) {
 ///     let _ = batter_sqlx::PgScopedSql { connection };
 /// }
 /// ```
+///
 /// ```compile_fail,E0614
 /// fn extract<'a>(sql: &'a mut batter_sqlx::PgScopedSql<'_>) -> &'a mut sqlx::PgConnection {
 ///     &mut **sql
 /// }
 /// ```
-/// The native helper dispatch remains crate-private:
+///
 /// ```compile_fail,E0624
 /// fn extract<'a>(sql: &'a mut batter_sqlx::PgScopedSql<'_>) -> &'a mut sqlx::PgConnection {
 ///     sql.native_connection()

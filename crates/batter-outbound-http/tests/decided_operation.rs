@@ -1,6 +1,4 @@
-//! `send_decided_in`: the decision's context ends at the exchange deadline
-//! under the caller's cancellation, which is read before the deadline and
-//! after the verdict. `decided_scope` covers when the decision's scope ends.
+//! Checks deadline and cancellation precedence in `send_decided_in`.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]

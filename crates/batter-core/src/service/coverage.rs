@@ -30,9 +30,8 @@ pub struct IncompleteCoverage {
     pub unjoined_cleanup: usize,
 }
 
-/// Opaque proof that this service's outcome was retained before finalization.
-/// It proves neither successful shutdown nor termination of arbitrary producers.
-/// Obtain it only by awaiting [`super::DiagnosticCompletion::wait`].
+/// Opaque witness from [`super::DiagnosticCompletion::wait`] that the service outcome was
+/// retained before finalization (does not prove shutdown success or task quiescence).
 pub struct RetainedCompletion(pub(super) CompletionCoverage);
 
 impl RetainedCompletion {

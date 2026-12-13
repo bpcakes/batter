@@ -126,27 +126,13 @@ impl StoreAlgorithm for GcraAlgorithm {
     }
 }
 
-/// A hard-bounded, process-local generic-cell-rate-algorithm store.
-///
-/// Each key occupies one constant-size entry. The store refuses to evict
-/// active entries, performs bounded cleanup per check, and preserves atomic
-/// all-or-nothing batches in caller order.
-///
-/// If application code panics while a shard is locked, that shard remains
-/// poisoned and every later operation touching it fails closed with
-/// [`PoisonedShardError`]. [`GcraStore::recover_poisoned`] is an explicit
-/// availability tradeoff: it restores poisoned shards by discarding their
-/// counters rather than trusting state whose consistency is unknown.
+/// Hard-bounded, process-local GCRA rate-limit store without active-entry eviction.
+/// Fails closed on poisoned shards; [`GcraStore::recover_poisoned`] discards poisoned state.
 pub struct GcraStore<C = SystemClock> {
     shell: StoreShell<GcraAlgorithm, C>,
 }
 
-/// Builds an empty [`GcraStore`] with its clock chosen before any quota state
-/// exists.
-///
-/// Clock readings are coordinates for every timestamp stored in the shards,
-/// so the clock is part of the store's identity rather than mutable runtime
-/// configuration. A built store therefore exposes no clock-replacement API.
+/// Builds an empty [`GcraStore`] with its clock fixed before any quota state exists.
 ///
 /// ```compile_fail,E0599
 /// use std::time::Duration;
@@ -179,21 +165,16 @@ impl<C: Clock> GcraStore<C> {
     ///
     /// # Errors
     ///
-    /// Fails closed when the target shard is poisoned or exact arithmetic
-    /// cannot represent the caller-supplied clock value.
+    /// Fails closed when the target shard is poisoned or clock arithmetic overflows.
     pub fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, GcraCheckError> {
         self.shell.check(check)
     }
 
-    /// Evaluates a nonempty atomic batch of GCRA checks.
-    ///
-    /// Allowed decisions preserve input order. A denied or shadow-denied batch
-    /// consumes no quota.
+    /// Evaluates a nonempty atomic batch of GCRA checks, consuming quota only if all pass.
     ///
     /// # Errors
     ///
-    /// Fails closed for empty or otherwise invalid batches, poisoned shards,
-    /// an unsatisfiable per-shard batch, or arithmetic overflow.
+    /// Fails closed on empty/invalid batches, poisoned shards, shard overflow, or math overflow.
     pub fn check_all(
         &self,
         checks: &[Check<'_, GcraPolicy>],

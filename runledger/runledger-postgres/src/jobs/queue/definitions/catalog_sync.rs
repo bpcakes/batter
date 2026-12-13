@@ -18,11 +18,8 @@ pub struct JobDefinitionCatalogSyncReport {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobDefinitionCatalogSyncMode {
-    /// Preserve stored `is_enabled` for enabled catalog definitions on conflict.
-    ///
-    /// This keeps operator pauses in place when a worker restarts with the same
-    /// enabled catalog. Disabled definitions in the payload still write
-    /// `is_enabled = false`.
+    /// Preserves stored `is_enabled` for enabled catalog definitions on conflict.
+    /// Disabled definitions in the payload still write `is_enabled = false`.
     PreserveExistingEnabledForEnabledDefinitions,
     RestoreCatalogEnabledState,
 }

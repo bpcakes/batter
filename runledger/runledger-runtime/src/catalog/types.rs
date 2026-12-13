@@ -122,9 +122,8 @@ pub struct JobCatalogSyncScope {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogSyncReport {
-    /// Catalog job types that this additive sync forced disabled through
-    /// effective catalog definition values. Already-disabled catalog rows are
-    /// not included.
+    /// Catalog job types forced disabled by this additive sync.
+    /// Excludes rows that were already disabled.
     pub disabled_catalog_job_types: Vec<JobTypeName>,
 }
 
@@ -134,21 +133,14 @@ pub struct JobCatalogExactSyncReport {
     /// Enabled definitions inside the exact-sync scope that were absent from the
     /// catalog and changed to disabled by this sync.
     pub disabled_absent_job_types: Vec<JobTypeName>,
-    /// Catalog job types that this sync forced disabled through effective
-    /// catalog definition values, including both newly inserted disabled rows
-    /// and existing enabled rows changed to disabled. Already-disabled catalog
-    /// rows are not included.
+    /// Catalog job types forced disabled by this sync (newly inserted or flipped from enabled).
+    /// Excludes rows that were already disabled.
     pub disabled_catalog_job_types: Vec<JobTypeName>,
 }
 
-/// Explicit owned schedule-name scope used by exact catalog schedule sync.
+/// Owned schedule-name scope for exact catalog schedule sync.
+/// Only schedules in this scope may be deactivated, and synced specs outside it are rejected:
 ///
-/// Exact sync only deactivates schedules whose names are in this scope, and it
-/// rejects synced specs whose names are outside the scope. Use this to describe
-/// the deployment-owned schedule names that may be made inactive when omitted
-/// from the current catalog.
-///
-/// # Example
 /// ```rust
 /// use runledger_runtime::catalog::JobCatalogScheduleSyncScope;
 ///
@@ -170,33 +162,21 @@ pub struct JobCatalogScheduleSyncReport {
     /// Schedule names upserted and active state applied during this sync, in the
     /// order they were supplied by the catalog or caller.
     pub synced_schedule_names: Vec<String>,
-    /// Enabled schedules inside the exact-sync scope that were absent from the
-    /// synced spec set and changed to inactive by this sync. Empty for additive
-    /// sync methods. Names are returned in sorted order.
+    /// Sorted names of scoped schedules deactivated because they were absent from the synced set.
+    /// Always empty for additive syncs.
     pub deactivated_absent_schedule_names: Vec<String>,
 }
 
 impl JobCatalogScheduleSyncScope {
     /// Builds a scope containing one owned schedule name.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::InvalidExactScheduleSyncScopeName`] when `name`
-    /// is blank or has surrounding whitespace.
+    /// Returns [`CatalogError::InvalidExactScheduleSyncScopeName`] if `name` is blank or padded.
     pub fn schedule_name(name: impl Into<String>) -> Result<Self, CatalogError> {
         Self::schedule_names([name])
     }
 
-    /// Builds a scope containing one or more owned schedule names.
-    ///
-    /// Duplicate names are rejected instead of silently coalesced so callers can
-    /// catch ownership-list mistakes during startup.
-    /// Whitespace-only names are reported as invalid names rather than as an
-    /// empty scope.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::InvalidExactScheduleSyncScope`] when no schedule
-    /// name is provided, or [`CatalogError::InvalidExactScheduleSyncScopeName`]
-    /// when any name is blank or has surrounding whitespace.
+    /// Builds a scope containing one or more unique owned schedule names (rejects duplicates).
+    /// Returns [`CatalogError::InvalidExactScheduleSyncScope`] if empty, or
+    /// [`CatalogError::InvalidExactScheduleSyncScopeName`] if any name is blank or padded.
     pub fn schedule_names<I, S>(schedule_names: I) -> Result<Self, CatalogError>
     where
         I: IntoIterator<Item = S>,
@@ -249,11 +229,8 @@ impl JobCatalogSyncScope {
     }
 
     /// Builds a scope containing one or more owned job types.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::InvalidExactSyncScope`] when no job type is
-    /// provided, or [`CatalogError::InvalidExactSyncScopeJobType`] when any job
-    /// type is invalid.
+    /// Returns [`CatalogError::InvalidExactSyncScope`] if empty, or
+    /// [`CatalogError::InvalidExactSyncScopeJobType`] if any job type is invalid.
     pub fn job_types<I, S>(job_types: I) -> Result<Self, CatalogError>
     where
         I: IntoIterator<Item = S>,

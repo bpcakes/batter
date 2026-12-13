@@ -1,16 +1,6 @@
-//! Explicit integration seam for a transaction owner such as Batter.
-//! Calling this with an autocommit executor breaks application atomicity.
-//! The owner must also pin the transaction's `search_path` to the limiter's
-//! schema, `"<schema>", pg_temp`, as Batter's profiled sessions do: these
-//! statements run on the owner's executor, where the limiter cannot pin it.
-//! Their catalog functions are named by their `pg_catalog` names, but their
-//! operators and table names resolve through the owner's path, so the pin is
-//! required, not a second defence.
-//! The owner must reject stale completion, rollback on every error/cancellation,
-//! and publish application output only after acknowledged commit. Claim before
-//! application writes, then finish with their final authentication outcome in
-//! the same transaction. No await follows
-//! query decoding; transaction disposition belongs exclusively to the caller.
+//! Low-level transaction-owner seam for attempt operations; never use an autocommit
+//! executor. Callers must pin `search_path` to `"<schema>", pg_temp`, rollback on any
+//! error, cancellation, or stale result, and publish only after acknowledged commit.
 
 use super::{
     PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, completion_query, completion_result,
@@ -18,16 +8,12 @@ use super::{
 use crate::transaction::{fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
-/// Locks and fences a live reservation before application writes. The lease
-/// is validated after acquiring the lock, against authoritative server time.
-/// Hold the same transaction through [`finish_in`] and final commit. An
-/// autocommit executor produces a claim unusable in subsequent transactions.
-/// Rolling back the savepoint containing this operation invalidates the
-/// claim by reverting its private token rotation; releasing that savepoint
-/// retains the lock and the claim remains valid in the outer transaction.
+/// Locks and fences a live reservation before application writes; hold the same
+/// transaction through [`finish_in`] and commit, rolling back on any error.
 ///
 /// # Errors
-/// Returns database/decode failures; the transaction owner must rollback.
+///
+/// Returns an error on database or deadline failures.
 pub async fn claim_in<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     mut receipt: PgAttemptReceipt,
@@ -58,13 +44,12 @@ pub async fn claim_in<'e, E: Executor<'e, Database = Postgres>>(
         None => Ok(PgAttemptClaimResult::Stale),
     }
 }
-/// Stages the final outcome after application checks, in the claim's exact
-/// transaction. Time elapsed since claim does not invalidate its held lock.
-/// A different transaction returns `Stale` without changing state. The owner
-/// must rollback on `Stale` and publish only after acknowledged commit.
+/// Stages the final outcome in the claim's exact transaction. Callers must rollback on
+/// `Stale` or any database error and publish only after acknowledged commit.
 ///
 /// # Errors
-/// Returns database/decode failures; the transaction owner must rollback.
+///
+/// Returns an error on database or deadline failures.
 pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     claim: PgAttemptClaim,
@@ -77,11 +62,12 @@ pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
     .await?;
     completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
-/// Stages one fenced completion in a caller-owned transaction, in one SQL statement.
+/// Stages one fenced completion in a caller-owned transaction. Callers must rollback on
+/// any error without retrying or publishing application output.
 ///
 /// # Errors
-/// Returns database/decode errors. The transaction owner must rollback;
-/// an error does not authorize retrying or publishing application output.
+///
+/// Returns an error on database or deadline failures.
 pub async fn complete_in<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     receipt: PgAttemptReceipt,

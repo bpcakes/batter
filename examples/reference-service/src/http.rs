@@ -47,9 +47,7 @@ struct AppState {
 }
 
 /// Failure to assemble or register the reference HTTP server.
-///
-/// Both causes are sanitized library errors. Neither contains request,
-/// credential or configuration data.
+/// Contains only sanitized library errors without request, credential, or config data.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum HttpRegistrationError {
     /// The fixed business routes could not be combined with the probes.
@@ -60,22 +58,9 @@ pub enum HttpRegistrationError {
     Registration(#[from] RegistrationError),
 }
 
-/// Assemble and register the production command router with its required
-/// native peer metadata.
-///
-/// This is the canonical serving boundary. [`HttpBoundary`] owns server
-/// correlation, the single HTTP observer, the `/live` and `/ready` probes
-/// outside admission, and lifecycle admission with the request deadline around
-/// every business route and the unmatched-path fallback. Inside that admission
-/// the application installs [`TrustedRequestMetadata`] and then authenticates
-/// the bearer credential, so a draining or not-yet-ready process rejects a
-/// request before any authentication work.
-///
-/// Registration consumes the direct-peer policy in [`PreparedHttp`] and
-/// inseparably selects Axum's native [`axum::extract::ConnectInfo`] registration
-/// through [`AssembledHttp::register_with_connect_info_in`]. An arbitrary router
-/// cannot tell a generic server adapter which request extensions it requires, so
-/// this application-owned function keeps those two choices in one place.
+/// Assemble and register the canonical production HTTP router with
+/// [`axum::extract::ConnectInfo`]. Applies [`HttpBoundary`] probes, lifecycle admission,
+/// deadline, [`TrustedRequestMetadata`], and bearer auth using [`PreparedHttp`].
 ///
 /// ```no_run
 /// use batter::{
@@ -128,13 +113,8 @@ where
     Ok(())
 }
 
-/// In-process request client that always supplies an explicitly selected peer.
-///
-/// This application-local test seam wraps the adapter's own opaque
-/// [`InProcessClient`]. It deliberately does not implement Tower's `Service`
-/// traits and exposes no [`Router`](axum::Router), so it cannot be passed to
-/// [`axum::serve()`] or Batter's HTTP registration operations. Use
-/// [`register_in`] for production serving.
+/// In-process test client that enforces an explicitly supplied synthetic peer per request.
+/// Hides [`InProcessClient`] and [`Router`](axum::Router); use [`register_in`] for serving.
 ///
 /// ```compile_fail,E0308
 /// use batter_example_reference_service::http::InProcessRequestClient;
@@ -143,9 +123,6 @@ where
 ///     let _: axum::Router = client;
 /// }
 /// ```
-///
-/// The wrapped adapter client cannot be taken out of it either, so no caller
-/// can reach the assembly without this application's peer policy:
 ///
 /// ```compile_fail,E0616
 /// use batter_example_reference_service::http::InProcessRequestClient;
@@ -160,19 +137,9 @@ pub struct InProcessRequestClient {
 }
 
 impl InProcessRequestClient {
-    /// Execute one request with the caller-owned synthetic direct socket peer.
-    ///
-    /// Any existing `ConnectInfo<SocketAddr>` value is replaced. The caller is
-    /// responsible for choosing a peer that represents the intended scenario.
-    /// A synthetic peer is not evidence of a remote client: production serving
-    /// takes the accepted socket's own address through [`register_in`].
-    ///
-    /// The request must be arrival-shaped, as the adapter client this
-    /// delegates to requires: one whose extensions came from an earlier
-    /// dispatch, such as a whole map cloned inside a handler, is refused
-    /// before any route runs, with the sanitized internal failure carrying
-    /// `batter::axum::InProcessRefusal`. Build a fresh request and copy
-    /// application extensions by type instead.
+    /// Execute one in-process request with a synthetic peer (production uses [`register_in`]).
+    /// Replaces `ConnectInfo<SocketAddr>` and refuses requests with cloned dispatch extensions
+    /// (`batter::axum::InProcessRefusal`).
     pub async fn request(&self, mut request: Request<Body>, peer: SocketAddr) -> Response {
         request
             .extensions_mut()
@@ -181,20 +148,9 @@ impl InProcessRequestClient {
     }
 }
 
-/// Build a non-servable request client for an in-process caller.
-///
-/// The client serves the same [`HttpBoundary`] assembly as [`register_in`].
-/// Business routes require lifecycle admission and the request deadline, then
-/// trusted peer metadata and configured bearer authentication, then
-/// process-local database admission. Unmatched paths reach a 404 fallback
-/// inside the same lifecycle admission. Health endpoints stay outside those
-/// gates. The outer operational middleware supplies only server-generated
-/// diagnostics; it cannot select `OwnerId`.
-///
-/// This is a lower-level test seam, not the production serving path. Each call
-/// to [`InProcessRequestClient::request`] requires an exact synthetic peer.
-/// Production must use [`register_in`], which installs native peer metadata at
-/// the same boundary that consumes the direct-peer policy.
+/// Build a non-servable test client with the same [`HttpBoundary`] gates as [`register_in`].
+/// Each [`InProcessRequestClient::request`] call requires a synthetic peer; production must
+/// use [`register_in`].
 ///
 /// ```
 /// use batter::{axum::BoundaryAssemblyError, health::HealthReader, lifecycle::ShutdownHandle};
@@ -220,8 +176,6 @@ impl InProcessRequestClient {
 ///     .await
 /// }
 /// ```
-///
-/// Maintenance preparation cannot cross this boundary:
 ///
 /// ```compile_fail,E0308
 /// use batter::{health::HealthReader, lifecycle::ShutdownHandle};
