@@ -591,21 +591,10 @@ mod tests {
     }
 
     async fn record_postgres_version(pool: &PgPool) {
-        let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version");
-        let server_version_num =
-            sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(pool)
-                .await
-                .expect("read PostgreSQL server_version_num");
-        eprintln!(
-            "db lifecycle PostgreSQL server_version={server_version} server_version_num={server_version_num}"
-        );
+        let server_version_num = crate::record_postgres_server_version(pool, "db lifecycle").await;
         assert!(
             server_version_num >= 180_000,
-            "db lifecycle tests require PostgreSQL 18+, got {server_version} ({server_version_num})"
+            "db lifecycle tests require PostgreSQL 18+, got {server_version_num}"
         );
     }
 

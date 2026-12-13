@@ -9,10 +9,7 @@ use sqlx::types::Uuid;
 use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::{DbTx, Error, Result};
 
-use super::super::super::row_decode::{
-    parse_job_stage, parse_job_type_name, parse_workflow_release_mode,
-    parse_workflow_step_execution_kind, parse_workflow_step_status,
-};
+use super::super::super::row_decode::{parse_workflow_release_mode, parse_workflow_step_status};
 use super::super::super::rows::WorkflowStepRow;
 use super::super::super::workflow_types::{
     CompleteExternalWorkflowStepInput, WorkflowStepDbRecord,
@@ -28,9 +25,7 @@ use super::super::locking::{
     WorkflowRunRowLock, lock_workflow_run_release_shared_tx, lock_workflow_run_row_tx,
     lock_workflow_step_rows_for_update_tx, try_lock_workflow_run_release_shared_tx,
 };
-use super::super::release::{
-    StepReleaseCandidate, StepReleaseCandidateInit, release_candidate_step_tx,
-};
+use super::super::release::{StepReleaseCandidate, release_candidate_step_tx, step_release_row};
 use super::run_status::recompute_workflow_run_status_tx;
 
 fn validate_terminal_transition_status(terminal_status: WorkflowStepStatus) -> Result<()> {
@@ -672,19 +667,7 @@ async fn lock_and_update_direct_dependents(
     let mut decoded = Vec::with_capacity(rows.len());
     for row in rows {
         decoded.push(UpdatedDependent {
-            candidate: StepReleaseCandidate::from_decoded_fields(StepReleaseCandidateInit {
-                id: row.id,
-                workflow_run_id: row.workflow_run_id,
-                execution_kind: parse_workflow_step_execution_kind(row.execution_kind)?,
-                job_type: row.job_type.map(parse_job_type_name).transpose()?,
-                organization_id: row.organization_id,
-                payload: row.payload,
-                priority: row.priority,
-                max_attempts: row.max_attempts,
-                timeout_seconds: row.timeout_seconds,
-                stage: row.stage.map(parse_job_stage).transpose()?,
-                execution_resource_key: row.execution_resource_key,
-            }),
+            candidate: step_release_row!(row).into_candidate()?,
             status: parse_workflow_step_status(row.status)?,
             dependency_count_pending: row.dependency_count_pending,
             dependency_count_unsatisfied: row.dependency_count_unsatisfied,

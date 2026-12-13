@@ -1,20 +1,24 @@
+mod support;
+
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobType, JobTypeName, WorkflowDagBuilder};
 use runledger_postgres::jobs::{
     JobDefinitionCatalogSyncError, JobDefinitionCatalogSyncMode, JobDefinitionUpdate,
-    JobDefinitionUpsert, JobEnqueue, JobScheduleCatalogSyncEntry, JobScheduleRecord,
-    JobScheduleUpsert, claim_due_schedules_tx, deactivate_schedules_absent_from_names_tx,
-    enqueue_job, enqueue_workflow_run, get_job_definition_by_type, get_job_schedule_by_name,
+    JobDefinitionUpsert, JobScheduleCatalogSyncEntry, JobScheduleRecord, JobScheduleUpsert,
+    claim_due_schedules_tx, deactivate_schedules_absent_from_names_tx, enqueue_job,
+    enqueue_workflow_run, get_job_definition_by_type, get_job_schedule_by_name,
     mark_schedule_fired_tx, prepare_schedule_exact_sync_critical_section_tx,
     set_job_schedule_active, sync_catalog_job_definitions_exact_tx,
     sync_catalog_job_definitions_tx, sync_catalog_job_schedules_tx, update_job_definition,
     upsert_job_definition_tx, upsert_job_schedule, upsert_job_schedule_tx,
 };
 use runledger_postgres::{DbPool, DbTx, Error, QueryError, QueryErrorCategory};
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::time::{Duration, timeout};
+
+use support::test_job;
 
 const SCHEDULE_JOB: &str = "jobs.schedule.upsert_state";
 const SCHEDULE_NAME: &str = "schedule-upsert-state";
@@ -112,27 +116,6 @@ async fn read_schedule_sql_state_tx(tx: &mut DbTx<'_>, name: &str) -> PersistedS
     .expect("read persisted schedule SQL state")
 }
 
-async fn record_postgres_18_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "{diagnostic} validation must run on PostgreSQL 18"
-    );
-}
-
 fn assert_schedule_result_parity_except_active(
     preserved: &JobScheduleRecord,
     applied: &JobScheduleRecord,
@@ -220,14 +203,7 @@ async fn exact_catalog_definition_sync_rejects_empty_catalog_and_scope() {
         .expect_err("empty catalog should be rejected");
     assert_definition_sync_validation_error(empty_catalog_error);
 
-    let definition = JobDefinitionUpsert {
-        job_type: JobType::new(DEFINITION_DISABLE_JOB),
-        version: 1,
-        max_attempts: 3,
-        default_timeout_seconds: 300,
-        default_priority: 0,
-        is_enabled: true,
-    };
+    let definition = definition_upsert(DEFINITION_DISABLE_JOB, true);
     let empty_scope_error = sync_catalog_job_definitions_exact_tx(&mut tx, &[definition], &[])
         .await
         .expect_err("empty scope should be rejected");
@@ -253,7 +229,7 @@ async fn definition_catalog_sync_reports_empty_partial_all_absent_and_additive_c
     const OUTSIDE: &str = "jobs.definition.absent_set.outside";
 
     let (pool, database) = setup_ephemeral_pool("postgres_definition_absent_set", 4).await;
-    record_postgres_18_server_version(&pool, "definition catalog absent-set regression").await;
+    assert_postgres_18(&pool, "definition catalog absent-set regression").await;
 
     let alpha = definition_upsert(ALPHA, true);
     let beta = definition_upsert(BETA, true);
@@ -659,17 +635,7 @@ async fn enqueue_job_waits_for_concurrent_definition_disable() {
     let enqueue_pool = pool.clone();
     let mut enqueue_task = tokio::spawn(async move {
         let payload = json!({ "locked": true });
-        let enqueue = JobEnqueue {
-            job_type: JobType::new(ENQUEUE_LOCK_JOB),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
-        };
+        let enqueue = test_job(JobType::new(ENQUEUE_LOCK_JOB), &payload);
         enqueue_job(&enqueue_pool, &enqueue).await
     });
 
@@ -741,19 +707,9 @@ async fn schedule_upsert_returns_active_state_preserved_on_conflict() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_upsert_state", 4).await;
 
     let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SCHEDULE_JOB),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 300,
-            default_priority: 0,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
+    upsert_job_definition_tx(&mut tx, &definition_upsert(SCHEDULE_JOB, true))
+        .await
+        .expect("upsert job definition");
     tx.commit().await.expect("commit job definition tx");
 
     let first_payload = json!({ "version": 1 });
@@ -851,7 +807,7 @@ async fn schedule_upsert_returns_active_state_preserved_on_conflict() {
 #[tokio::test]
 async fn schedule_active_state_policy_matrix_preserves_result_and_sql_parity() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_active_state_policy", 4).await;
-    record_postgres_18_server_version(&pool, "schedule active-state policy").await;
+    assert_postgres_18(&pool, "schedule active-state policy").await;
 
     let mut definition_tx = pool.begin().await.expect("begin job definition tx");
     upsert_job_definition_tx(&mut definition_tx, &definition_upsert(SCHEDULE_JOB, true))
@@ -1014,19 +970,9 @@ async fn sync_catalog_job_schedules_tx_applies_is_active_on_conflict() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_catalog_sync_active", 4).await;
 
     let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SCHEDULE_JOB),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 300,
-            default_priority: 0,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
+    upsert_job_definition_tx(&mut tx, &definition_upsert(SCHEDULE_JOB, true))
+        .await
+        .expect("upsert job definition");
     tx.commit().await.expect("commit job definition tx");
 
     let payload = json!({ "version": 1 });
@@ -1082,19 +1028,9 @@ async fn sync_catalog_job_schedules_tx_deactivates_when_is_active_is_false() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_catalog_sync_inactive", 4).await;
 
     let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SCHEDULE_JOB),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 300,
-            default_priority: 0,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
+    upsert_job_definition_tx(&mut tx, &definition_upsert(SCHEDULE_JOB, true))
+        .await
+        .expect("upsert job definition");
     tx.commit().await.expect("commit job definition tx");
 
     let payload = json!({ "version": 1 });
@@ -1150,19 +1086,9 @@ async fn deactivate_schedules_absent_from_names_tx_is_scope_bound() {
         setup_ephemeral_pool("postgres_schedule_catalog_exact_deactivate", 4).await;
 
     let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SCHEDULE_JOB),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 300,
-            default_priority: 0,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
+    upsert_job_definition_tx(&mut tx, &definition_upsert(SCHEDULE_JOB, true))
+        .await
+        .expect("upsert job definition");
     tx.commit().await.expect("commit job definition tx");
 
     let payload = json!({ "version": 1 });
@@ -1351,19 +1277,9 @@ async fn mark_schedule_fired_reports_whether_row_existed() {
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_mark_fired", 4).await;
 
     let mut tx = pool.begin().await.expect("begin job definition tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(SCHEDULE_JOB),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 300,
-            default_priority: 0,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
+    upsert_job_definition_tx(&mut tx, &definition_upsert(SCHEDULE_JOB, true))
+        .await
+        .expect("upsert job definition");
     tx.commit().await.expect("commit job definition tx");
 
     let payload = json!({ "version": 1 });

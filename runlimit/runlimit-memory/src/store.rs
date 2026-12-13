@@ -1,6 +1,4 @@
-use std::{fmt, sync::Arc};
-
-use runlimit_core::{Allowance, BatchDecision, Check, Decision, Limiter, Observer, QuotaDenial};
+use runlimit_core::{Allowance, BatchDecision, Check, Decision, QuotaDenial};
 
 use crate::{
     Clock, MemoryBatchError, MemoryStoreConfig, MemoryStoreStats, PoisonedShardError, SystemClock,
@@ -179,60 +177,13 @@ pub struct MemoryStoreBuilder<C = SystemClock> {
     shell: ShellBuilder<C>,
 }
 
-impl<C> fmt::Debug for MemoryStore<C> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.shell.fmt_debug("MemoryStore", formatter)
-    }
-}
-
-impl MemoryStore<SystemClock> {
-    /// Creates a store using the system monotonic clock.
-    pub fn new(config: MemoryStoreConfig) -> Self {
-        Self::builder(config).build()
-    }
-
-    /// Begins constructing an empty store.
-    ///
-    /// Use [`MemoryStoreBuilder::with_clock`] before [`MemoryStoreBuilder::build`]
-    /// when deterministic time is required. Once built, the store's clock
-    /// cannot be replaced because its counters contain timestamps in that
-    /// clock's coordinate system.
-    pub fn builder(config: MemoryStoreConfig) -> MemoryStoreBuilder<SystemClock> {
-        MemoryStoreBuilder {
-            shell: ShellBuilder::new(config),
-        }
-    }
-}
-
-impl<C> MemoryStoreBuilder<C> {
-    /// Returns this builder with a caller-supplied monotonic clock.
-    pub fn with_clock<D: Clock>(self, clock: D) -> MemoryStoreBuilder<D> {
-        MemoryStoreBuilder {
-            shell: self.shell.with_clock(clock),
-        }
-    }
-}
-
-impl<C: Clock> MemoryStoreBuilder<C> {
-    /// Builds an empty store whose timestamps use the selected clock.
-    pub fn build(self) -> MemoryStore<C> {
-        MemoryStore {
-            shell: self.shell.build(),
-        }
-    }
-}
-
-impl<C> MemoryStore<C> {
-    /// Returns this store with an operational observer.
-    ///
-    /// Observer callbacks run after internal locks are released. A callback
-    /// panic is isolated and cannot change the admission result.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.shell.set_observer(observer);
-        self
-    }
-}
+crate::shell::impl_store!(
+    MemoryStore,
+    MemoryStoreBuilder,
+    runlimit_core::FixedWindowPolicy,
+    PoisonedShardError,
+    MemoryBatchError
+);
 
 impl<C: Clock> MemoryStore<C> {
     /// Evaluates and, when allowed, consumes one check.
@@ -259,73 +210,14 @@ impl<C: Clock> MemoryStore<C> {
     pub fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, MemoryBatchError> {
         self.shell.check_all(checks)
     }
-
-    /// Returns current storage usage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
-        self.shell.stats()
-    }
-
-    /// Removes every stored counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a shard is poisoned.
-    pub fn clear(&self) -> Result<(), PoisonedShardError> {
-        self.shell.clear()
-    }
-
-    /// Rebuilds every poisoned shard and returns the number recovered.
-    ///
-    /// A poisoned shard's internal consistency is unknown, so recovery
-    /// discards all counters in that shard before clearing its mutex poison
-    /// flag. This can admit requests that the discarded counters would have
-    /// denied. Healthy shards and their active counters are left unchanged.
-    ///
-    /// Until this method is called, operations touching a poisoned shard
-    /// continue to fail closed with [`PoisonedShardError`].
-    /// Recovery is safe to invoke through an [`std::sync::Arc`]. It locks every
-    /// shard in index order before changing any of them, so concurrent checks
-    /// observe either the pre-recovery poisoned store or the complete recovered
-    /// state, never a partially reopened multi-shard store.
-    pub fn recover_poisoned(&self) -> usize {
-        self.shell.recover_poisoned()
-    }
-}
-
-impl<C: Clock> Limiter for MemoryStore<C> {
-    type Policy = runlimit_core::FixedWindowPolicy;
-    type CheckError = PoisonedShardError;
-    type CheckAllError = MemoryBatchError;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check(&self, check: &Check<'_>) -> Result<Decision, Self::CheckError> {
-        MemoryStore::check(self, check)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
-                  requires; `future::ready` would evaluate it eagerly"
-    )]
-    async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, Self::CheckAllError> {
-        MemoryStore::check_all(self, checks)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
         sync::{
-            Arc, Barrier, Mutex, Weak,
-            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
             mpsc,
         },
         thread,
@@ -333,26 +225,17 @@ mod tests {
     };
 
     use runlimit_core::{
-        AdmissionOperation, AdmissionOutcome, Allowance, BatchDecision, BatchDecisionView,
-        BatchError, Capacity, Check, CleanupOutcome, ConsumptionStatus, Decision, DecisionView,
-        Delay, Denial, FixedWindowPolicy, KeyHasher, MAX_LIMIT, MAX_WINDOW, MAX_WINDOW_MILLIS,
-        Observation, Observer, PolicyId, QuotaDenial, QuotaMode, ScopeId, SubjectKey,
+        AdmissionOutcome, BatchDecision, BatchDecisionView, BatchError, Check, CleanupOutcome,
+        ConsumptionStatus, Decision, DecisionView, Delay, Denial, KeyHasher, MAX_LIMIT, MAX_WINDOW,
+        MAX_WINDOW_MILLIS, Observation, Observer, QuotaMode, SubjectKey,
     };
 
     use super::{Entry, MemoryBatchError, MemoryStore, PoisonedShardError};
+    use crate::test_support::{
+        ManualClock, RecordedObservation, RecordedOperation, RecordingObserver, allowance,
+        fixed_window as policy, quota, subject, subjects_for_shard,
+    };
     use crate::{Clock, MemoryStoreConfig, shards::counter_key_hash};
-
-    fn capacity(value: u64) -> Capacity {
-        Capacity::new(value).unwrap()
-    }
-
-    fn quota(capacity_value: u64, retry_after: Duration) -> QuotaDenial {
-        QuotaDenial::new(capacity(capacity_value), retry_after)
-    }
-
-    fn allowance(capacity_value: u64, available: u64, replenishes_after: Duration) -> Allowance {
-        Allowance::new(capacity(capacity_value), available, replenishes_after).unwrap()
-    }
 
     fn single_decision(batch: &BatchDecision) -> Decision {
         match batch.view() {
@@ -384,29 +267,6 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct ManualClock {
-        now_millis: Arc<AtomicU64>,
-    }
-
-    impl ManualClock {
-        fn advance(&self, duration: Duration) {
-            let millis = u64::try_from(duration.as_millis()).unwrap();
-            self.now_millis.fetch_add(millis, Ordering::Relaxed);
-        }
-
-        fn set(&self, duration: Duration) {
-            let millis = u64::try_from(duration.as_millis()).unwrap();
-            self.now_millis.store(millis, Ordering::Relaxed);
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now(&self) -> Duration {
-            Duration::from_millis(self.now_millis.load(Ordering::Relaxed))
-        }
-    }
-
-    #[derive(Clone, Default)]
     struct PanicOnceClock {
         panic_next: Arc<AtomicBool>,
     }
@@ -427,175 +287,12 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct WideManualClock {
-        now_millis: Arc<Mutex<u128>>,
-    }
-
-    impl WideManualClock {
-        fn new(now_millis: u128) -> Self {
-            Self {
-                now_millis: Arc::new(Mutex::new(now_millis)),
-            }
-        }
-
-        fn advance(&self, millis: u128) {
-            let mut now_millis = self.now_millis.lock().unwrap();
-            *now_millis += millis;
-        }
-    }
-
-    impl Clock for WideManualClock {
-        fn now(&self) -> Duration {
-            let millis = *self.now_millis.lock().unwrap();
-            let seconds = u64::try_from(millis / 1_000).unwrap();
-            let subsec_millis = u32::try_from(millis % 1_000).unwrap();
-            Duration::new(seconds, subsec_millis * 1_000_000)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum RecordedObservation {
-        Admission(AdmissionOutcome, ConsumptionStatus, usize),
-        Cleanup(usize, CleanupOutcome),
-        Capacity(u64, u64, u64),
-    }
-
-    #[derive(Default)]
-    struct RecordingObserver {
-        observations: Mutex<Vec<RecordedObservation>>,
-    }
-
-    impl Observer for RecordingObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            let owned = match observation {
-                Observation::Admission(admission) => RecordedObservation::Admission(
-                    admission.outcome(),
-                    admission.consumption(),
-                    match admission.operation() {
-                        AdmissionOperation::Check { .. } => 1,
-                        AdmissionOperation::Batch { batch_size, .. } => batch_size,
-                    },
-                ),
-                Observation::Cleanup(cleanup) => {
-                    RecordedObservation::Cleanup(cleanup.requested(), cleanup.outcome())
-                }
-                Observation::Capacity(capacity) => RecordedObservation::Capacity(
-                    capacity.used(),
-                    capacity.capacity(),
-                    capacity.headroom(),
-                ),
-            };
-            self.observations.lock().unwrap().push(owned);
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum RecordedOperation {
-        Check,
-        Batch { batch_size: usize, has_policy: bool },
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct RecordedAdmissionMetadata {
-        operation: RecordedOperation,
-        outcome: AdmissionOutcome,
-        consumption: ConsumptionStatus,
-    }
-
-    #[derive(Default)]
-    struct AdmissionMetadataObserver {
-        admissions: Mutex<Vec<RecordedAdmissionMetadata>>,
-    }
-
-    impl Observer for AdmissionMetadataObserver {
-        fn observe(&self, observation: &Observation<'_>) {
-            let Observation::Admission(admission) = observation else {
-                return;
-            };
-            self.admissions
-                .lock()
-                .unwrap()
-                .push(RecordedAdmissionMetadata {
-                    operation: match admission.operation() {
-                        AdmissionOperation::Check { .. } => RecordedOperation::Check,
-                        AdmissionOperation::Batch { batch_size, policy } => {
-                            RecordedOperation::Batch {
-                                batch_size,
-                                has_policy: policy.is_some(),
-                            }
-                        }
-                    },
-                    outcome: admission.outcome(),
-                    consumption: admission.consumption(),
-                });
-        }
-    }
-
-    struct ReentrantObserver {
-        store: Mutex<Option<Weak<MemoryStore<ManualClock>>>>,
-        calls: AtomicUsize,
-    }
-
-    impl Observer for ReentrantObserver {
-        fn observe(&self, _observation: &Observation<'_>) {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(store) = self.store.lock().unwrap().as_ref().and_then(Weak::upgrade) {
-                store.stats().unwrap();
-            }
-        }
-    }
-
     struct PanickingObserver;
 
     impl Observer for PanickingObserver {
         fn observe(&self, _observation: &Observation<'_>) {
             panic!("observer failure");
         }
-    }
-
-    fn policy(policy_id: &str, scope_id: &str, limit: u64, window: Duration) -> FixedWindowPolicy {
-        FixedWindowPolicy::new(
-            PolicyId::new(policy_id).unwrap(),
-            ScopeId::new(scope_id).unwrap(),
-            limit,
-            window,
-        )
-        .unwrap()
-    }
-
-    fn subject(byte: u8) -> SubjectKey {
-        SubjectKey::from_digest([byte; 32])
-    }
-
-    fn subjects_for_shard<C: Clock>(
-        store: &MemoryStore<C>,
-        policy: &FixedWindowPolicy,
-        shard_index: usize,
-        count: usize,
-    ) -> Vec<SubjectKey> {
-        assert!(shard_index < store.shell.shards().len());
-        let mut subjects = Vec::with_capacity(count);
-
-        for value in 0_u64..10_000 {
-            let mut digest = [0_u8; 32];
-            digest[..8].copy_from_slice(&value.to_le_bytes());
-            let candidate = SubjectKey::from_digest(digest);
-            let counter_key = Check::new(candidate.bind(policy)).counter_key();
-            if store.shell.shards().shard_index(&counter_key) == shard_index {
-                subjects.push(candidate);
-                if subjects.len() == count {
-                    break;
-                }
-            }
-        }
-
-        assert_eq!(
-            subjects.len(),
-            count,
-            "could not find enough subjects for shard {shard_index}"
-        );
-        subjects
     }
 
     #[test]
@@ -867,23 +564,25 @@ mod tests {
                 .permits_request()
         );
 
-        let observations = observer.observations.lock().unwrap().clone();
+        let observations = observer.take();
         assert_eq!(observations.len(), 9);
-        assert!(observations.contains(&RecordedObservation::Admission(
-            AdmissionOutcome::Allowed,
-            ConsumptionStatus::Consumed,
-            1,
-        )));
-        assert!(observations.contains(&RecordedObservation::Admission(
-            AdmissionOutcome::QuotaDenied,
-            ConsumptionStatus::NotConsumed,
-            1,
-        )));
-        assert!(observations.contains(&RecordedObservation::Admission(
-            AdmissionOutcome::CapacityDenied,
-            ConsumptionStatus::NotConsumed,
-            1,
-        )));
+        for (outcome, consumption) in [
+            (AdmissionOutcome::Allowed, ConsumptionStatus::Consumed),
+            (
+                AdmissionOutcome::QuotaDenied,
+                ConsumptionStatus::NotConsumed,
+            ),
+            (
+                AdmissionOutcome::CapacityDenied,
+                ConsumptionStatus::NotConsumed,
+            ),
+        ] {
+            assert!(observations.contains(&RecordedObservation::Admission {
+                operation: RecordedOperation::Check,
+                outcome,
+                consumption,
+            }));
+        }
         assert_eq!(
             observations
                 .iter()
@@ -899,7 +598,8 @@ mod tests {
         assert_eq!(
             observations
                 .iter()
-                .filter(|event| matches!(event, RecordedObservation::Capacity(1, 1, 0)))
+                .filter(|event| matches!(event, RecordedObservation::Capacity(c)
+                if (c.used(), c.capacity(), c.headroom()) == (1, 1, 0)))
                 .count(),
             3
         );
@@ -907,20 +607,17 @@ mod tests {
 
     #[test]
     fn observers_run_after_unlock_and_panics_are_isolated() {
-        let observer = Arc::new(ReentrantObserver {
-            store: Mutex::new(None),
-            calls: AtomicUsize::new(0),
-        });
+        let observer = Arc::new(RecordingObserver::default());
         let store = Arc::new(
             with_clock(MemoryStoreConfig::new(1).unwrap(), ManualClock::default())
                 .with_observer(observer.clone()),
         );
-        *observer.store.lock().unwrap() = Some(Arc::downgrade(&store));
+        observer.read_stats_on_observe(&store, MemoryStore::stats);
         let limited = policy("auth.login", "client", 1, Duration::from_mins(1));
         let check = Check::new(subject(1).bind(&limited));
 
         assert!(store.check(&check).unwrap().permits_request());
-        assert_eq!(observer.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(observer.take().len(), 3);
 
         let panicking_store =
             with_clock(MemoryStoreConfig::new(1).unwrap(), ManualClock::default())
@@ -1027,7 +724,7 @@ mod tests {
 
     #[test]
     fn windows_remain_exact_across_the_u64_millisecond_boundary() {
-        let clock = WideManualClock::new(u128::from(u64::MAX));
+        let clock = ManualClock::at(Duration::from_millis(u64::MAX));
         let store = with_clock(MemoryStoreConfig::new(1).unwrap(), clock.clone());
         let policy = policy("auth.login", "client", MAX_LIMIT, MAX_WINDOW);
         let check = Check::new(subject(1).bind(&policy))
@@ -1043,14 +740,14 @@ mod tests {
         let denied = store.check(&check).unwrap();
         assert_eq!(denied, Decision::denied(quota(MAX_LIMIT, MAX_WINDOW)));
 
-        clock.advance(u128::from(MAX_WINDOW_MILLIS - 1));
+        clock.advance(Duration::from_millis(MAX_WINDOW_MILLIS - 1));
         let nearly_reset = store.check(&check).unwrap();
         assert_eq!(
             nearly_reset,
             Decision::denied(quota(MAX_LIMIT, Duration::from_millis(1)))
         );
 
-        clock.advance(1);
+        clock.advance(Duration::from_millis(1));
         let reset = store.check(&check).unwrap();
         assert_eq!(
             reset,
@@ -1140,8 +837,8 @@ mod tests {
             ManualClock::default(),
         );
         let policy = policy("auth.login", "client", 10, Duration::from_mins(1));
-        let shard_zero = subjects_for_shard(&store, &policy, 0, 1)[0];
-        let shard_one = subjects_for_shard(&store, &policy, 1, 2);
+        let shard_zero = subjects_for_shard(&store.shell, &policy, 0, 1)[0];
+        let shard_one = subjects_for_shard(&store.shell, &policy, 1, 2);
         let checks = [
             Check::new(shard_one[0].bind(&policy)).with_cost(2).unwrap(),
             Check::new(shard_zero.bind(&policy)).with_cost(3).unwrap(),
@@ -1171,8 +868,8 @@ mod tests {
             ManualClock::default(),
         );
         let policy = policy("auth.login", "client", 10, Duration::from_mins(1));
-        let crowded = subjects_for_shard(&store, &policy, 0, 4);
-        let other = subjects_for_shard(&store, &policy, 1, 1)[0];
+        let crowded = subjects_for_shard(&store.shell, &policy, 0, 4);
+        let other = subjects_for_shard(&store.shell, &policy, 1, 1)[0];
 
         for key in &crowded[..2] {
             assert!(
@@ -1222,8 +919,8 @@ mod tests {
             ManualClock::default(),
         );
         let policy = policy("auth.login", "client", 2, Duration::from_mins(1));
-        let keys = subjects_for_shard(&store, &policy, 0, 3);
-        let other = subjects_for_shard(&store, &policy, 1, 1)[0];
+        let keys = subjects_for_shard(&store.shell, &policy, 0, 3);
+        let other = subjects_for_shard(&store.shell, &policy, 1, 1)[0];
         let other_check = Check::new(other.bind(&policy));
         assert_eq!(
             store.check(&other_check),
@@ -1303,8 +1000,8 @@ mod tests {
             clock.clone(),
         );
         let policy = policy("auth.login", "client", 10, Duration::from_secs(1));
-        let shard_zero = subjects_for_shard(&store, &policy, 0, 6);
-        let shard_one = subjects_for_shard(&store, &policy, 1, 5);
+        let shard_zero = subjects_for_shard(&store.shell, &policy, 0, 6);
+        let shard_one = subjects_for_shard(&store.shell, &policy, 1, 5);
 
         for key in shard_zero[..4].iter().chain(&shard_one[..4]) {
             assert!(
@@ -1531,8 +1228,8 @@ mod tests {
         );
         let limit = u64::try_from(THREAD_COUNT * CALLS_PER_THREAD).unwrap();
         let policy = policy("auth.login", "client", limit, Duration::from_mins(1));
-        let first = subjects_for_shard(&store, &policy, 0, 1)[0];
-        let second = subjects_for_shard(&store, &policy, 1, 1)[0];
+        let first = subjects_for_shard(&store.shell, &policy, 0, 1)[0];
+        let second = subjects_for_shard(&store.shell, &policy, 1, 1)[0];
         let store = Arc::new(store);
         let policy = Arc::new(policy);
         let barrier = Arc::new(Barrier::new(THREAD_COUNT));
@@ -1679,7 +1376,7 @@ mod tests {
     #[test]
     fn failed_checks_and_one_check_batches_keep_policy_metadata() {
         let clock = PanicOnceClock::default();
-        let observer = Arc::new(AdmissionMetadataObserver::default());
+        let observer = Arc::new(RecordingObserver::default());
         let store = with_clock(
             MemoryStoreConfig::new(1)
                 .unwrap()
@@ -1707,24 +1404,7 @@ mod tests {
             }))
         );
 
-        assert_eq!(
-            observer.admissions.lock().unwrap().as_slice(),
-            [
-                RecordedAdmissionMetadata {
-                    operation: RecordedOperation::Check,
-                    outcome: AdmissionOutcome::Failed,
-                    consumption: ConsumptionStatus::NotConsumed,
-                },
-                RecordedAdmissionMetadata {
-                    operation: RecordedOperation::Batch {
-                        batch_size: 1,
-                        has_policy: true,
-                    },
-                    outcome: AdmissionOutcome::Failed,
-                    consumption: ConsumptionStatus::NotConsumed,
-                },
-            ]
-        );
+        observer.assert_failed_check_and_batch();
     }
 
     #[test]
@@ -1738,8 +1418,8 @@ mod tests {
             clock.clone(),
         ));
         let policy = policy("auth.login", "client", 1, Duration::from_mins(1));
-        let reset_subject = subjects_for_shard(&store, &policy, 0, 1)[0];
-        let retained_subject = subjects_for_shard(&store, &policy, 1, 1)[0];
+        let reset_subject = subjects_for_shard(&store.shell, &policy, 0, 1)[0];
+        let retained_subject = subjects_for_shard(&store.shell, &policy, 1, 1)[0];
         let reset_check = Check::new(reset_subject.bind(&policy));
         let retained_check = Check::new(retained_subject.bind(&policy));
 
@@ -1788,8 +1468,8 @@ mod tests {
             clock.clone(),
         ));
         let policy = policy("auth.login", "client", 1, Duration::from_mins(1));
-        let shard_zero = subjects_for_shard(&store, &policy, 0, 1)[0];
-        let shard_one = subjects_for_shard(&store, &policy, 1, 1)[0];
+        let shard_zero = subjects_for_shard(&store.shell, &policy, 0, 1)[0];
+        let shard_one = subjects_for_shard(&store.shell, &policy, 1, 1)[0];
         let checks = [
             Check::new(shard_one.bind(&policy)),
             Check::new(shard_zero.bind(&policy)),

@@ -1,4 +1,5 @@
 use super::{JoinedRuntimeTask, RuntimeTask, TaskGroup, join_runtime_tasks};
+use crate::join_error::log_join_error;
 use crate::{
     RuntimeError, RuntimeLoopExit, RuntimeLoopRecord, RuntimeShutdownBudget, RuntimeShutdownCause,
     RuntimeShutdownReport, RuntimeShutdownSettlement, UnsettledRuntimeTask,
@@ -10,7 +11,6 @@ use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::future::Future;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::task::AbortHandle;
-use tracing::debug;
 
 pub(super) struct PendingLoop {
     abort: AbortHandle,
@@ -320,11 +320,10 @@ fn record_result(
 ) {
     if !matches!(result, Ok(RuntimeLoopExit::Shutdown)) {
         if let Err(source) = &result {
-            debug!(
+            log_join_error!(
+                debug,
+                source,
                 task = name,
-                task_id = %source.id(),
-                is_cancelled = source.is_cancelled(),
-                is_panic = source.is_panic(),
                 "supervised runtime loop join failed"
             );
         }

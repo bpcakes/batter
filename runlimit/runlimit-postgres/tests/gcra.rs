@@ -175,10 +175,7 @@ async fn installation_is_opt_in_and_preserves_unrelated_migrations() {
         .unwrap();
     assert!(absent);
     db.limiter().migrate().await.unwrap();
-    runlimit_postgres::PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
-        .migrate()
-        .await
-        .unwrap();
+    db.fixed_window_limiter().migrate().await.unwrap();
     db.limiter().migrate().await.unwrap();
     db.teardown().await;
 }
@@ -639,21 +636,7 @@ async fn shard_lock_timeout_is_not_consumed_and_releases_connection() {
         .await
         .unwrap();
     let error = limiter.check(&check).await.unwrap_err();
-    // Server lock_timeout and the client deadline can still race under load on a tight budget.
-    assert!(
-        matches!(&error, CheckError::TimedOutBeforeCommit { .. })
-            || matches!(
-                &error,
-                CheckError::DefinitelyNotConsumed(cause)
-                    if cause
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .as_deref()
-                        == Some("55P03")
-            ),
-        "unexpected shard lock timeout error: {error:?}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::timeout::assert_lock_deadline(&error);
     blocker.rollback().await.unwrap();
     assert_eq!(db.row_count().await, 0);
     // Admission after the blocker is gone is not a timing assertion, so it uses
@@ -688,24 +671,31 @@ async fn database_ceiling_enforces_bounds_even_for_direct_inserts() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
     let db = Database::new().await;
-    sqlx::raw_sql("CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON runlimit_gcra DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_gcra_commit();")
-        .execute(&db.pool).await.unwrap();
+    // Only the deferred trigger should outlast the default operation budget.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_gcra_commit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_catalog.pg_sleep(10);
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON runlimit_gcra
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_gcra_commit();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 0, &policy).bind(&policy));
     let observer = Arc::new(Recorder::default());
-    let limiter = db
-        .limiter()
-        .with_config(
-            PostgresConfig::new()
-                .with_operation_timeout(Duration::from_millis(100))
-                .unwrap(),
-        )
-        .with_observer(observer.clone());
+    let limiter = db.limiter().with_observer(observer.clone());
     let error = limiter.check(&check).await.unwrap_err();
-    assert!(matches!(
-        error,
-        CheckError::CommitOutcomeUnknown(_) | CheckError::CommitTimedOut
-    ));
+    assert!(
+        matches!(
+            error,
+            CheckError::CommitOutcomeUnknown(_) | CheckError::CommitTimedOut
+        ),
+        "expected an uncertain commit, got {error:?}"
+    );
     assert_eq!(error.consumption(), ConsumptionStatus::PossiblyConsumed);
     assert_eq!(
         observer.0.lock().unwrap().as_slice(),

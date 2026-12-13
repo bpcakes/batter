@@ -1,3 +1,5 @@
+mod support;
+
 use std::sync::Arc;
 
 use runledger_core::jobs::{
@@ -8,32 +10,26 @@ use runledger_postgres::jobs::{
     EnqueueActiveWorkflowOutcome, JobDefinitionUpsert, cancel_job, cancel_workflow_run_tx,
     claim_jobs, complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
     enqueue_workflow_run_handle, get_job_by_id, reap_expired_leases_with_diagnostics,
-    upsert_job_definition_tx,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 use tokio::sync::Barrier;
 
+use support::test_job_definition;
+
 const JOB_TYPE: &str = "jobs.test.workflow_active_claim";
 const WORKFLOW_TYPE: &str = "workflow.test.active_claim";
 
 async fn register_definition(pool: &sqlx::PgPool) {
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
+    support::register_definition(
+        pool,
         &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
             default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
+            ..test_job_definition(JOB_TYPE)
         },
     )
-    .await
-    .expect("upsert active-claim definition");
-    tx.commit().await.expect("commit definition transaction");
+    .await;
 }
 
 async fn enqueue_active(

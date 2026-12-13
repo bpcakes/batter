@@ -28,34 +28,9 @@
 //! Partition keys are intentionally unsupported so subject material cannot be
 //! exposed accidentally.
 
-use http::HeaderName;
-use runlimit_core::RateLimitPolicy;
-
+pub use crate::encoding::quota_policy;
 pub use crate::state::QuotaState;
-use crate::{
-    EncodingError, HeaderField,
-    encoding::{self, Member},
-};
-
-/// Encodes one `-11` `RateLimit-Policy` field.
-///
-/// The result has the form `"name";q=N;w=S`, where `q` is
-/// [`RateLimitPolicy::quota`] and `w` is its exact whole-second
-/// [`RateLimitPolicy::quota_period`]. The default quota unit from the draft is
-/// requests; this helper therefore omits the optional `qu` parameter.
-///
-/// # Errors
-///
-/// Returns [`EncodingError`] when the public policy name is unsafe for an
-/// HTTP Structured Field String, a numeric value exceeds the Structured Field
-/// integer range, or the quota period is not an exact whole number of
-/// seconds.
-pub fn quota_policy<P: RateLimitPolicy + ?Sized>(
-    name: &str,
-    policy: &P,
-) -> Result<HeaderField, EncodingError> {
-    encoding::quota_policy(name, policy)
-}
+use crate::{EncodingError, HeaderField, encoding::Member};
 
 /// Encodes one `-11` `RateLimit` field.
 ///
@@ -78,5 +53,5 @@ pub fn service_limit(
     Ok(member
         .integer("r", limit.available)?
         .integer("t", limit.effective_window)?
-        .into_field(HeaderName::from_static("ratelimit")))
+        .into_service_limit())
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                    id,\n                    status::text AS \"status!\",\n                    run_number,\n                    enqueue_request = $3::jsonb AS \"enqueue_request_matches?\"\n                 FROM job_queue\n                 WHERE job_type = $1\n                   AND organization_id IS NULL\n                   AND idempotency_key = $2\n                 LIMIT 1\n                 FOR KEY SHARE",
+  "query": "SELECT\n                id,\n                status::text AS \"status!\",\n                run_number,\n                enqueue_request = $4::jsonb AS \"enqueue_request_matches?\"\n             FROM job_queue\n             WHERE job_type = $1\n               AND organization_id = $2\n               AND idempotency_key = $3\n             LIMIT 1\n             FOR KEY SHARE",
   "describe": {
     "columns": [
       {
@@ -41,6 +41,7 @@
     "parameters": {
       "Left": [
         "Text",
+        "Uuid",
         "Text",
         "Jsonb"
       ]
@@ -52,5 +53,5 @@
       null
     ]
   },
-  "hash": "56742500d717990892d1f0489a013d1dfffc32646c21e9a63e00a44165d5599c"
+  "hash": "a029cf01ce464581e932ed8ed26ebf2eee966c427b5dba10eb2512d30742ea0a"
 }

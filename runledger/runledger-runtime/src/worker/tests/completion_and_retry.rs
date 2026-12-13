@@ -43,7 +43,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_success", 8).await;
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.handler_panic_successor"),
+        PANIC_SUCCESSOR,
         3,
         json!({"kind":"observer-success"}),
         "worker-observer-success",
@@ -51,7 +51,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     .await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(LoopSuccessHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, runs.clone()));
     let observer = RecordingObserver::default();
     let committed_status = Arc::new(Mutex::new(None));
     let commit_checked = Arc::new(Notify::new());
@@ -71,10 +71,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
         .await
         .expect("success observer should verify committed state");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);
@@ -125,10 +122,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.continued().len(), 1, Duration::from_millis(500)).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load continued job")
-        .expect("continued job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -162,10 +156,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let succeeded = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load succeeded job")
-        .expect("succeeded job exists");
+    let succeeded = persisted_job(&pool, job_id).await;
     assert_eq!(succeeded.status, JobStatus::Succeeded);
     assert_eq!(succeeded.run_number, 2);
     assert_eq!(succeeded.attempt, 1);
@@ -227,16 +218,21 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
 #[tokio::test]
 async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failure() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_continuation_lease_loss", 8).await;
+    let job_type = JobType::new("jobs.test.continuation_lease_loss");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.continuation_lease_loss"),
+        job_type,
         3,
         json!({"kind": "continuation-lease-loss"}),
         "worker-continuation-lease-loss",
     )
     .await;
     let mut registry = JobRegistry::new();
-    registry.register(ExpireLeaseThenContinueHandler { pool: pool.clone() });
+    registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Ok(JobCompletion::continue_now()),
+    });
     let observer = RecordingObserver::default();
 
     process_claimed_job_with_observer(
@@ -262,10 +258,7 @@ async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failu
     assert!(observer.persist_failed().is_empty());
     assert!(observer.continued().is_empty());
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load expired continuation lease")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Leased);
     assert_eq!(persisted.run_number, 1);
 
@@ -277,16 +270,21 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_lease_loss", 8).await;
     let observer = RecordingObserver::default();
 
+    let job_type = JobType::new("jobs.test.success_lease_loss");
     let (success_job_id, success_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.success_lease_loss"),
+        job_type,
         3,
         json!({"kind": "success-lease-loss"}),
         "worker-success-lease-loss",
     )
     .await;
     let mut success_registry = JobRegistry::new();
-    success_registry.register(ExpireLeaseThenSucceedHandler { pool: pool.clone() });
+    success_registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Ok(JobCompletion::success()),
+    });
     process_claimed_job_with_observer(
         pool.clone(),
         Arc::new(success_registry),
@@ -296,16 +294,24 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
     )
     .await;
 
+    let job_type = JobType::new("jobs.test.failure_lease_loss");
     let (failure_job_id, failure_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.failure_lease_loss"),
+        job_type,
         3,
         json!({"kind": "failure-lease-loss"}),
         "worker-failure-lease-loss",
     )
     .await;
     let mut failure_registry = JobRegistry::new();
-    failure_registry.register(ExpireLeaseThenFailHandler { pool: pool.clone() });
+    failure_registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome: Err(JobFailure::terminal(
+            "job.test.failure_after_lease_loss",
+            "failure completion should observe lease loss",
+        )),
+    });
     process_claimed_job_with_observer(
         pool.clone(),
         Arc::new(failure_registry),
@@ -349,21 +355,7 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
 async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_workflow_continuation", 8).await;
     let job_type = JobType::new("jobs.test.continue_then_success");
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert workflow job definition");
-    tx.commit().await.expect("commit definition transaction");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "workflow-continuation"});
     let metadata = json!({"test": "workflow-continuation"});
@@ -397,10 +389,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     let registry = Arc::new(registry);
     process_claimed_job(pool.clone(), registry.clone(), claim, 30).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load workflow job")
-        .expect("workflow job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -428,10 +417,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     assert_eq!(second_claim.attempt, 1);
     process_claimed_job(pool.clone(), registry, second_claim, 30).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load terminal workflow job")
-        .expect("workflow job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(persisted.run_number, 2);
     assert_eq!(persisted.attempt, 1);
@@ -503,13 +489,11 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FixedSuccessHandler {
-        job_type_name: JOB_TYPE,
-        completion: {
-            JobCompletion::success()
-                .progress(7, 10)
-                .expect("observer test progress is valid")
-        },
+    registry.register(FixedHandler {
+        job_type: JobType::new(JOB_TYPE),
+        outcome: Ok(JobCompletion::success()
+            .progress(7, 10)
+            .expect("observer test progress is valid")),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -524,10 +508,7 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     let succeeded = observer.succeeded();
     assert_eq!(succeeded.len(), 1);
     assert_eq!(persisted.status, JobStatus::Succeeded);
@@ -547,43 +528,19 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     const SLOW_RUNNING_OBSERVERS: usize = 25;
 
     let (pool, database) = setup_ephemeral_pool("jobs_worker_slow_running_observer", 8).await;
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 10,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new(JOB_TYPE)], 3, 10).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &json!({"kind":"slow-running-observer-heartbeat"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new(JOB_TYPE),
+            &json!({"kind":"slow-running-observer-heartbeat"}),
+        ),
     )
     .await
     .expect("enqueue job");
-    let mut claimed =
-        claim_prestart_jobs(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS, 1)
-            .await
-            .expect("claim job with short lease");
-    let claimed_job = claimed.pop().expect("expected one claimed job");
+    let claimed_job =
+        claim_with_lease_ttl(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -626,10 +583,7 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after slow running observer test")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert!(
@@ -705,10 +659,7 @@ async fn process_claimed_job_dead_letter_hook_is_not_delayed_by_slow_running_obs
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -727,9 +678,9 @@ async fn process_claimed_job_observer_reports_retryable_failure_after_commit() {
     .await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.retry_failure",
-        failure: JobFailure::retryable("job.test.retry", "retryable failure"),
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.retry_failure"),
+        outcome: Err(JobFailure::retryable("job.test.retry", "retryable failure")),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -744,10 +695,7 @@ async fn process_claimed_job_observer_reports_retryable_failure_after_commit() {
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after retryable failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);
@@ -782,13 +730,13 @@ async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit()
     let requested_retry_at = database_now(&pool).await + ChronoDuration::minutes(5);
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.absolute_retry_failure",
-        failure: JobFailure::retryable(
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.absolute_retry_failure"),
+        outcome: Err(JobFailure::retryable(
             "job.test.provider_rate_limited",
             "provider supplied an absolute reset time",
         )
-        .retry_not_before(requested_retry_at),
+        .retry_not_before(requested_retry_at)),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -803,10 +751,7 @@ async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit()
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after absolute retryable failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(persisted.next_run_at, requested_retry_at);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -845,13 +790,13 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.dead_letter_failure",
-        failure: JobFailure::retryable(
+    registry.register(FixedHandler {
+        job_type: JobType::new("jobs.test.observer.dead_letter_failure"),
+        outcome: Err(JobFailure::retryable(
             "job.test.retryable_exhausted",
             "retryable failure should exhaust attempts",
         )
-        .retry_not_before_delay(Duration::ZERO),
+        .retry_not_before_delay(Duration::ZERO)),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -866,10 +811,7 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after dead-letter failure")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let failed = observer.failed();
@@ -895,34 +837,13 @@ async fn process_claimed_job_observer_reports_dead_letter_failure_from_completio
 async fn process_claimed_job_observer_reports_timeout_failure_after_commit() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_timeout_failure", 8).await;
     let job_type = JobType::new("jobs.test.observer.timeout");
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 1,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[job_type], 3, 1).await;
 
     let job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"observer-timeout"}),
-            priority: None,
-            max_attempts: None,
             timeout_seconds: Some(1),
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(job_type, &json!({"kind":"observer-timeout"}))
         },
     )
     .await
@@ -946,10 +867,7 @@ async fn process_claimed_job_observer_reports_timeout_failure_after_commit() {
     .await;
     wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after timeout")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);

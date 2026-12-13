@@ -1,6 +1,7 @@
+use crate::test_jobs::{queued_job, register_jobs};
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, ReapExpiredLeasesDetailedResult, claim_jobs_for_types,
-    enqueue_job, reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
+    JobEnqueue, ReapExpiredLeasesDetailedResult, claim_jobs_for_types, enqueue_job,
+    reap_expired_leases_with_diagnostics,
 };
 use runledger_test_support::{
     setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
@@ -53,33 +54,12 @@ async fn committed_batch_waits_only_when_observer_capacity_is_full() {
 async fn committed_reap_result() -> ReapExpiredLeasesDetailedResult {
     let (pool, database) = setup_ephemeral_pool("reaper_observer_capacity", 2).await;
     let job_type = JobType::new("jobs.test.reaper.capacity");
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("register job definition");
-    tx.commit().await.expect("commit definition");
+    register_jobs(&pool, &[job_type], 3, 30).await;
     let job = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
             stage: None,
+            ..queued_job(job_type, &json!({}))
         },
     )
     .await

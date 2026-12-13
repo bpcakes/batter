@@ -68,14 +68,42 @@ impl Member {
         Ok(self)
     }
 
-    pub(crate) fn into_field(self, name: HeaderName) -> HeaderField {
+    pub(crate) fn into_service_limit(self) -> HeaderField {
+        self.into_field(HeaderName::from_static("ratelimit"))
+    }
+
+    fn into_field(self, name: HeaderName) -> HeaderField {
         let value = HeaderValue::try_from(self.encoded)
             .expect("validated policy names and Structured Field literals are visible ASCII");
         (name, value)
     }
 }
 
-pub(crate) fn quota_policy<P: RateLimitPolicy + ?Sized>(
+/// Encodes one `RateLimit-Policy` member as `"name";q=N;w=S` for both drafts.
+/// The quota counts requests and the window is an exact number of seconds.
+///
+/// ```
+/// use runlimit_core::{FixedWindowPolicy, PolicyId, ScopeId};
+/// use std::time::Duration;
+///
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let policy = FixedWindowPolicy::new(
+///     PolicyId::new("example.read")?,
+///     ScopeId::new("owner")?,
+///     100,
+///     Duration::from_secs(60),
+/// )?;
+/// let (name, value) = runlimit_http::draft_12::quota_policy("reads", &policy)?;
+/// assert_eq!(name.as_str(), "ratelimit-policy");
+/// assert_eq!(value.to_str()?, "\"reads\";q=100;w=60");
+/// # Ok(())
+/// # }
+/// # example().unwrap();
+/// ```
+///
+/// # Errors
+/// Returns [`EncodingError`] for an invalid name, an out-of-range integer or a fractional second.
+pub fn quota_policy<P: RateLimitPolicy + ?Sized>(
     name: &str,
     policy: &P,
 ) -> Result<HeaderField, EncodingError> {
@@ -85,7 +113,7 @@ pub(crate) fn quota_policy<P: RateLimitPolicy + ?Sized>(
         .into_field(HeaderName::from_static("ratelimit-policy")))
 }
 
-pub(crate) fn policy_window(period: QuotaPeriod) -> Result<u64, EncodingError> {
+fn policy_window(period: QuotaPeriod) -> Result<u64, EncodingError> {
     if period.millis().is_multiple_of(1_000) {
         Ok(period.millis() / 1_000)
     } else {

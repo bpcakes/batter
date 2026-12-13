@@ -13,8 +13,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-use job_definition::register_job_definition;
-
 #[path = "support/job_definition.rs"]
 mod job_definition;
 
@@ -28,6 +26,10 @@ const JOB_TYPE: &str = "jobs.test.scheduler.cadence";
 const YEARLY_CRON: &str = "0 0 0 1 1 * *";
 const LONG_POLL: Duration = Duration::from_secs(3_600);
 const QUIET_WINDOW: Duration = Duration::from_millis(1_500);
+
+async fn register_scheduled_job(pool: &PgPool) {
+    job_definition::register_jobs(pool, &[JobType::new(JOB_TYPE)], 3, 60).await;
+}
 
 fn config(claim_batch_size: i64) -> JobsConfig {
     JobsConfig {
@@ -140,7 +142,7 @@ async fn scheduler_loop_drains_full_batches_without_waiting_for_the_poll_interva
     const BATCH: i64 = 2;
     const TOTAL: i64 = 3 * BATCH + 1;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_backlog_drain", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "drain-", TOTAL, YEARLY_CRON).await;
 
     let (shutdown_tx, task) = start(&pool, BATCH);
@@ -173,7 +175,7 @@ async fn scheduler_loop_drains_full_batches_without_waiting_for_the_poll_interva
 #[tokio::test]
 async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_earliest_wake", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "wake-sentinel-", 1, YEARLY_CRON).await;
     sqlx::query(
         "INSERT INTO job_schedules (name, job_type, cron_expr, next_fire_at)
@@ -234,7 +236,7 @@ async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
 async fn scheduler_loop_does_not_repoll_a_full_batch_of_deferred_failures() {
     const BATCH: i64 = 3;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_deferred_batch", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "invalid-cron-", BATCH, "not a cron expression").await;
     count_schedule_updates(&pool, false).await;
 
@@ -268,7 +270,7 @@ async fn scheduler_loop_does_not_repoll_a_full_batch_of_deferred_failures() {
 async fn scheduler_loop_waits_the_poll_interval_after_a_failed_pass() {
     const BATCH: i64 = 3;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_failed_pass", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "poisoned-", BATCH, YEARLY_CRON).await;
     count_schedule_updates(&pool, true).await;
 
@@ -295,7 +297,7 @@ async fn scheduler_loop_observes_shutdown_between_back_to_back_full_batches() {
     const BATCH: i64 = 1;
     const TOTAL: i64 = 8;
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_drain_shutdown", 4).await;
-    register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
+    register_scheduled_job(&pool).await;
     insert_due_schedules(&pool, "backlog-", TOTAL, YEARLY_CRON).await;
     let (gate, gate_pid) = pass_gate::install(
         &pool,

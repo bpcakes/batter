@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use super::super::identifiers::{StepKey, WorkflowType};
-use super::build_validation::validate_workflow_enqueue;
+use super::dag_validation::validate_workflow_run_enqueue;
 use super::errors::WorkflowBuildError;
 use super::types::{WorkflowRunEnqueue, WorkflowStepEnqueue};
 
@@ -341,7 +341,7 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
             result_step_key: self.result_step_key,
             steps: self.steps,
         };
-        validate_workflow_enqueue(&workflow)?;
+        validate_workflow_run_enqueue(&workflow)?;
         Ok(workflow)
     }
 }
