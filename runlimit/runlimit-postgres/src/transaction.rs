@@ -10,6 +10,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig, PostgresSchema,
     SchemaPolicyError,
+    maintenance::Maintenance,
     protocol::{is_server_timeout, remaining_server_timeout_settings},
     statements::session::{OPEN_TRANSACTION_SQL, SET_LOCAL_TIMEOUTS_SQL},
 };
@@ -92,8 +93,6 @@ impl Family for Check {
         CheckError::storage_invariant("pin the limiter schema's search_path")
     }
 }
-
-pub(crate) enum Maintenance {}
 
 impl Family for Maintenance {
     type Phase = CleanupPhase;
