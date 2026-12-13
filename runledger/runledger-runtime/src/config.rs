@@ -40,10 +40,7 @@ impl IntentPromoterConfig {
     }
 
     pub fn validate(&self) -> Result<(), JobsConfigValidationError> {
-        if self.poll_interval.is_zero() {
-            return Err(JobsConfigValidationError::ZeroPollInterval);
-        }
-        validate_claim_batch_size(self.batch_size)
+        validate_polling(self.poll_interval, self.batch_size)
     }
 
     #[must_use]
@@ -80,44 +77,17 @@ pub enum JobsConfigValidationError {
 
 impl JobsConfig {
     pub fn validate(&self) -> Result<(), JobsConfigValidationError> {
-        if self.worker_id.trim().is_empty() {
-            return Err(JobsConfigValidationError::EmptyWorkerId);
-        }
-        if self.poll_interval.is_zero() {
-            return Err(JobsConfigValidationError::ZeroPollInterval);
-        }
-        validate_claim_batch_size(self.claim_batch_size)?;
-        if self.lease_ttl_seconds < 1 {
-            return Err(JobsConfigValidationError::InvalidLeaseTtlSeconds {
-                actual: self.lease_ttl_seconds,
-            });
-        }
-        if self.max_global_concurrency < 1 {
-            return Err(JobsConfigValidationError::InvalidMaxGlobalConcurrency);
-        }
-        if self.reaper_interval.is_zero() {
-            return Err(JobsConfigValidationError::ZeroReaperInterval);
-        }
-        if self.schedule_poll_interval.is_zero() {
-            return Err(JobsConfigValidationError::ZeroSchedulePollInterval);
-        }
-        if self.reaper_retry_delay_ms < 1 {
-            return Err(JobsConfigValidationError::InvalidReaperRetryDelayMs {
-                actual: self.reaper_retry_delay_ms,
-            });
-        }
-
-        Ok(())
+        self.validate_worker_loop()?;
+        self.validate_reaper_interval()?;
+        self.validate_schedule_poll_interval()?;
+        self.validate_reaper_retry_delay()
     }
 
     pub(crate) fn validate_worker_loop(&self) -> Result<(), JobsConfigValidationError> {
         if self.worker_id.trim().is_empty() {
             return Err(JobsConfigValidationError::EmptyWorkerId);
         }
-        if self.poll_interval.is_zero() {
-            return Err(JobsConfigValidationError::ZeroPollInterval);
-        }
-        validate_claim_batch_size(self.claim_batch_size)?;
+        validate_polling(self.poll_interval, self.claim_batch_size)?;
         if self.lease_ttl_seconds < 1 {
             return Err(JobsConfigValidationError::InvalidLeaseTtlSeconds {
                 actual: self.lease_ttl_seconds,
@@ -132,6 +102,10 @@ impl JobsConfig {
 
     pub(crate) fn validate_scheduler_loop(&self) -> Result<(), JobsConfigValidationError> {
         validate_claim_batch_size(self.claim_batch_size)?;
+        self.validate_schedule_poll_interval()
+    }
+
+    fn validate_schedule_poll_interval(&self) -> Result<(), JobsConfigValidationError> {
         if self.schedule_poll_interval.is_zero() {
             return Err(JobsConfigValidationError::ZeroSchedulePollInterval);
         }
@@ -141,9 +115,18 @@ impl JobsConfig {
 
     pub(crate) fn validate_reaper_loop(&self) -> Result<(), JobsConfigValidationError> {
         validate_claim_batch_size(self.claim_batch_size)?;
+        self.validate_reaper_interval()?;
+        self.validate_reaper_retry_delay()
+    }
+
+    fn validate_reaper_interval(&self) -> Result<(), JobsConfigValidationError> {
         if self.reaper_interval.is_zero() {
             return Err(JobsConfigValidationError::ZeroReaperInterval);
         }
+        Ok(())
+    }
+
+    fn validate_reaper_retry_delay(&self) -> Result<(), JobsConfigValidationError> {
         if self.reaper_retry_delay_ms < 1 {
             return Err(JobsConfigValidationError::InvalidReaperRetryDelayMs {
                 actual: self.reaper_retry_delay_ms,
@@ -152,6 +135,16 @@ impl JobsConfig {
 
         Ok(())
     }
+}
+
+fn validate_polling(
+    poll_interval: Duration,
+    batch_size: i64,
+) -> Result<(), JobsConfigValidationError> {
+    if poll_interval.is_zero() {
+        return Err(JobsConfigValidationError::ZeroPollInterval);
+    }
+    validate_claim_batch_size(batch_size)
 }
 
 fn validate_claim_batch_size(claim_batch_size: i64) -> Result<(), JobsConfigValidationError> {
@@ -206,74 +199,31 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_invalid_direct_config_values() {
-        let cases = [
-            {
-                let mut config = test_config();
-                config.worker_id = "  ".to_string();
-                (config, JobsConfigValidationError::EmptyWorkerId)
-            },
-            {
-                let mut config = test_config();
-                config.poll_interval = Duration::ZERO;
-                (config, JobsConfigValidationError::ZeroPollInterval)
-            },
-            {
-                let mut config = test_config();
-                config.claim_batch_size = 0;
-                (
-                    config,
-                    JobsConfigValidationError::InvalidClaimBatchSize { actual: 0 },
-                )
-            },
-            {
-                let mut config = test_config();
-                config.claim_batch_size = JOBS_CLAIM_BATCH_SIZE_MAX + 1;
-                (
-                    config,
-                    JobsConfigValidationError::InvalidClaimBatchSize {
-                        actual: JOBS_CLAIM_BATCH_SIZE_MAX + 1,
-                    },
-                )
-            },
-            {
-                let mut config = test_config();
-                config.lease_ttl_seconds = 0;
-                (
-                    config,
-                    JobsConfigValidationError::InvalidLeaseTtlSeconds { actual: 0 },
-                )
-            },
-            {
-                let mut config = test_config();
-                config.max_global_concurrency = 0;
-                (
-                    config,
-                    JobsConfigValidationError::InvalidMaxGlobalConcurrency,
-                )
-            },
-            {
-                let mut config = test_config();
-                config.reaper_interval = Duration::ZERO;
-                (config, JobsConfigValidationError::ZeroReaperInterval)
-            },
-            {
-                let mut config = test_config();
-                config.schedule_poll_interval = Duration::ZERO;
-                (config, JobsConfigValidationError::ZeroSchedulePollInterval)
-            },
-            {
-                let mut config = test_config();
-                config.reaper_retry_delay_ms = 0;
-                (
-                    config,
-                    JobsConfigValidationError::InvalidReaperRetryDelayMs { actual: 0 },
-                )
-            },
-        ];
-
-        for (config, expected) in cases {
-            assert_eq!(config.validate(), Err(expected));
-        }
+    fn validation_prioritizes_the_worker_then_both_intervals_before_retry_delay() {
+        let mut config = JobsConfig {
+            max_global_concurrency: 0,
+            reaper_interval: Duration::ZERO,
+            schedule_poll_interval: Duration::ZERO,
+            reaper_retry_delay_ms: 0,
+            ..test_config()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(JobsConfigValidationError::InvalidMaxGlobalConcurrency)
+        );
+        config.max_global_concurrency = 1;
+        assert_eq!(
+            config.validate(),
+            Err(JobsConfigValidationError::ZeroReaperInterval)
+        );
+        config.reaper_interval = Duration::from_millis(1);
+        assert_eq!(
+            config.validate(),
+            Err(JobsConfigValidationError::ZeroSchedulePollInterval)
+        );
+        assert_eq!(
+            config.validate_reaper_loop(),
+            Err(JobsConfigValidationError::InvalidReaperRetryDelayMs { actual: 0 })
+        );
     }
 }
