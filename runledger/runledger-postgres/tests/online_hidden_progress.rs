@@ -2,15 +2,16 @@ use std::time::Duration;
 
 use runledger_postgres::{
     OnlineIndexProblem, PgSessionProfile, PgSessionTimeouts, RunledgerDatabase,
-    SchemaCompatibilityError, ensure_schema_compatible_after_idempotency_cutover,
-    migrate_after_idempotency_cutover, prepare_online_indexes_for_external_migrator,
+    ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
+    prepare_online_indexes_for_external_migrator,
 };
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::task::JoinHandle;
 
 use crate::online_support;
 use online_support::{
-    Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, raw_apply_through, wait_for,
+    Harness, LAST_VERSION_BEFORE_CUTOVER, assert_index_problem, hold_writer_lock,
+    raw_apply_through, wait_for,
 };
 
 const CREATED_INDEX: &str = "idx_job_queue_created_id";
@@ -141,18 +142,6 @@ async fn finish(builder: JoinHandle<Result<(), sqlx::Error>>) {
         .expect("manual build");
 }
 
-fn assert_problem(error: SchemaCompatibilityError, index: &str, problem: OnlineIndexProblem) {
-    let SchemaCompatibilityError::OnlineIndex {
-        index: actual,
-        problem: actual_problem,
-    } = error
-    else {
-        panic!("unexpected failure: {error}")
-    };
-    assert_eq!(actual, index);
-    assert_eq!(actual_problem, problem);
-}
-
 #[tokio::test]
 async fn hidden_manual_build_is_transient_for_verification_and_migration() {
     let fixture = RestrictedOwner::fresh().await;
@@ -182,12 +171,12 @@ async fn hidden_manual_build_is_transient_for_verification_and_migration() {
     let after = identity(&fixture.harness.pool, CREATED_INDEX).await;
     fixture.teardown().await;
 
-    assert_problem(
+    assert_index_problem(
         verification.expect_err("active build is transient"),
         CREATED_INDEX,
         OnlineIndexProblem::BuildInProgress,
     );
-    assert_problem(
+    assert_index_problem(
         migration
             .expect("no attempt to drop a still-building index")
             .expect_err("active build"),
@@ -233,7 +222,7 @@ async fn hidden_manual_build_is_transient_for_external_preparation() {
         (before.0, true)
     );
     fixture.teardown().await;
-    assert_problem(
+    assert_index_problem(
         preparation
             .expect("no drop during manual build")
             .expect_err("active build"),
@@ -326,7 +315,7 @@ async fn assert_hidden_build_correlation(same_table: bool) {
     };
     let builder = manual_builder(&fixture, statement, "other_work_idx", table).await;
     let other_before = identity(&fixture.harness.pool, "other_work_idx").await;
-    assert_problem(
+    assert_index_problem(
         ensure_schema_compatible_after_idempotency_cutover(&fixture.database)
             .await
             .expect_err("target remains interrupted"),
@@ -340,7 +329,7 @@ async fn assert_hidden_build_correlation(same_table: bool) {
     .await
     .expect("classify without waiting for the other builder");
     if same_table {
-        assert_problem(
+        assert_index_problem(
             migration.expect_err("defer same-table build"),
             CREATED_INDEX,
             OnlineIndexProblem::BuildInProgress,
@@ -405,7 +394,7 @@ async fn hidden_ordinary_build_defers_repair_on_its_table() {
         hidden,
         "the restricted owner cannot read the builder's progress"
     );
-    assert_problem(
+    assert_index_problem(
         ensure_schema_compatible_after_idempotency_cutover(&fixture.database)
             .await
             .expect_err("target remains interrupted"),
@@ -418,7 +407,7 @@ async fn hidden_ordinary_build_defers_repair_on_its_table() {
     )
     .await
     .expect("classify without waiting for the ordinary builder");
-    assert_problem(
+    assert_index_problem(
         migration.expect_err("defer same-table ordinary build"),
         CREATED_INDEX,
         OnlineIndexProblem::BuildInProgress,
@@ -440,7 +429,7 @@ async fn assert_target_repair_after_other_build(
     before: (i64, bool),
 ) {
     if same_table {
-        assert_problem(
+        assert_index_problem(
             ensure_schema_compatible_after_idempotency_cutover(&fixture.database)
                 .await
                 .expect_err("completed other build leaves the target interrupted"),

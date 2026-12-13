@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     RuntimeLoopExit, RuntimeShutdownFailure, RuntimeShutdownSettlement,
-    supervisor::tests::{disabled_supervisor, test_budget},
+    supervisor::{test_budget, tests::disabled_supervisor},
     test_logs::{LogBuffer, capture_logs},
 };
 use std::{

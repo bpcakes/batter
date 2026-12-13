@@ -1,3 +1,7 @@
+#[path = "../../../tests/support/query_error.rs"]
+mod query_error;
+pub(super) use query_error::query_error_code;
+
 use super::*;
 
 pub(super) async fn enqueue_and_claim_job(
@@ -155,13 +159,6 @@ pub(super) async fn wait_for_observer_count(
             "timed out waiting for {expected} observer event(s); last observed count was {observed}"
         );
         sleep(Duration::from_millis(10)).await;
-    }
-}
-
-pub(super) fn query_error_code(error: &runledger_postgres::Error) -> Option<&str> {
-    match error {
-        runledger_postgres::Error::QueryError(query_error) => Some(query_error.code()),
-        _ => None,
     }
 }
 
