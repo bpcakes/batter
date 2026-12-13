@@ -7,7 +7,6 @@ include = [
   "**/*.rs",
 ]
 exclude = [
-  "runlimit/runlimit-axum/tests/layer.rs",
   "runlimit/runlimit-memory/src/gcra.rs",
   "runlimit/runlimit-memory/src/store.rs",
   "runlimit/runlimit-postgres/src/lib.rs",
@@ -363,14 +362,6 @@ max_lines = 1474
 
 # Native Runlimit snapshot 12e035dac504a1d348c2058ee7ade8e61f2e7974.
 # Exact inherited sizes; no unrelated source refactor or growth exemption.
-[[rules]]
-id = "runlimit-import-1"
-category = "source"
-include = ["runlimit/runlimit-axum/tests/layer.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 883
 
 [[rules]]
 id = "runlimit-import-21"
