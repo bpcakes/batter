@@ -272,12 +272,7 @@ async fn record_claim_side_effects_tx(
 )]
 async fn fetch_claim_ids(tx: &mut DbTx<'_>, request: &ClaimRequest<'_>) -> Result<Vec<Uuid>> {
     let resource_head_window = resource_head_window_limit(request.limit);
-    let allowed_job_types = request.allowed_job_types.map(|allowed_job_types| {
-        allowed_job_types
-            .iter()
-            .map(|job_type| job_type.as_str().to_owned())
-            .collect::<Vec<_>>()
-    });
+    let allowed_job_types = request.allowed_job_types.map(super::job_type_strings);
     let query_result = sqlx::query_file_scalar!(
         "src/jobs/queue/claim_ids.sql",
         request.limit,
