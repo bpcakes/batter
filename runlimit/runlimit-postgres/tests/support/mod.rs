@@ -8,7 +8,7 @@ use std::{
     process,
     str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use runlimit_core::{
@@ -16,7 +16,7 @@ use runlimit_core::{
     attempts::{AttemptAdmission, AttemptPolicy, AttemptSubject},
 };
 use runlimit_postgres::{
-    CheckError, PostgresLimiter, PostgresSchema, StorageInvariantError,
+    CheckError, PostgresConfig, PostgresLimiter, PostgresSchema, StorageInvariantError,
     attempts::{PgAttemptReceipt, PostgresAttemptLimiter},
 };
 use sqlx::{
@@ -40,6 +40,12 @@ pub fn database_url() -> String {
     );
     std::env::var(TEST_DATABASE_URL)
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
+}
+
+pub fn test_config() -> PostgresConfig {
+    PostgresConfig::new()
+        .with_operation_timeout(Duration::from_secs(10))
+        .expect("test timeout is valid")
 }
 
 pub fn default_schema() -> PostgresSchema {

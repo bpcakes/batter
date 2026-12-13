@@ -1,6 +1,7 @@
 //! PostgreSQL 18 acceptance tests using a disposable DATABASE_URL.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+mod support;
 use batter_core::operation::OperationContext;
 use batter_runlimit::attempts::{
     AttemptError, AttemptPhase, AttemptRunner, AttemptWriteError, Authentication,
@@ -16,6 +17,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+use support::context;
 
 static INITIALIZED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -117,12 +119,6 @@ impl Fixture {
             .await
             .unwrap()
     }
-}
-
-fn context(ms: u64) -> OperationContext {
-    batter_core::operation::OperationOwner::new(Duration::from_millis(ms))
-        .unwrap()
-        .into_context()
 }
 
 async fn failure_before_verification(
