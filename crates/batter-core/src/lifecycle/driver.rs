@@ -11,19 +11,12 @@ use std::{
 use tokio::{sync::watch, task::JoinError};
 use tracing::Instrument;
 
-/// An owned driver's retained result, including a coordinator panic/abort.
-/// A JoinError does not establish that asynchronous cleanup completed.
-/// An Ok report must still be inspected for task and cleanup failures. Prefer
-/// [`RunningSupervisor::wait_checked`] or
-/// [`RunningSupervisor::shutdown_checked`] for ordinary application completion.
+/// Owned driver's raw result, including coordinator `JoinError`; inspect `Ok` reports.
+/// Prefer [`RunningSupervisor::wait_checked`] or [`RunningSupervisor::shutdown_checked`].
 pub type DriverOutcome = Result<SharedShutdownReport, Arc<JoinError>>;
 
-/// Evidence that the published process report passed [`ShutdownReport::is_success`].
-///
-/// Only a checked completion can create this value. Its report is available for
-/// application diagnostics and policy checks without repeating classification.
-/// The report proves only the local process outcomes represented by
-/// [`ShutdownReport`], not termination of detached descendants or remote effects.
+/// Evidence that [`ShutdownReport::is_success`] passed for local process outcomes.
+/// Cannot be constructed directly; created only by checked completion methods.
 ///
 /// ```no_run
 /// #![deny(unused_must_use)]
@@ -57,10 +50,8 @@ impl ShutdownSuccess {
     }
 }
 
-/// An unsuccessful shutdown, retaining every task and cleanup outcome.
-/// Direct `Debug` and `Display` formatting omits native task, cleanup and panic
-/// contents. The retained source chain is not redacted: an error-chain renderer
-/// can print a coordinator `JoinError` panic payload.
+/// Unsuccessful shutdown retaining task and cleanup outcomes. Direct `Debug`/`Display` is
+/// redacted, though the error source chain still exposes a coordinator `JoinError` payload.
 #[derive(Clone)]
 pub enum ShutdownFailure {
     /// The driver completed, but its report contains unsuccessful outcomes.
@@ -111,24 +102,9 @@ fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, Shutdown
     }
 }
 
-/// A cheaply cloneable reference to an owned driver's completed report.
-///
-/// All observers and clones retain the same report and original failures.
-/// Dereferencing borrows the [`ShutdownReport`]; it does not clone its contents
-/// or extend ownership of the running process. Display identifies the shared
-/// owner; its error source is the concrete report, which displays the summary.
-/// Debug and Display are redacted: they report names, outcomes and counts, never
-/// task, cleanup or panic contents. Retained errors stay reachable through the
-/// report's public fields for an application-selected trusted sink. Keep rich
-/// errors inside the application and choose output at an explicit
-/// [`std::process::ExitCode`] boundary, as in the PostgreSQL lifecycle example.
-/// Ordinary applications should use checked completion. This raw wrapper is
-/// for callers that deliberately classify reports themselves; the legacy
-/// owner and observer `wait`/`shutdown` methods still return it.
-///
-/// `must_use` warns when this raw value is discarded as an expression, including
-/// after `?` or `unwrap()`. Binding or explicitly dropping it bypasses the lint;
-/// the compiler cannot prove that a caller inspected the outcomes.
+/// Cheaply cloneable reference to a driver's [`ShutdownReport`] for callers classifying reports
+/// directly; prefer checked completion otherwise. `Debug`/`Display` are redacted (names,
+/// counts, outcomes only), while public report fields retain raw errors for trusted sinks.
 ///
 /// ```no_run
 /// #![deny(unused_must_use)]
@@ -161,8 +137,6 @@ fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, Shutdown
 /// }
 /// # async fn run() -> Result<(), BoxError> { Ok(()) }
 /// ```
-///
-/// Checking only coordinator completion discards task/cleanup failures:
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -204,67 +178,37 @@ impl std::error::Error for SharedShutdownReport {
     }
 }
 
-/// A cloneable completion observer. It does not extend ownership of the running
-/// process, and cancelling a waiter cannot cancel its driver or finalizers.
-/// Obtain one from [`RunningSupervisor::observer`] after [`Supervisor::start`]
-/// or from [`UnapprovedSupervisor::observer`] after
-/// [`Supervisor::start_unapproved`]; unstarted supervisors and caller-owned
-/// `run_until` drivers have no observer.
+/// Cloneable completion observer that does not retain process ownership or stop the driver on
+/// drop. Obtain via [`RunningSupervisor::observer`] or [`UnapprovedSupervisor::observer`].
 #[derive(Clone)]
 pub struct SupervisorObserver {
     completion: watch::Receiver<Option<DriverOutcome>>,
 }
 
 impl SupervisorObserver {
-    /// Wait for checked completion without owning or stopping the process.
-    /// Successful evidence retains the same report as every raw observer.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the completion monitor is dropped before publication; see
-    /// [`Self::wait_report`].
+    /// Await checked completion without stopping the process. Panics if the completion monitor is
+    /// dropped before publishing; see [`Self::wait_report`].
     pub async fn wait_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
         classify_shutdown(self.wait_report().await)
     }
 
-    /// Wait for the raw result when an application deliberately classifies it.
-    /// The Tokio runtime must remain alive to drive shutdown and the monitor.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the completion monitor is dropped before publishing an outcome,
-    /// such as when its owning runtime shuts down. Awaiting the observer on
-    /// another runtime cannot recover that outcome. An already published outcome
-    /// remains available after runtime shutdown.
+    /// Await the raw driver outcome while the owning Tokio runtime remains alive.
+    /// Panics if the completion monitor drops before publishing (e.g., on runtime shutdown).
     pub async fn wait_report(&self) -> DriverOutcome {
         wait_published(self.completion.clone())
             .await
             .expect("owned driver retains completion sender")
     }
 
-    /// Legacy raw completion spelling. Use [`Self::wait_checked`] for ordinary
-    /// applications or [`Self::wait_report`] for deliberate raw observation.
-    /// The Tokio
-    /// runtime must remain alive to drive shutdown and the completion monitor.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the completion monitor is dropped before publishing an outcome,
-    /// such as when its owning runtime shuts down. Awaiting the observer on
-    /// another runtime cannot recover that outcome. An already published outcome
-    /// remains available after runtime shutdown.
+    /// Legacy alias for [`Self::wait_report`]; prefer [`Self::wait_checked`].
+    /// Panics if the completion monitor drops before publishing on the owning runtime.
     pub async fn wait(&self) -> DriverOutcome {
         self.wait_report().await
     }
 }
 
-/// A started process whose one application-readiness decision is still pending.
-///
-/// This non-cloneable value keeps the decision paired with its driver. Consuming
-/// [`Self::approve_readiness`] records application approval and returns ordinary
-/// [`RunningSupervisor`] ownership. The process can still remain Starting while
-/// registered components initialize. Dropping this value requests shutdown like
-/// dropping the last running owner; approval during drain cannot revive readiness.
+/// Started process awaiting its single readiness decision via [`Self::approve_readiness`],
+/// which returns [`RunningSupervisor`]. Dropping this value requests shutdown.
 ///
 /// ```no_run
 /// use batter_core::{
@@ -306,10 +250,8 @@ pub struct UnapprovedSupervisor {
 }
 
 impl UnapprovedSupervisor {
-    /// Consume the process's only application-readiness decision.
-    ///
-    /// Approval arms readiness but does not bypass pending component startup.
-    /// A concurrent drain remains irreversible.
+    /// Approve application readiness and transition to `RunningSupervisor`.
+    /// Does not bypass pending component startup, and a concurrent drain remains irreversible.
     pub fn approve_readiness(self) -> RunningSupervisor {
         let Self { running, approval } = self;
         approval.approve();
@@ -337,72 +279,44 @@ impl UnapprovedSupervisor {
     }
 
     /// Await checked completion without approving readiness or requesting shutdown.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn wait_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
         self.running.wait_checked().await
     }
 
-    /// Request shutdown and classify completion without approving readiness.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Request shutdown and await checked completion without approving readiness.
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn shutdown_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
         self.running.shutdown_checked().await
     }
 
     /// Await the raw report without approving readiness or requesting shutdown.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn wait_report(&self) -> DriverOutcome {
         self.running.wait_report().await
     }
 
-    /// Request shutdown and observe its raw result without approving readiness.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Request shutdown and await the raw report without approving readiness.
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn shutdown_report(&self) -> DriverOutcome {
         self.running.shutdown_report().await
     }
 
     /// Legacy raw completion spelling; prefer [`Self::wait_checked`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn wait(&self) -> DriverOutcome {
         self.wait_report().await
     }
 
     /// Legacy raw completion spelling; prefer [`Self::shutdown_checked`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn shutdown(&self) -> DriverOutcome {
         self.shutdown_report().await
     }
 }
 
-/// Ownership of an explicitly started process driver after application approval.
-/// Clones share ownership;
-/// dropping the last owner requests graceful shutdown, while a separate owned
-/// coordinator and monitor continue through cleanup on the live runtime.
-///
-/// Application approval is no longer available after this transition:
+/// Shared ownership of a started, readiness-approved process driver.
+/// Dropping the last clone requests graceful shutdown while the coordinator runs cleanup.
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::RunningSupervisor;
@@ -410,9 +324,6 @@ impl UnapprovedSupervisor {
 ///     running.approve_readiness();
 /// }
 /// ```
-///
-/// Discarding the started owner requests shutdown immediately, so the owner
-/// must be retained:
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -454,91 +365,54 @@ impl RunningSupervisor {
         self.owner.handle.operation_admission()
     }
 
-    /// Observe completion even after all driver owners have been dropped.
-    /// This is available immediately after `start`, before the coordinator's
-    /// first poll; it does not require readiness or retain process ownership.
+    /// Return a `SupervisorObserver` that tracks completion without retaining ownership.
+    /// Available immediately after `start`.
     pub fn observer(&self) -> SupervisorObserver {
         self.observer.clone()
     }
 
     /// Await checked completion without requesting shutdown or transferring ownership.
-    /// The returned error retains the original report or coordinator failure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn wait_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
         self.observer.wait_checked().await
     }
 
-    /// Request shutdown and classify the retained completion. Cancelling this
-    /// waiter does not stop the separately owned shutdown/cleanup coordinator.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Request shutdown and await checked completion; dropping this future keeps cleanup running.
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn shutdown_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
         self.owner.handle.request();
         self.wait_checked().await
     }
 
-    /// Await the raw report without transferring ownership or cancellation authority.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Await the raw report without transferring ownership or requesting shutdown.
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn wait_report(&self) -> DriverOutcome {
         self.observer.wait_report().await
     }
 
-    /// Request shutdown and observe its raw retained result.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait_report`].
+    /// Request shutdown and await its raw report.
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait_report`].
     pub async fn shutdown_report(&self) -> DriverOutcome {
         self.owner.handle.request();
         self.wait_report().await
     }
 
     /// Legacy raw completion spelling; prefer [`Self::wait_checked`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait`].
     pub async fn wait(&self) -> DriverOutcome {
         self.wait_report().await
     }
 
     /// Legacy raw completion spelling; prefer [`Self::shutdown_checked`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the monitor is dropped before publication; see
-    /// [`SupervisorObserver::wait`].
+    /// Panics if the monitor drops before publication; see [`SupervisorObserver::wait`].
     pub async fn shutdown(&self) -> DriverOutcome {
         self.shutdown_report().await
     }
 }
 
 impl Supervisor {
-    /// Start an owned driver on the current Tokio runtime. Calling this method
-    /// is the explicit execution boundary; registration itself remains inert.
-    ///
-    /// Application readiness is approved once at this boundary. The process can
-    /// still remain Starting until the driver polls and every registered
-    /// component acknowledges its own initialization. Use
-    /// [`Self::start_unapproved`] only when a separate policy stage deliberately
-    /// withholds application approval.
-    ///
-    /// A bounded pair of tasks drives and observes the coordinator. The monitor
-    /// intentionally survives handle drop so it can retain coordinator panic and
-    /// successful cleanup reports. Runtime/process termination cannot be shielded.
+    /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved.
+    /// Use [`Self::start_unapproved`] when readiness approval is deferred to a later check.
     pub fn start(self) -> RunningSupervisor {
         let handle = self.handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
@@ -549,12 +423,8 @@ impl Supervisor {
         spawn_owned_driver(handle, driver)
     }
 
-    /// Start an owned driver while deliberately retaining application-readiness
-    /// approval in the returned typestate.
-    ///
-    /// Consume [`UnapprovedSupervisor::approve_readiness`] after the additional
-    /// checks pass. Dropping the owner requests shutdown; a late approval cannot
-    /// reverse drain.
+    /// Start the supervisor driver on the current Tokio runtime with readiness still pending.
+    /// Call [`UnapprovedSupervisor::approve_readiness`] once ready; dropping requests shutdown.
     pub fn start_unapproved(self) -> UnapprovedSupervisor {
         let handle = self.handle();
         let (approval, driver) = self.into_unapproved_driver(pending());

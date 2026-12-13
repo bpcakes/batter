@@ -1,20 +1,6 @@
-//! Finite work with independently owned, bounded finalization.
-//!
-//! Starting a [`Command`] retains the work and its registered cleanup on the live
-//! Tokio runtime. An executable root calls [`Command::start_with_unix_signals`],
-//! so SIGTERM and SIGINT cancel work and still finalize; reusable helpers and
-//! in-process tests call [`Command::start_without_signals`]. That root also
-//! installs [`crate::redacting_panic_hook`] as the first statement of `main`,
-//! before argument parsing and configuration loading. Both starts return the sole
-//! [`CommandOwner`], whose consuming [`CommandOwner::finish`] checks the complete
-//! contract and moves the work value out. [`Command::start`] instead publishes one
-//! shared report to every [`CommandObserver`], checked with [`check_command`].
-//!
-//! Dropping the command owner requests work cancellation; dropping a borrowed
-//! waiter changes nothing. Returning `Err` or unwinding inside work cannot skip
-//! registered finalizers. This owns the callback future, not arbitrary tasks it
-//! spawns or remote effects. Use managed service adapters for runtimes with
-//! descendants. Runtime death and non-yielding code cannot be repaired by Drop.
+//! Finite work with independently owned, bounded LIFO finalization on the Tokio runtime.
+//! Install [`crate::redacting_panic_hook`] first in `main` and start via [`Command`];
+//! dropping [`CommandOwner`] requests cancellation, but spawned tasks are not owned.
 
 mod driver;
 pub(crate) use driver::run_work;
@@ -44,10 +30,8 @@ use tokio::time::Instant;
 /// across native acquisitions and work. Domain result and error types stay concrete.
 pub type CommandFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
-/// Inert finite-work specification. No factory invocation, resource acquisition
-/// or background task occurs until it is started with
-/// [`Self::start_with_unix_signals`], [`Self::start_without_signals`] or
-/// [`Self::start`].
+/// Inert finite-work specification. No factory runs until started via
+/// [`Self::start_with_unix_signals`], [`Self::start_without_signals`], or [`Self::start`].
 ///
 /// ```
 /// use batter_core::{BoxError, RegistrationError, cleanup::CleanupBudget, command::Command,
@@ -87,9 +71,8 @@ pub struct Command<F> {
 }
 
 impl<F> Command<F> {
-    /// Bound work by this context's absolute deadline and inherited cancellation.
-    /// Cleanup receives its own budget afterward, independently of work cancellation.
-    /// Command cancellation never travels upward into the supplied parent context.
+    /// Bound work by `context`'s deadline and cancellation; cleanup gets its own budget afterward.
+    /// Command cancellation never propagates upward into `context`.
     pub fn new<T, E>(context: OperationContext, cleanup: CleanupBudget, work: F) -> Self
     where
         F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E>,
@@ -102,11 +85,8 @@ impl<F> Command<F> {
         }
     }
 
-    /// Reserve the complete cleanup allowance inside an enclosing absolute total.
-    /// Work ends at `total.deadline() - cleanup.total_allowance()`. Cleanup is
-    /// independent of cancellation but cannot extend that total deadline; late
-    /// scheduling may therefore produce explicit skipped finalizers.
-    /// Validation occurs before invoking the work factory.
+    /// Reserve cleanup within `total`; work ends at `total.deadline() - cleanup.total_allowance()`.
+    /// Validates before running the factory; cleanup cannot extend the total deadline.
     ///
     /// ```
     /// # use batter_core::{command::Command, cleanup::CleanupBudget, operation::OperationContext};
@@ -137,51 +117,10 @@ impl<F> Command<F> {
         })
     }
 
-    /// Install SIGTERM and SIGINT listeners owned by this command, then launch
-    /// it with the sole [`CommandOwner`], whose consuming
-    /// [`CommandOwner::finish`] moves the checked work value out. Use this at an
-    /// executable root, so an operator's Ctrl-C or a service manager's SIGTERM
-    /// cancels work and still runs registered cleanup. That root's `main`
-    /// installs [`crate::redacting_panic_hook`] first, as the example below does.
-    ///
-    /// Both listeners are installed synchronously, SIGTERM then SIGINT, before
-    /// this returns. Only the command coordinator polls them, and only while work
-    /// can still be cancelled. Either signal cancels this command's own work
-    /// context and its descendants, exactly as [`CommandOwner::cancel`] does,
-    /// never the supplied parent: the report records
-    /// `CommandCause::Interrupted(Interruption::Cancelled)`, or, when work had
-    /// just returned, a late `interruption_after_work`. A signal visible before
-    /// the work factory runs prevents its invocation. Registered cleanup then runs
-    /// under its own budget. The listeners are dropped as soon as work stops,
-    /// before cleanup, on every path. The signal's identity is not recorded.
-    ///
-    /// If the context is already cancelled or expired, nothing is installed and
-    /// the report records that interruption without invoking the factory.
-    ///
-    /// Limits: Tokio replaces each signal's process-wide disposition at
-    /// installation and never restores it. After work stops, during cleanup,
-    /// after `finish` and between two commands, SIGTERM and SIGINT are consumed
-    /// without effect; a later phase that must stop on a signal needs its own
-    /// signal policy. A signal arriving between two signal-owning commands may or
-    /// may not cancel the second before its work starts, depending on when the
-    /// runtime processes it. Reception is cooperative, not a fence at kernel
-    /// delivery: a signal becomes visible on the runtime's next signal-driver
-    /// turn, and non-yielding work is not preempted. Select signals only at the
-    /// executable root, never in reusable helpers or in-process tests.
-    ///
-    /// # Errors
-    ///
-    /// The native installation error. Nothing was spawned and the work factory
-    /// was destroyed uninvoked before this returned. If SIGINT installation
-    /// fails after SIGTERM succeeded, SIGTERM's disposition stays replaced.
-    ///
-    /// # Panics
-    ///
-    /// Outside a Tokio runtime with its I/O (signal) driver enabled, as Tokio
-    /// does. A panic from destroying the factory after an installation error
-    /// propagates. The coordinator also needs the runtime's time driver; without
-    /// it the coordinator panics and `finish` returns
-    /// [`CommandFailure::Coordinator`], with no cleanup claim.
+    /// Install SIGTERM/SIGINT listeners synchronously and start work with a sole [`CommandOwner`].
+    /// Use only at executable roots; signals cancel work and drop listeners before cleanup.
+    /// Errors on listener install before spawning (`SIGTERM` stays hooked if `SIGINT` fails).
+    /// Panics outside Tokio's signal driver; no time driver gives [`CommandFailure::Coordinator`].
     ///
     /// ```no_run
     /// use batter_core::{BoxError, RegistrationError, cleanup::CleanupBudget,
@@ -221,24 +160,8 @@ impl<F> Command<F> {
         signals::start_with(self, signals::UnixStopSignals::install)
     }
 
-    /// Launch work and its retained cleanup with the sole [`CommandOwner`],
-    /// installing no signal listeners: SIGTERM and SIGINT keep the process's
-    /// existing disposition. Use this in reusable helpers and in-process tests;
-    /// an executable root that must finalize on a signal uses
-    /// [`Self::start_with_unix_signals`].
-    ///
-    /// Do not start a second command inside another command's work. If the
-    /// outer work is cancelled or expires while it awaits the inner `finish`,
-    /// the inner owner is dropped and its cleanup runs detached: nothing joins
-    /// or reports it, and leaving the root can abandon it. Code running inside
-    /// command work takes the `&mut CommandScope` and registers its resources
-    /// there; a helper that is not the root returns an inert [`Command`].
-    ///
-    /// The value is never shared, so `T` and `E` need only `Send + 'static`:
-    /// no `Clone` or `Sync` bound applies. [`CommandFailure`] converts into
-    /// [`crate::BoxError`] with `?` only when `T: Send + Sync` and
-    /// `E: Error + Send + Sync`; otherwise match it. Requires a live Tokio
-    /// runtime with its time driver enabled. See [`Command`] for an example.
+    /// Start work and cleanup with a sole [`CommandOwner`], installing no signal listeners.
+    /// Needs a Tokio time driver; do not nest another [`Command`] inside running command work.
     pub fn start_without_signals<T, E>(self) -> CommandOwner<T, E>
     where
         F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E> + Send + 'static,
@@ -248,10 +171,8 @@ impl<F> Command<F> {
         driver::start_owned(self, signals::NoSignals)
     }
 
-    /// Launch work and its retained cleanup coordinator on the current runtime.
-    /// Outputs must be shareable because all observers retain the same report.
-    /// To receive the work value by move, without `Clone`, use
-    /// [`Self::start_with_unix_signals`] or [`Self::start_without_signals`].
+    /// Start work and its cleanup coordinator with a shared `RunningCommand` report.
+    /// Requires `Clone + Sync` outputs; use [`Self::start_without_signals`] to move values out.
     ///
     /// ```
     /// use batter_core::{BoxError, command::{Command, check_command}, cleanup::CleanupBudget,
@@ -286,10 +207,8 @@ impl<F> Command<F> {
     }
 }
 
-/// Work context and exclusive cleanup registration. The stack cannot be taken
-/// out of this owner. Reserve names, then use [`CleanupSlot::acquire_semaphore`]
-/// for native permits or [`CleanupSlot::bind_udp`] for sockets. No resource
-/// registry or task spawner is hidden here.
+/// Work context and exclusive cleanup registration for a running command. Reserve slots
+/// first, then acquire via [`CleanupSlot::acquire_semaphore`] or [`CleanupSlot::bind_udp`].
 pub struct CommandScope {
     context: OperationContext,
     cleanup: CleanupStack,
@@ -302,9 +221,8 @@ impl CommandScope {
         self.context.cancel();
     }
 
-    /// Absolute work deadline and downward cancellation for child operations.
-    /// These tokens must not be captured by cleanup hooks: work completion cancels
-    /// them before independently driven finalization.
+    /// Work deadline and downward cancellation for child operations.
+    /// Never capture this context in cleanup hooks; work completion cancels it before cleanup.
     pub fn context(&self) -> &OperationContext {
         &self.context
     }
@@ -316,9 +234,8 @@ impl CommandScope {
         Ok(())
     }
 
-    /// Validate and reserve before native acquisition. Supported native methods
-    /// such as [`CleanupSlot::acquire_semaphore`] install cleanup before returning.
-    /// Cancellation retains the native acquisition contract; no async Drop is implied.
+    /// Validate and reserve a cleanup slot before native resource acquisition.
+    /// Methods like [`CleanupSlot::acquire_semaphore`] install cleanup before returning.
     pub fn reserve_cleanup(
         &mut self,
         name: &'static str,

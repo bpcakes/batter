@@ -60,12 +60,8 @@ impl<F: Future> Future for CallerOwnedDriver<F> {
     }
 }
 
-/// A caller-owned lifecycle driver whose application approval is still pending.
-///
-/// This linear value keeps the sole [`ReadinessApproval`] with the driver.
-/// Awaiting it drives shutdown without approving readiness. The inner future is
-/// pinned independently, so this outer value remains movable after polling and
-/// [`Self::approve_readiness`] can consume it at the later policy boundary.
+/// Caller-owned lifecycle driver retaining the sole [`ReadinessApproval`] until approved.
+/// Remains movable after polling so [`Self::approve_readiness`] can consume it later.
 ///
 /// ```no_run
 /// use batter_core::lifecycle::{Supervisor, UnapprovedDriver};
@@ -107,9 +103,8 @@ impl<F> UnapprovedDriver<F> {
         }
     }
 
-    /// Consume the process's only application-readiness decision and return the
-    /// same caller-owned driver. Approval does not poll the driver or bypass
-    /// pending component startup.
+    /// Consume the sole application-readiness decision and return the pinned driver future.
+    /// Does not poll the driver or bypass pending component startup.
     pub fn approve_readiness(self) -> Pin<Box<F>> {
         let Self { driver, approval } = self;
         approval.approve();

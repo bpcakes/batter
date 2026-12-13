@@ -72,14 +72,8 @@ fn shutdown_budget() -> ShutdownBudget {
     .expect("static shutdown budget is valid")
 }
 
-/// Prepare the fixed serving runtime without starting application work.
-///
-/// This is the only public constructor for [`PreparedServing`], so callers cannot
-/// substitute an application-specific shutdown budget before entering [`run`].
-/// Native PostgreSQL option construction occurs here so an ambient PG* conflict
-/// is rejected before startup acquires resources or starts its driver.
-///
-/// Maintenance settings cannot be promoted into serving preparation:
+/// Prepare the fixed serving runtime without starting work (sole constructor of
+/// [`PreparedServing`]). Rejects ambient `PG*` conflicts before [`run`] acquires resources.
 ///
 /// ```compile_fail,E0308
 /// use batter_example_reference_service::{config::MaintenanceSettings, runtime};
@@ -94,15 +88,9 @@ pub fn prepare(
     settings.prepare(shutdown_budget())
 }
 
-/// Failed protected startup returned, boxed, by [`run`].
-///
-/// The retained report distinguishes an application failure
-/// ([`InitializationError::Application`]), a Unix signal policy failure and a
-/// received signal ([`batter::startup::StartupCause::Draining`]), together with
-/// every awaited cleanup outcome. Default formatting excludes native causes;
-/// the error source exposes the protected startup error for explicit inspection.
-///
-/// # Examples
+/// Boxed protected startup failure returned by [`run`], retaining cause and cleanup
+/// outcomes. Default formatting omits native causes; inspect `Error::source` for
+/// [`InitializationError::Application`] or [`batter::startup::StartupCause::Draining`].
 ///
 /// ```
 /// use batter::BoxError;
@@ -144,16 +132,8 @@ fn startup_failure(error: StartupError<InitializationError<InitializationFailure
     Box::new(ProtectedRuntimeStartupFailure(error))
 }
 
-/// An otherwise successful runtime shutdown that did not retain its required
-/// `postgres.pool` cleanup record.
-///
-/// Checked completion has already classified the generic shutdown report, so every
-/// recorded task and cleanup outcome succeeded. This application-root failure
-/// separately enforces that its required pool finalizer actually participated.
-/// Formatting is fixed and does not inspect report contents; [`Self::report`]
-/// provides typed access for an explicitly selected diagnostic sink.
-///
-/// # Examples
+/// Shutdown error when all recorded tasks succeeded except `postgres.pool` cleanup was
+/// missing. Formatting is fixed; use [`Self::report`] for typed diagnostic inspection.
 ///
 /// ```
 /// use batter::BoxError;
@@ -196,32 +176,10 @@ impl std::error::Error for RuntimePoolCleanupFailure {
     }
 }
 
-/// Start one owned serving run on the current Tokio runtime.
-///
-/// Calling this function is the explicit execution boundary: the returned
-/// owner's orchestration installs any configured metrics recorder, then runs
-/// protected startup with library-owned SIGTERM/SIGINT listeners, native loop
-/// acknowledgement, fresh PostgreSQL health and explicit application approval
-/// as separate readiness inputs. No production startup control job is created.
-/// The provider handler is registered before native preparation.
-///
-/// The final metrics snapshot is collected only after protected startup
-/// failure cleanup or complete running-driver settlement, including the
-/// shutdown metric recorded after `Stopped`, then exported under its own
-/// allowance before the exporter and provider are closed. Readiness, drain and
-/// cleanup hooks cannot begin that finalization, and collector I/O never spends
-/// service cleanup budgets. The completion retains the original service result
-/// separately from [`crate::diagnostics::MetricsExport`].
-///
-/// A startup failure downcasts from [`ServiceFailure::error`] to
-/// [`ProtectedRuntimeStartupFailure`]. Generic running failures downcast to
-/// [`batter::lifecycle::ShutdownFailure`]; an otherwise successful report
-/// without its required pool-cleanup record downcasts to
-/// [`RuntimePoolCleanupFailure`].
-///
-/// # Panics
-///
-/// Panics outside a Tokio runtime.
+/// Start one owned serving run on the current Tokio runtime, retaining the service result
+/// separately from [`crate::diagnostics::MetricsExport`]. Panics outside a Tokio runtime.
+/// Downcast [`ServiceFailure::error`] to [`ProtectedRuntimeStartupFailure`],
+/// [`batter::lifecycle::ShutdownFailure`], or [`RuntimePoolCleanupFailure`].
 ///
 /// ```no_run
 /// use batter_example_reference_service::{config::PreparedServing, runtime};
@@ -241,14 +199,8 @@ pub fn start(prepared: PreparedServing) -> ServiceOwner {
     ServiceOwner::new(batter::service::start(serving_startup(parts), metrics))
 }
 
-/// Start one serving run and await its retained completion.
-///
-/// Never polling the returned future starts no application work. Dropping it
-/// after the first poll drops the owner, which requests drain; the orchestration
-/// still settles cleanup, the final export and diagnostic closure. Use
-/// [`start`] to keep an observer across owner loss.
-///
-/// Maintenance preparation cannot cross this boundary:
+/// Start one serving run and await its completion; polling starts work and dropping after
+/// first poll requests drain while still settling cleanup. Use [`start`] to keep an observer.
 ///
 /// ```compile_fail,E0308
 /// use batter_example_reference_service::{config::PreparedMaintenance, runtime};

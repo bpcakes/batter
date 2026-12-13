@@ -74,11 +74,8 @@ impl JobDefinitionSettings {
     }
 }
 
-/// Storage-independent definition shared by producers and worker bindings.
-///
-/// Definition version and settings are operational metadata. They are never
-/// injected into payloads or enqueue request snapshots. Applications own any
-/// durable payload versioning and must retain decoding for queued older rows.
+/// Storage-independent job definition shared by producers and workers.
+/// Version and settings are operational metadata only; applications own payload versioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobSpec {
     job_type: JobType<'static>,

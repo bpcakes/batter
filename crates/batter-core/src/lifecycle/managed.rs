@@ -37,10 +37,8 @@ pub(super) async fn freeze(
     records
 }
 
-/// Native adapter evidence about all work owned by its runtime, including its
-/// descendants. Implement on an adapter report wrapping the original native
-/// report. Business failures need not prohibit releasing dependencies, whereas
-/// unknown termination, aborted work and interrupted callbacks must do so.
+/// Settlement evidence for a native runtime and all its descendants.
+/// Only unknown termination, aborted work, or interrupted callbacks must block cleanup.
 pub trait ManagedSettlement: Send + Sync + 'static {
     /// Whether the complete native shutdown succeeded.
     fn is_success(&self) -> bool;
@@ -50,9 +48,8 @@ pub trait ManagedSettlement: Send + Sync + 'static {
     fn allows_dependency_cleanup(&self) -> bool;
 }
 
-/// The portion of the supervisor's shutdown budget available to a native runtime.
-/// Its abort observation consumes the parent's cancellation interval; the parent
-/// retains its final abort/reap interval to observe and account for settlement.
+/// Portion of the supervisor's shutdown budget delegated to a native runtime.
+/// Its abort observation runs inside the parent's cancellation interval.
 #[derive(Clone, Copy, Debug)]
 pub struct ManagedShutdownBudget {
     graceful: Duration,
@@ -71,21 +68,9 @@ impl ManagedShutdownBudget {
     }
 }
 
-/// Adapter-facing lifecycle parts. Application composition should use its native
-/// adapter's registration function rather than implement this protocol itself.
-///
-/// `initialized` acknowledges actual local initialization; it must not perform a
-/// durable startup witness. `stopping` observes native stop independently of full
-/// settlement, so a native failure promptly drains other process components.
-/// `stop` requests native shutdown synchronously using the supplied first-stop
-/// timestamp and returns the earliest native/enclosing timestamp. Batter may call
-/// it again to tighten a deadline when another component reveals an earlier stop.
-/// It must be idempotent, may only shorten deadlines, and must retain the first
-/// native cause independently of the deadline. Callback panics are retained in
-/// the published outcome before awaiting settlement, including repeated calls.
-/// `settlement` drives and reports
-/// all native work within the supplied budget. All parts are polled/destroyed
-/// under the owning tracing dispatch; default diagnostics omit their contents.
+/// Adapter-facing lifecycle hooks for native runtimes (prefer adapter registration helpers).
+/// `stop` must be idempotent, only shorten deadlines, and retain the first cause; callbacks
+/// run under the owning tracing dispatch and default diagnostics omit their error contents.
 pub struct ManagedComponent<R> {
     initialized: BoxFuture<Result<(), BoxError>>,
     stopping: BoxFuture<()>,
@@ -94,12 +79,8 @@ pub struct ManagedComponent<R> {
 }
 
 impl<R: ManagedSettlement> ManagedComponent<R> {
-    /// Transfer an initialized-observer, stop observer/control and complete
-    /// native driver together, before returning from a registration factory.
-    /// Do not spawn native work before that validated factory runs.
-    ///
-    /// This adapter-level example owns one actual native child. A multi-task
-    /// runtime must supply its complete descendant report in the same place.
+    /// Bundle initialization, stop observation/control, and full descendant settlement hooks.
+    /// Call inside a validated registration factory without spawning native work beforehand.
     ///
     /// ```
     /// use batter_core::{BoxError, cleanup::CleanupBudget, operation::OperationContext,

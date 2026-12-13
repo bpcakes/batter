@@ -1,6 +1,4 @@
-//! Facade feature and type-identity checks. Isolated consumer graphs provide
-//! the per-feature optionality proof; these tests pin the in-workspace module
-//! paths and direct adapter identities when the feature set is enabled.
+//! In-workspace facade feature path and direct adapter type-identity tests.
 
 #[test]
 fn foundation_paths_remain_available_with_any_facade_feature_set() {

@@ -1,22 +1,6 @@
-//! Opt-in OTLP/HTTP metrics export through Batter-owned service completion.
-//!
-//! Pass the inert exporter returned by [`prepare`] to
-//! [`batter_core::service::start`] with protected startup. Batter installs the
-//! recorder and owns periodic export through service cleanup and finalization.
-//! The application supplies endpoint, identity and timing policy explicitly;
-//! there are no public paired install, flush or close calls to coordinate.
-//!
-//! Upstream owns aggregation and wire encoding: `metrics-exporter-otel` bridges
-//! the foundation recorder calls into the OpenTelemetry SDK, a shared
-//! `ManualReader` produces cumulative snapshots and the OTLP exporter encodes
-//! them. This adapter owns timing, limits, response classification and
-//! lifecycle. One serial owner collects and exports; there is no background SDK
-//! thread, `PeriodicReader`, command channel, request queue or retry loop.
-//! `ManualReader::force_flush` and provider shutdown are not network flushes;
-//! the final flush is an explicit collect-and-export attempt whose outcome is
-//! retained before the exporter and provider are closed exactly once on normal
-//! finalization. Panics, non-yielding SDK calls and runtime death do not carry
-//! that closure guarantee.
+//! Opt-in OTLP/HTTP metrics export driven through Batter-owned service completion.
+//! Pass [`prepare`] output to [`batter_core::service::start`]; one serial owner
+//! collects and exports with no background thread, queue, or retry loop.
 #![forbid(unsafe_code)]
 
 mod config;
@@ -113,11 +97,8 @@ fn closure(result: OTelSdkResult) -> Closure {
     }
 }
 
-/// Reject ambient OpenTelemetry configuration at the native builder boundary.
-///
-/// Upstream builders read `OTEL_*` headers, endpoints, timeouts and compression
-/// from the live process environment. The application must not mutate the
-/// environment during preparation; this check neither reads nor echoes values.
+/// Fail if any `OTEL_*` environment variable is set, without reading or echoing values.
+/// Callers must not mutate the process environment concurrently.
 pub fn reject_ambient_environment() -> Result<(), SettingsError> {
     if std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"OTEL_")) {
         return Err(SettingsError::new(
@@ -136,12 +117,9 @@ pub struct Prepared {
     schedule: Schedule,
 }
 
-/// Prepare an inert OTLP/HTTP pipeline with explicit identity and timing.
-/// Endpoint validation accepts HTTP(S) at `/v1/metrics` without credentials,
-/// query or fragment. Applications may impose a narrower deployment policy.
-/// Ambient `OTEL_*` is rejected because native builders merge that configuration.
-/// Installation is process-global and cannot be reset or reloaded. Another
-/// recorder causes a retained installation rejection and closes only this pipeline.
+/// Prepare an inert OTLP/HTTP pipeline with explicit identity, endpoint, and timing.
+/// Requires HTTP(S) at `/v1/metrics` without credentials, query, or fragment, and rejects
+/// ambient `OTEL_*` variables. Process-global install cannot be reset or reloaded.
 ///
 /// ```no_run
 /// use batter_otlp::{prepare, Schedule};

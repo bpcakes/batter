@@ -7,22 +7,21 @@ pub trait PgExecutor: Send {
     fn executor(&mut self) -> impl Executor<'_, Database = Postgres>;
 }
 
-/// Low-level borrow-scoped SQL on the exact connection owned by a [`crate::PgLease`].
-/// This is not a transaction API. Use [`crate::run_atomic`] for atomic work or
-/// [`crate::PgReadOnlySnapshot`] for coherent inspection. Raw transaction-control
-/// SQL is an escape hatch without typed completion or result-retention guarantees.
+/// Borrow-scoped raw SQL access on the connection owned by a [`crate::PgLease`].
+/// Not a transaction API: prefer [`crate::run_atomic`] or [`crate::PgReadOnlySnapshot`].
 ///
 /// ```compile_fail,E0614
 /// fn cannot_extract_connection(session: &mut batter_sqlx::PgSession<'_>) -> &mut sqlx::PgConnection {
 ///     &mut **session
 /// }
 /// ```
-/// No second manual transaction protocol is available from a session:
+///
 /// ```compile_fail,E0599
 /// async fn cannot_begin(session: &mut batter_sqlx::PgSession<'_>) {
 ///     session.begin().await;
 /// }
 /// ```
+///
 /// ```compile_fail,E0432
 /// use batter_sqlx::PgTransaction;
 /// ```

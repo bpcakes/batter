@@ -4,19 +4,10 @@ use std::{
     sync::{Mutex, TryLockError},
 };
 
-/// Retained unwinding panic payload; default formatting never inspects it.
-///
-/// This root path is shared by startup, command, phased-operation, service and
-/// managed lifecycle reports, and by
-/// [`crate::admission::BlockingError::Panicked`]. The original
-/// [`crate::startup::PanicPayload`] path remains available.
+/// Retained unwinding panic payload; default formatting never inspects or prints it.
 pub struct PanicPayload(Mutex<Box<dyn Any + Send>>);
 
-/// Another caller is currently inspecting the retained panic payload.
-///
-/// This is a transient local contention result, not evidence about the payload
-/// or the operation that panicked. The original
-/// [`crate::startup::PanicPayloadBusy`] path remains available.
+/// Transient contention error returned when another caller is already inspecting the payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("panic payload is already being inspected")]
 pub struct PanicPayloadBusy;
@@ -26,11 +17,8 @@ impl PanicPayload {
         Self(Mutex::new(payload))
     }
 
-    /// Inspect the original payload in a trusted callback without waiting for a lock.
-    ///
-    /// Concurrent or recursive inspection returns [`PanicPayloadBusy`] instead
-    /// of blocking. A previous callback panic does not prevent later inspection.
-    /// Keep the callback short; it temporarily excludes other inspectors.
+    /// Non-blocking inspection of the retained payload in a short trusted callback.
+    /// Returns [`PanicPayloadBusy`] on concurrent or recursive inspection (poison-tolerant).
     ///
     /// ```
     /// use batter_core::{PanicPayload, PanicPayloadBusy};

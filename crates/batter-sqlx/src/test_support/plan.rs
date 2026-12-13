@@ -13,18 +13,8 @@ use super::FixtureError;
 
 static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
 
-/// Declared application capacity for one lease, validated before acquisition.
-///
-/// Reserved connections include standalone blockers, observers and administration
-/// even when they target the admin database. Separately bounded suite resources
-/// and upstream owner/template/lifecycle sessions are additional server usage.
-/// Multiple harnesses do not share a server-wide budget. Pool clones share
-/// capacity; every separately constructed pool needs its own declaration.
-///
-/// Each acquired lease resolves every declared pool's native options from the
-/// lease URL, then constructs and registers every pool in declaration order
-/// before the first connectivity check. A registered pool is not a connected
-/// one: pools without eager `min_connections` open nothing until used.
+/// Validated pool and standalone-connection capacity declaration for one database lease;
+/// `reserved` must cover blockers, observers, and admin connections.
 #[derive(Clone)]
 pub struct ConnectionPlan {
     pools: Vec<PlannedPool>,
@@ -33,11 +23,8 @@ pub struct ConnectionPlan {
 }
 
 impl ConnectionPlan {
-    /// Sum pool maxima and standalone capacity using checked arithmetic.
-    ///
-    /// Every pool authenticates with the lease URL's own login, so positional
-    /// `pools()` access is unambiguous. Use [`Self::declare`] for pools that
-    /// authenticate as a separately provisioned login.
+    /// Declare pools using the lease owner's login and `reserved` standalone capacity;
+    /// use [`Self::declare`] for pools with separately provisioned logins.
     pub fn new(pools: Vec<PgPoolOptions>, reserved: u32) -> Result<Self, FixtureError> {
         let mut declaration = Self::declare(reserved);
         for options in pools {
@@ -46,13 +33,8 @@ impl ConnectionPlan {
         declaration.finish()
     }
 
-    /// Start a declaration whose pools may authenticate as different logins.
-    ///
-    /// Each [`PlanDeclaration::pool`] returns a [`PoolKey`] that later selects
-    /// that pool from the acquired database; selecting by key cannot return
-    /// another declared pool or one from another plan. Positional `pools()`
-    /// access remains for inspecting every pool, but an index does not record
-    /// which login a pool uses. Capacity rules match [`Self::new`].
+    /// Start a multi-login plan declaration; [`PlanDeclaration::pool`] yields a [`PoolKey`] for
+    /// unambiguous lookup (capacity rules match [`Self::new`]).
     ///
     /// ```no_run
     /// use batter_core::settings::SecretString;
@@ -205,9 +187,8 @@ impl PlanDeclaration {
     }
 }
 
-/// Opaque handle to one declared pool, valid only for databases acquired with
-/// the plan (or a clone of the plan) that issued it. A key from another plan
-/// selects nothing rather than a different pool.
+/// Opaque handle to a pool declared on a `ConnectionPlan`; looking up against another
+/// plan returns `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     plan: u64,
@@ -222,19 +203,8 @@ pub(super) fn lookup(pools: &[PgPool], plan: u64, key: PoolKey) -> Option<&PgPoo
     }
 }
 
-/// One declared native pool and the login it authenticates as.
-///
-/// Both logins keep everything else from the acquired lease URL: server
-/// address, socket, database, TLS mode and certificates (including values SQLx
-/// reads from `PG*` environment variables), `application_name`, startup options
-/// and statement cache. Pool capacity, timeouts and the native session hooks
-/// (`after_connect`, `before_acquire`, `after_release`) come from `options`.
-/// Neither constructor can select another server or database.
-///
-/// The lease binding holds when the pool is constructed. Native
-/// `PgPool::set_connect_options` can still retarget later connections and
-/// `PgPool::connect_options` reveals credentials; never Debug-format native
-/// connect options, which include the password.
+/// One declared native pool and its authentication login, bound to the lease server and
+/// database. Never `Debug`-format `PgPool::connect_options`, which exposes credentials.
 #[derive(Clone)]
 pub struct PlannedPool {
     options: PgPoolOptions,
@@ -271,28 +241,9 @@ impl PlannedPool {
         }
     }
 
-    /// Authenticate as a separately provisioned PostgreSQL login.
-    ///
-    /// Only the username and password differ from the lease. The lease owner's
-    /// password, whether from the URL, `PGPASSWORD` or a passfile, is always
-    /// replaced, and no passfile is consulted for this login. The password is a
-    /// [`SecretString`] so it cannot be swapped with the username, which
-    /// PostgreSQL echoes into authentication errors and server logs.
-    /// Client-certificate logins are not supported. An empty or unknown username
-    /// is rejected by the server at the connectivity check, not here. The
-    /// password is only checked when the server's `pg_hba.conf` rule for the
-    /// lease's transport uses password authentication; a `trust` rule accepts
-    /// any password, so credential tests should assert `system_user`.
-    ///
-    /// The caller provisions the role (LOGIN, password, a bounded VALID UNTIL)
-    /// before the run, grants what each test needs and drops the role after
-    /// inspecting the report; role lifecycle is cluster-scoped and stays outside
-    /// fixture cleanup. Put session policy in `options`' native hooks, for example
-    /// `PgSessionProfile::reset_and_apply` in `after_connect` and `after_release`.
-    /// `PgProfiledPool` and `RunledgerDatabase` constructors cannot host fixture
-    /// pools. Lease cleanup forcibly drops the database, which can terminate a
-    /// lingering restricted session only when the harness admin login may signal
-    /// it (superuser, member of the role, or `pg_signal_backend`).
+    /// Authenticate as a separately provisioned role using username and [`SecretString`],
+    /// overriding any lease password or passfile. Caller owns role lifecycle outside
+    /// cleanup and configures session policy via `options` hooks.
     pub fn password_login(
         options: PgPoolOptions,
         username: impl Into<String>,
@@ -308,16 +259,8 @@ impl PlannedPool {
     }
 }
 
-/// The acquired lease URL selects a database other than the lease's own.
-///
-/// Carried as the source of `sqlx::Error::Configuration` in
-/// `FixtureError::PoolAcquire`, `FixtureError::Connect` and
-/// `DatabaseCleanup::pool_failures`. It is raised before any pool is
-/// constructed. With `PoolAcquire` the lease stays registered for driver
-/// cleanup and the final report records the outcome; with `Connect` lease
-/// cleanup was already awaited and its outcome is in `cleanup`. SQLx applies a
-/// `dbname` query parameter over the URL path, so a harness admin URL carrying
-/// one causes this. Formatting names no database.
+/// The lease URL selects a database other than the lease's own (e.g., via `dbname`).
+/// Raised in `sqlx::Error::Configuration` before pool construction; formatting is redacted.
 ///
 /// ```
 /// # fn example(error: &sqlx::Error) -> bool {
@@ -337,15 +280,8 @@ impl fmt::Display for LeaseDatabaseMismatch {
 
 impl std::error::Error for LeaseDatabaseMismatch {}
 
-/// Ambient `PGHOSTADDR` would redirect SQLx fixture pools or template
-/// initializers away from the harness-provisioned host.
-///
-/// Carried as the source of `sqlx::Error::Configuration` in
-/// `FixtureError::PoolAcquire`, `FixtureError::Connect`,
-/// `AcquisitionFailure::Configuration` and `DatabaseCleanup::pool_failures`.
-/// It is raised before template creation, initializer invocation, lease
-/// creation or pool construction. Unset `PGHOSTADDR` before running PostgreSQL
-/// fixture suites.
+/// Ambient `PGHOSTADDR` would redirect SQLx connections away from the harness host.
+/// Raised in `sqlx::Error::Configuration` before allocation; unset `PGHOSTADDR`.
 ///
 /// ```
 /// # fn example(error: &sqlx::Error) -> bool {

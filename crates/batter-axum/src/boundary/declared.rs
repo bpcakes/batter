@@ -26,14 +26,9 @@ use tower::{Service, ServiceExt, layer::layer_fn};
 // when escaped, so no literal route can out-prioritize a pattern on this path.
 const FILLER: &str = "{}";
 
-/// The route patterns a router built outside [`GuardedRouter`] may serve.
-///
-/// Pass the inventory with the router to [`GuardedRouter::from_router`]. Each
-/// pattern uses Axum 0.8 route syntax and is spelled exactly as the router
-/// registered it, including any nesting prefix applied inside that router.
-/// Repeated patterns are kept once. Construction validates only the syntax,
-/// including the parameter names Axum's router accepts;
-/// [`HttpBoundary::assemble`] checks every pattern against the router.
+/// Deduplicated Axum 0.8 route patterns a router passed to `GuardedRouter::from_router`
+/// may serve, including nesting prefixes. Construction checks syntax only;
+/// `HttpBoundary::assemble` verifies every pattern against the router.
 ///
 /// ```
 /// use batter_axum::{RouteInventory, RouteInventoryError};
@@ -50,10 +45,6 @@ const FILLER: &str = "{}";
 /// );
 /// # Ok::<(), RouteInventoryError>(())
 /// ```
-///
-/// [`GuardedRouter`]: super::GuardedRouter
-/// [`GuardedRouter::from_router`]: super::GuardedRouter::from_router
-/// [`HttpBoundary::assemble`]: super::HttpBoundary::assemble
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use = "pass the route inventory to GuardedRouter::from_router"]
 pub struct RouteInventory {

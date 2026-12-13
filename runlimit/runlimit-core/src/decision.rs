@@ -4,16 +4,8 @@ use thiserror::Error;
 
 use crate::Capacity;
 
-/// A backend-reported duration until a quota event.
-///
-/// A quota denial reports the delay until the rejected cost can be retried, and
-/// an allowance reports the delay until full capacity is next available. Both
-/// feed the same whole-second header fields, so both use this type.
-///
-/// The exact duration remains available through [`Delay::duration`].
-/// [`Delay::seconds`] rounds it up to the whole seconds that HTTP `Retry-After`
-/// and `RateLimit` fields require, so a header never invites a retry or
-/// advertises a reset before the backend would honor it.
+/// Backend-reported duration until retry or capacity replenishment; [`Delay::duration`]
+/// gives the exact value and [`Delay::seconds`] rounds up to whole seconds for headers.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Delay {
     duration: Duration,
@@ -30,10 +22,8 @@ impl Delay {
         self.duration
     }
 
-    /// Returns the duration rounded up to whole seconds.
-    ///
-    /// Any fractional second rounds up. Values beyond the representable range
-    /// saturate at [`u64::MAX`].
+    /// Returns the duration rounded up to whole seconds, saturating at [`u64::MAX`] on
+    /// overflow.
     pub const fn seconds(self) -> u64 {
         let seconds = self.duration.as_secs();
         if self.duration.subsec_nanos() == 0 {
@@ -50,11 +40,7 @@ impl From<Duration> for Delay {
     }
 }
 
-/// The one failure of [`Allowance::new`]: more available quota than the
-/// capacity.
-///
-/// Migration: this replaces `DecisionError::AvailableExceedsCapacity`; match
-/// `AvailableExceedsCapacity { capacity, available }` instead.
+/// Error returned by [`Allowance::new`] when `available` exceeds `capacity`.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("available quota {available} exceeds decision capacity {capacity}")]
 pub struct AvailableExceedsCapacity {
@@ -64,12 +50,8 @@ pub struct AvailableExceedsCapacity {
     pub available: u64,
 }
 
-/// The one failure of [`BatchDecision::denied`] and
-/// [`BatchDecision::shadow_denied`]: an input index at or beyond the batch
-/// size, which also rejects an empty batch.
-///
-/// Migration: this replaces `DecisionError::DeniedIndexOutOfRange`; match
-/// `DeniedIndexOutOfRange { index, batch_size }` instead.
+/// Error returned by [`BatchDecision::denied`] and [`BatchDecision::shadow_denied`] when
+/// `index >= batch_size` (including empty batches).
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("denied batch index {index} is out of range for a batch of {batch_size} checks")]
 pub struct DeniedIndexOutOfRange {
@@ -90,12 +72,7 @@ pub struct UsageExceedsCapacity {
     pub used: u64,
 }
 
-/// The one failure of [`BatchDecision::allowed`]: no allowances.
-///
-/// Backends reject empty batches before evaluation, so an allowed batch
-/// always describes at least one consumed check.
-///
-/// Migration: this replaces `DecisionError::EmptyBatch`.
+/// Error returned by [`BatchDecision::allowed`] when given no allowances.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("an allowed batch must carry at least one allowance")]
 pub struct EmptyAllowedBatch;
@@ -129,26 +106,9 @@ impl QuotaDenial {
     }
 }
 
-/// An enforced denial, discriminated by reason.
-///
-/// Each variant names one denial reason and carries exactly the metadata that
-/// reason provides. Every payload is validated on its own, so any `Denial`
-/// value is reportable and serializable. There is no reason-agnostic
-/// accessor: consumers match every variant, so a new reason is a breaking
-/// change that fails to compile in every consumer instead of landing in a
-/// fallback arm.
-///
-/// A quota denial always contains its policy capacity and the delay until the
-/// requested cost can be retried. A storage-capacity denial may contain the
-/// delay until the backend's earliest known expiry, when one is available.
-///
-/// Process-local backends can measure the delay at evaluation time exactly.
-/// Distributed backends may return a safe upper bound measured with their
-/// authoritative clock, which can overstate the delay at the caller by commit
-/// and transport time.
-///
-/// With the `serde` feature, this is an object tagged by `reason`. Durations
-/// use Serde's exact `{ "secs": ..., "nanos": ... }` representation.
+/// An enforced denial discriminated by reason (with `serde`, tagged by `reason`).
+/// Quota denials include capacity and retry delay; storage-capacity denials carry an
+/// optional earliest-expiry delay (distributed backends may return a safe upper bound).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Denial {
     /// Consuming the requested cost would exceed the configured quota.
@@ -166,16 +126,8 @@ impl From<QuotaDenial> for Denial {
     }
 }
 
-/// Validated allowance metadata for an allowed check.
-///
-/// An allowance reports the policy's maximum immediately available capacity,
-/// the allowance still available after this check consumed its cost, and the
-/// backend-reported delay until full capacity is next available. `available`
-/// never exceeds `capacity`, so every constructible allowance is valid.
-///
-/// With the `serde` feature, this is an object with `capacity`, `available`,
-/// and `replenishes_after` fields. Deserialization applies the same
-/// validation as [`Allowance::new`].
+/// Validated allowance metadata (`capacity`, `available <= capacity`, and
+/// `replenishes_after`); `serde` deserialization enforces [`Allowance::new`] validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Allowance {
     capacity: Capacity,
@@ -184,16 +136,12 @@ pub struct Allowance {
 }
 
 impl Allowance {
-    /// Constructs a validated allowance.
-    ///
-    /// Storage backends should pass the allowance available after consuming
-    /// the check's cost. The capacity is already validated, so the only
-    /// remaining invariant is that `available` does not exceed it.
+    /// Constructs a validated allowance from post-consumption `available` quota, failing with
+    /// [`AvailableExceedsCapacity`] when `available > capacity`.
     ///
     /// # Errors
     ///
-    /// Returns [`AvailableExceedsCapacity`] when `available` exceeds
-    /// `capacity`.
+    /// Returns [`AvailableExceedsCapacity`] if `available > capacity`.
     pub const fn new(
         capacity: Capacity,
         available: u64,
@@ -212,17 +160,12 @@ impl Allowance {
         })
     }
 
-    /// The allowance left after `used` units of `capacity`.
-    ///
-    /// A backend that stores usage, such as a fixed window's count, derives
-    /// its allowance with this instead of subtracting and re-validating. The
-    /// caller supplies the delay, since only it knows when its capacity
-    /// returns. Usage equal to the capacity leaves a valid allowance with
-    /// nothing available.
+    /// Constructs an allowance from `used` units of `capacity` and replenishment delay,
+    /// failing with [`UsageExceedsCapacity`] when `used > capacity`.
     ///
     /// # Errors
     ///
-    /// Returns [`UsageExceedsCapacity`] when `used` exceeds `capacity`.
+    /// Returns [`UsageExceedsCapacity`] if `used > capacity`.
     ///
     /// ```
     /// # use std::time::Duration;
@@ -265,12 +208,7 @@ impl Allowance {
         self.replenishes_after
     }
 
-    /// Replaces the replenishment delay, keeping the validated capacity and
-    /// availability.
-    ///
-    /// A backend that measured the delay at an earlier instant than it
-    /// reports, such as before its last database statement, uses this to
-    /// shorten it without re-validating the quota numbers.
+    /// Replaces `replenishes_after` while preserving the validated capacity and availability.
     ///
     /// ```
     /// # use std::time::Duration;
@@ -289,10 +227,8 @@ impl Allowance {
     }
 }
 
-/// A read-only, discriminated view of an [`Admitted`] decision.
-///
-/// Both variants permit the request. Only a quota denial can be shadowed, so
-/// the shadow variant carries a [`QuotaDenial`] rather than a [`Denial`].
+/// Read-only discriminated view of an [`Admitted`] decision (either consumed allowance or
+/// a shadowed [`QuotaDenial`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmittedView {
     /// Quota was consumed.
@@ -307,13 +243,8 @@ pub enum AdmittedView {
     },
 }
 
-/// A decision that permits the request.
-///
-/// Every admitted decision is either a consumed [`Allowance`] or a quota
-/// denial observed under a shadow policy. An enforced denial is not
-/// representable, so code that receives an `Admitted` value, such as a
-/// request handler behind admission middleware, never re-checks enforcement.
-/// [`Decision::admit`] produces one from a backend decision.
+/// A request-permitting decision produced by [`Decision::admit`], holding either a
+/// consumed [`Allowance`] or a shadowed quota denial (never an enforced denial).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admitted {
     outcome: AdmittedOutcome,
@@ -355,11 +286,8 @@ impl From<Allowance> for Admitted {
     }
 }
 
-/// A read-only, discriminated view of a [`Decision`].
-///
-/// Each variant exposes exactly the metadata that is valid for that outcome.
-/// Shadow denials contain only quota details because storage-capacity denials
-/// are always enforced.
+/// Read-only discriminated view of a [`Decision`] exposing outcome-specific metadata
+/// (shadow denials carry only quota details).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecisionView {
     /// Quota was consumed and the request may proceed.
@@ -385,21 +313,9 @@ enum Outcome {
     Denied(Denial),
 }
 
-/// The outcome of evaluating one check.
-///
-/// Allowed outcomes carry an [`Allowance`] describing the quota available
-/// after the check and the backend-reported delay until full capacity is
-/// replenished. Denied outcomes carry a [`Denial`]. Shadow-denied outcomes
-/// carry a [`QuotaDenial`] and permit the request without consuming quota.
-///
-/// [`Decision::permits_request`] is the only boolean admission predicate.
-/// [`Decision::admit`] splits a decision into the [`Admitted`] outcome the
-/// application may proceed with or the [`Denial`] it must enforce, and
-/// [`Decision::view`] names every outcome for telemetry.
-///
-/// With the `serde` feature, this is an object tagged by `outcome`. Invalid
-/// allowed metadata, such as `available` exceeding `capacity`, is rejected,
-/// and a `shadow_denied` object accepts only a `quota_exceeded` denial.
+/// Outcome of evaluating one check: allowed ([`Allowance`]), enforced denial ([`Denial`]),
+/// or shadow quota denial ([`QuotaDenial`], which permits without consuming). Use
+/// [`Decision::permits_request`], [`Decision::admit`], or [`Decision::view`] to inspect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Decision {
     outcome: Outcome,
@@ -438,28 +354,18 @@ impl Decision {
         }
     }
 
-    /// Returns whether the application may proceed.
-    ///
-    /// This is the only boolean admission predicate. It is true for consumed
-    /// allowances and for quota denials from a shadow policy, and false for
-    /// every enforced denial. Use [`Decision::admit`] to also obtain the
-    /// admitted outcome or the denial to enforce, and [`Decision::view`] for
-    /// telemetry that distinguishes shadow denials from allowances.
+    /// Returns `true` if the request may proceed (allowed or shadow-denied), and `false` for
+    /// enforced denials; see [`Decision::admit`] and [`Decision::view`] for details.
     pub const fn permits_request(&self) -> bool {
         matches!(self.outcome, Outcome::Admitted(_))
     }
 
-    /// Splits the decision into the admitted outcome or the denial to enforce.
-    ///
-    /// The split is lossless: `Ok` holds the allowed or shadow-denied outcome
-    /// the application may proceed with, and `Err` holds the enforced denial
-    /// it must reject. `Ok` is returned exactly when
-    /// [`Decision::permits_request`] is true.
+    /// Splits the decision into `Ok` ([`Admitted`]) when [`Decision::permits_request`] holds,
+    /// or `Err` (enforced [`Denial`]) when the request must be rejected.
     ///
     /// # Errors
     ///
-    /// Returns the enforced [`Denial`] when the application must reject the
-    /// request.
+    /// Returns [`Denial`] when the request must be rejected.
     pub const fn admit(self) -> Result<Admitted, Denial> {
         match self.outcome {
             Outcome::Admitted(admitted) => Ok(admitted),
@@ -482,20 +388,9 @@ impl From<Admitted> for Decision {
     }
 }
 
-/// The atomic outcome of evaluating checks in caller-supplied order.
-///
-/// An allowed batch contains one [`Allowance`] for each input check, in the
-/// same order, and always at least one; a denied member is not representable.
-/// A denied batch reports the original input index that failed together with
-/// the size of the batch it was evaluated for; the index is validated below
-/// that size when the batch is constructed, so a denied batch always describes
-/// at least one check. Backends must not consume any check when returning an
-/// enforced denial.
-///
-/// With the `serde` feature, this is an object tagged by `outcome`. Allowed
-/// objects carry a nonempty `allowances` list. Denied objects carry `index`
-/// and `batch_size`, and an index at or beyond the batch size is rejected. A
-/// `shadow_denied` object accepts only a `quota_exceeded` denial.
+/// Atomic outcome of a non-empty batch in caller order: either one [`Allowance`] per
+/// check, or a denial/shadow denial with `index < batch_size` (tagged by `outcome` under
+/// `serde`). Backends must not consume any check on an enforced denial.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchDecision {
     outcome: BatchOutcome,
@@ -516,11 +411,8 @@ enum BatchOutcome {
     },
 }
 
-/// A read-only, discriminated view of a [`BatchDecision`].
-///
-/// Allowances remain in caller order and are never empty. Denial indices
-/// always refer to the original caller-supplied input order and are always
-/// below the reported batch size.
+/// Read-only discriminated view of a [`BatchDecision`] with allowances in caller order
+/// (non-empty) and validated denial indices (`index < batch_size`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BatchDecisionView<'a> {
     /// Every check was allowed and consumed atomically.
@@ -563,7 +455,7 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`EmptyAllowedBatch`] when `allowances` is empty.
+    /// Returns [`EmptyAllowedBatch`] if `allowances` is empty.
     pub fn allowed(allowances: Vec<Allowance>) -> Result<Self, EmptyAllowedBatch> {
         if allowances.is_empty() {
             return Err(EmptyAllowedBatch);
@@ -577,8 +469,7 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`DeniedIndexOutOfRange`] when `index` is not below
-    /// `batch_size`, which also rejects an empty batch.
+    /// Returns [`DeniedIndexOutOfRange`] if `index >= batch_size` (including empty batches).
     pub fn denied(
         index: usize,
         batch_size: usize,
@@ -598,8 +489,7 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`DeniedIndexOutOfRange`] when `index` is not below
-    /// `batch_size`, which also rejects an empty batch.
+    /// Returns [`DeniedIndexOutOfRange`] if `index >= batch_size` (including empty batches).
     pub const fn shadow_denied(
         index: usize,
         batch_size: usize,
@@ -643,13 +533,8 @@ impl BatchDecision {
         }
     }
 
-    /// Returns whether the application may proceed.
-    ///
-    /// This is the only boolean admission predicate. It is true for allowed
-    /// and shadow-denied batches and false for every enforced denial. Match
-    /// [`BatchDecision::view`] for anything else. There is no fallible
-    /// conversion into the allowed allowances: its `is_ok()` would be an
-    /// `is_allowed()` predicate that is false for a shadow denial.
+    /// Returns `true` for allowed and shadow-denied batches, and `false` for enforced denials.
+    /// Match [`BatchDecision::view`] to distinguish allowed from shadow-denied batches.
     pub const fn permits_request(&self) -> bool {
         !matches!(self.outcome, BatchOutcome::Denied { .. })
     }

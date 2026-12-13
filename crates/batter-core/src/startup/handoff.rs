@@ -11,8 +11,7 @@ use tracing::Instrument;
 /// Startup observation, with no ownership of the running service.
 pub enum StartupOutcome<E> {
     /// Initialization succeeded; observe the separately owned shutdown driver.
-    /// This proves neither application approval nor acknowledgement from every
-    /// critical component; a deferred startup handoff can still be unapproved.
+    /// Proves neither application approval nor critical component acknowledgement.
     Running(SupervisorObserver),
     /// Startup failed, with retained failure or coordinator termination.
     Failed(StartupError<E>),
@@ -41,9 +40,8 @@ impl<E> Clone for StartupObserver<E> {
 }
 
 impl<E> StartupObserver<E> {
-    /// Await the retained outcome. Cancelling this waiter changes no ownership.
-    /// Panics if the runtime destroys the monitor before publication; no cleanup
-    /// report can be fabricated after runtime death. Published results survive.
+    /// Await the retained startup outcome without altering ownership if cancelled.
+    /// Panics if the runtime destroys the monitor before publication.
     pub async fn wait(&self) -> StartupOutcome<E> {
         wait_published(self.completion.clone())
             .await
@@ -51,16 +49,9 @@ impl<E> StartupObserver<E> {
     }
 }
 
-/// Sole owner of initialization and its pending driver handoff.
-/// Drop requests drain; the startup coordinator continues through cleanup on
-/// the live runtime. Observers never keep this owner or a running owner alive.
-/// `R` is [`RunningSupervisor`] for default startup and
-/// [`UnapprovedSupervisor`] after selecting deferred readiness approval. `T` is
-/// the initializer's typed output, delivered only with that owner by
-/// [`Self::finish_with_output`]; observers never receive it.
-///
-/// Discarding the started owner requests drain before initialization can
-/// hand off, so the owner must be retained:
+/// Sole owner of initialization and its pending driver handoff; dropping requests drain.
+/// Delivers `R` ([`RunningSupervisor`] or [`UnapprovedSupervisor`]) and initializer output
+/// `T` only via [`Self::finish_with_output`]; observers never keep it alive or receive `T`.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -72,8 +63,6 @@ impl<E> StartupObserver<E> {
 ///     })).start();
 /// }
 /// ```
-///
-/// Typed output cannot be skipped by waiting for the owner alone:
 ///
 /// ```compile_fail,E0599
 /// use batter_core::{cleanup::CleanupBudget, lifecycle::Supervisor, operation::OperationContext,
@@ -98,18 +87,9 @@ impl<E, R, T> StartingSupervisor<E, R, T> {
         self.observer.clone()
     }
 
-    /// Consume startup ownership and receive the owner with the initializer's
-    /// typed output. A failed startup never yields output: output from an
-    /// initializer that startup then rejected was destroyed before cleanup.
-    /// The returned future owns the handoff, even before its first poll.
-    /// Dropping it requests drain and destroys any queued owner and output.
-    /// Retain and pin that future to resume after cancelling a borrowed wait;
-    /// like any future, it must not be polled again after completion.
-    ///
-    /// Migration: `StartingSupervisor::wait_with_output(&mut self)` is replaced
-    /// by this consuming method. A deprecated borrowed shim is omitted because
-    /// it would restore the repeatable-completed-handoff trap. To resume after
-    /// a timeout, keep one pinned future instead of calling the method again:
+    /// Consume startup ownership and await the driver owner and initializer output `T`.
+    /// Dropping the returned future before completion requests drain and destroys queued output;
+    /// retain and pin the same future to resume after cancelling a borrowed wait.
     ///
     /// ```no_run
     /// # use batter_core::startup::StartingSupervisor;
@@ -127,8 +107,6 @@ impl<E, R, T> StartingSupervisor<E, R, T> {
     /// # let _ = (running, port);
     /// # }
     /// ```
-    ///
-    /// One startup cannot deliver its output twice:
     ///
     /// ```compile_fail,E0382
     /// # use batter_core::startup::StartingSupervisor;
@@ -148,15 +126,9 @@ impl<E, R, T> StartingSupervisor<E, R, T> {
 }
 
 impl<E, R> StartingSupervisor<E, R> {
-    /// Consume startup ownership and receive the running or unapproved owner.
-    /// Available only for unit initializer output; otherwise use
-    /// [`Self::finish_with_output`]. The returned future owns the handoff:
-    /// dropping it requests drain, including before its first poll. Retain and
-    /// pin it when cancelling and resuming a borrowed wait.
-    ///
-    /// Migration: `StartingSupervisor::wait(&mut self)` is replaced by
-    /// `finish(self)`. No deprecated borrowed shim is retained: it would permit
-    /// a second completed handoff. Obtain any observer before consuming `self`.
+    /// Consume startup ownership and await the driver owner for unit `()` initializers.
+    /// Use [`Self::finish_with_output`] for non-unit output; dropping the returned future
+    /// requests drain. Obtain any observer before consuming `self`.
     ///
     /// ```no_run
     /// # use batter_core::startup::StartingSupervisor;

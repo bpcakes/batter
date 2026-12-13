@@ -19,26 +19,10 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
     extensions.insert(access);
 }
 
-/// The Cookie fields of a request whose route group's
-/// [`BrowserPolicy`](crate::BrowserPolicy) accepts ambient browser credentials.
-///
-/// This is the canonical way to read a browser cookie. Extract it in a handler
-/// or route layer of an [`HttpBoundary`](crate::HttpBoundary) group and read
-/// one named cookie with [`Self::cookie`]. The group's browser policy decides,
-/// from the method the request arrived with and before any application layer
-/// runs, whether the request may present cookies:
-///
-/// | Group policy | `GET`, `HEAD`, `OPTIONS`, `TRACE` | Every other method |
-/// | --- | --- | --- |
-/// | [`BrowserPolicy::with_mutation_checks`](crate::BrowserPolicy::with_mutation_checks) | presented | presented after the checks pass; a failed check never reaches the handler |
-/// | `without_mutation_checks(_, `[`ApplicationChecksMutations`](crate::MutationCheckWaiver::ApplicationChecksMutations)`)` | presented | presented; the application verifies the request |
-/// | `without_mutation_checks(_, `[`NoAmbientCredentials`](crate::MutationCheckWaiver::NoAmbientCredentials)`)` | presented | [`BrowserCredentialsRejection::UncheckedMutation`] |
-/// | no browser policy, or outside every group | [`BrowserCredentialsRejection::NoBrowserPolicy`] | [`BrowserCredentialsRejection::NoBrowserPolicy`] |
-///
-/// The decision does not depend on whether the request carries a Cookie
-/// field, so a handler placed in the wrong group fails on its first request of
-/// that method instead of only when a browser sends a cookie. A layer that
-/// rewrites the method cannot change it.
+/// Extractor for request `Cookie` headers gated by the route group's
+/// [`BrowserPolicy`](crate::BrowserPolicy) on arrival method. Safe methods always present
+/// cookies; unsafe methods require passing checks or `ApplicationChecksMutations`,
+/// otherwise rejecting with `UncheckedMutation` or `NoBrowserPolicy`.
 ///
 /// ```
 /// use axum::{
@@ -107,10 +91,6 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 /// # Ok(()) }
 /// ```
 ///
-/// Only the extractor creates the value. Its field is private and it has no
-/// constructor, so request headers cannot become credentials without the
-/// group's decision:
-///
 /// ```compile_fail,E0451
 /// use batter_axum::browser::BrowserCredentials;
 ///
@@ -118,10 +98,6 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 ///     BrowserCredentials { cookies: Box::new([]) }
 /// }
 /// ```
-///
-/// The group's gate records its decision privately; inserting this value into
-/// request extensions would not change it, and the value is not `Clone`, so
-/// it cannot be inserted:
 ///
 /// ```compile_fail,E0277
 /// use axum::extract::Request;
@@ -131,34 +107,14 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 ///     request.extensions_mut().insert(credentials);
 /// }
 /// ```
-///
-/// Copying a whole extension map from one request into another carries the
-/// group's record too, like every other value in the map. A handler can still
-/// parse the raw `Cookie` field itself, without the group's decision; that
-/// leaves the mutation check with the caller.
 pub struct BrowserCredentials {
     cookies: Box<[HeaderValue]>,
 }
 
 impl BrowserCredentials {
-    /// Read one exact named cookie across every Cookie field the request
-    /// carried.
-    ///
-    /// Duplicate target cookies, non-UTF8 fields, and malformed target values
-    /// are always rejected. `TargetOnly` relaxes only unrelated malformed
-    /// pairs. An empty target value is returned as present and unchanged; the
-    /// application credential parser decides whether that value is meaningful.
-    ///
-    /// Migration: the removed `batter_axum::browser::read_cookie(&headers, &name,
-    /// policy)` took any header map. Extract `BrowserCredentials` in the handler
-    /// instead and call `credentials.cookie(&name, policy)`, with the same
-    /// policy, results and errors; put the route in a group whose
-    /// [`BrowserPolicy`](crate::BrowserPolicy) accepts credentials for its
-    /// methods.
-    ///
-    /// Migration: `batter_axum::low_level::read_unchecked_cookie`, which read
-    /// any header map without the group's decision, is removed. Use this
-    /// method the same way; its policy, results and errors are the same.
+    /// Read one exact named cookie across all `Cookie` request headers.
+    /// Rejects duplicate targets, non-UTF8 fields, and malformed target values (`TargetOnly` ignores
+    /// unrelated malformed pairs); returns empty target values unchanged.
     pub fn cookie(
         &self,
         name: &CookieName,
@@ -196,26 +152,17 @@ impl<S: Send + Sync> FromRequestParts<S> for BrowserCredentials {
     }
 }
 
-/// Sanitized refusal to present browser credentials for one request.
-///
-/// Both variants are composition errors: the handler that reads cookies sits
-/// where the route group's policy does not accept them. Each answers exactly as
-/// [`HttpFailure::Internal`] does: status 500 with the fixed
-/// `application/problem+json` body and `Cache-Control: no-store`, naming no
-/// cookie, route or request field, at the default WARN completion severity.
-/// To use the application's own envelope instead, extract
-/// `Result<BrowserCredentials, BrowserCredentialsRejection>` and render the
-/// error.
+/// Sanitized refusal to present browser credentials when the route group policy rejects them.
+/// Responds like [`HttpFailure::Internal`] (500, `Cache-Control: no-store`); extract
+/// `Result<BrowserCredentials, BrowserCredentialsRejection>` to customize the error response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum BrowserCredentialsRejection {
-    /// The request reached no route group with a
-    /// [`BrowserPolicy`](crate::BrowserPolicy): a group built without one, a
-    /// lower-level composition or a router outside the boundary.
+    /// The request reached no route group with a [`BrowserPolicy`](crate::BrowserPolicy), such as
+    /// an ungrouped router or a group built without one.
     NoBrowserPolicy,
-    /// A method other than `GET`, `HEAD`, `OPTIONS` or `TRACE` reached a group
-    /// whose policy waived mutation checks with
-    /// [`MutationCheckWaiver::NoAmbientCredentials`](crate::MutationCheckWaiver::NoAmbientCredentials).
+    /// A method other than `GET`, `HEAD`, `OPTIONS`, or `TRACE` reached a group configured with
+    /// `MutationCheckWaiver::NoAmbientCredentials`.
     UncheckedMutation,
 }
 

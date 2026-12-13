@@ -1,11 +1,6 @@
-//! Foundation-owned process readiness over lifecycle, dependency and
-//! application-condition observations.
-//!
-//! The evaluator performs no probe I/O. It samples configured dependency health first,
-//! then any application conditions, and lifecycle last, so a lifecycle
-//! transition observed during the decision overrides an earlier dependency or
-//! condition result. Application conditions can only narrow readiness. HTTP
-//! status and telemetry severity remain adapter policy.
+//! Process readiness evaluation over lifecycle, dependency health, and app conditions.
+//! Performs no probe I/O; samples dependency, then conditions (narrowing only), then
+//! lifecycle so drain overrides earlier results. Adapters own HTTP/telemetry policy.
 
 use crate::{
     health::{DependencyReadiness, DependencyUnreadyReason, HealthReader},
@@ -14,10 +9,7 @@ use crate::{
 };
 use std::{convert::Infallible, sync::Arc};
 
-/// A complete point-in-time process-readiness decision.
-///
-/// Intentionally exhaustive: adding a top-level decision requires a compatible
-/// API release and review of every adapter's response policy.
+/// Exhaustive point-in-time process-readiness decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadinessDecision {
     /// Lifecycle and any configured dependency establish readiness, and
@@ -42,18 +34,8 @@ impl ReadinessDecision {
     }
 }
 
-/// Sanitized reason for a point-in-time unready decision, with no cause data.
-///
-/// Intentionally exhaustive: new reason variants require a compatible API
-/// release and review of consumers' readiness policy. A dependency reason can
-/// contain only [`DependencyUnreadyReason`]; a healthy observation has no such
-/// representation. A condition reason contains only the validated name of an
-/// application condition, and is decided only while lifecycle and dependency
-/// health, when configured, are both ready.
-///
-/// Migration: exhaustive matches on `ReadinessUnreadyReason` must now handle
-/// [`ReadinessUnreadyReason::Condition`]. The former four-arm match no longer
-/// compiles; a condition is an application denial, not a dependency failure.
+/// Exhaustive, sanitized reason for an unready decision with no cause data.
+/// Carries [`DependencyUnreadyReason`] or a validated [`ReadinessUnreadyReason::Condition`].
 ///
 /// ```compile_fail,E0004
 /// use batter_core::readiness::ReadinessUnreadyReason as Reason;
@@ -66,8 +48,6 @@ impl ReadinessDecision {
 ///     }
 /// }
 /// ```
-///
-/// Add an explicit arm that preserves the application's unready policy:
 ///
 /// ```
 /// use batter_core::readiness::{ReadinessCondition, ReadinessUnreadyReason as Reason};
@@ -107,13 +87,8 @@ pub enum ReadinessUnreadyReason {
     Condition(ReadinessCondition),
 }
 
-/// Validated name of an application readiness condition.
-///
-/// A name is 1–96 ASCII alphanumeric, `.`, `_` or `-` bytes, like a registered
-/// component name, so an unsatisfied condition can be matched and rendered
-/// without cause data. [`ReadinessEvaluator::with_condition`] attaches its
-/// check, and an unsatisfied check reports the name in
-/// [`ReadinessUnreadyReason::Condition`].
+/// Validated name (1–96 ASCII alphanumeric, `.`, `_`, or `-` bytes) of a readiness
+/// condition, attached with [`ReadinessEvaluator::with_condition`].
 ///
 /// ```
 /// use batter_core::readiness::{ReadinessCondition, ReadinessConditionError};
@@ -150,13 +125,8 @@ pub enum ReadinessConditionError {
     InvalidName,
 }
 
-/// Read-only lifecycle, optional dependency and application-condition readiness evaluation.
-///
-/// Reads never invoke the dependency probe, refresh a timestamp, retain writer
-/// ownership, or mutate lifecycle state. Configured dependency health is sampled first,
-/// application conditions next and lifecycle last, so an observed drain
-/// overrides cached success. This is a point-in-time decision, not atomic with
-/// a later transition.
+/// Read-only, point-in-time evaluator over dependency health, conditions, and lifecycle.
+/// Performs no probe I/O or state mutation; lifecycle is sampled last.
 ///
 /// ```
 /// use batter_core::{
@@ -199,12 +169,8 @@ impl<E> Clone for ReadinessEvaluator<E> {
 }
 
 impl ReadinessEvaluator<Infallible> {
-    /// Observe lifecycle and application conditions without a dependency monitor.
-    ///
-    /// Select this when the application has no continuous dependency probe.
-    /// It makes no claim about remote connectivity. Conditions still only
-    /// narrow readiness and run before the final lifecycle read. No monitor,
-    /// writer, probe task or freshness window is created.
+    /// Evaluate readiness from lifecycle and app conditions without a dependency monitor.
+    /// Makes no claim about remote connectivity; no probe task or writer is created.
     ///
     /// ```
     /// use batter_core::{lifecycle::ShutdownHandle, readiness::ReadinessEvaluator};
@@ -235,20 +201,9 @@ impl<E> ReadinessEvaluator<E> {
         }
     }
 
-    /// Narrow readiness with an application condition.
-    ///
-    /// `satisfied` returns whether the condition currently holds. It runs
-    /// synchronously within [`Self::decision`], only after the dependency sample
-    /// establishes readiness (or no dependency is configured) and before the final lifecycle read, so it must
-    /// read already-available state without blocking or performing I/O. A
-    /// condition can only narrow readiness: while it is unsatisfied, a decision
-    /// that would otherwise be [`ReadinessDecision::Ready`] is
-    /// `Unready(ReadinessUnreadyReason::Condition(condition))`. It is not asked
-    /// while the dependency is unready, cannot replace a lifecycle or dependency
-    /// reason, and returns nothing that could establish readiness. Conditions
-    /// accumulate and are checked in the order added; the first unsatisfied one
-    /// is reported and later checks do not run. Checks added under one name
-    /// report the same condition.
+    /// Narrow [`ReadinessDecision::Ready`] using a synchronous, non-blocking condition check.
+    /// Runs within [`Self::decision`] in registration order after dependency checks and before
+    /// lifecycle; the first unsatisfied check short-circuits.
     ///
     /// ```
     /// use batter_core::{
@@ -284,9 +239,6 @@ impl<E> ReadinessEvaluator<E> {
     /// }
     /// # Ok::<(), batter_core::readiness::ReadinessConditionError>(())
     /// ```
-    ///
-    /// A check reports only whether its condition holds; it cannot return a
-    /// decision:
     ///
     /// ```compile_fail,E0308
     /// use batter_core::readiness::{ReadinessCondition, ReadinessDecision, ReadinessEvaluator};

@@ -6,19 +6,9 @@ use batter_core::operation::{OperationContext, OperationError};
 use sqlx::PgPool;
 use std::{convert::Infallible, future::Future, sync::Mutex};
 
-/// Execute an owned atomic workflow within an existing operation budget.
-///
-/// This is the context-aware counterpart of [`crate::run_atomic`]. It retains the
-/// complete native outcome in the same poll that acknowledges disposition,
-/// before deadline/cancellation resolution and operation telemetry. Confirmed
-/// output, acknowledged rejection, and explicit commit uncertainty cannot be
-/// downgraded to an interruption by local outcome publication. It adds no retry.
-///
-/// An interruption without retained evidence remains an interruption; dropping
-/// the future during commit does not prove rollback. Dropping this outer future
-/// loses its result and retires the connection, as with `run_atomic`. Callbacks
-/// must not export provisional outputs or assume detached external effects are
-/// rolled back. The child scope uses the parent's deadline without resetting it.
+/// Context-aware counterpart of [`crate::run_atomic`] using the parent operation deadline.
+/// Retains acknowledged disposition before cancellation resolution; dropping the future loses
+/// the result and retires the connection without proving rollback.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
@@ -42,10 +32,8 @@ pub async fn run_atomic_in<T, E>(
     Box::pin(retain(context, operation, || atomic(pool, None, work))).await
 }
 
-/// Execute atomic work under a pool owner's declared profile and operation budget.
-/// Acquisition uses [`PgProfiledPool`]'s mandatory reset and verification hooks
-/// before BEGIN without repeating session reset. Outcome retention and
-/// interruption semantics are identical to [`run_atomic_in`].
+/// Runs atomic work within the parent operation budget using the profile of [`PgProfiledPool`].
+/// Acquisition resets and verifies the session before `BEGIN`. Interruption follows [`run_atomic_in`].
 ///
 /// ```no_run
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,

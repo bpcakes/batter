@@ -3,15 +3,8 @@ use std::fmt;
 /// Invalid managed object input, rejected before any connection work.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedObjectError {
-    /// The source does not start with the declared kind's header:
-    /// `CREATE OR REPLACE FUNCTION`, `PROCEDURE` or `TRIGGER`, or
-    /// `CREATE CONSTRAINT TRIGGER` without `OR REPLACE`, followed by a
-    /// recognizable trigger name, timing and events where the kind has them.
-    /// A constraint trigger declared as
-    /// [`ManagedObjectKind::Trigger`](super::ManagedObjectKind::Trigger), or a
-    /// plain trigger declared as
-    /// [`ManagedObjectKind::ConstraintTrigger`](super::ManagedObjectKind::ConstraintTrigger),
-    /// is rejected here.
+    /// Source lacks the declared kind's header (`CREATE OR REPLACE FUNCTION|PROCEDURE|TRIGGER`
+    /// or `CREATE CONSTRAINT TRIGGER` without `OR REPLACE`) or recognizable trigger metadata.
     SourceHeader,
     /// The header names another object than declared, or does not
     /// schema-qualify the routine name or trigger table.
@@ -21,15 +14,12 @@ pub enum ManagedObjectError {
     SourceStatement,
     /// One source exceeds 1 MiB.
     SourceTooLarge,
-    /// An entry, retirement or the ledger lives in a session-local temporary
-    /// namespace (`pg_temp`, `pg_temp_*` or `pg_toast_temp_*`), including a
-    /// routine argument type.
+    /// An entry, argument type, retirement, or ledger names a session-local `pg_temp*` schema.
     TemporaryNamespace,
     /// The ledger uses SQLx's reserved `_sqlx_migrations` relation name.
     ReservedLedger,
-    /// Two entries share one identity. Functions and procedures share
-    /// PostgreSQL's routine identities; triggers and constraint triggers share
-    /// its per-table trigger names.
+    /// Two entries share an identity (routines share overload signatures; triggers share
+    /// per-table names).
     DuplicateObject {
         /// The canonical identity declared twice.
         identity: String,

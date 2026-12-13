@@ -18,15 +18,9 @@ use crate::observer::JobLifecycleObservers;
 use crate::registry::JobRegistry;
 use crate::shutdown;
 
-/// Reclaims expired job leases until shutdown is requested.
-///
-/// Each pass reaps up to [`JobsConfig::claim_batch_size`] expired leases and
-/// then delivers their terminal hooks and observer callbacks. A whole batch
-/// that reaped at least one lease is followed by another pass after a yield and
-/// a shutdown check, unless the reaped-lease observer cap is reached; any other
-/// pass waits for shutdown or [`JobsConfig::reaper_interval`]. Shutdown is
-/// checked between passes rather than raced against one, so a committed batch
-/// still reaches terminal-hook delivery and its bounded shutdown window.
+/// Reclaims up to [`JobsConfig::claim_batch_size`] expired leases per
+/// [`JobsConfig::reaper_interval`] until shutdown. Shutdown is checked between passes so each
+/// committed batch completes terminal-hook and observer delivery.
 pub async fn run_reaper_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,

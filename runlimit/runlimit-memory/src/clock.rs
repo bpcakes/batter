@@ -1,10 +1,6 @@
 use std::time::{Duration, Instant};
 
-/// Supplies monotonic elapsed time to a [`MemoryStore`](crate::MemoryStore).
-///
-/// A clock implementation must never intentionally move backwards. The store
-/// nevertheless clamps values to the greatest time observed by each touched
-/// shard, which also makes deterministic test clocks straightforward.
+/// Supplies monotonic elapsed time; the store clamps backwards steps per touched shard.
 pub trait Clock: Send + Sync + 'static {
     /// Returns monotonic time elapsed from an arbitrary origin.
     fn now(&self) -> Duration;

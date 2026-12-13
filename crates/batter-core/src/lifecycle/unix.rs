@@ -23,17 +23,9 @@ impl fmt::Debug for SignalRegistrationError {
     }
 }
 
-/// Install native SIGTERM/SIGINT listeners now and register their critical task.
-///
-/// Call inside owned initialization, before readiness approval. Installation
-/// failure is returned immediately; the component acknowledges already installed
-/// listeners when its driver starts. Either signal requests normal process drain.
-/// Existing drain also stops the listener task. Names are validated first.
-///
-/// Tokio signal installation changes process-wide signal handling, and dropping
-/// listeners does not restore the previous OS disposition. No Windows fallback,
-/// subscriber or panic-hook installation is supplied. Requires a Tokio runtime
-/// with signal support; Tokio may panic outside that runtime.
+/// Install process-wide SIGTERM/SIGINT listeners and register their critical drain task.
+/// Call during owned initialization before readiness approval; dropping listeners does not
+/// restore the OS disposition, and calling outside a Tokio signal runtime may panic.
 ///
 /// ```no_run
 /// # fn example(supervisor: &mut batter_core::lifecycle::Supervisor) -> Result<(), batter_core::lifecycle::SignalRegistrationError> {
@@ -53,13 +45,9 @@ pub fn register_signals(
     .register(supervisor)
 }
 
-/// Installed Unix signal sources that can be polled during owned initialization
-/// and then transferred into their one critical supervisor component.
-///
-/// Installation changes process-wide signal handling immediately. Call
-/// [`Self::received`] while lengthy initialization is in progress, then call
-/// [`Self::register`] before handing the supervisor to its driver. Dropping this
-/// value does not restore the previous OS disposition.
+/// Installed Unix signal sources pollable via [`Self::received`] during initialization
+/// before transfer via [`Self::register`]. Dropping this value does not restore the
+/// replaced process-wide OS signal disposition.
 ///
 /// ```no_run
 /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor, install_signals}};
@@ -76,10 +64,6 @@ pub fn register_signals(
 /// signals.register(&mut supervisor)?;
 /// # Ok(()) }
 /// ```
-///
-/// Tokio replaces the OS handler for the whole process at installation, so
-/// discarding this value leaves SIGTERM/SIGINT consumed by nothing. It must be
-/// registered:
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -98,12 +82,8 @@ pub struct InstalledSignals {
 }
 
 impl InstalledSignals {
-    /// Wait until SIGTERM or SIGINT is pending.
-    ///
-    /// This borrowed wait is cancellation-safe: the installed sources remain in
-    /// this value and can still be registered afterward. Completed reception is
-    /// retained: later waits complete immediately and successful registration
-    /// requests drain without requiring a second signal.
+    /// Wait until SIGTERM or SIGINT is pending; cancellation-safe.
+    /// Completed reception is latched for subsequent waits and later registration.
     pub async fn received(&mut self) {
         std::future::poll_fn(|cx| self.poll_received(cx)).await;
     }
@@ -171,13 +151,8 @@ impl InstalledSignals {
     }
 }
 
-/// Install SIGTERM/SIGINT sources without delaying their consumption until the
-/// supervisor driver starts.
-///
-/// Use [`InstalledSignals::received`] in a startup `select!` when initialization
-/// can take long enough that normal process termination must already request
-/// owned cleanup. The returned value retains the validated component name for
-/// later [`InstalledSignals::register`].
+/// Install process-wide SIGTERM/SIGINT sources immediately for polling via
+/// [`InstalledSignals::received`] before registering with [`InstalledSignals::register`].
 pub fn install_signals(
     supervisor: &Supervisor,
     name: &'static str,

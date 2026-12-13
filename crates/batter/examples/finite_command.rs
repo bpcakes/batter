@@ -1,8 +1,4 @@
-//! A finite native operation whose executable root owns SIGTERM and SIGINT.
-//! Run with --fail-work, --fail-cleanup, --fail-both, --cancel, --deadline or
-//! --until-signal. Every mode still awaits the registered socket cleanup; only
-//! the complete command contract moves the reply out and exits successfully.
-//! `--until-signal` waits after registration until Ctrl-C or `kill -TERM`.
+//! Finite native command example owning `SIGTERM` and `SIGINT` with registered cleanup.
 
 #[cfg(test)]
 #[path = "finite_command/tests.rs"]

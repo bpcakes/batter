@@ -137,27 +137,13 @@ impl StoreAlgorithm for FixedWindowAlgorithm {
     }
 }
 
-/// A sharded, hard-bounded, process-local fixed-window store.
-///
-/// The store never evicts an active key to admit a new one. Every check touches
-/// only the shards required by that check and performs a bounded amount of
-/// expiry cleanup. An atomic batch locks its shards in deterministic order.
-///
-/// If application code panics while a shard is locked, that shard remains
-/// poisoned and every later operation touching it fails closed with
-/// [`PoisonedShardError`]. [`MemoryStore::recover_poisoned`] is an explicit
-/// availability tradeoff: it restores poisoned shards by discarding their
-/// counters rather than trusting state whose consistency is unknown.
+/// Sharded, hard-bounded, process-local fixed-window store without active-entry eviction.
+/// Fails closed on poisoned shards; [`MemoryStore::recover_poisoned`] discards shard state.
 pub struct MemoryStore<C = SystemClock> {
     shell: StoreShell<FixedWindowAlgorithm, C>,
 }
 
-/// Builds an empty [`MemoryStore`] with its clock chosen before any quota
-/// state exists.
-///
-/// Clock readings are coordinates for every timestamp stored in the shards,
-/// so the clock is part of the store's identity rather than mutable runtime
-/// configuration. A built store therefore exposes no clock-replacement API.
+/// Builds an empty [`MemoryStore`] with its clock fixed before any quota state exists.
 ///
 /// ```compile_fail,E0599
 /// use std::time::Duration;
@@ -186,27 +172,20 @@ crate::shell::impl_store!(
 );
 
 impl<C: Clock> MemoryStore<C> {
-    /// Evaluates and, when allowed, consumes one check.
+    /// Evaluates and, when allowed, consumes one check; fails closed if the shard is poisoned.
     ///
     /// # Errors
     ///
-    /// Returns an error without allowing the request when the target shard is
-    /// poisoned.
+    /// Returns an error if the target shard mutex is poisoned.
     pub fn check(&self, check: &Check<'_>) -> Result<Decision, PoisonedShardError> {
         self.shell.check(check)
     }
 
-    /// Evaluates a nonempty batch atomically.
-    ///
-    /// If any check is denied, none of the checks consumes quota. Returned
-    /// allowed decisions preserve input order.
+    /// Evaluates a nonempty atomic batch, consuming quota only if all checks are allowed.
     ///
     /// # Errors
     ///
-    /// Returns an error before quota consumption when the batch is empty,
-    /// exceeds its configured bound, mixes quota modes, contains a duplicate
-    /// key, targets more distinct keys at one shard than that shard can ever
-    /// store, or a touched shard is poisoned.
+    /// Fails on empty, oversized, mixed-mode, duplicate-key, unsatisfiable, or poisoned batches.
     pub fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, MemoryBatchError> {
         self.shell.check_all(checks)
     }

@@ -173,12 +173,8 @@ pub struct PgDecisionQuery<D = ()> {
 }
 
 impl PgDecisionQuery<()> {
-    /// Construct an unmapped decision statement from a static SQL literal or
-    /// [`sqlx::AssertSqlSafe`] text.
-    ///
-    /// Pass directly to [`super::PgDecisionRead::execute`] for affected-row
-    /// counts, to `fetch_*` for raw [`PgRow`] values, or refine with
-    /// [`Self::try_map`] / [`Self::map`].
+    /// Construct an unmapped decision statement from a static SQL literal or [`sqlx::AssertSqlSafe`]
+    /// text for `execute`, `fetch_*`, or [`Self::try_map`] / [`Self::map`].
     pub fn new(sql: impl SqlSafeStr) -> Self {
         Self {
             sql: sql.into_sql_str(),
@@ -187,15 +183,8 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Construct a single-column scalar decision query with runtime PostgreSQL
-    /// type checking, including when the column value is `NULL`.
-    ///
-    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
-    /// [`SqlStr`] immediately, so the returned query does not borrow the input
-    /// string. A row with zero or more than one column, or an incompatible
-    /// PostgreSQL column type, fails closed with
-    /// [`super::PgDecisionError::Statement`] carrying
-    /// [`sqlx::Error::ColumnDecode`].
+    /// Construct a single-column scalar query (copying [`sqlx::AssertSqlSafe`] SQL) that checks
+    /// column count and type even for `NULL`, failing via [`super::PgDecisionError::Statement`].
     ///
     /// ```no_run
     /// use batter_sqlx::{PgDecisionQuery, PgDecisionRead, PgDecisionScalar};
@@ -229,13 +218,8 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Construct a query that decodes one uniquely named output column via
-    /// [`try_get_unique`], checking column uniqueness and SQL type compatibility
-    /// even when the value is `NULL`.
-    ///
-    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
-    /// [`SqlStr`] immediately, so the returned query does not borrow the input
-    /// string.
+    /// Construct a query decoding one uniquely named column via [`try_get_unique`], copying
+    /// [`sqlx::AssertSqlSafe`] SQL and validating column type even when `NULL`.
     ///
     /// ```no_run
     /// use batter_sqlx::{PgDecisionColumn, PgDecisionQuery, PgDecisionRead};

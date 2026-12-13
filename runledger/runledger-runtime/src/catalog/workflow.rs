@@ -72,11 +72,8 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         self
     }
 
-    /// Sets a reusable active-cycle key, independent of request idempotency.
-    ///
-    /// Shared across workflow types in the same organization/global scope.
-    /// Checked for non-blank content and a maximum of 512 bytes at build time.
-    /// Use the request with `enqueue_or_get_active_workflow`.
+    /// Sets a reusable active-cycle key (for `enqueue_or_get_active_workflow`), shared across
+    /// workflow types in the same scope; validated at build time to be non-blank and <= 512 bytes.
     #[must_use]
     pub fn active_key(mut self, active_key: &'a str) -> Self {
         self.inner = self.inner.active_key(active_key);
@@ -103,11 +100,8 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         self
     }
 
-    /// Adds a job step after validating `job_type_name` against enabled catalog entries.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the job type is unknown or disabled, or when
-    /// the underlying workflow builder rejects the step.
+    /// Adds a job step after checking `job_type_name` is enabled in the catalog.
+    /// Returns [`CatalogError`] if the job type is unknown/disabled or step validation fails.
     pub fn job(
         mut self,
         step_key: &'a str,
@@ -124,15 +118,9 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         Ok(self)
     }
 
-    /// Adds a configured step, checking job steps against this catalog.
-    ///
-    /// Use [`JobCatalog::workflow_step`] or the core step builder to configure
-    /// step policies, then pass its `try_build()` result here. Even steps from
-    /// another catalog must be enabled in this catalog. External steps require
-    /// no job registration. All settings and dependencies are preserved.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] for unknown/disabled job types or duplicate keys.
+    /// Adds a built [`JobCatalog::workflow_step`] or core step, preserving policies and
+    /// dependencies (external steps need no registration). Returns [`CatalogError`] if a job
+    /// step's type is unknown/disabled in this catalog or the key is duplicated.
     pub fn step(mut self, step: WorkflowStepEnqueue<'a>) -> Result<Self, CatalogError> {
         if let Some(job_type) = step.job_type() {
             self.catalog
@@ -180,12 +168,8 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
             })
     }
 
-    /// Builds the workflow enqueue payload.
-    ///
-    /// This is an alias for [`Self::try_build`].
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] when final workflow validation fails.
+    /// Alias for [`Self::try_build`] that builds the workflow enqueue payload.
+    /// Returns [`CatalogError::WorkflowBuild`] if final workflow validation fails.
     pub fn build(self) -> Result<WorkflowRunEnqueue<'a>, CatalogError> {
         self.try_build()
     }

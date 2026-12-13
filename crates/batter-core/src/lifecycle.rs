@@ -1,9 +1,5 @@
-//! Process-owned critical tasks, two-stage shutdown, and explicit finalizers.
-//!
-//! Registered components are critical; dynamically admitted process tasks are
-//! finite. A finite task initiates shutdown only by returning [`Fatal`]; ordinary
-//! business rejection remains a typed successful task value and cannot be
-//! propagated into a drain with `?`. No automatic restart is provided.
+//! Process-owned critical components, two-stage shutdown, and explicit finalizers.
+//! Only registered components are critical; finite tasks trigger shutdown solely via [`Fatal`].
 
 use crate::lifecycle::state::PeriodicRole;
 use crate::lifecycle::state::Supervision;
@@ -61,9 +57,8 @@ use crate::{
 };
 use std::{future::Future, pin::Pin, time::Duration};
 
-/// Phase budgets, measured from one recorded stop time. Scheduling delays consume
-/// that allowance; entering a later phase cannot restart its clock. These rely on
-/// tasks yielding to the runtime. Cleanup has its own independent budget.
+/// Shutdown phase budgets measured from one stop time; relies on cooperative task yields.
+/// Cleanup runs under its own independent budget.
 #[derive(Clone, Copy, Debug)]
 pub struct ShutdownBudget {
     drain: Duration,
@@ -161,10 +156,7 @@ pub enum ShutdownCause {
     Requested,
     /// A registered critical component exited.
     ComponentExit(&'static str),
-    /// An admitted finite task returned [`Fatal`] or panicked.
-    /// Labels may repeat across invocations; success does not initiate shutdown.
-    /// Shutdown aborts appear in [`ShutdownReport::abort_requested`] and task outcomes.
-    /// See [`ProcessHandle::try_spawn`] for a finite-failure example.
+    /// An admitted finite task returned [`Fatal`] or panicked; ordinary completion does not drain.
     FiniteTaskExit(&'static str),
     /// No process work was registered; treated as a configuration failure.
     EmptySupervisor,
@@ -213,15 +205,8 @@ struct Component {
         Box<dyn FnOnce(ComponentStartup, LifecycleCoordinator) -> ComponentFuture + Send + 'static>,
 }
 
-/// Own the process's critical tasks and dependency finalizers.
-///
-/// Registration is inert: factories start only when a driver is polled. Ordinary
-/// `start`/`run_until` consume application approval once; explicitly named
-/// unapproved variants retain the non-cloneable decision with the driver.
-/// Registered tasks must own and account for their own asynchronous children.
-/// Dropping an unstarted supervisor signals drain and cancellation before
-/// dropping its captures. It wakes readiness waiters but invokes no factories
-/// or finalizers and publishes no completion report.
+/// Owner of critical tasks and dependency finalizers; registration is inert until started.
+/// Dropping an unstarted supervisor signals drain and cancellation without running factories.
 pub struct Supervisor {
     // First field: signal abandonment before dropping any application captures.
     // Starting transfers this guard and the paired approval into the driver.
@@ -280,9 +265,8 @@ impl Supervisor {
         self.process.clone()
     }
 
-    /// Clone root shutdown control.
-    /// Prefer [`Self::status`] or [`Self::operation_admission`] for consumers
-    /// that do not need those mutations.
+    /// Clone root shutdown control. Prefer [`Self::status`] or [`Self::operation_admission`]
+    /// when mutation is not needed.
     pub fn handle(&self) -> ShutdownHandle {
         self.coordinator.shutdown_handle()
     }
@@ -297,13 +281,8 @@ impl Supervisor {
         self.handle().operation_admission()
     }
 
-    /// Register long-lived, critical process work. Factories run inside their
-    /// owned task, so factory panics are observed like task panics.
-    ///
-    /// The component future must return a [`ComponentExit`] proof, obtainable
-    /// only by acknowledging startup and then calling
-    /// [`RunningComponent::stopped`], or by [`ComponentStartup::abandon`]
-    /// before initialization. A component cannot complete without doing one.
+    /// Register a critical component; factories run in owned tasks so panics are captured.
+    /// The future must exit via [`RunningComponent::stopped`] or [`ComponentStartup::abandon`].
     pub fn register<F, Fut>(
         &mut self,
         name: &'static str,
@@ -414,19 +393,8 @@ impl Supervisor {
         });
     }
 
-    /// Register a native runtime through its adapter, retaining settlement even
-    /// after its direct waiter is aborted. Name validation precedes any factory
-    /// invocation; only the started driver invokes this synchronous factory.
-    /// The absolute context bounds initialization, not native shutdown or cleanup.
-    /// Application approval remains separate from the library-owned native ack.
-    ///
-    /// The factory must transfer all newly started native work in one
-    /// [`ManagedComponent`]. Returning Err asserts that no native work was
-    /// started; perform fallible validation before spawning. A factory panic
-    /// makes termination uncertain and prevents dependency cleanup.
-    /// Acquire asynchronous resources with
-    /// [`crate::startup::Startup`] before registration. Prefer an adapter's
-    /// registration function in application composition.
+    /// Register a native component adapter, validating `name` before invoking the sync factory.
+    /// Returning `Err` asserts no native work started; factory panics make cleanup uncertain.
     pub fn register_managed<F, R>(
         &mut self,
         name: &'static str,
@@ -459,11 +427,8 @@ impl Supervisor {
         self.cleanup.push(name, action)
     }
 
-    /// Reserve a validated cleanup name before acquiring a resource.
-    /// Registration through the returned slot cannot reject ownership afterward.
-    /// Use [`crate::cleanup::CleanupSlot::acquire_semaphore`] or
-    /// [`crate::cleanup::CleanupSlot::bind_udp`] for supported native resources;
-    /// manual registration remains a lower-level path.
+    /// Reserve a validated cleanup slot before acquisition; finalizer registration cannot fail.
+    /// Prefer [`crate::cleanup::CleanupSlot::acquire_semaphore`] or `bind_udp` when applicable.
     pub fn reserve_cleanup(
         &mut self,
         name: &'static str,
@@ -471,28 +436,14 @@ impl Supervisor {
         self.cleanup.reserve(name)
     }
 
-    /// Extract pending finalizers if application startup fails before running.
-    /// The application must explicitly close this stack and retain both errors.
-    /// Dropping the supervisor signals forced process cancellation even after
-    /// this extraction. Finalizers must use cleanup independent of admitted
-    /// operation contexts (for example, a fresh
-    /// [`crate::operation::OperationOwner::new`]), not
-    /// a context derived from [`OperationAdmission`]. The stack's
-    /// [`CleanupBudget`] still bounds explicit teardown.
+    /// Extract pending finalizers on pre-run startup failure; caller must close them explicitly.
+    /// Finalizer contexts must be independent of [`OperationAdmission`].
     pub fn take_cleanup(&mut self) -> CleanupStack {
         std::mem::take(&mut self.cleanup)
     }
 
-    /// Approve application readiness once, then observe failures, stop admission,
-    /// drain, cancel, abort/reap, and close dependencies. A panic, requested abort,
-    /// or unjoined direct task causes conservative skipping of resource finalizers
-    /// (not false success).
-    ///
-    /// Construction takes ownership immediately, while factories and readiness
-    /// remain inert until polling. Dropping even a never-polled driver signals
-    /// drain and cancellation. Once polled, JoinSet also requests abortion, but
-    /// Drop cannot await children or finalizers. Use the normal shutdown protocol
-    /// or [`Supervisor::start`] for awaited cleanup; a hard kill cannot run it.
+    /// Approve application readiness and drive shutdown, draining tasks and closing dependencies.
+    /// Dropping this inert future signals drain; panics or aborts conservatively skip finalizers.
     ///
     /// ```no_run
     /// use batter_core::{
@@ -528,16 +479,8 @@ impl Supervisor {
         }
     }
 
-    /// Drive the caller-owned shutdown protocol without approving application
-    /// readiness.
-    ///
-    /// This exceptional path keeps admission Starting while the returned
-    /// [`UnapprovedDriver`] is polled. Prefer [`Self::run_until`] unless a separate
-    /// policy stage deliberately withholds approval. The outer typestate remains
-    /// movable after polling, so its consuming approval transition can happen at
-    /// that later boundary without detaching authority from the driver. The
-    /// future remains inert until polled, and consuming the supervisor prevents
-    /// any second driver.
+    /// Drive caller-owned shutdown while keeping readiness `Starting` in [`UnapprovedDriver`].
+    /// Prefer [`Self::run_until`] unless a separate policy stage explicitly withholds approval.
     ///
     /// ```no_run
     /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{Readiness, ShutdownBudget, Supervisor}};

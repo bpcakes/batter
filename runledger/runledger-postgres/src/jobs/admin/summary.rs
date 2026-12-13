@@ -89,10 +89,8 @@ struct StatusRow {
     updated_at: DateTime<Utc>,
 }
 
-/// Reads up to `JOB_LIST_PAGE_LIMIT_MAX` input IDs in one statement. Duplicate
-/// IDs return one row; missing and out-of-scope IDs are both omitted. Results
-/// are ordered by ID, not input order. Empty input returns without a query.
-/// The application must authorize `scope`; observations confer no mutation rights.
+/// Reads up to `JOB_LIST_PAGE_LIMIT_MAX` deduplicated job statuses ordered by ID.
+/// Missing and out-of-scope IDs are omitted; callers must authorize `scope`.
 pub async fn get_job_statuses_with_scope(
     pool: &DbPool,
     scope: JobReadScope,
