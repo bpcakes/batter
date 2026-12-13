@@ -362,7 +362,7 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(self.run_part(part, execute), 0)
         self.assertEqual({part: [len(batch) for batch in recorded] for part, recorded in batches.items()},
                          {"workspace": [2, 2], "no-default-features": [4, 1, 1, 1], "doctests": [1],
-                          "consumers": [4, 4, 1], "runlimit": [2], "scripts": [4, 4]})
+                          "features": [2, 1], "sources": [3, 2, 1], "runlimit": [2], "scripts": [4, 4]})
         planned = matrix.parts()
         # Each part executes exactly the batches it plans, in the planned order.
         self.assertEqual({part: [commands for _, commands in plan] for part, plan in planned.items()},
@@ -419,7 +419,9 @@ class MatrixTests(unittest.TestCase):
                         self.assertEqual(execute.call_count, failing_batch + 1)
 
     def test_a_known_part_is_required(self):
-        for argv in (["test_matrix.py"], ["test_matrix.py", "all"]):
+        for argv in (["test_matrix.py"], ["test_matrix.py", "all"],
+                     ["test_matrix.py", "workspace", "release"],
+                     ["test_matrix.py", "workspace-debug", "workspace"]):
             execute = mock.Mock()
             with self.subTest(argv=argv), mock.patch.object(sys, "argv", argv), \
                     mock.patch.object(matrix, "run_parallel", execute), \
@@ -431,12 +433,12 @@ class MatrixTests(unittest.TestCase):
     def test_verification_runs_every_part_exactly_once(self):
         root = Path(__file__).resolve().parent.parent
         script = (root / "scripts/verify.sh").read_text()
-        calls = re.findall(r"^python3 scripts/test_matrix\.py (.+)$", script, re.MULTILINE)
+        calls = re.findall(r"^ *(?:all\) )?python3 scripts/test_matrix\.py ([a-z -]+)", script, re.MULTILINE)
         self.assertCountEqual(" ".join(calls).split(), matrix.parts())
 
     def test_combined_parts_retain_each_focused_command_and_separate_shared_resources(self):
         planned = matrix.parts()
-        selected = ["doctests", "consumers", "runlimit"]
+        selected = ["doctests", "features", "sources", "runlimit"]
         serial = matrix.selected_batches(planned, selected, 1)
         combined = matrix.selected_batches(planned, selected, 4)
 
@@ -444,12 +446,19 @@ class MatrixTests(unittest.TestCase):
             return [(label, tuple(cmd)) for labels, batch in batches for label, cmd in zip(labels, batch)]
 
         self.assertCountEqual(commands(combined), commands(serial))
+        order = [label for labels, _ in combined for label in labels]
+        self.assertLess(order.index("facade-feature-controls"), order.index("facade-cache-controls"))
+        consumers = [name for name in selected if name != "features"]
+        self.assertCountEqual(commands(matrix.selected_batches(planned, consumers, 4)),
+                              commands(matrix.selected_batches(planned, consumers, 1)))
         for labels, _ in combined:
             self.assertLessEqual(len(labels), 4)
-            for pair in ({"doctests", "runlimit-default"}, {"runledger-consumer", "single-facade-consumer"},
+            source_users = {"runledger-consumer", "runlimit-consumer", "single-facade-consumer"}
+            self.assertLessEqual(len(source_users.intersection(labels)), 1)
+            for pair in ({"doctests", "runlimit-default"},
                          {"facade-feature-controls", "facade-cache-controls"}):
                 self.assertFalse(pair <= set(labels), labels)
-        planned["consumers"].append((["new-consumer"], [["new-command"]]))
+        planned["sources"].append((["new-consumer"], [["new-command"]]))
         with self.assertRaisesRegex(ValueError, "omitted checks"):
             matrix.selected_batches(planned, selected, 4)
 
