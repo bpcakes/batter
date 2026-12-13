@@ -8,8 +8,6 @@ include = [
 ]
 exclude = [
   "runlimit/runlimit-axum/tests/layer.rs",
-  "runlimit/runlimit-core/src/decision.rs",
-  "runlimit/runlimit-core/src/policy.rs",
   "runlimit/runlimit-memory/src/gcra.rs",
   "runlimit/runlimit-memory/src/store.rs",
   "runlimit/runlimit-postgres/src/admission.rs",
@@ -385,24 +383,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 883
-
-[[rules]]
-id = "runlimit-import-6"
-category = "source"
-include = ["runlimit/runlimit-core/src/decision.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1147
-
-[[rules]]
-id = "runlimit-import-13"
-category = "source"
-include = ["runlimit/runlimit-core/src/policy.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1153
 
 [[rules]]
 id = "runlimit-import-21"
