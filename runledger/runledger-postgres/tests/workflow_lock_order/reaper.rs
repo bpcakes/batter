@@ -47,7 +47,7 @@ pub(super) async fn joined<T>(mut task: JoinHandle<T>) -> Result<T, &'static str
 
 async fn enqueue_mixed_batch(pool: &DbPool, prestart: bool) -> (Uuid, Uuid) {
     let job_type = JobType::new("jobs.test.workflow_reaper_mixed");
-    register_job_definition(pool, job_type).await;
+    register_test_job_definition(pool, job_type.as_str()).await;
     let payload = json!({});
     let metadata = json!({});
     let workflow =

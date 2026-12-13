@@ -26,7 +26,6 @@ exclude = [
   "runledger/runledger-postgres/tests/job_enqueue_intents.rs",
   "runledger/runledger-postgres/tests/job_execution_resources.rs",
   "runledger/runledger-postgres/tests/migrations.rs",
-  "runledger/runledger-postgres/tests/queue_retry_delay_validation.rs",
   "runledger/runledger-postgres/tests/schedules.rs",
   "runledger/runledger-postgres/tests/succeeded_job_replay.rs",
   "runledger/runledger-postgres/tests/workflow_recovery.rs",
@@ -181,15 +180,6 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 3038
-
-[[rules]]
-id = "runledger-import-15"
-category = "source"
-include = ["runledger/runledger-postgres/tests/queue_retry_delay_validation.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 838
 
 [[rules]]
 id = "runledger-import-16"
