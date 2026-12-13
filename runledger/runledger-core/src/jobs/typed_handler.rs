@@ -55,6 +55,12 @@ pub trait TypedJobHandler: Send + Sync {
 
 pub struct TypedHandlerAdapter<H>(H);
 
+impl<H: TypedJobHandler> TypedHandlerAdapter<H> {
+    fn decode(&self, payload: Value) -> Result<<H::Contract as JobContract>::Payload, JobFailure> {
+        serde_json::from_value(payload).map_err(|error| self.0.malformed_payload(&error))
+    }
+}
+
 #[async_trait]
 impl<H: TypedJobHandler> JobHandler for TypedHandlerAdapter<H> {
     fn job_type(&self) -> JobType<'static> {
@@ -66,8 +72,7 @@ impl<H: TypedJobHandler> JobHandler for TypedHandlerAdapter<H> {
         context: JobContext,
         payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
-        let payload =
-            serde_json::from_value(payload).map_err(|error| self.0.malformed_payload(&error))?;
+        let payload = self.decode(payload)?;
         self.0.execute(context, payload).await
     }
 
@@ -76,8 +81,7 @@ impl<H: TypedJobHandler> JobHandler for TypedHandlerAdapter<H> {
         execution: JobExecution<'_>,
         payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
-        let payload =
-            serde_json::from_value(payload).map_err(|error| self.0.malformed_payload(&error))?;
+        let payload = self.decode(payload)?;
         self.0.execute_with_services(execution, payload).await
     }
 
