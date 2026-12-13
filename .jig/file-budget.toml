@@ -7,8 +7,6 @@ include = [
   "**/*.rs",
 ]
 exclude = [
-  "runlimit/runlimit-postgres/src/lib.rs",
-  "runlimit/runlimit-postgres/tests/postgres.rs",
   "runledger/runledger-postgres/src/error.rs",
   "runledger/runledger-postgres/src/jobs/queue/failure_transition.rs",
   "runledger/runledger-postgres/src/jobs/queue/intents.rs",
@@ -257,24 +255,3 @@ exclude = []
 notice_lines = 400
 warn_lines = 500
 max_lines = 1474
-
-# Native Runlimit snapshot 12e035dac504a1d348c2058ee7ade8e61f2e7974.
-# Exact inherited sizes; no unrelated source refactor or growth exemption.
-
-[[rules]]
-id = "runlimit-import-33"
-category = "source"
-include = ["runlimit/runlimit-postgres/src/lib.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 1252
-
-[[rules]]
-id = "runlimit-import-40"
-category = "source"
-include = ["runlimit/runlimit-postgres/tests/postgres.rs"]
-exclude = []
-notice_lines = 400
-warn_lines = 500
-max_lines = 2841
