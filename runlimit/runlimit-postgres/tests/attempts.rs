@@ -21,16 +21,16 @@ use runlimit_core::{
     },
 };
 use runlimit_postgres::{
-    PostgresConfig,
-    attempts::{PgAttemptClaimResult, PgAttemptReceipt, low_level},
+    CheckError, PostgresConfig,
+    attempts::{
+        PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter, low_level,
+    },
 };
 use std::time::Duration;
-use support::IsolatedSchema;
+use support::{IsolatedSchema, admit, assert_decode_invariant, assert_semantic_invariant, user};
 
 async fn database() -> IsolatedSchema {
-    let db = IsolatedSchema::create("attempt", 20).await;
-    db.attempt_limiter().migrate().await.unwrap();
-    db
+    IsolatedSchema::with_attempts("attempt", 20).await
 }
 
 fn period(ms: u64) -> QuotaPeriod {
@@ -49,12 +49,6 @@ fn policy() -> AttemptPolicy {
     .unwrap()
 }
 
-fn user(policy: &AttemptPolicy) -> AttemptSubject<'_> {
-    KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(policy, b"user")
-}
-
 fn subjects_in_one_shard<const N: usize>(policy: &AttemptPolicy) -> [AttemptSubject<'_>; N] {
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let first = hasher.hash_attempt_for(policy, b"first");
@@ -66,11 +60,48 @@ fn subjects_in_one_shard<const N: usize>(policy: &AttemptPolicy) -> [AttemptSubj
     std::array::from_fn(|_| subjects.next().expect("enough subjects in one shard"))
 }
 
-fn receipt(value: AttemptAdmission<PgAttemptReceipt>) -> PgAttemptReceipt {
-    match value {
-        AttemptAdmission::Admitted(r) => r,
-        AttemptAdmission::Denied(d) => panic!("denied {d:?}"),
-    }
+async fn claim_receipt(tx: &mut sqlx::PgConnection, receipt: PgAttemptReceipt) -> PgAttemptClaim {
+    let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(tx, receipt).await.unwrap()
+    else {
+        panic!("expected a live receipt to be claimed")
+    };
+    claim
+}
+
+async fn assert_busy(limiter: &PostgresAttemptLimiter, subject: AttemptSubject<'_>) {
+    assert!(matches!(
+        limiter.admit(subject).await.unwrap(),
+        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
+    ));
+}
+
+async fn assert_applied(
+    limiter: &PostgresAttemptLimiter,
+    receipt: PgAttemptReceipt,
+    outcome: AttemptOutcome,
+    failures: u32,
+) -> Duration {
+    let AttemptCompletionResult::Applied(done) = limiter.complete(receipt, outcome).await.unwrap()
+    else {
+        panic!("expected {outcome:?} to apply")
+    };
+    assert_eq!(done.outcome(), outcome);
+    assert_eq!(done.consecutive_failures(), failures);
+    done.retry_after().duration()
+}
+
+async fn attempt_count(db: &IsolatedSchema) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM runlimit_attempts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+async fn stored_failures(db: &IsolatedSchema) -> i64 {
+    sqlx::query_scalar("SELECT failures FROM runlimit_attempts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -81,27 +112,18 @@ async fn failure_escalation_cap_and_success_reset() {
     let p = policy();
     let s = user(&p);
     for (failures, delay) in [(1, 10), (2, 20), (3, 40), (4, 40)] {
-        let r = receipt(limiter.admit(s).await.unwrap());
-        let AttemptCompletionResult::Applied(done) =
-            limiter.complete(r, AttemptOutcome::Failure).await.unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(done.consecutive_failures(), failures);
-        assert_eq!(done.retry_after().duration(), Duration::from_millis(delay));
+        let r = admit(&limiter, s).await;
+        let retry = assert_applied(&limiter, r, AttemptOutcome::Failure, failures).await;
+        assert_eq!(retry, Duration::from_millis(delay));
         sqlx::query("UPDATE runlimit_attempts SET retry_at_ms=0")
             .execute(&db.pool)
             .await
             .unwrap();
     }
-    let r = receipt(limiter.admit(s).await.unwrap());
-    assert!(
-        matches!(limiter.complete(r,AttemptOutcome::Success).await.unwrap(),AttemptCompletionResult::Applied(done) if done.consecutive_failures()==0)
-    );
-    let r = receipt(limiter.admit(s).await.unwrap());
-    assert!(
-        matches!(limiter.complete(r,AttemptOutcome::Abandoned).await.unwrap(),AttemptCompletionResult::Applied(done) if done.consecutive_failures()==1)
-    );
+    let r = admit(&limiter, s).await;
+    assert_applied(&limiter, r, AttemptOutcome::Success, 0).await;
+    let r = admit(&limiter, s).await;
+    assert_applied(&limiter, r, AttemptOutcome::Abandoned, 1).await;
     db.teardown().await;
 }
 
@@ -121,7 +143,7 @@ async fn stored_capacity_shard_matches_the_protocol_vector() {
     let s = KeyHasher::new([0x42; 32])
         .unwrap()
         .hash_attempt_for(&p, b"user@example.test");
-    drop(receipt(db.attempt_limiter().admit(s).await.unwrap()));
+    drop(admit(&db.attempt_limiter(), s).await);
     let shard: i16 = sqlx::query_scalar("SELECT capacity_shard FROM runlimit_attempts")
         .fetch_one(&db.pool)
         .await
@@ -164,12 +186,9 @@ async fn completion_and_application_writes_rollback_together() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = receipt(limiter.admit(s).await.unwrap());
+    let r = admit(&limiter, s).await;
     let mut tx = db.pool.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut tx, r).await;
     sqlx::query("INSERT INTO app_events VALUES(1)")
         .execute(&mut *tx)
         .await
@@ -188,17 +207,8 @@ async fn completion_and_application_writes_rollback_together() {
             .unwrap(),
         0
     );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT failures FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(matches!(
-        limiter.admit(s).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
+    assert_eq!(stored_failures(&db).await, 0);
+    assert_busy(&limiter, s).await;
     db.teardown().await;
 }
 
@@ -209,12 +219,9 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = receipt(limiter.admit(s).await.unwrap());
+    let r = admit(&limiter, s).await;
     let mut tx = db.pool.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut tx, r).await;
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
         .execute(&mut *tx)
         .await
@@ -226,12 +233,9 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
         StagedAttemptCompletion::Applied(_)
     ));
     tx.commit().await.unwrap();
-    let r = receipt(limiter.admit(s).await.unwrap());
+    let r = admit(&limiter, s).await;
     let mut tx = db.pool.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut tx, r).await;
     tx.commit().await.unwrap();
     let mut other = db.pool.begin().await.unwrap();
     assert_eq!(
@@ -241,10 +245,7 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
         StagedAttemptCompletion::Stale
     );
     other.rollback().await.unwrap();
-    assert!(matches!(
-        limiter.admit(s).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
+    assert_busy(&limiter, s).await;
     db.teardown().await;
 }
 
@@ -255,9 +256,9 @@ async fn expired_receipt_cannot_clear_newer_failures() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let old = receipt(limiter.admit(s).await.unwrap());
+    let old = admit(&limiter, s).await;
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint-100").execute(&db.pool).await.unwrap();
-    let new = receipt(limiter.admit(s).await.unwrap());
+    let new = admit(&limiter, s).await;
     assert_eq!(
         limiter
             .complete(old, AttemptOutcome::Success)
@@ -265,9 +266,7 @@ async fn expired_receipt_cannot_clear_newer_failures() {
             .unwrap(),
         AttemptCompletionResult::Stale
     );
-    assert!(
-        matches!(limiter.complete(new,AttemptOutcome::Failure).await.unwrap(),AttemptCompletionResult::Applied(done) if done.consecutive_failures()==2)
-    );
+    assert_applied(&limiter, new, AttemptOutcome::Failure, 2).await;
     db.teardown().await;
 }
 
@@ -282,7 +281,7 @@ async fn capacity_is_bounded_and_quiet_expiry_reclaims_slots() {
     );
     let p = policy();
     let [first, second] = subjects_in_one_shard(&p);
-    drop(receipt(limiter.admit(first).await.unwrap()));
+    drop(admit(&limiter, first).await);
     assert!(matches!(
         limiter.admit(second).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
@@ -291,7 +290,7 @@ async fn capacity_is_bounded_and_quiet_expiry_reclaims_slots() {
         .execute(&db.pool)
         .await
         .unwrap();
-    drop(receipt(limiter.admit(second).await.unwrap()));
+    drop(admit(&limiter, second).await);
     assert!(
         sqlx::query("UPDATE runlimit_attempts SET capacity_slot=65536")
             .execute(&db.pool)
@@ -308,13 +307,7 @@ async fn dropped_unpolled_admission_does_no_work() {
     let limiter = db.attempt_limiter();
     let p = policy();
     drop(limiter.admit(user(&p)));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(attempt_count(&db).await, 0);
     db.teardown().await;
 }
 
@@ -324,7 +317,7 @@ async fn claim_checks_expiry_after_waiting_for_the_row_lock() {
     let db = database().await;
     let limiter = db.attempt_limiter();
     let p = policy();
-    let r = receipt(limiter.admit(user(&p)).await.unwrap());
+    let r = admit(&limiter, user(&p)).await;
     let mut blocker = db.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM runlimit_attempts FOR UPDATE")
         .execute(&mut *blocker)
@@ -374,12 +367,9 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    let r = receipt(limiter.admit(s).await.unwrap());
+    let r = admit(&limiter, s).await;
     let mut tx = db.pool.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut tx, r).await;
     assert!(matches!(
         low_level::finish_in(&mut *tx, claim, AttemptOutcome::Success)
             .await
@@ -387,10 +377,7 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
         StagedAttemptCompletion::Applied(_)
     ));
     drop(tx);
-    assert!(matches!(
-        limiter.admit(s).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
+    assert_busy(&limiter, s).await;
     db.teardown().await;
 }
 
@@ -410,8 +397,8 @@ async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval(
     );
     let p = policy();
     let [first, second, third] = subjects_in_one_shard(&p);
-    drop(receipt(broad.admit(first).await.unwrap()));
-    let live = receipt(broad.admit(second).await.unwrap());
+    drop(admit(&broad, first).await);
+    let live = admit(&broad, second).await;
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0 WHERE capacity_slot=0")
         .execute(&db.pool)
         .await
@@ -438,22 +425,10 @@ async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval(
         .unwrap(),
         1
     );
-    assert!(matches!(
-        narrow
-            .complete(live, AttemptOutcome::Success)
-            .await
-            .unwrap(),
-        AttemptCompletionResult::Applied(_)
-    ));
+    assert_applied(&narrow, live, AttemptOutcome::Success, 0).await;
     sqlx::query("UPDATE runlimit_attempts SET last_failure_ms=0,lease_until_ms=CASE WHEN lease_until_ms IS NULL THEN NULL ELSE 0 END").execute(&db.pool).await.unwrap();
-    drop(receipt(narrow.admit(third).await.unwrap()));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        1
-    );
+    drop(admit(&narrow, third).await);
+    assert_eq!(attempt_count(&db).await, 1);
     db.teardown().await;
 }
 
@@ -464,25 +439,17 @@ async fn malformed_admission_state_is_a_semantic_storage_invariant() {
     let limiter = db.attempt_limiter();
     let p = policy();
     let s = user(&p);
-    drop(receipt(limiter.admit(s).await.unwrap()));
-    sqlx::raw_sql("ALTER TABLE runlimit_attempts DROP CONSTRAINT runlimit_attempts_failures_check; UPDATE runlimit_attempts SET failures=-1;").execute(&db.pool).await.unwrap();
+    drop(admit(&limiter, s).await);
+    sqlx::raw_sql(
+        "ALTER TABLE runlimit_attempts DROP CONSTRAINT runlimit_attempts_failures_check;
+         UPDATE runlimit_attempts SET failures=-1;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let error = limiter.admit(s).await.unwrap_err();
-    assert_eq!(
-        error.consumption(),
-        runlimit_core::ConsumptionStatus::NotConsumed
-    );
-    let runlimit_postgres::CheckError::StorageInvariant(error) = error else {
-        panic!("expected storage invariant")
-    };
-    assert_eq!(error.detail(), "invalid attempt failure count");
-    assert!(std::error::Error::source(&error).is_none());
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT failures FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        -1
-    );
+    assert_semantic_invariant(&error, "invalid attempt failure count");
+    assert_eq!(stored_failures(&db).await, -1);
     db.teardown().await;
 }
 
@@ -492,106 +459,69 @@ async fn malformed_admission_receipt_is_a_decode_storage_invariant_and_rolls_bac
     let db = database().await;
     let limiter = db.attempt_limiter();
     let p = policy();
-    sqlx::raw_sql("CREATE FUNCTION corrupt_attempt_receipt() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.lease_token=NULL; NEW.lease_until_ms=NULL; RETURN NEW; END $$; CREATE TRIGGER corrupt_attempt_receipt BEFORE INSERT ON runlimit_attempts FOR EACH ROW EXECUTE FUNCTION corrupt_attempt_receipt();").execute(&db.pool).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION corrupt_attempt_receipt() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN NEW.lease_token=NULL; NEW.lease_until_ms=NULL; RETURN NEW; END $$;
+         CREATE TRIGGER corrupt_attempt_receipt BEFORE INSERT ON runlimit_attempts
+         FOR EACH ROW EXECUTE FUNCTION corrupt_attempt_receipt();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let error = limiter.admit(user(&p)).await.unwrap_err();
-    assert_eq!(
-        error.consumption(),
-        runlimit_core::ConsumptionStatus::NotConsumed
-    );
-    let runlimit_postgres::CheckError::StorageInvariant(error) = error else {
-        panic!("expected storage invariant")
-    };
-    assert_eq!(error.detail(), "decode attempt admission response");
-    assert!(
-        std::error::Error::source(&error)
-            .is_some_and(|source| source.downcast_ref::<sqlx::Error>().is_some())
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_decode_invariant(&error, "decode attempt admission response");
+    assert_eq!(attempt_count(&db).await, 0);
     db.teardown().await;
+}
+
+async fn rolled_back_completion(corrupt_response: &'static str) -> CheckError {
+    let db = database().await;
+    let limiter = db.attempt_limiter();
+    let policy = policy();
+    let subject = user(&policy);
+    let receipt = admit(&limiter, subject).await;
+    sqlx::raw_sql(corrupt_response)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let error = limiter
+        .complete(receipt, AttemptOutcome::Success)
+        .await
+        .unwrap_err();
+    assert_eq!(stored_failures(&db).await, 0);
+    assert_busy(&limiter, subject).await;
+    db.teardown().await;
+    error
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn contradictory_completion_metadata_is_storage_invariant_and_rolls_back() {
-    let db = database().await;
-    let limiter = db.attempt_limiter();
-    let p = policy();
-    let s = user(&p);
-    let r = receipt(limiter.admit(s).await.unwrap());
-    sqlx::raw_sql("CREATE FUNCTION corrupt_attempt_completion() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.failures=1; RETURN NEW; END $$; CREATE TRIGGER corrupt_attempt_completion BEFORE UPDATE ON runlimit_attempts FOR EACH ROW EXECUTE FUNCTION corrupt_attempt_completion();").execute(&db.pool).await.unwrap();
-    let error = limiter
-        .complete(r, AttemptOutcome::Success)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.consumption(),
-        runlimit_core::ConsumptionStatus::NotConsumed
+    let error = rolled_back_completion(
+        "CREATE FUNCTION corrupt_attempt_completion() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN NEW.failures=1; RETURN NEW; END $$;
+         CREATE TRIGGER corrupt_attempt_completion BEFORE UPDATE ON runlimit_attempts
+         FOR EACH ROW EXECUTE FUNCTION corrupt_attempt_completion();",
+    )
+    .await;
+    assert_semantic_invariant(
+        &error,
+        "attempt completion metadata contradicts its outcome",
     );
-    let runlimit_postgres::CheckError::StorageInvariant(error) = error else {
-        panic!("expected storage invariant")
-    };
-    assert_eq!(
-        error.detail(),
-        "attempt completion metadata contradicts its outcome"
-    );
-    assert!(std::error::Error::source(&error).is_none());
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT failures FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(matches!(
-        limiter.admit(s).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
-    db.teardown().await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn malformed_completion_response_retains_decode_source_and_rolls_back() {
-    let db = database().await;
-    let limiter = db.attempt_limiter();
-    let p = policy();
-    let s = user(&p);
-    let r = receipt(limiter.admit(s).await.unwrap());
-    sqlx::raw_sql("ALTER TABLE runlimit_attempts ALTER COLUMN failures DROP NOT NULL; CREATE FUNCTION null_attempt_completion() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.failures=NULL; RETURN NEW; END $$; CREATE TRIGGER null_attempt_completion BEFORE UPDATE ON runlimit_attempts FOR EACH ROW EXECUTE FUNCTION null_attempt_completion();").execute(&db.pool).await.unwrap();
-    let error = limiter
-        .complete(r, AttemptOutcome::Success)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.consumption(),
-        runlimit_core::ConsumptionStatus::NotConsumed
-    );
-    let runlimit_postgres::CheckError::StorageInvariant(error) = error else {
-        panic!("expected storage invariant")
-    };
-    assert_eq!(error.detail(), "decode attempt completion response");
-    assert!(
-        std::error::Error::source(&error)
-            .is_some_and(|source| source.downcast_ref::<sqlx::Error>().is_some())
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT failures FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(matches!(
-        limiter.admit(s).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
-    db.teardown().await;
+    let error = rolled_back_completion(
+        "ALTER TABLE runlimit_attempts ALTER COLUMN failures DROP NOT NULL;
+         CREATE FUNCTION null_attempt_completion() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN NEW.failures=NULL; RETURN NEW; END $$;
+         CREATE TRIGGER null_attempt_completion BEFORE UPDATE ON runlimit_attempts
+         FOR EACH ROW EXECUTE FUNCTION null_attempt_completion();",
+    )
+    .await;
+    assert_decode_invariant(&error, "decode attempt completion response");
 }
 
 #[tokio::test]
@@ -607,7 +537,7 @@ async fn lowered_capacity_reclaims_expired_rows_across_denied_cleanup_batches() 
     let p = policy();
     let subjects = subjects_in_one_shard::<34>(&p);
     for &subject in &subjects[..33] {
-        drop(receipt(broad.admit(subject).await.unwrap()));
+        drop(admit(&broad, subject).await);
     }
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
         .execute(&db.pool)
@@ -618,32 +548,14 @@ async fn lowered_capacity_reclaims_expired_rows_across_denied_cleanup_batches() 
         narrow.admit(fresh).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
     ));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        17
-    );
+    assert_eq!(attempt_count(&db).await, 17);
     assert!(matches!(
         narrow.admit(fresh).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
     ));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        1
-    );
-    drop(receipt(narrow.admit(fresh).await.unwrap()));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runlimit_attempts")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(attempt_count(&db).await, 1);
+    drop(admit(&narrow, fresh).await);
+    assert_eq!(attempt_count(&db).await, 1);
     db.teardown().await;
 }
 
@@ -654,18 +566,14 @@ async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
     let db = database().await;
     let limiter = db.attempt_limiter();
     let p = policy();
-    let r = receipt(limiter.admit(user(&p)).await.unwrap());
+    let r = admit(&limiter, user(&p)).await;
     let mut outer = db.pool.begin().await.unwrap();
     let xid_before: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
         .fetch_one(&mut *outer)
         .await
         .unwrap();
     let mut savepoint = outer.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) =
-        low_level::claim_in(&mut *savepoint, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut savepoint, r).await;
     savepoint.rollback().await.unwrap();
     let xid_after: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
         .fetch_one(&mut *outer)
@@ -706,14 +614,10 @@ async fn released_savepoint_preserves_claim_and_lock_past_admission_expiry() {
     let db = database().await;
     let limiter = db.attempt_limiter();
     let p = policy();
-    let r = receipt(limiter.admit(user(&p)).await.unwrap());
+    let r = admit(&limiter, user(&p)).await;
     let mut outer = db.pool.begin().await.unwrap();
     let mut savepoint = outer.begin().await.unwrap();
-    let PgAttemptClaimResult::Claimed(claim) =
-        low_level::claim_in(&mut *savepoint, r).await.unwrap()
-    else {
-        panic!()
-    };
+    let claim = claim_receipt(&mut savepoint, r).await;
     savepoint.commit().await.unwrap();
     sqlx::query("UPDATE runlimit_attempts SET lease_until_ms=0")
         .execute(&mut *outer)

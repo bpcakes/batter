@@ -12,11 +12,7 @@ const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
-    let mut db = IsolatedSchema::create("attempt_lock", 4).await;
-    db.attempt_limiter()
-        .migrate()
-        .await
-        .expect("migrate attempts schema");
+    let mut db = IsolatedSchema::with_attempts("attempt_lock", 4).await;
     let tested_pool = db.additional_pool(1).await;
     let pid_before = backend_pid(&tested_pool).await;
 

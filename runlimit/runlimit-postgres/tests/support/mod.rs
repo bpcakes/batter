@@ -12,8 +12,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use runlimit_core::{RateLimitPolicy, SubjectKey};
-use runlimit_postgres::{PostgresLimiter, PostgresSchema, attempts::PostgresAttemptLimiter};
+use runlimit_core::{
+    ConsumptionStatus, KeyHasher, RateLimitPolicy, SubjectKey,
+    attempts::{AttemptAdmission, AttemptPolicy, AttemptSubject},
+};
+use runlimit_postgres::{
+    CheckError, PostgresLimiter, PostgresSchema, StorageInvariantError,
+    attempts::{PgAttemptReceipt, PostgresAttemptLimiter},
+};
 use sqlx::{
     AssertSqlSafe, PgPool,
     error::DatabaseError,
@@ -58,6 +64,15 @@ pub struct IsolatedSchema {
 impl IsolatedSchema {
     pub async fn create(label: &str, maximum_connections: u32) -> Self {
         Self::create_with_admin(admin_pool(2).await, label, maximum_connections).await
+    }
+
+    pub async fn with_attempts(label: &str, maximum_connections: u32) -> Self {
+        let db = Self::create(label, maximum_connections).await;
+        db.attempt_limiter()
+            .migrate()
+            .await
+            .expect("migrate attempts schema");
+        db
     }
 
     pub async fn create_with_admin(
@@ -167,6 +182,45 @@ pub fn key_in_capacity_shard<P: RateLimitPolicy>(
 
 pub fn capacity_shard_for<P: RateLimitPolicy>(policy: &P, subject: SubjectKey) -> i16 {
     i16::from(policy.fingerprint().as_bytes()[0] ^ subject.as_bytes()[0])
+}
+
+pub fn user(policy: &AttemptPolicy) -> AttemptSubject<'_> {
+    KeyHasher::new([7; 32])
+        .unwrap()
+        .hash_attempt_for(policy, b"user")
+}
+
+pub async fn admit(
+    limiter: &PostgresAttemptLimiter,
+    subject: AttemptSubject<'_>,
+) -> PgAttemptReceipt {
+    match limiter.admit(subject).await.unwrap() {
+        AttemptAdmission::Admitted(receipt) => receipt,
+        AttemptAdmission::Denied(denial) => panic!("unexpected denial {denial:?}"),
+    }
+}
+
+#[track_caller]
+fn invariant<'a>(error: &'a CheckError, detail: &str) -> &'a StorageInvariantError {
+    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    let CheckError::StorageInvariant(invariant) = error else {
+        panic!("expected a storage invariant, got {error:?}")
+    };
+    assert_eq!(invariant.detail(), detail);
+    invariant
+}
+
+#[track_caller]
+pub fn assert_semantic_invariant(error: &CheckError, detail: &str) {
+    assert!(invariant(error, detail).source().is_none());
+}
+
+#[track_caller]
+pub fn assert_decode_invariant(error: &CheckError, detail: &str) {
+    let source = invariant(error, detail)
+        .source()
+        .expect("missing decode error");
+    assert!(source.is::<sqlx::Error>());
 }
 
 pub fn source_sqlstate(error: &(dyn StdError + 'static)) -> Option<String> {

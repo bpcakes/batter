@@ -1446,12 +1446,7 @@ EXECUTE FUNCTION {schema}.corrupt_returned_usage();
         .check(&Check::new(subject.bind(&policy)))
         .await
         .expect_err("usage above the policy limit is a storage invariant failure");
-    let CheckError::StorageInvariant(invariant) = &error else {
-        panic!("expected a storage invariant");
-    };
-    assert_eq!(invariant.detail(), "stored usage exceeds its policy limit");
-    assert!(std::error::Error::source(invariant).is_none());
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::assert_semantic_invariant(&error, "stored usage exceeds its policy limit");
     assert!(!counter_exists(&pool, &policy, subject).await);
     assert_eq!(capacity_row_count(&pool, i16::from(shard)).await, 0);
 
@@ -1506,18 +1501,7 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
         .check(&Check::new(subject.bind(&policy)))
         .await
         .expect_err("an undecodable returned field is a storage invariant failure");
-    let CheckError::StorageInvariant(invariant) = &error else {
-        panic!("expected a storage invariant");
-    };
-    assert_eq!(
-        invariant.detail(),
-        "batch update returned undecodable usage"
-    );
-    assert!(
-        std::error::Error::source(invariant)
-            .is_some_and(|source| source.downcast_ref::<sqlx::Error>().is_some())
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    support::assert_decode_invariant(&error, "batch update returned undecodable usage");
     assert!(!counter_exists(&pool, &policy, subject).await);
     assert_eq!(capacity_row_count(&pool, i16::from(shard)).await, 0);
 
