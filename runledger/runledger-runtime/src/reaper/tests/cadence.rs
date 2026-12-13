@@ -1,4 +1,5 @@
 use crate::test_jobs::{queued_job, register_jobs};
+use crate::test_leases::expire_job_lease;
 use runledger_postgres::jobs::{
     JobEnqueue, ReapExpiredLeasesDetailedResult, claim_jobs_for_types, enqueue_job,
     reap_expired_leases_with_diagnostics,
@@ -16,14 +17,7 @@ async fn committed_batch_waits_only_when_observer_capacity_is_full() {
     let result = committed_reap_result().await;
 
     for (capacity, expected) in [(1, AfterInterval), (2, Immediately)] {
-        let started = Arc::new(Notify::new());
-        let started_count = Arc::new(AtomicUsize::new(0));
-        let active_callbacks = Arc::new(AtomicUsize::new(0));
-        let observers = JobLifecycleObservers::from_observer(CancellableReapedObserver {
-            started: started.clone(),
-            started_count: started_count.clone(),
-            active_callbacks: active_callbacks.clone(),
-        });
+        let (observers, observer) = pending_observer();
         let mut tasks = ReapedObserverTasks::owned_with_max_concurrency(capacity);
         let (_shutdown, mut shutdown_rx) = watch::channel(false);
 
@@ -36,17 +30,13 @@ async fn committed_batch_waits_only_when_observer_capacity_is_full() {
             &mut shutdown_rx,
         )
         .await;
-        let callback_started = timeout(
-            Duration::from_secs(1),
-            wait_for_count(started_count, started, 1),
-        )
-        .await;
-        let active = active_callbacks.load(Ordering::SeqCst);
+        let callback_started = timeout(Duration::from_secs(1), observer.wait_for_starts(1)).await;
+        let active = observer.active();
         tasks.abort_for_shutdown().await;
 
         callback_started.expect("the reaped observer entered its pending callback");
         assert_eq!(active, 1, "the observer was parked until explicit cleanup");
-        assert_eq!(active_callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.active(), 0);
         assert_eq!(next_pass, expected, "observer capacity {capacity}");
     }
 }
@@ -67,13 +57,7 @@ async fn committed_reap_result() -> ReapExpiredLeasesDetailedResult {
     claim_jobs_for_types(&pool, "expired-lease-owner", 60, 1, &[job_type])
         .await
         .expect("claim job");
-    sqlx::query(
-        "UPDATE job_queue SET lease_expires_at = now() - interval '10 seconds' WHERE id = $1",
-    )
-    .bind(job)
-    .execute(&pool)
-    .await
-    .expect("expire lease");
+    expire_job_lease(&pool, job).await;
     let result = reap_expired_leases_with_diagnostics(&pool, 1, 1_000).await;
     teardown_ephemeral_pool(pool, database).await;
     let result = result.expect("commit a full progressed reaper batch");

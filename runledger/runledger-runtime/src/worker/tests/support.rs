@@ -55,18 +55,6 @@ pub(super) async fn connect_closed_pool(database_url: &str) -> PgPool {
     worker_pool
 }
 
-pub(super) async fn expire_job_lease(pool: &PgPool, job_id: uuid::Uuid) {
-    sqlx::query(
-        "UPDATE job_queue
-         SET lease_expires_at = now() - interval '10 seconds'
-         WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(pool)
-    .await
-    .expect("expire leased job");
-}
-
 pub(super) async fn wait_for_blocked_heartbeats(pool: &PgPool, expected: usize) {
     let mut last_start = None;
     let mut observed = 0;

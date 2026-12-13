@@ -88,6 +88,9 @@ mod task_group;
 #[path = "../tests/support/jobs.rs"]
 mod test_jobs;
 #[cfg(test)]
+#[path = "../tests/support/leases.rs"]
+mod test_leases;
+#[cfg(test)]
 mod test_logs;
 pub mod worker;
 

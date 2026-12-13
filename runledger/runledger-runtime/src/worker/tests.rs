@@ -3,6 +3,7 @@ mod worker_fixture;
 use self::worker_fixture::{persisted_job, worker_config};
 
 use crate::test_jobs::{queued_job, register_jobs};
+use crate::test_leases::expire_job_lease;
 use std::future::pending;
 use std::sync::{
     Arc, Mutex,
