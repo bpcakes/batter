@@ -1,6 +1,5 @@
-use std::time::Duration;
-
-use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::AttemptPolicy};
+use super::{attempt_count, period};
+use runlimit_core::{KeyHasher, PolicyId, ScopeId, attempts::AttemptPolicy};
 use runlimit_postgres::{CheckPhase, attempts::PostgresAttemptLimiter};
 
 use crate::support::{IsolatedSchema, timeout::TimeoutProbe};
@@ -13,7 +12,6 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
     let mut db = IsolatedSchema::with_attempts("attempt_lock", 4).await;
     let probe = TimeoutProbe::new(&mut db).await;
 
-    let period = |ms| QuotaPeriod::new(Duration::from_millis(ms)).expect("valid period");
     let attempt_policy = AttemptPolicy::new(
         PolicyId::new("sign-in").expect("valid policy id"),
         ScopeId::new("account").expect("valid scope id"),
@@ -67,11 +65,7 @@ async fn attempt_shard_lock_timeout_55p03_is_distinguished_from_57014() {
         .assert_check_statement(&stmt_error, CheckPhase::AcquiringCounterRowLocks)
         .await;
 
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM runlimit_attempts")
-        .fetch_one(&db.pool)
-        .await
-        .expect("count attempt rows");
-    assert_eq!(rows, 0);
+    assert_eq!(attempt_count(&db).await, 0);
 
     db.teardown().await;
 }
