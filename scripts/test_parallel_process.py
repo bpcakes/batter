@@ -384,7 +384,7 @@ class MatrixTests(unittest.TestCase):
 
             self.assertEqual(self.run_part(part, execute), 0)
         self.assertEqual({part: [len(batch) for batch in recorded] for part, recorded in batches.items()},
-                         {"workspace": [2, 2], "no-default-features": [4, 1, 1, 1], "doctests": [1],
+                         {"workspace": [2, 2], "no-default-features": [4, 1, 1, 2], "doctests": [1],
                           "features": [2, 1], "sources": [3, 2, 1], "runlimit": [2], "scripts": [4, 4]})
         planned = matrix.parts()
         # Each part executes exactly the batches it plans, in the planned order.
@@ -403,8 +403,9 @@ class MatrixTests(unittest.TestCase):
             matrix.FACADE_FEATURES, matrix.FACADE_CACHE_CONTROLS,
             matrix.FUTURE_SIZE_RELEASE, matrix.SINGLE_FACADE_CONSUMER, matrix.SINGLE_FACADE_CONTROLS,
             matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS, matrix.AT_REST_TESTS,
+            matrix.MIGRATIONS_TESTS,
         ])
-        self.assertEqual(len(commands), 31)
+        self.assertEqual(len(commands), 32)
         self.assertIn("--all-targets", commands["workspace-tests"])
         self.assertIn("--workspace", commands["workspace-tests"])
         hostile = commands["configuration-hostile-environment"]

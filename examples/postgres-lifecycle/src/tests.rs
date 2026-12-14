@@ -346,3 +346,21 @@ pub(crate) enum ComponentResult {
     Failure,
     Success,
 }
+
+#[test]
+fn compiled_migrator_contains_the_complete_catalog() {
+    let catalog = batter_migrations::Catalog::load("migrations").expect("adopted migrations");
+    let mut compiled = schema::MIGRATOR.iter();
+    for file in catalog.files() {
+        let migration = compiled.next().expect("compiled migration");
+        assert_eq!(migration.version, file.version(), "{}", file.name());
+        assert_eq!(
+            migration.migration_type.is_down_migration(),
+            file.direction() == batter_migrations::Direction::Down,
+            "{}",
+            file.name()
+        );
+        assert_eq!(migration.sql.as_str(), file.sql(), "{}", file.name());
+    }
+    assert!(compiled.next().is_none(), "no other compiled migrations");
+}
