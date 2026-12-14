@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -128,7 +129,9 @@ def verify_adopted_bundle(root, bundle, base, at=None):
     ]
     if at is not None:
         command.extend(["--at", at])
-    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    # Git needs cwd=root, where rustup cannot see this checkout's rust-toolchain.toml.
+    env = {"RUSTUP_TOOLCHAIN": toolchain_channel(ROOT / "rust-toolchain.toml"), **os.environ}
+    result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip() or f"exit status {result.returncode}"
         return f"{bundle.as_posix()}: {detail}"

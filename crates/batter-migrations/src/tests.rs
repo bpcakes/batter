@@ -1,4 +1,4 @@
-use super::{Catalog, Consistency, Directory, Layout, archive::load_packs};
+use super::{Catalog, Consistency, Directory, archive::load_packs};
 use std::fs;
 
 fn pre_loose_snapshot(root: &std::path::Path) -> crate::error::Result<Catalog> {
@@ -26,7 +26,7 @@ fn pack_finishing_between_inventory_and_loose_scan_cannot_hide_sql() -> anyhow::
 
     let live = Directory::reader(root)?;
     let error = reader
-        .read_loose(&live, Layout::Adopted, Consistency::RecheckInventory)
+        .read_loose(&live, Consistency::RecheckInventory)
         .expect_err("stale inventory");
     assert!(matches!(error, crate::Error::InventoryChanged), "{error}");
     drop(live);
@@ -34,7 +34,7 @@ fn pack_finishing_between_inventory_and_loose_scan_cannot_hide_sql() -> anyhow::
     fs::write(root.join("invalid.sql"), "")?;
     let live = Directory::reader(root)?;
     let error = interrupted
-        .read_loose(&live, Layout::Adopted, Consistency::RecheckInventory)
+        .read_loose(&live, Consistency::RecheckInventory)
         .expect_err("stale inventory during a failed scan");
     assert!(matches!(error, crate::Error::InventoryChanged), "{error}");
     Ok(())

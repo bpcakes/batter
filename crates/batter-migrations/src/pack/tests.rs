@@ -1,4 +1,4 @@
-use super::{discard_verified, private_directory};
+use super::{discard_verified, install, private_directory};
 use crate::{Catalog, Error};
 use std::{fs, io};
 
@@ -62,6 +62,40 @@ fn failed_first_rename_leaves_no_recovery_directory() -> anyhow::Result<()> {
         "source disappeared"
     );
     assert!(!path.exists(), "clean up empty recovery");
+    Ok(())
+}
+
+#[test]
+fn failed_inventory_replacement_withdraws_the_pack_so_a_retry_succeeds() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let root = parent.path().join("migrations");
+    fs::create_dir(&root)?;
+    Catalog::init(&root)?;
+    fs::write(root.join("1_initial.sql"), b"SELECT 1;")?;
+    let original = Catalog::load(&root)?;
+    let pending = original.prepare_pack(&original, &"1".repeat(40))?;
+    let stage = private_directory(parent.path(), ".batter-stage-")?;
+    pending.stage(&root, stage.path())?;
+    fs::remove_file(stage.path().join("history.json"))?;
+    let filename = pending.pack().filename();
+    assert!(
+        matches!(
+            install(stage.path(), &root, &filename),
+            Err(Error::Io { .. })
+        ),
+        "staged inventory disappeared"
+    );
+    assert!(
+        !root.join("history").join(&filename).exists(),
+        "no unlisted pack"
+    );
+    drop(stage);
+    let published = pending.publish(&root)?;
+    assert_eq!(
+        Catalog::load(&root)?.packs(),
+        [published],
+        "retry publishes"
+    );
     Ok(())
 }
 

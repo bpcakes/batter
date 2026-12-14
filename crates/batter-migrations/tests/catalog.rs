@@ -27,14 +27,36 @@ fn release() -> TempDir {
 }
 
 #[test]
-fn ignored_os_metadata_is_safe_before_and_after_adoption() -> std::io::Result<()> {
+fn os_and_editor_files_are_ignored_before_and_after_adoption() -> std::io::Result<()> {
     let dir = release();
     let root = dir.path();
-    fs::write(root.join(".DS_Store"), [0xff])?;
+    for name in [
+        ".DS_Store",
+        ".10_coffee.sql.swp",
+        "10_coffee.sql~",
+        "10_coffee.sql.orig",
+    ] {
+        fs::write(root.join(name), [0xff])?;
+    }
     let legacy = Catalog::plain(root).expect("ignore regular metadata");
     Catalog::init(root).expect("adopt with ignored metadata");
+    fs::create_dir(root.join("history"))?;
+    fs::write(root.join("history/.DS_Store"), [0xff])?;
+    fs::write(root.join("history/.gitkeep"), "")?;
     let current = Catalog::load(root).expect("read with ignored metadata");
     current.verify_repack(&legacy).expect("identical SQL");
+    fs::write(root.join("history/10_coffee.sql~"), "")?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "history stays closed to everything but its packs"
+    );
+    fs::remove_file(root.join("history/10_coffee.sql~"))?;
+    fs::remove_file(root.join("history/.DS_Store"))?;
+    fs::create_dir(root.join("history/.DS_Store"))?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "only regular files are ignored"
+    );
     assert!(
         legacy.verify_repack(&current).is_err(),
         "keep the adopted inventory"
@@ -78,19 +100,17 @@ fn overlapping_publication_is_retryable_but_abandoned_history_is_corrupt() -> an
 }
 
 #[test]
-fn legacy_filter_does_not_silently_relax_the_adopted_layout() -> std::io::Result<()> {
+fn invalid_sql_blocks_adoption_and_plain_bundles_reject_history_paths() -> std::io::Result<()> {
     let dir = release();
     let root = dir.path();
-    fs::write(root.join("notes.txt"), [0xff])?;
-    assert!(
-        Catalog::plain(root).is_ok(),
-        "pre-adoption SQLx ignored notes"
-    );
+    let invalid = root.join("oops.sql");
+    fs::write(&invalid, "")?;
     assert!(
         Catalog::init(root).is_err(),
         "reject before creating an unusable inventory"
     );
     assert!(!root.join("history.json").exists(), "no partial adoption");
+    fs::remove_file(invalid)?;
     for name in ["history", "history.json", "oops.sql"] {
         let path = root.join(name);
         fs::write(&path, "")?;
@@ -292,10 +312,10 @@ fn custom_bundle_source_loads_without_reading_ignored_files() {
                 "1_init.sql".to_owned(),
                 (EntryKind::File, Some(b"SELECT 1;".to_vec())),
             ),
-            ("README.md".to_owned(), (EntryKind::File, None)),
+            ("huge.bin".to_owned(), (EntryKind::File, None)),
         ]),
     };
-    let full = Catalog::load_from(&adopted).expect("adopted load skips ignored markdown");
+    let full = Catalog::load_from(&adopted).expect("adopted load skips non-SQL");
     assert_eq!(full.files().len(), 1, "one SQL file in adopted bundle");
     let archived = ArchivedCatalog::load_from(&adopted).expect("archived view");
     assert_eq!(archived.files().len(), 0, "no archived packs yet");
