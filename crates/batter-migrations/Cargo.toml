@@ -6,6 +6,8 @@ rust-version = "1.100.0"
 license.workspace = true
 repository.workspace = true
 publish = ["crates-io"]
+# Cargo drops the path-only consumer dev-dependency when packaging the crate.
+exclude = ["tests/compiled.rs"]
 description = "Resolve loose and archived SQLx migrations for build scripts and tooling"
 readme = "README.md"
 
