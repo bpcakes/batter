@@ -1,6 +1,6 @@
-use crate::git::{self, Snapshot};
+use crate::git::{GitBundle, Snapshot};
 use anyhow::{Context, Result, ensure};
-use batter_migrations::{Catalog, Direction, File, Pack};
+use batter_migrations::{ArchivedCatalog, Catalog, Direction, File, Pack};
 use clap::Subcommand;
 use serde_json::json;
 use std::io::Write;
@@ -14,13 +14,17 @@ pub(crate) struct Arguments {
     #[arg(help = "Directory of this SQLx bundle.")]
     #[arg(long, default_value = "migrations", global = true)]
     dir: PathBuf,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(clap::Args, Default)]
+struct Inspect {
     #[arg(
         help = "Inspect a Git tree without checking it out (also accepts pre-adoption releases)."
     )]
-    #[arg(long, global = true)]
+    #[arg(long)]
     at: Option<String>,
-    #[command(subcommand)]
-    command: Action,
 }
 
 #[derive(Subcommand)]
@@ -29,6 +33,8 @@ enum Action {
     Init,
     #[command(about = "List every original migration file in execution order.")]
     List {
+        #[command(flatten)]
+        inspect: Inspect,
         #[arg(help = "Include SHA-384 checksums and pack membership in machine-readable output.")]
         #[arg(long)]
         json: bool,
@@ -37,6 +43,8 @@ enum Action {
     },
     #[command(about = "Print one original SQL file verbatim. Defaults to forward.")]
     Show {
+        #[command(flatten)]
+        inspect: Inspect,
         version: i64,
         #[arg(long, conflicts_with = "down")]
         up: bool,
@@ -45,15 +53,23 @@ enum Action {
     },
     #[command(about = "Find a literal string in the complete SQL history, including rollbacks.")]
     Search {
+        #[command(flatten)]
+        inspect: Inspect,
         text: String,
         #[arg(help = "Stop after this many matching lines.")]
         #[arg(long)]
         limit: Option<usize>,
     },
     #[command(about = "Export a flat SQLx directory. The destination must not exist.")]
-    Export { destination: PathBuf },
+    Export {
+        #[command(flatten)]
+        inspect: Inspect,
+        destination: PathBuf,
+    },
     #[command(about = "Validate all inputs. With --base also prove a storage-only change.")]
     Verify {
+        #[command(flatten)]
+        inspect: Inspect,
         #[arg(long)]
         base: Option<String>,
     },
@@ -66,52 +82,48 @@ enum Action {
 
 impl Arguments {
     pub(crate) fn execute(self, mut out: impl Write) -> Result<()> {
-        if matches!(self.command, Action::Init | Action::Pack { .. }) {
-            ensure!(self.at.is_none(), "--at is only for inspection");
-        }
-        if matches!(self.command, Action::Init) {
-            return Ok(Catalog::init(&self.dir)?);
-        }
-        if let Action::List {
-            json,
-            archived: true,
-        } = self.command
-        {
-            let catalog = match self.at.as_deref() {
-                Some(revision) => git::archived_catalog(&self.dir, revision)?,
-                None => Catalog::archived(&self.dir)?,
-            };
-            let format = if json {
-                ListFormat::Json
-            } else {
-                ListFormat::Plain
-            };
-            write_list(catalog.files(), catalog.packs(), format, &mut out)?;
-            out.flush()?;
-            return Ok(());
-        }
-        let catalog = match self.at.as_deref() {
-            Some(revision) => git::catalog(&self.dir, revision, Snapshot::Inspect)?,
-            None => Catalog::load(&self.dir)?,
-        };
         match self.command {
-            Action::Init | Action::List { archived: true, .. } => unreachable!(),
-            Action::List { json, .. } => {
+            Action::Init => return Ok(Catalog::init(&self.dir)?),
+            Action::List {
+                inspect,
+                json,
+                archived,
+            } => {
                 let format = if json {
                     ListFormat::Json
                 } else {
                     ListFormat::Plain
                 };
-                write_list(catalog.files(), catalog.packs(), format, &mut out)?;
+                if archived {
+                    let catalog = match inspect.at.as_deref() {
+                        Some(revision) => GitBundle::open(&self.dir)?.archived_catalog(revision)?,
+                        None => ArchivedCatalog::load(&self.dir)?,
+                    };
+                    write_list(catalog.files(), catalog.packs(), format, &mut out)?;
+                } else {
+                    let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
+                    write_list(catalog.files(), catalog.packs(), format, &mut out)?;
+                }
             }
-            Action::Show { version, down, .. } => {
+            Action::Show {
+                inspect,
+                version,
+                down,
+                ..
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
                 let direction = if down { Direction::Down } else { Direction::Up };
                 let file = catalog
                     .get(version, direction)
                     .with_context(|| format!("no {direction:?} file at version {version}"))?;
                 out.write_all(file.sql().as_bytes())?;
             }
-            Action::Search { text, limit } => {
+            Action::Search {
+                inspect,
+                text,
+                limit,
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
                 ensure!(!text.is_empty(), "expected non-empty search text");
                 let mut remaining = limit.unwrap_or(usize::MAX);
                 'files: for file in catalog.files() {
@@ -126,14 +138,29 @@ impl Arguments {
                     }
                 }
             }
-            Action::Export { destination } => catalog.export(destination)?,
-            Action::Verify { base } => {
-                if let Some(base) = base {
+            Action::Export {
+                inspect,
+                destination,
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
+                catalog.export(destination)?;
+            }
+            Action::Verify { inspect, base } => {
+                let git = (inspect.at.is_some() || base.is_some())
+                    .then(|| GitBundle::open(&self.dir))
+                    .transpose()?;
+                let catalog = match (inspect.at.as_deref(), git.as_ref()) {
+                    (Some(revision), Some(bundle)) => {
+                        bundle.catalog(revision, Snapshot::Inspect)?
+                    }
+                    _ => Catalog::load(&self.dir)?,
+                };
+                if let (Some(base), Some(bundle)) = (base.as_deref(), git.as_ref()) {
                     verify_base(
                         &catalog,
-                        &self.dir,
-                        &base,
-                        self.at.as_deref().unwrap_or("HEAD"),
+                        bundle,
+                        base,
+                        inspect.at.as_deref().unwrap_or("HEAD"),
                     )?;
                 }
                 writeln!(
@@ -144,11 +171,19 @@ impl Arguments {
                 )?;
             }
             Action::Pack { revision } => {
+                let catalog = Catalog::load(&self.dir)?;
                 pack(&self.dir, &revision, &catalog, &mut out)?;
             }
         }
         out.flush()?;
         Ok(())
+    }
+}
+
+fn load_catalog(dir: &Path, at: Option<&str>) -> Result<Catalog> {
+    match at {
+        Some(revision) => GitBundle::open(dir)?.catalog(revision, Snapshot::Inspect),
+        None => Ok(Catalog::load(dir)?),
     }
 }
 
@@ -203,8 +238,8 @@ fn write_list<'a>(
     Ok(())
 }
 
-fn verify_base(current: &Catalog, dir: &Path, base: &str, at: &str) -> Result<()> {
-    let parent = git::catalog(dir, base, Snapshot::Compare(current))?;
+fn verify_base(current: &Catalog, git: &GitBundle, base: &str, at: &str) -> Result<()> {
+    let parent = git.catalog(base, Snapshot::Compare(current))?;
     current.verify_repack(&parent)?;
     for (index, pack) in current
         .packs()
@@ -212,17 +247,18 @@ fn verify_base(current: &Catalog, dir: &Path, base: &str, at: &str) -> Result<()
         .enumerate()
         .skip(parent.packs().len())
     {
-        git::check_ancestor(pack.revision(), at)?;
-        let release = git::catalog(dir, pack.revision(), Snapshot::Compare(current))?;
+        git.check_ancestor(pack.revision(), at)?;
+        let release = git.catalog(pack.revision(), Snapshot::Compare(current))?;
         current.verify_release(index, &release)?;
     }
     Ok(())
 }
 
 fn pack(dir: &Path, revision: &str, catalog: &Catalog, mut out: impl Write) -> Result<()> {
-    let commit = git::commit(revision)?;
-    let head_id = git::check_release(dir, &commit)?;
-    let head = git::catalog(dir, &head_id, Snapshot::BeforePack(catalog))?;
+    let git = GitBundle::open(dir)?;
+    let commit = git.commit(revision)?;
+    let head_id = git.check_release(&commit)?;
+    let head = git.catalog(&head_id, Snapshot::BeforePack(catalog))?;
     catalog.verify_repack(&head)?;
     ensure!(
         catalog.packs() == head.packs(),
@@ -232,11 +268,11 @@ fn pack(dir: &Path, revision: &str, catalog: &Catalog, mut out: impl Write) -> R
         head
     } else {
         drop(head);
-        git::catalog(dir, &commit, Snapshot::Compare(catalog))?
+        git.catalog(&commit, Snapshot::Compare(catalog))?
     };
     let pending = catalog.prepare_pack(&release, &commit)?;
     drop(release);
-    git::check_pack_not_ignored(dir, &pending.pack().filename())?;
+    git.check_pack_not_ignored(&pending.pack().filename())?;
     let size = pending.compressed_len();
     let pack = pending.publish(dir)?;
     writeln!(

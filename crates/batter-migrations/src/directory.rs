@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub(super) struct Directory<'a> {
     root: &'a Path,
     handle: File,
+    locked: bool,
 }
 
 impl<'a> Directory<'a> {
@@ -25,13 +26,17 @@ impl<'a> Directory<'a> {
         Ok(Self {
             root,
             handle: File::open(root).at(root)?,
+            locked: false,
         })
     }
 
     pub(super) fn reader(root: &'a Path) -> Result<Self> {
-        let directory = Self::open(root)?;
+        let mut directory = Self::open(root)?;
         match directory.handle.try_lock_shared() {
-            Ok(()) => Ok(directory),
+            Ok(()) => {
+                directory.locked = true;
+                Ok(directory)
+            }
             Err(TryLockError::WouldBlock) => Err(Error::InventoryChanged),
             // Read-only filesystems without locks still get the inventory recheck.
             Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(directory),
@@ -43,9 +48,14 @@ impl<'a> Directory<'a> {
     }
 
     pub(super) fn writer(root: &'a Path) -> Result<Self> {
-        let directory = Self::open(root)?;
+        let mut directory = Self::open(root)?;
         directory.handle.lock().at(root)?;
+        directory.locked = true;
         Ok(directory)
+    }
+
+    pub(super) fn is_locked(&self) -> bool {
+        self.locked
     }
 
     pub(super) fn sync(&self) -> Result<()> {

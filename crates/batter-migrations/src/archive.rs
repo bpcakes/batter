@@ -1,10 +1,12 @@
+use crate::Error;
 use crate::error::Result;
+use crate::file::{FileMap, hex, insert_file};
 use crate::format::{self, MAX_BYTES};
 use crate::source::{BundleSource, EntryKind};
-use crate::{Error, hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Inventory {
@@ -177,4 +179,45 @@ fn is_digest(value: &str, length: usize) -> bool {
 
 pub(super) fn valid_revision(value: &str) -> bool {
     is_digest(value, 40) || is_digest(value, 64)
+}
+
+pub(crate) fn load_packs(
+    source: &(impl BundleSource + ?Sized),
+    previous: Option<(&[Pack], &FileMap)>,
+) -> Result<(Inventory, FileMap)> {
+    let inventory = Inventory::load(source)?;
+    let mut files = BTreeMap::new();
+    let shared = previous.map_or(0, |(packs, old_files)| {
+        share_prefix(&mut files, packs, old_files, &inventory)
+    });
+    for (index, pack) in inventory.packs.iter().enumerate() {
+        let bytes = pack.verified_bytes(source)?;
+        if index < shared {
+            continue;
+        }
+        for (name, sql) in pack.decode(&bytes)? {
+            insert_file(&mut files, name, sql, Some(pack.sha256.clone()))?;
+        }
+    }
+    Ok((inventory, files))
+}
+
+fn share_prefix(
+    files: &mut FileMap,
+    previous_packs: &[Pack],
+    previous_files: &FileMap,
+    inventory: &Inventory,
+) -> usize {
+    let shared: BTreeSet<_> = previous_packs
+        .iter()
+        .zip(&inventory.packs)
+        .take_while(|(old, new)| old == new)
+        .map(|(pack, _)| pack.sha256())
+        .collect();
+    for (key, file) in previous_files {
+        if file.pack().is_some_and(|digest| shared.contains(digest)) {
+            files.insert(*key, Arc::clone(file));
+        }
+    }
+    shared.len()
 }

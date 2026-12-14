@@ -9,6 +9,13 @@ const LINE_CAPACITY: usize = 512;
 
 /// Create a panic hook that writes only the panic location to a duplicated stderr descriptor.
 /// Install it unwrapped at the start of the executable's `main`.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// fn main() {
+///     batter_cli::redacting_panic_hook();
+/// }
+/// ```
 #[must_use = "the hook does nothing until the application root installs it"]
 pub fn redacting_panic_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static> {
     Box::new(|info: &PanicHookInfo<'_>| {

@@ -248,7 +248,7 @@ fn reload_reuses_only_verified_packs_and_rereads_loose_sql() -> anyhow::Result<(
     let root = dir.path();
     let before = Catalog::load(root)?;
     fs::write(root.join("1_late.sql"), "changed")?;
-    let after = before.reload(root)?;
+    let after = before.load_reusing_packs(root)?;
     assert_eq!(
         after.get(1, Direction::Up).unwrap().sql(),
         "changed",
@@ -269,7 +269,7 @@ fn reload_reuses_only_verified_packs_and_rereads_loose_sql() -> anyhow::Result<(
     json["packs"][0]["files"] = 1.into();
     fs::write(&inventory, json.to_string())?;
     assert!(
-        matches!(before.reload(root), Err(Error::Integrity(_))),
+        matches!(before.load_reusing_packs(root), Err(Error::Integrity(_))),
         "changed member count"
     );
     fs::write(&inventory, bytes)?;
@@ -278,7 +278,10 @@ fn reload_reuses_only_verified_packs_and_rereads_loose_sql() -> anyhow::Result<(
         b"corrupt",
     )?;
     assert!(
-        matches!(before.reload(root), Err(Error::DigestMismatch(_))),
+        matches!(
+            before.load_reusing_packs(root),
+            Err(Error::DigestMismatch(_))
+        ),
         "same path, corrupt bytes"
     );
     Ok(())

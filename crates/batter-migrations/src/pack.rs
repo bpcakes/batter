@@ -1,7 +1,9 @@
 use crate::archive::{Inventory, valid_revision};
+use crate::directory::Directory;
 use crate::error::{IoResult, Result};
+use crate::file::hex;
 use crate::format::{self, MAX_BYTES};
-use crate::{Catalog, Direction, Directory, Error, Layout, Pack, hex};
+use crate::{Catalog, Direction, Error, Layout, Pack};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -146,7 +148,7 @@ impl PendingPack<'_> {
             let path = next.join(file.name());
             fs::write(&path, file.sql()).at(path)?;
         }
-        let staged = self.original.reload(next)?;
+        let staged = self.original.load_reusing_packs(next)?;
         staged.verify_repack(self.original)?;
         Ok(staged)
     }

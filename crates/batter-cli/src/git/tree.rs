@@ -1,4 +1,4 @@
-use super::{commit, directory, git_bytes};
+use super::GitBundle;
 use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::{BundleSource, EntryKind, Error, SourceEntry};
 use std::cell::RefCell;
@@ -23,19 +23,20 @@ impl GitNode {
     }
 }
 
-pub(super) struct GitTree {
+pub(super) struct GitTree<'a> {
+    worktree: &'a Path,
     root: BTreeMap<String, GitNode>,
     non_utf8_root: bool,
     non_utf8_history: bool,
     batch: RefCell<Option<CatFile>>,
 }
 
-impl GitTree {
-    pub(super) fn open(path: &Path, revision: &str) -> Result<Self> {
-        let directory = directory(path)?;
-        let tree_spec = format!("{}:{directory}", commit(revision)?);
-        let listing = git_bytes(&["ls-tree", "--full-tree", "-rz", &tree_spec])?;
+impl<'a> GitTree<'a> {
+    pub(super) fn open(bundle: &'a GitBundle, revision: &str) -> Result<Self> {
+        let tree_spec = format!("{}:{}", bundle.commit(revision)?, bundle.relative());
+        let listing = bundle.git_bytes(&["ls-tree", "--full-tree", "-rz", &tree_spec])?;
         let mut tree = Self {
+            worktree: bundle.root(),
             root: BTreeMap::new(),
             non_utf8_root: false,
             non_utf8_history: false,
@@ -54,6 +55,11 @@ impl GitTree {
             let Ok(filename) = std::str::from_utf8(raw_name) else {
                 if raw_name.starts_with(b"history/") {
                     tree.non_utf8_history = true;
+                    // Record the directory even when it holds only non-UTF-8 entries so
+                    // empty inventories and plain bundles still see it.
+                    tree.root
+                        .entry("history".to_owned())
+                        .or_insert_with(|| GitNode::Dir(BTreeMap::new()));
                 } else {
                     tree.non_utf8_root = true;
                 }
@@ -78,7 +84,7 @@ impl GitTree {
     fn read_blob(&self, name: &str, oid: &str, limit: Option<u64>) -> Result<Vec<u8>, Error> {
         let mut guard = self.batch.borrow_mut();
         if guard.is_none() {
-            *guard = Some(CatFile::spawn(name)?);
+            *guard = Some(CatFile::spawn(self.worktree, name)?);
         }
         guard
             .as_mut()
@@ -118,7 +124,7 @@ fn insert_node(root: &mut BTreeMap<String, GitNode>, path: &str, leaf: GitNode) 
     Ok(())
 }
 
-impl BundleSource for GitTree {
+impl BundleSource for GitTree<'_> {
     fn root_entry_kind(&self, name: &str) -> Result<Option<EntryKind>, Error> {
         Ok(self.root.get(name).map(GitNode::kind))
     }
@@ -177,8 +183,9 @@ struct CatFile {
 }
 
 impl CatFile {
-    fn spawn(name: &str) -> Result<Self, Error> {
+    fn spawn(worktree: &Path, name: &str) -> Result<Self, Error> {
         let mut child = Command::new("git")
+            .current_dir(worktree)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

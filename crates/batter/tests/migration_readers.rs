@@ -2,29 +2,83 @@
 
 #![allow(clippy::unwrap_used, reason = "a panic fails the source check")]
 
-#[path = "panic_hook_ownership/inventory.rs"]
-mod inventory;
-#[path = "panic_hook_ownership/modules.rs"]
-mod modules;
+#[path = "panic_hook_ownership/workspace.rs"]
+mod workspace;
 
 use proc_macro2::TokenTree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
-use syn::{LitStr, Macro, Token, UseRename, punctuated::Punctuated, visit::Visit};
+use syn::{ItemUse, LitStr, Macro, Token, UseTree, punctuated::Punctuated, visit::Visit};
 
-#[derive(Default)]
 struct Macros {
-    aliases: BTreeSet<String>,
+    sqlx_crates: BTreeSet<String>,
+    strict_aliases: BTreeSet<String>,
+    candidate_aliases: BTreeSet<String>,
     calls: Vec<Macro>,
+}
+
+impl Default for Macros {
+    fn default() -> Self {
+        Self {
+            sqlx_crates: BTreeSet::from(["sqlx".to_owned()]),
+            strict_aliases: BTreeSet::new(),
+            candidate_aliases: BTreeSet::new(),
+            calls: Vec::new(),
+        }
+    }
+}
+
+impl Macros {
+    fn record_use(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.unraw().to_string());
+                self.record_use(&path.tree, prefix);
+                prefix.pop();
+            }
+            UseTree::Name(name) => {
+                let ident = name.ident.unraw().to_string();
+                if ident == "migrate" && prefix.iter().any(|segment| segment == "sqlx") {
+                    self.strict_aliases.insert(ident);
+                }
+            }
+            UseTree::Rename(rename) => {
+                let ident = rename.ident.unraw().to_string();
+                let alias = rename.rename.unraw().to_string();
+                if (ident == "sqlx" && prefix.is_empty())
+                    || (ident == "self" && prefix.as_slice() == ["sqlx"])
+                {
+                    self.sqlx_crates.insert(alias);
+                } else if ident == "migrate" {
+                    if prefix.iter().any(|segment| segment == "sqlx") {
+                        self.strict_aliases.insert(alias);
+                    } else {
+                        self.candidate_aliases.insert(alias);
+                    }
+                }
+            }
+            UseTree::Glob(_) => {
+                if prefix.iter().any(|segment| segment == "sqlx") {
+                    self.strict_aliases.insert("migrate".to_owned());
+                }
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.record_use(item, prefix);
+                }
+            }
+        }
+    }
 }
 
 // Macro arms can mix arbitrary tokens with calls. Walking groups leaves literals intact.
 fn nested_calls(input: ParseStream<'_>) -> syn::Result<Vec<Macro>> {
     let mut calls = Vec::new();
     while !input.is_empty() {
-        if input.peek(syn::Ident) && input.peek2(Token![!]) && input.fork().parse::<Macro>().is_ok()
+        if (input.peek(Token![::]) || input.peek(syn::Ident::peek_any))
+            && input.fork().parse::<Macro>().is_ok()
         {
             calls.push(input.parse()?);
         } else if let TokenTree::Group(group) = input.parse()? {
@@ -35,10 +89,9 @@ fn nested_calls(input: ParseStream<'_>) -> syn::Result<Vec<Macro>> {
 }
 
 impl<'ast> Visit<'ast> for Macros {
-    fn visit_use_rename(&mut self, rename: &'ast UseRename) {
-        if rename.ident.unraw() == "migrate" {
-            self.aliases.insert(rename.rename.unraw().to_string());
-        }
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        let mut prefix = Vec::new();
+        self.record_use(&item.tree, &mut prefix);
     }
 
     fn visit_macro(&mut self, call: &'ast Macro) {
@@ -49,18 +102,57 @@ impl<'ast> Visit<'ast> for Macros {
     }
 }
 
+enum MatchKind {
+    Strict,
+    Candidate,
+    Other,
+}
+
+fn classify(call: &Macro, macros: &Macros) -> MatchKind {
+    let segments: Vec<_> = call
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.unraw().to_string())
+        .collect();
+    let Some(last) = segments.last() else {
+        return MatchKind::Other;
+    };
+    if segments.len() == 1 {
+        if macros.strict_aliases.contains(last) {
+            MatchKind::Strict
+        } else if last == "migrate" || macros.candidate_aliases.contains(last) {
+            MatchKind::Candidate
+        } else {
+            MatchKind::Other
+        }
+    } else if last == "migrate"
+        && segments[..segments.len() - 1]
+            .iter()
+            .any(|segment| macros.sqlx_crates.contains(segment))
+    {
+        MatchKind::Strict
+    } else if last == "migrate" {
+        MatchKind::Candidate
+    } else {
+        MatchKind::Other
+    }
+}
+
 fn direct_bundles(source: &str) -> Vec<PathBuf> {
     let mut macros = Macros::default();
     macros.visit_file(&syn::parse_file(source).expect("valid Rust source"));
     let mut paths = Vec::new();
-    for call in macros.calls {
-        let name = call.path.segments.last().expect("macro path").ident.unraw();
-        if name != "migrate" && !macros.aliases.contains(&name.to_string()) {
-            continue;
-        }
-        let args = call
-            .parse_body_with(Punctuated::<LitStr, Token![,]>::parse_terminated)
-            .expect("expected a literal SQLx migration path");
+    for call in &macros.calls {
+        let parsed = call.parse_body_with(Punctuated::<LitStr, Token![,]>::parse_terminated);
+        let args = match classify(call, &macros) {
+            MatchKind::Strict => parsed.expect("expected a literal SQLx migration path"),
+            MatchKind::Candidate => match parsed {
+                Ok(args) => args,
+                Err(_) => continue,
+            },
+            MatchKind::Other => continue,
+        };
         paths.push(
             args.first()
                 .map_or_else(|| PathBuf::from("migrations"), |path| path.value().into()),
@@ -71,7 +163,7 @@ fn direct_bundles(source: &str) -> Vec<PathBuf> {
 
 #[test]
 fn adopted_bundles_are_read_only_through_generated_expressions() {
-    let root = inventory::workspace_root();
+    let root = workspace::workspace_root();
     let registry: BTreeMap<PathBuf, Vec<PathBuf>> =
         serde_json::from_str(include_str!("../../../scripts/migration_readers.json"))
             .expect("migration reader registry");
@@ -80,10 +172,10 @@ fn adopted_bundles_are_read_only_through_generated_expressions() {
         .map(|bundle| root.join(bundle).canonicalize().expect("declared bundle"))
         .collect();
     let mut violations = Vec::new();
-    for member in inventory::members(&root) {
+    for member in workspace::members(&root) {
         let package = root.join(member);
         let mut sources = Vec::new();
-        inventory::rust_sources(&package, &mut sources);
+        workspace::rust_sources(&package, &mut sources);
         for (path, source) in sources {
             if !source.contains("migrate") {
                 continue;
@@ -106,6 +198,7 @@ fn adopted_bundles_are_read_only_through_generated_expressions() {
 #[test]
 fn rust_syntax_distinguishes_calls_from_text() {
     let source = r##"
+        use sqlx as db;
         use sqlx::migrate as apply;
         fn f() {
             let _ = (r#"sqlx::migrate!("./migrations")"#, '"', "https://x");
@@ -114,7 +207,9 @@ fn rust_syntax_distinguishes_calls_from_text() {
             sqlx::migrate!("./migrations",);
             apply![r#"../../migrations"#];
             ::sqlx::migrate! { "other" }
+            db::migrate!("aliased_crate");
             assert!(migrate!());
+            other_crate::migrate!(pool, 42);
             macro_rules! wrap {
                 () => {{ sqlx::r#migrate!("wrapped") }};
             }
@@ -127,6 +222,7 @@ fn rust_syntax_distinguishes_calls_from_text() {
             "./migrations",
             "../../migrations",
             "other",
+            "aliased_crate",
             "migrations",
             "wrapped",
             "registered"
@@ -134,4 +230,10 @@ fn rust_syntax_distinguishes_calls_from_text() {
         .map(PathBuf::from),
         "check real calls including aliases and nested expressions"
     );
+}
+
+#[test]
+#[should_panic(expected = "expected a literal SQLx migration path")]
+fn non_literal_sqlx_migrate_fails_closed() {
+    let _ = direct_bundles(r#"fn f() { sqlx::migrate!(concat!("./", "migrations")); }"#);
 }

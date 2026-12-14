@@ -55,6 +55,8 @@ def manifest_errors(packages, channel, readers=()):
                 continue
             if name in {"batter-core", "batter-migrations", "batter-test-support"}:
                 errors.append(f"{name} cannot depend on {target}")
+            elif name == "batter-cli" and target != "batter-migrations":
+                errors.append(f"{name} may depend only on batter-migrations")
             elif name == "batter-outbound-http":
                 if target != "batter-core" or not dep["optional"] or dep["kind"] is not None:
                     errors.append(f"{name}: only the optional batter-core operation bridge is allowed")

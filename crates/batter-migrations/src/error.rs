@@ -45,6 +45,9 @@ pub enum Error {
     /// The in-memory archive stream could not be encoded or decoded.
     #[error("invalid migration archive")]
     Archive(#[source] io::Error),
+    /// Writing Cargo build script directives failed.
+    #[error("writing Cargo build script directives")]
+    BuildScript(#[source] io::Error),
     /// A filesystem operation failed.
     #[error("accessing {}", path.display())]
     Io {

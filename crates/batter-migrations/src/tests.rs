@@ -1,4 +1,4 @@
-use super::{Catalog, Consistency, Directory, Layout, archived::load_packs};
+use super::{Catalog, Consistency, Directory, Layout, archive::load_packs};
 use std::fs;
 
 fn pre_loose_snapshot(root: &std::path::Path) -> crate::error::Result<Catalog> {

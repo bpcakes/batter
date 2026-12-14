@@ -81,7 +81,7 @@ impl Embedder {
                 "duplicate build output for bundle {name}"
             )));
         }
-        writeln!(directives, "cargo::rerun-if-changed={root_str}").at(&root)?;
+        writeln!(directives, "cargo::rerun-if-changed={root_str}").map_err(Error::BuildScript)?;
         if directory.try_exists().at(&directory)? {
             fs::remove_dir_all(&directory).at(&directory)?;
         }
@@ -138,6 +138,19 @@ mod tests {
             String::from_utf8(directives)?,
             expected,
             "emit modern cargo directive after validation"
+        );
+
+        let mut full = [];
+        let write_err = embedder
+            .embed_with(
+                std::path::Path::new("../../migrations"),
+                "app_second",
+                &mut full[..],
+            )
+            .expect_err("failed directive output");
+        assert!(
+            matches!(write_err, Error::BuildScript(_)),
+            "report directive write failures separately from filesystem access: {write_err}"
         );
         Ok(())
     }

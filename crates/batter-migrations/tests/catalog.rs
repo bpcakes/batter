@@ -59,11 +59,14 @@ fn overlapping_publication_is_retryable_but_abandoned_history_is_corrupt() -> an
         "publisher still holds the directory during load"
     );
     assert!(
-        matches!(Catalog::archived(root), Err(Error::InventoryChanged)),
+        matches!(ArchivedCatalog::load(root), Err(Error::InventoryChanged)),
         "publisher still holds the directory during archived load"
     );
     assert!(
-        matches!(before.reload(root), Err(Error::InventoryChanged)),
+        matches!(
+            before.load_reusing_packs(root),
+            Err(Error::InventoryChanged)
+        ),
         "publisher still holds the directory during reload"
     );
     drop(directory);

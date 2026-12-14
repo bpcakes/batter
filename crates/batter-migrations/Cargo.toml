@@ -5,9 +5,13 @@ edition.workspace = true
 rust-version = "1.100.0"
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/batter-migrations"
 publish = ["crates-io"]
 description = "Resolve loose and archived SQLx migrations for build scripts and tooling"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 pack = ["dep:tempfile"]

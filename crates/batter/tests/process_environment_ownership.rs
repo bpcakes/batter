@@ -153,6 +153,7 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
         "crates/batter",
         "crates/batter-core",
         "crates/batter-migrations",
+        "crates/batter-cli",
         "crates/batter-axum",
         "crates/batter-sqlx",
         "crates/batter-otlp",

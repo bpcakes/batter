@@ -1,10 +1,8 @@
-use crate::archive::Inventory;
+use crate::archive::{Inventory, Pack, load_packs};
 use crate::directory::Directory;
 use crate::error::Result;
-use crate::file::{FileMap, insert_file, verify_rollbacks};
+use crate::file::{Direction, File, FileMap, verify_rollbacks};
 use crate::source::BundleSource;
-use crate::{Catalog, Direction, File, Pack};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,39 +41,4 @@ impl ArchivedCatalog {
     pub fn packs(&self) -> &[Pack] {
         self.inventory.packs.as_slice()
     }
-}
-
-pub(crate) fn load_packs(
-    source: &(impl BundleSource + ?Sized),
-    previous: Option<&Catalog>,
-) -> Result<(Inventory, FileMap)> {
-    let inventory = Inventory::load(source)?;
-    let mut files = BTreeMap::new();
-    let shared = previous.map_or(0, |old| share_prefix(&mut files, old, &inventory));
-    for (index, pack) in inventory.packs.iter().enumerate() {
-        let bytes = pack.verified_bytes(source)?;
-        if index < shared {
-            continue;
-        }
-        for (name, sql) in pack.decode(&bytes)? {
-            insert_file(&mut files, name, sql, Some(pack.sha256.clone()))?;
-        }
-    }
-    Ok((inventory, files))
-}
-
-fn share_prefix(files: &mut FileMap, old: &Catalog, inventory: &Inventory) -> usize {
-    let shared: BTreeSet<_> = old
-        .packs()
-        .iter()
-        .zip(&inventory.packs)
-        .take_while(|(old, new)| old == new)
-        .map(|(pack, _)| pack.sha256())
-        .collect();
-    for (key, file) in &old.files {
-        if file.pack().is_some_and(|digest| shared.contains(digest)) {
-            files.insert(*key, Arc::clone(file));
-        }
-    }
-    shared.len()
 }

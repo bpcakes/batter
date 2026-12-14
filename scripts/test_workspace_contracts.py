@@ -41,6 +41,9 @@ class WorkspaceContractTests(unittest.TestCase):
             ("batter-test-support", dependency("batter-sqlx")),
             ("batter-migrations", dependency("batter-core")),
             ("batter-migrations", dependency("runledger-core", "build", True)),
+            ("batter-cli", dependency("batter-core")),
+            ("batter-cli", dependency("batter")),
+            ("batter-cli", dependency("batter-sqlx")),
             ("batter-outbound-http", dependency("batter-core")),
             ("runlimit-postgres", dependency("batter-sqlx")),
         ]:
@@ -52,6 +55,8 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertFalse(errors("runlimit-core", dependency("batter-core")))
         self.assertFalse(errors("batter-core", dependency("batter-test-support", "dev")))
         self.assertFalse(errors("batter-migrations", dependency("batter", "dev")))
+        self.assertFalse(errors("batter-cli", dependency("batter-migrations")))
+        self.assertFalse(errors("batter-cli", dependency("batter-core", "dev")))
         self.assertTrue(errors("batter", version="1.2.2"))
 
     def test_rewritten_mirrors_renames_and_digest_substitution_fail(self):

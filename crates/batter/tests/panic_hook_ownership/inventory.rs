@@ -1,4 +1,11 @@
-#![allow(dead_code, reason = "shared by two scans; each uses part of it")]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "shared by two scans; each uses part of it"
+)]
+
+#[path = "workspace.rs"]
+mod workspace;
 
 use std::{
     fs,
@@ -6,29 +13,9 @@ use std::{
 };
 
 use super::modules;
+pub(crate) use workspace::{members, rust_sources, workspace_root};
 
 pub(crate) const EXTERNAL_SOURCES: [&str; 2] = ["consumers", "runlimit/smoke"];
-
-pub(crate) fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
-
-pub(crate) fn members(root: &Path) -> Vec<String> {
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    let start = manifest.find("members = [").expect("workspace members") + "members = [".len();
-    let end = start
-        + manifest[start..]
-            .find(']')
-            .expect("end of workspace members");
-    manifest[start..end]
-        .split(',')
-        .map(|member| member.trim().trim_matches('"').to_owned())
-        .filter(|member| !member.is_empty())
-        .collect()
-}
 
 pub(crate) fn library_sources(root: &Path) -> Vec<PathBuf> {
     members(root)
@@ -37,22 +24,6 @@ pub(crate) fn library_sources(root: &Path) -> Vec<PathBuf> {
         .map(|member| root.join(member).join("src"))
         .filter(|source| source.join("lib.rs").is_file())
         .collect()
-}
-
-pub(crate) fn rust_sources(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            rust_sources(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let source = fs::read_to_string(&path).unwrap();
-            found.push((path, source));
-        }
-    }
 }
 
 pub(crate) fn production_sources(

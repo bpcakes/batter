@@ -246,3 +246,21 @@ fn every_batter_consuming_root_installs_the_redacting_hook_first() {
         );
     }
 }
+
+#[test]
+fn cli_and_core_panic_hooks_share_identical_implementation() {
+    let root = workspace_root();
+    let code_lines = |relative: &str| -> Vec<String> {
+        fs::read_to_string(root.join(relative))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("///"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        code_lines("crates/batter-cli/src/panic_hook.rs"),
+        code_lines("crates/batter-core/src/panic_hook.rs"),
+        "crates/batter-cli/src/panic_hook.rs drifted from crates/batter-core/src/panic_hook.rs"
+    );
+}

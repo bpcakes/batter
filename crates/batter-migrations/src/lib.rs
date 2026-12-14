@@ -22,11 +22,10 @@ pub use file::{Direction, File};
 pub use pack::PendingPack;
 pub use source::{BundleSource, EntryKind, SourceEntry};
 
-use archive::Inventory;
-use archived::load_packs;
+use archive::{Inventory, load_packs};
 use directory::Directory;
 use error::{IoResult, Result};
-use file::{FileMap, hex, insert_file, parse_name, verify_rollbacks};
+use file::{FileMap, insert_file, verify_rollbacks};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -84,11 +83,6 @@ impl Catalog {
         Self::resolve_source(source, Layout::Adopted, None, Consistency::Static)
     }
 
-    /// Resolve only the archived files so a version allocator can diagnose conflicting loose names.
-    pub fn archived(root: impl AsRef<Path>) -> Result<ArchivedCatalog> {
-        ArchivedCatalog::load(root)
-    }
-
     /// Read a pre-adoption release, ignoring regular non-SQL metadata but refusing history paths.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Plain, None)
@@ -99,14 +93,14 @@ impl Catalog {
         Self::resolve_source(source, Layout::Plain, None, Consistency::Static)
     }
 
-    /// Load another adopted snapshot, rechecking every digest and sharing the
-    /// validated SQL of identical packs with this catalog.
-    pub fn reload(&self, root: impl AsRef<Path>) -> Result<Self> {
+    /// Load an adopted bundle, rechecking every digest and reusing validated SQL
+    /// for identical leading packs already present in this catalog.
+    pub fn load_reusing_packs(&self, root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Adopted, Some(self))
     }
 
-    /// Load another adopted snapshot from a custom source, sharing verified pack members.
-    pub fn reload_from(&self, source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+    /// Load an adopted bundle from a custom source, reusing verified leading packs.
+    pub fn load_from_reusing_packs(&self, source: &(impl BundleSource + ?Sized)) -> Result<Self> {
         Self::resolve_source(source, Layout::Adopted, Some(self), Consistency::Static)
     }
 
@@ -115,7 +109,12 @@ impl Catalog {
     }
 
     fn resolve(directory: &Directory<'_>, layout: Layout, previous: Option<&Self>) -> Result<Self> {
-        Self::resolve_source(directory, layout, previous, Consistency::RecheckInventory)
+        let consistency = if directory.is_locked() {
+            Consistency::Static
+        } else {
+            Consistency::RecheckInventory
+        };
+        Self::resolve_source(directory, layout, previous, consistency)
     }
 
     fn resolve_source(
@@ -125,7 +124,8 @@ impl Catalog {
         consistency: Consistency,
     ) -> Result<Self> {
         let mut catalog = if matches!(layout, Layout::Adopted) {
-            let (inventory, files) = load_packs(source, previous)?;
+            let (inventory, files) =
+                load_packs(source, previous.map(|old| (old.packs(), &old.files)))?;
             Self {
                 inventory: Some(inventory),
                 files,

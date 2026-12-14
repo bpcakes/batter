@@ -27,7 +27,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator =
     include!(concat!(env!("OUT_DIR"), "/application.rs"));
 ```
 
-5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` or `Catalog::archived` (`ArchivedCatalog`) for file identities, implement `BundleSource` for non-filesystem readers, or [export](../batter-cli/README.md) a temporary directory.
+5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` or `ArchivedCatalog::load` for file identities, implement `BundleSource` for non-filesystem readers, or [export](../batter-cli/README.md) a temporary directory.
 6. Verify fresh, already-current and upgrade databases before packing anything. Check SQLx descriptions, transaction markers and all ledger rows, including installation timestamps on rerun. Compare schema definitions and any separate managed-object state.
 
 Readers can share a bundle while a publisher stages its changes. If the publisher holds the directory lock or the inventory changes during resolution, the reader returns `Error::InventoryChanged`. Reload the catalog after the pack finishes. Inspect other errors before retrying.

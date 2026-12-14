@@ -1,5 +1,6 @@
+use crate::Error;
 use crate::error::Result;
-use crate::{Error, parse_name};
+use crate::file::parse_name;
 use std::collections::BTreeMap;
 use std::io::{Read, Take};
 

@@ -164,3 +164,63 @@ fn pack_handles_literal_glob_paths_and_rejects_symlinked_parents() {
         );
     }
 }
+
+#[test]
+fn non_utf8_history_entry_fails_for_empty_inventories_and_plain_bundles() {
+    let dir = repo();
+    let root = dir.path();
+    let sql = git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"SELECT 1;");
+    let stray = git_with_stdin(root, &["hash-object", "-w", "--stdin"], b"stray");
+    let empty_inv = git_with_stdin(
+        root,
+        &["hash-object", "-w", "--stdin"],
+        br#"{"format":1,"packs":[]}"#,
+    );
+
+    let mut bad_history_input = format!("100644 blob {stray}\t").into_bytes();
+    bad_history_input.extend_from_slice(&[0xff, b'\0']);
+    let bad_history_tree = git_with_stdin(root, &["mktree", "-z"], &bad_history_input);
+
+    let adopted_mig_tree = git_with_stdin(
+        root,
+        &["mktree"],
+        format!(
+            "100644 blob {sql}\t1_init.sql\n100644 blob {empty_inv}\thistory.json\n040000 tree {bad_history_tree}\thistory\n"
+        )
+        .as_bytes(),
+    );
+    let adopted_root_tree = git_with_stdin(
+        root,
+        &["mktree"],
+        format!("040000 tree {adopted_mig_tree}\tmigrations\n").as_bytes(),
+    );
+    let adopted_commit = git(root, &["commit-tree", &adopted_root_tree, "-m", "bad hist"]);
+    rejected(
+        root,
+        &["verify", "--at", adopted_commit.trim()],
+        "non-UTF-8 filename",
+    );
+    rejected(
+        root,
+        &["list", "--archived", "--at", adopted_commit.trim()],
+        "non-UTF-8 filename",
+    );
+
+    let plain_mig_tree = git_with_stdin(
+        root,
+        &["mktree"],
+        format!("100644 blob {sql}\t1_init.sql\n040000 tree {bad_history_tree}\thistory\n")
+            .as_bytes(),
+    );
+    let plain_root_tree = git_with_stdin(
+        root,
+        &["mktree"],
+        format!("040000 tree {plain_mig_tree}\tmigrations\n").as_bytes(),
+    );
+    let plain_commit = git(root, &["commit-tree", &plain_root_tree, "-m", "plain hist"]);
+    rejected(
+        root,
+        &["verify", "--at", plain_commit.trim()],
+        "unexpected history in plain bundle",
+    );
+}
