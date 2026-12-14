@@ -26,17 +26,6 @@ pub fn embed(root: impl AsRef<Path>, name: &str, out: impl AsRef<Path>) -> Resul
     let root = manifest.join(root);
     let out = out.as_ref().canonicalize().at(out.as_ref())?;
     let directory = out.join(format!("batter-{name}"));
-    // Cargo reuses OUT_DIR between builds, but a second use in this process
-    // would replace the first bundle before SQLx expands its macro.
-    if !OUTPUTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(directory.clone())
-    {
-        return Err(Error::Validation(format!(
-            "duplicate build output for bundle {name}"
-        )));
-    }
     println!("cargo:rerun-if-changed={}", root.display());
     let catalog = Catalog::load(root)?;
     let relative = pathdiff::diff_paths(&directory, manifest.canonicalize().at(&manifest)?)
@@ -48,6 +37,17 @@ pub fn embed(root: impl AsRef<Path>, name: &str, out: impl AsRef<Path>) -> Resul
     let path = relative
         .to_str()
         .ok_or_else(|| Error::Validation("non-UTF-8 build output path".into()))?;
+    // Cargo reuses OUT_DIR between builds, but a second use in this process
+    // would replace the first bundle before SQLx expands its macro.
+    if !OUTPUTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(directory.clone())
+    {
+        return Err(Error::Validation(format!(
+            "duplicate build output for bundle {name}"
+        )));
+    }
     if directory.try_exists().at(&directory)? {
         fs::remove_dir_all(&directory).at(&directory)?;
     }

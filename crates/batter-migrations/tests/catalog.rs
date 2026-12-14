@@ -178,17 +178,19 @@ fn rejects_linked_roots_with_trailing_separators() {
 
     Catalog::init(&target).expect("init real bundle");
     let out = tempdir().expect("create build output");
-    for root in &spellings {
+    for (index, root) in spellings.iter().enumerate() {
         assert!(
             Catalog::load(root).is_err(),
             "reject adopted linked root {}",
             root.display()
         );
+        let name = format!("linked_{index}");
         assert!(
-            embed(root, "linked", out.path()).is_err(),
+            matches!(embed(root, &name, out.path()), Err(Error::Validation(_))),
             "refuse embed on linked root {}",
             root.display()
         );
+        embed(&target, &name, out.path()).expect("invalid input must leave the name available");
     }
 }
 
