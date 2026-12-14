@@ -5,28 +5,9 @@ use sqlx::{
 };
 use std::sync::Arc;
 
-/// A pool with one immutable declared session profile and mandatory reset hooks.
-/// No arbitrary-pool constructor or replaceable setup callback is supported.
-///
-/// The endpoint must keep each SQLx connection on one PostgreSQL backend
-/// session for its lifetime. Use a direct connection or session pooling.
-/// With transaction or statement pooling, setup, verification and subsequent
-/// work can run on different backends. Pool hooks cannot establish affinity.
-///
-/// All three hooks are owned here. A session is reset and verified when it
-/// connects and again before idle admission, which also covers native
-/// `try_acquire`/`try_begin` paths that skip acquisition hooks; acquisition
-/// verifies that idle evidence and current permission to assume the effective
-/// role instead of repeating the reset. Declared custom settings also undergo a
-/// native assignment check with their current values before policy verification.
-/// A failed check discards the session.
-///
-/// Profiles describe session policy, not endpoint identity or permanent grants.
-/// Native SQL remains an escape hatch, not a sandbox or atomic outcome guarantee.
-/// Use the same owner's [`Self::profile`] for profiled owned transactions.
-///
-/// Construct with [`crate::pool_in`] to publish pool closure before access.
-/// Standalone native ownership is explicit in [`crate::low_level`].
+/// Pool enforcing an immutable `PgSessionProfile` across connect, idle-release, and acquire
+/// hooks. Requires direct connections or session pooling (not transaction/statement pooling).
+/// Construct via [`crate::pool_in`] or [`crate::low_level`].
 #[derive(Clone)]
 pub struct PgProfiledPool {
     pool: PgPool,

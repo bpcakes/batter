@@ -1,49 +1,17 @@
-//! Response fields from `draft-ietf-httpapi-ratelimit-headers-11`.
-//!
-//! This revision is dated 23 May 2026 and expired on 24 November 2026. The
-//! current revision is [`draft_12`](crate::draft_12), which new code selects.
-//! This module stays selectable, encoding exactly what it encoded before, so an
-//! application whose clients parse `-11` fields can move them to `-12` as a
-//! staged rollout rather than in one deploy. Its removal is a recorded
-//! follow-up; the runlimit CHANGELOG announces it.
-//!
-//! The draft defines `RateLimit-Policy` for stable quota policy metadata and
-//! `RateLimit` for the service limit currently available to a client. Both are
-//! HTTP Structured Field lists whose members identify policies with String
-//! items:
-//!
-//! | Field | Member | Parameters (`-11` sections) |
-//! | --- | --- | --- |
-//! | `RateLimit-Policy` | `"name";q=N;w=S` | `q` quota (3.1.1), `w` window (3.1.3) |
-//! | `RateLimit` | `"name";r=N;t=S` | `r` available quota (4.1.1), `t` effective window (4.1.2) |
-//!
-//! `-12` renames `r` to `a` and reports only what a decision states exactly;
-//! see [`draft_12`](crate::draft_12). Policy-name validation, the integer
-//! range and [`EncodingError`] are shared with every draft module at the
-//! crate root, and [`QuotaState`] is this module's `RateLimit` input.
-//!
-//! This module emits one list member at a time. Applications remain
-//! responsible for selecting policies, combining multiple members when
-//! appropriate, and deciding whether to attach the fields to a response.
-//! Partition keys are intentionally unsupported so subject material cannot be
-//! exposed accidentally.
+//! `draft-ietf-httpapi-ratelimit-headers-11` (`RateLimit-Policy` and `RateLimit`) encoders.
+//! Deprecated in favor of [`draft_12`](crate::draft_12); partition keys are omitted to avoid
+//! exposing subject material, and callers select policies and combine members.
 
 pub use crate::encoding::quota_policy;
 pub use crate::state::QuotaState;
 use crate::{EncodingError, HeaderField, encoding::Member};
 
-/// Encodes one `-11` `RateLimit` field.
-///
-/// The result has the form `"name";r=N;t=S`. An available quota uses the
-/// immediately available allowance and rounds its replenishment delay up to
-/// whole seconds. An exhausted quota uses `r=0` and rounds the backend's retry
-/// delay up in the same way. Neither creates a `Retry-After` field or chooses
-/// an HTTP status.
+/// Encodes one `-11` `RateLimit` field (`"name";r=N;t=S`), rounding delays up to seconds.
 ///
 /// # Errors
 ///
-/// Returns [`EncodingError`] when the public policy name is unsafe or a
-/// numeric value exceeds the Structured Field integer range.
+/// Does not emit `Retry-After` or choose a status; returns [`EncodingError`] when `name` is
+/// unsafe or a value exceeds the Structured Field integer range.
 pub fn service_limit(
     name: &str,
     state: impl Into<QuotaState>,

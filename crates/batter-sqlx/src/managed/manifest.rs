@@ -1,20 +1,8 @@
 use super::*;
 
-/// A validated, bounded set of managed objects, retirements and policy.
-///
-/// The ledger is an application-named relation, distinct from any SQLx
-/// migration ledger, that apply creates when absent and verification reads.
-/// Its exact shape is `identity text PRIMARY KEY`, `kind text`,
-/// `source_checksum bytea`, `rendered_checksum bytea`, `applied_at timestamptz`
-/// and `release_revision bigint`, all `NOT NULL`. The manifest row carries the
-/// revision; object rows carry zero. A legacy ledger without the release column
-/// is upgraded only when its recorded digest matches this manifest. Apply refuses
-/// any other shape, including a SQLx ledger. Entries and retirements are kept in
-/// sorted identity order, which is also apply's execution order within each
-/// phase.
-///
-/// There is no empty manifest: a set must declare at least one object or one
-/// retirement.
+/// Validated, non-empty set of managed objects, retirements, [`PublicExecute`] policy, and
+/// release revision, keyed by an application-named ledger distinct from SQLx's ledger.
+/// Entries and retirements are stored and executed in sorted identity order.
 ///
 /// ```
 /// use batter_sqlx::managed::{ManagedObjectError, ManagedObjectManifest, ManagedRevision, PublicExecute};
@@ -30,17 +18,12 @@ use super::*;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// A release revision cannot be omitted, including when migrating an old call:
-///
 /// ```compile_fail,E0061
 /// use batter_sqlx::managed::{ManagedObjectManifest, PublicExecute};
 /// use batter_sqlx::verification::QualifiedName;
 /// let ledger = QualifiedName::new("app", "managed_objects").unwrap();
 /// let _ = ManagedObjectManifest::new(ledger, PublicExecute::Revoke, [], []);
 /// ```
-///
-/// The policy has no default, so a manifest cannot silently leave new
-/// routines executable by `PUBLIC`:
 ///
 /// ```compile_fail,E0061
 /// use batter_sqlx::managed::{ManagedObjectManifest, ManagedRevision};
@@ -59,20 +42,9 @@ pub struct ManagedObjectManifest {
 }
 
 impl ManagedObjectManifest {
-    /// Validate a complete managed object set.
-    ///
-    /// Migration: `ManagedObjectManifest::new` now requires a `ManagedRevision`
-    /// before the ledger argument. No implicit revision is supplied: reused
-    /// revisions with different content and lower revisions are refused at apply.
-    ///
-    /// Inputs are consumed only up to the combined capacity of 10,000 objects
-    /// plus retirements. Sources may total at most 64 MiB. Collection stops at
-    /// the first object exceeding either bound, before consuming retirements.
-    ///
-    /// # Errors
-    /// Returns [`ManagedObjectError`] for an empty set, a SQLx-reserved or
-    /// temporary ledger, a temporary retirement, duplicate entries or
-    /// retirements, a retirement of a declared identity, or exceeded capacity.
+    /// Validate a non-empty manifest for `revision`, `ledger`, `policy`, entries, and
+    /// retirements (bounded to 10,000 items total and 64 MiB of source). Returns
+    /// [`ManagedObjectError`] on empty, invalid, duplicate, reserved-ledger, or over-limit input.
     pub fn new(
         revision: ManagedRevision,
         ledger: QualifiedName,

@@ -10,11 +10,8 @@ use crate::{
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-/// Owned, validated native configuration with no started tasks or database work.
-/// Construct with [`super::SupervisorBuilder::prepare`] and transfer it to the
-/// owner that will start and drive the runtime. Dropping this value never starts
-/// work. Application-owned handler constructors and destructors retain their own
-/// side effects; preparation does not execute handlers or observer callbacks.
+/// Validated, owned native configuration with no started tasks or database work. Construct
+/// via [`super::SupervisorBuilder::prepare`]; dropping it starts no runtime work.
 ///
 /// ```no_run
 /// # async fn example(pool: runledger_postgres::DbPool, config: runledger_runtime::config::JobsConfig) -> Result<(), runledger_runtime::RuntimeError> {
@@ -59,11 +56,8 @@ impl PreparedSupervisor {
         )
     }
 
-    /// Start the selected native loops on the runtime captured during preparation.
-    /// A lifecycle adapter should call this only after accepting ownership.
-    /// This starts tasks immediately; the returned supervisor must be driven to
-    /// settlement. Runtime death and arbitrary detached handler tasks are outside
-    /// native settlement guarantees.
+    /// Starts the selected loops immediately on the captured runtime; the returned supervisor
+    /// must be driven to settlement.
     pub fn start(self) -> Supervisor {
         let initialization = self.initialization();
         let Self {

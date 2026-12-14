@@ -33,6 +33,7 @@ use support::{
     decisions::key,
     key_in_capacity_shard,
     observer::{Event, RecordingObserver},
+    test_config,
 };
 use tokio::{sync::Barrier, time::sleep};
 
@@ -116,12 +117,6 @@ fn unique_policy(label: &str, limit: u64, window: Duration) -> FixedWindowPolicy
 
 fn test_limiter(pool: PgPool) -> PostgresLimiter {
     PostgresLimiter::new(pool, support::default_schema()).with_config(test_config())
-}
-
-fn test_config() -> PostgresConfig {
-    PostgresConfig::new()
-        .with_operation_timeout(Duration::from_secs(10))
-        .expect("test timeout is valid")
 }
 
 async fn capacity_row_count(pool: &PgPool, capacity_shard: i16) -> i64 {

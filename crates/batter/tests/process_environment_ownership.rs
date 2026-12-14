@@ -1,6 +1,4 @@
-//! Process-environment ownership, checked in source: no Batter library
-//! production source reads or mutates the process environment, or discovers a
-//! directory through it, outside the one declared seam.
+//! Checks that library code accesses the environment only through the declared interface.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 

@@ -45,6 +45,7 @@ pub fn context(ms: u64) -> OperationContext {
         .unwrap()
         .into_context()
 }
+#[cfg(feature = "memory")]
 pub fn memory() -> runlimit_memory::MemoryStore {
     runlimit_memory::MemoryStore::new(
         runlimit_memory::MemoryStoreConfig::new(100)

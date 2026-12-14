@@ -16,9 +16,8 @@ pub struct JobEnqueue<'a> {
     pub priority: Option<i32>,
     pub max_attempts: Option<i32>,
     pub timeout_seconds: Option<i32>,
-    /// For keyed enqueues, this value is part of the stored idempotency request
-    /// snapshot. Retries must pass the same scheduled time as the original
-    /// enqueue instead of recomputing a fresh timestamp.
+    /// Optional earliest eligible run time; keyed enqueue retries must reuse the exact
+    /// timestamp from the initial request.
     pub next_run_at: Option<DateTime<Utc>>,
     pub idempotency_key: Option<&'a str>,
     pub stage: Option<JobStage>,
@@ -47,12 +46,8 @@ pub enum JobEnqueueDisposition {
     Existing,
 }
 
-/// Stable job state returned from a transactional enqueue.
-///
-/// Keyed existing rows are held under a mutation-ready row lock until the
-/// caller's transaction ends, so `status` and `run_number` describe the row
-/// protected by that transaction rather than a later unlocked lookup. This
-/// lock composes with a later mutation of the same row in the transaction.
+/// Outcome of a transactional enqueue.
+/// Keyed existing rows remain row-locked for the remainder of the caller's transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobEnqueueOutcome {
     pub job_id: Uuid,
@@ -556,11 +551,8 @@ pub struct JobEnqueueIntentPromotionReport {
     pub inserted_jobs: u64,
     pub existing_jobs: u64,
     pub conflicted: u64,
-    /// Intents whose enabled definition became unavailable after selection.
-    ///
-    /// Missing, disabled, unsupported-version, and unregistered intent rows are
-    /// not eligible for a promotion pass and therefore are not counted here.
-    /// Monitor pending count and age for those populations.
+    /// Intents whose enabled definition became unavailable after selection; excludes
+    /// ineligible rows that were never selected for promotion.
     pub definition_became_unavailable: u64,
     pub retry_deferred: u64,
     pub total_promoted: u64,
@@ -578,10 +570,8 @@ impl JobEnqueueIntentPromotionReport {
     }
 }
 
-/// Exact global or tenant scope for job mutations and payload lookups.
-///
-/// This selects rows, not authorization. Applications must authorize the chosen
-/// scope. There is no admin wildcard: payload keys are unique only within a scope.
+/// Exact global or tenant scope for job mutations and payload lookups (no admin wildcard).
+/// Selects rows only; applications must authorize the chosen scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobScope {
     Global,
@@ -727,16 +717,8 @@ pub struct CompareAndRequeueJob<'a> {
 }
 
 impl<'a> CompareAndRequeueJob<'a> {
-    /// Builds a compare-and-requeue request from an observed terminal job.
-    ///
-    /// The job's exact tenant scope, identifier, status, and run number are
-    /// copied into the request so callers cannot accidentally turn a scoped
-    /// observation into a wildcard or lose the optimistic-concurrency fence.
-    ///
-    /// # Errors
-    /// Returns [`NonRequeueableJobStatusError`] unless the observation is
-    /// canceled or dead-lettered. Successful jobs require a separate replay
-    /// policy and pending or leased jobs are not recovery candidates.
+    /// Builds a compare-and-requeue request from an observed job's scope, ID, status, and run.
+    /// Returns [`NonRequeueableJobStatusError`] unless the job is canceled or dead-lettered.
     pub fn from_observed_job(
         observed: &JobQueueRecord,
         state_policy: JobRequeueStatePolicy,
@@ -770,9 +752,8 @@ pub enum CompareAndRequeueJobOutcome {
     ExpectationMismatch {
         actual: Box<JobQueueRecord>,
     },
-    /// Cancellation fenced a live handler, but its original lease window has
-    /// not passed yet. Retrying before `retry_after` could overlap the new run
-    /// with the canceled handler's external side effects.
+    /// Cancellation fenced a live handler whose lease has not expired; retrying before
+    /// `retry_after` risks overlapping external side effects.
     CancellationNotQuiesced {
         actual: Box<JobQueueRecord>,
         retry_after: DateTime<Utc>,

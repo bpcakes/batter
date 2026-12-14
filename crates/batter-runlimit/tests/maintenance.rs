@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
+mod support;
 use batter_core::{
     RegistrationError,
-    cleanup::CleanupBudget,
-    lifecycle::{Readiness, ShutdownBudget, ShutdownCause, Supervisor},
+    lifecycle::{Readiness, ShutdownCause},
     operation::OperationOwner,
     periodic::{
         PeriodicCompletion, PeriodicInitializationExpired, PeriodicReader, PeriodicShutdown,
@@ -28,6 +28,7 @@ use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
+use support::supervisor;
 
 use std::{
     convert::Infallible,
@@ -45,19 +46,6 @@ fn unconnected_schema() -> PostgresSchema {
 }
 
 const ROWS: NonZeroU32 = NonZeroU32::new(64).unwrap();
-
-fn supervisor() -> Supervisor {
-    let second = Duration::from_secs(1);
-    Supervisor::new(
-        ShutdownBudget::new(
-            second,
-            second,
-            second,
-            CleanupBudget::new(second, second, second).unwrap(),
-        )
-        .unwrap(),
-    )
-}
 
 fn maintenance(interval: Duration, startup: PeriodicStartup) -> ExpiryMaintenance {
     ExpiryMaintenance::new(interval, ROWS, startup, PeriodicShutdown::StopAtDrain).unwrap()

@@ -6,44 +6,10 @@ use super::{
 };
 use crate::Delay;
 
-/// Everything a backend retains about one subject under one attempt policy.
-///
-/// `T` is the backend's lease token, and equality with the live lease's token
-/// is the only fence [`Self::complete`] checks. A backend that fences
-/// completion outside this type, such as a database statement comparing its
-/// own token, decodes with `T = `[`StorageFenced`], which admits and settles
-/// but cannot complete, and owes the same token rule there.
-///
-/// # Backend obligations
-///
-/// A backend decodes its storage into this state, calls [`Self::admit`] or
-/// [`Self::complete`], and persists what the evaluation returns. It never
-/// re-derives expiry, the quiet-period reset, a denial or a delay. The
-/// transition is pure, so these remain the backend's and no type checks them:
-///
-/// - Time is a [`Duration`] since a backend-owned epoch, from one clock
-///   authority. The backend chooses what a regressing clock means: clamp its
-///   samples, as the memory backend does, or accept that an earlier sample
-///   re-evaluates the stored state at that earlier instant, as the PostgreSQL
-///   backend does with its server clock. The second choice has a visible
-///   cost wherever a denial or a stale completion left the stored state
-///   alone: a lease reported expired is live again before its deadline.
-/// - A token is never issued again for a subject while a receipt that carries
-///   it can still be presented, including after the subject's stored state
-///   was removed and created again. Telling a lease from the one before it is
-///   not enough: a counter that restarts with the stored state issues 1, 2, 1,
-///   and a late completion of the first lease then applies to the third. The
-///   memory backend numbers leases from one counter for the whole store that
-///   never restarts; the PostgreSQL backend generates a random token for each.
-/// - A completion is evaluated against the state its receipt was issued for.
-///   The rule above is per subject, so two subjects may hold equal tokens:
-///   the store, policy and subject come from the receipt itself, never from
-///   the caller beside it, unless the token alone tells all of them apart.
-/// - Transitions for one subject are serialized.
-/// - A state is evaluated only with the policy whose fingerprint keys it.
-///   Another policy would reinterpret the stored failure count and instants.
-/// - A granted lease or an applied completion is stored before its result is
-///   reported.
+/// Per-subject state under an attempt policy, parameterized by the backend lease token `T`
+/// (or [`StorageFenced`] when storage checks tokens itself). Backends must serialize
+/// transitions per subject, use one clock and matching policy fingerprint, never reuse a
+/// token while an old receipt may exist, and persist state changes before reporting.
 ///
 /// ```
 /// use std::time::Duration;
@@ -91,10 +57,6 @@ use crate::Delay;
 /// assert!(matches!(applied.released(), UnleasedAttempt::Failed(_)));
 /// ```
 ///
-/// The variants are the whole lifecycle. A lease has no retry time and a retry
-/// time has no lease, so neither can be stored beside the other, and a failure
-/// run cannot be empty:
-///
 /// ```compile_fail,E0308
 /// # use std::time::Duration;
 /// use runlimit_core::attempts::FailedAttempts;
@@ -113,10 +75,8 @@ pub enum AttemptState<T> {
     Failed(FailedAttempts),
 }
 
-/// One reservation and the failures that preceded it.
-///
-/// `Debug` omits the token: it is the value [`AttemptState::complete`] accepts,
-/// and a lease is printed whenever a state or a busy denial is.
+/// An active lease reservation and preceding failure count; `Debug` redacts the lease
+/// token so state and busy-denial formatting never leak it.
 ///
 /// ```
 /// # use std::time::Duration;
@@ -164,13 +124,8 @@ impl<T> AttemptLease<T> {
     }
 }
 
-/// Stands where a lease token would in a state decoded without one, because
-/// the backend's storage compares the token itself.
-///
-/// It is deliberately not [`Eq`], which [`AttemptState::complete`] requires.
-/// A unit token would equal itself and complete any live lease, a stale
-/// receipt's replacement included, so a completion that skipped the storage
-/// fence does not compile:
+/// Marker token for states decoded without a token because storage fences completion.
+/// Deliberately omits [`Eq`] so [`AttemptState::complete`] cannot be called directly.
 ///
 /// ```compile_fail,E0277
 /// # use std::time::Duration;
@@ -179,19 +134,11 @@ impl<T> AttemptLease<T> {
 ///     let _ = decoded.complete(policy, Duration::ZERO, &StorageFenced, AttemptOutcome::Success);
 /// }
 /// ```
-///
-/// Decoded states still compare, and [`AttemptState::admit`] and
-/// [`AttemptState::settle`] evaluate them as they do any other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StorageFenced;
 
-/// A nonzero run of consecutive failures and the delay it imposes.
-///
-/// `retry_at` is stored rather than derived because a backend persists it and
-/// an operator may move it. An instant at or before `last_failure` releases the
-/// subject without forgetting its failures. An instant after the quiet period
-/// ends cannot hold the subject longer: the failures clear there first, and a
-/// backoff denial reports the wait until then.
+/// Nonzero consecutive failure count and its stored `retry_at` deadline; failures still
+/// clear once the quiet period elapses after `last_failure`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FailedAttempts {
     failures: NonZeroU32,
@@ -233,13 +180,8 @@ impl FailedAttempts {
 }
 
 impl<T> AttemptState<T> {
-    /// Applies every transition that the passage of time alone causes, in the
-    /// one order that is correct: an expired lease first counts as a failure
-    /// at its deadline, and only then can the quiet period clear the failures.
-    ///
-    /// Settling is idempotent, and settling at an earlier instant first never
-    /// changes the result at a later one. The reverse does not hold: a state
-    /// settled past a deadline stays failed at an instant before it.
+    /// Idempotently applies time-only transitions at `now`: counts an expired lease as a
+    /// failure at its deadline, then clears failures if the quiet period has elapsed.
     #[must_use]
     pub fn settle(self, policy: &AttemptPolicy, now: Duration) -> Self {
         let failed = match self {
@@ -255,13 +197,8 @@ impl<T> AttemptState<T> {
         }
     }
 
-    /// Evaluates one admission at `now` without changing anything.
-    ///
-    /// A granted lease lasts the whole policy lease from `now`. Within one
-    /// lease of [`Duration::MAX`] that deadline is not representable, and a
-    /// subject that would be granted is refused with
-    /// [`AdmitEvaluation::DeadlineOverflow`] instead of a shortened or
-    /// already expired lease. Denials are unaffected there.
+    /// Purely evaluates admission at `now`, returning [`AdmitEvaluation::DeadlineOverflow`] if
+    /// an otherwise grantable lease deadline would exceed [`Duration::MAX`].
     pub fn admit(self, policy: &AttemptPolicy, now: Duration) -> AdmitEvaluation<T> {
         let unleased = match self.settle(policy, now) {
             Self::Clear => UnleasedAttempt::Clear,
@@ -288,14 +225,8 @@ impl<T> AttemptState<T> {
         }
     }
 
-    /// Evaluates the completion presented by `token` at `now`.
-    ///
-    /// The outcome applies only while `token` holds the live lease. A lease
-    /// that has expired by `now` has already failed, so its own token is stale.
-    ///
-    /// A token type is [`Eq`]: a token that could differ from itself, as a
-    /// floating-point `NaN` does, would leave its own live lease to expire as
-    /// a failure. [`StorageFenced`] is no token and cannot complete.
+    /// Evaluates completion for `token` at `now`; applies only if `token` matches an
+    /// unexpired live lease (requires `T: Eq` with reflexive equality).
     pub fn complete(
         self,
         policy: &AttemptPolicy,

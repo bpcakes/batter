@@ -1,15 +1,6 @@
-//! Adapter-facing retained quota facts for
-//! [`crate::low_level::operational_http_with_quota`].
-//!
-//! This is an observation capability, never authentication or quota authority.
-//! The quota operational middleware creates a fresh private record, replacing
-//! inbound records, and publishes it to the outermost Batter HTTP observer. A
-//! quota adapter takes the writer before invoking application code. The observer
-//! retains its own reader through response construction or drop even when the
-//! quota wrapper is nested inside another supported Batter HTTP wrapper.
-//! No caller callback runs from a destructor and no subject or error text fits
-//! this interface. Ordinary [`crate::low_level::operational_http`] allocates no quota
-//! record.
+//! Adapter-facing retained quota facts for [`crate::low_level::operational_http_with_quota`].
+//! Observation-only seam (never auth or quota authority) that replaces inbound records with
+//! a fresh private record and stores no subject or error text.
 
 use axum::extract::Request;
 use std::sync::{Arc, Mutex};
@@ -35,11 +26,8 @@ impl QuotaConsumption {
     }
 }
 
-/// Bounded quota facts, independent of the final HTTP status and work outcome.
-///
-/// Allowed always means consumed, and native denials always mean not consumed.
-/// Unresolved means a check started without an observed result; it does not
-/// establish that local work still runs after the response future was dropped.
+/// Bounded quota facts, independent of final HTTP status and work outcome.
+/// `Unresolved` means a check started without an observed result.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QuotaFacts {
     /// No backend check was started.
@@ -100,14 +88,9 @@ impl QuotaObservation {
     }
 }
 
-/// Sole writer taken by a supported quota adapter before application execution.
-///
-/// No public constructor or Clone implementation exists. The private request
-/// extension is removed when taken, and the shared record is permanently claimed.
-/// Cloning request metadata cannot duplicate or restore the writer capability.
-/// The adapter must finish with native truth after starting the check; this
-/// low-level observation seam does not itself enforce
-/// quota, supervise work, or validate an application-provided backend.
+/// Sole writer taken by a quota adapter before application execution; claiming it removes the
+/// private request extension once across all metadata clones. Observation-only: does not
+/// enforce quota, supervise work, or validate backend facts.
 ///
 /// ```
 /// use axum::extract::Request;
@@ -140,16 +123,12 @@ impl QuotaObservation {
 /// ```
 pub struct QuotaRecorder(QuotaObservation);
 
-/// A started quota check with one remaining terminal publication.
-///
-/// Dropping this writer leaves `Unresolved` for the response observer. It cannot
-/// be cloned, and [`finish`](Self::finish) consumes it so no later update is possible.
+/// A started quota check with one remaining terminal publication via [`finish`](Self::finish).
+/// Dropping without finishing records `Unresolved`.
 pub struct StartedQuotaRecorder(QuotaObservation);
 
-/// Terminal facts established by a completed native quota check.
-///
-/// Neither `NotChecked` nor `Unresolved` can be submitted as a terminal fact.
-/// This type carries the adapter's assertion; it cannot verify native truth.
+/// Terminal facts asserted by a completed native quota check (excludes `NotChecked` and
+/// `Unresolved`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotaTerminalFacts {
     /// Native quota consumption was confirmed.
@@ -181,10 +160,7 @@ impl From<QuotaTerminalFacts> for QuotaFacts {
 
 impl QuotaRecorder {
     /// Claim the private writer at most once across all clones of request metadata.
-    ///
-    /// Removes the request's private extension. Returns None without the opt-in
-    /// middleware or if any clone already claimed this record, even if that
-    /// writer has since been dropped. Cloning metadata grants no new authority.
+    /// Returns `None` without the quota middleware or if any clone already claimed the record.
     pub fn take(request: &mut Request) -> Option<Self> {
         let observation = request.extensions_mut().remove::<QuotaObservation>()?;
         {
@@ -207,10 +183,8 @@ impl QuotaRecorder {
 }
 
 impl StartedQuotaRecorder {
-    /// Retain a completed native fact even if later HTTP work times out.
-    ///
-    /// Consumes the only writer. A later nonterminal update cannot be expressed.
-    /// This does not prove that the adapter's fact matches the native result.
+    /// Record a completed native quota fact, retained even if later HTTP work times out.
+    /// Consumes the writer so no further update is possible.
     pub fn finish(self, facts: QuotaTerminalFacts) {
         crate::lock(&self.0.0).facts = facts.into();
     }

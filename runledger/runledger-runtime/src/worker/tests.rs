@@ -3,6 +3,7 @@ mod worker_fixture;
 use self::worker_fixture::{persisted_job, worker_config};
 
 use crate::test_jobs::{queued_job, register_jobs};
+use crate::test_leases::expire_job_lease;
 use std::future::pending;
 use std::sync::{
     Arc, Mutex,
@@ -621,21 +622,6 @@ impl JobLifecycleObserver for CommitCheckingSucceededObserver {
             .expect("committed status lock should not be poisoned") = Some(status);
         self.checked.notify_one();
     }
-}
-
-struct RetryDelayOverrideObservation {
-    status: JobStatus,
-    next_run_at: DateTime<Utc>,
-    retry_event_delay_ms: Option<i64>,
-    retry_event_requested_retry_at: Option<DateTime<Utc>>,
-    retry_event_count: usize,
-    failed_event_error_code: Option<String>,
-    attempt_outcome: Option<String>,
-    attempt_retry_delay_ms: Option<i32>,
-    default_retry_delay_ms: i32,
-    db_now_before: DateTime<Utc>,
-    db_now_after: DateTime<Utc>,
-    runs: usize,
 }
 
 async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {

@@ -236,14 +236,8 @@ pub async fn get_job_definition_by_type(
     row.map(JobDefinitionRow::into_record).transpose()
 }
 
-/// Updates mutable operator-owned fields on a job definition.
-///
-/// Returns `Ok(None)` when no definition exists for `job_type`.
-///
-/// # Errors
-/// Returns an error if a transaction cannot be opened or committed, if
-/// PostgreSQL rejects the update, or if disabling the definition would leave an
-/// active schedule referencing this job type.
+/// Updates mutable operator-owned fields on a job definition, returning `None` if absent.
+/// Fails if disabling the definition leaves an active schedule referencing this job type.
 pub async fn update_job_definition(
     pool: &DbPool,
     job_type: JobType<'_>,

@@ -23,40 +23,9 @@ const ROLLBACK_MATERIALIZE_DUE_SCHEDULE_SAVEPOINT_SQL: &str =
 const RELEASE_MATERIALIZE_DUE_SCHEDULE_SAVEPOINT_SQL: &str =
     "RELEASE SAVEPOINT materialize_due_schedule";
 
-/// Runs cron schedule materialization until shutdown is requested.
-///
-/// Each pass claims up to [`JobsConfig::claim_batch_size`] due schedules in one
-/// transaction, materializes each into a job and advances its next UTC fire
-/// cursor. A committed pass that claimed a whole batch is followed by another
-/// pass after a yield and a shutdown check, so a backlog drains without waiting
-/// for the poll interval. Every schedule such a pass committed now fires after
-/// that pass's clock, so the next pass claims other rows. After a smaller pass
-/// the loop waits for shutdown or until the earliest active fire, but at least
-/// 500 ms and at most [`JobsConfig::schedule_poll_interval`]; the cap bounds how
-/// late a schedule written by another process is noticed. A failed pass, or a
-/// failed read of the earliest fire, waits the whole poll interval. Individual
-/// materialization failures are logged and deferred for 30 seconds so one bad
-/// schedule does not permanently starve other due schedules.
-///
-/// When the first fire after a claimed cursor is already due, the scheduler
-/// has lagged by at least one cron period: after downtime, behind a backlog, or
-/// whenever passes run late. One missed fire is materialized with its original
-/// `scheduled_for` metadata and the cursor is then coalesced to the first future
-/// fire after the scheduler's current clock. The occurrences in between are
-/// dropped, not replayed; a warning names the schedule and counts them, capped
-/// at 1000. This bounds catch-up instead of replaying every missed cron tick.
-/// The next cursor is computed from the jittered fire time, so a
-/// `max_jitter_seconds` window at least as large as the gap between cron
-/// occurrences can also skip occurrences.
-///
-/// Shutdown is requested by sending `true` on `shutdown` or by dropping the
-/// watch sender. The signal is checked between passes; a pass already running
-/// is completed, not cancelled. This function returns
-/// [`RuntimeLoopExit::Shutdown`] after the shutdown signal is observed.
-///
-/// This lower-level loop remains public for custom runtime orchestration.
-/// Prefer [`crate::Supervisor`] for ordinary worker processes so scheduler,
-/// worker, and reaper tasks are started, monitored, and shut down together.
+/// Materializes due cron schedules until `shutdown` signals (`true` or dropped sender),
+/// returning [`RuntimeLoopExit::Shutdown`]. Coalesces missed ticks; prefer
+/// [`crate::Supervisor`] for ordinary worker processes.
 pub async fn run_scheduler_loop(
     pool: runledger_postgres::DbPool,
     config: JobsConfig,

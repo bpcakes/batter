@@ -1,6 +1,4 @@
-//! Small test utilities, not an alternate database harness or mocking framework.
-//! PostgreSQL provisioning remains owned by postgres-test-harness.
-//! The workspace targets Unix backends. Windows is unsupported and not planned.
+//! Small Unix-only test utilities for scripted results and body/cleanup error combination.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -31,10 +29,8 @@ pub enum TestFailure<E, C> {
     },
 }
 
-/// Combine results AFTER driving both body and cleanup to completion.
-///
-/// This function cannot make teardown run after a panic or cancellation.
-/// Capture those at an appropriate task boundary when the test needs it.
+/// Combine results after driving both body and cleanup to completion.
+/// Does not guarantee cleanup after a panic or cancellation.
 pub fn finish<T, E, C>(body: Result<T, E>, cleanup: Result<(), C>) -> Result<T, TestFailure<E, C>> {
     match (body, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
@@ -64,9 +60,7 @@ struct ScriptState<T, E> {
 }
 
 /// Deterministic, concurrency-safe scripted results with shared call counts.
-///
-/// A synchronous primitive: the application fake adds any needed async delay.
-/// It never repeats the last result and never fabricates a success.
+/// Never repeats the last result or fabricates a success.
 pub struct Script<T, E> {
     state: Arc<ScriptState<T, E>>,
 }

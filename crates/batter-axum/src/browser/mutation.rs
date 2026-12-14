@@ -4,13 +4,8 @@ use std::{error::Error, fmt};
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
-/// One exact custom browser-request marker.
-///
-/// The configured value is deliberately absent from accessors and Debug output.
-/// An accepted name can be set by browser script and is not CORS-safelisted,
-/// but that does not prove the browser received it from script: user agents can
-/// attach other non-safelisted request fields themselves. [`MutationPolicy`]
-/// therefore always pairs a custom marker with strict same-origin Fetch Metadata.
+/// Exact custom browser-request marker; its value is hidden from accessors and `Debug` output.
+/// [`MutationPolicy`] always pairs custom markers with strict same-origin Fetch Metadata.
 ///
 /// ```
 /// use axum::http::{HeaderName, HeaderValue};
@@ -33,15 +28,8 @@ pub struct RequiredHeader {
 }
 
 impl RequiredHeader {
-    /// Construct an exact non-safelisted, script-settable request header.
-    ///
-    /// CORS-safelisted names and browser-forbidden names cannot serve as a
-    /// custom mutation marker. The expected value must use printable ASCII,
-    /// contain no tabs, and have no surrounding spaces so Fetch normalization
-    /// cannot change it before the request reaches the adapter. Construction
-    /// alone does not prove that a browser received the field from script or
-    /// performed a preflight; [`MutationPolicy`] supplies the independent
-    /// strict same-origin check.
+    /// Construct a non-safelisted, script-settable request header marker. Rejects CORS-safelisted
+    /// or browser-forbidden names and values with non-printable ASCII, tabs, or edge spaces.
     pub fn new(name: HeaderName, value: HeaderValue) -> Result<Self, RequiredHeaderError> {
         if is_cors_safelisted_name(&name) {
             return Err(RequiredHeaderError::CorsSafelistedName);
@@ -127,13 +115,8 @@ pub enum FetchSitePolicy {
     RequireSameOrigin,
 }
 
-/// A non-empty collection of exact browser mutation signals.
-///
-/// At least an exact configured Origin or an exact custom header is always
-/// required. A custom header automatically installs strict same-origin Fetch
-/// Metadata and cannot weaken an already configured Fetch Metadata check. Every
-/// configured check is ANDed. Passing this policy is neither authentication nor
-/// a complete CSRF guarantee, and non-browser clients can forge browser fields.
+/// Non-empty conjunction of browser mutation checks (requiring an exact `Origin` or custom
+/// header). Custom headers enforce strict same-origin Fetch Metadata; not an auth substitute.
 #[derive(Clone, Debug)]
 #[must_use = "retain the configured policy; a discarded result keeps the previous signals"]
 pub struct MutationPolicy {
@@ -154,12 +137,8 @@ impl MutationPolicy {
         }
     }
 
-    /// Start a policy requiring one matching custom field and strict Fetch Metadata.
-    ///
-    /// Exactly one `Sec-Fetch-Site: same-origin` field is automatic. A caller
-    /// cannot replace it with the weaker [`FetchSitePolicy::RejectCrossSite`].
-    /// Missing Fetch Metadata fails closed, so the mutation URL must be
-    /// potentially trustworthy and the supported browser must emit the field.
+    /// Start a policy requiring one matching custom header and strict `Sec-Fetch-Site: same-origin`
+    /// (cannot be weakened to [`FetchSitePolicy::RejectCrossSite`]; missing Fetch Metadata fails).
     pub fn required_header(header: RequiredHeader) -> Self {
         Self {
             origin: None,
@@ -177,14 +156,8 @@ impl MutationPolicy {
         Ok(self)
     }
 
-    /// Add an exact custom-header requirement and enforce strict Fetch Metadata.
-    ///
-    /// Duplicate custom-header configuration is rejected. Any existing
-    /// [`FetchSitePolicy::RejectCrossSite`] check is strengthened to
-    /// [`FetchSitePolicy::RequireSameOrigin`]; a custom marker can never weaken
-    /// strict Fetch Metadata or serve as the only cross-site defense. Missing
-    /// Fetch Metadata fails closed, including on non-trustworthy URLs and in
-    /// clients that do not emit the field.
+    /// Add a custom-header check and upgrade [`FetchSitePolicy::RejectCrossSite`] to
+    /// [`FetchSitePolicy::RequireSameOrigin`]; rejects duplicates and missing Fetch Metadata.
     pub fn and_required_header(
         mut self,
         header: RequiredHeader,

@@ -1,48 +1,6 @@
-//! Exact-role grant requirements for this Runledger schema version.
-//!
-//! Runledger owns its SQL and migrations. This module reads the statements of
-//! this source version and publishes the matching object, column and privilege
-//! requirements as a [`GrantFragment`], so an application composes one
-//! [`batter_sqlx::verification::ExactRoleManifest`] and uses the same compiled
-//! value for exact-role verification and inert `GRANT` rendering.
-//!
-//! The requirements describe operations, not installed schema. A fragment is not
-//! evidence that the migrations are applied, that a remote effect occurred, or
-//! that the application's authorization policy is correct, and rendering grants
-//! cannot remove privileges a role already holds.
-//!
-//! # Authority these requirements really carry
-//!
-//! * PostgreSQL requires `UPDATE` on at least one column for a locking `SELECT`,
-//!   including `FOR KEY SHARE` and `FOR NO KEY UPDATE`. The `UPDATE(id)`
-//!   declarations on `job_enqueue_intents` and `job_queue` exist only to take
-//!   those locks, and nothing in PostgreSQL restricts them to locking: they are
-//!   ordinary primary-key mutation authority usable by arbitrary SQL. An
-//!   immutability trigger that prevents it is application-owned.
-//! * `job_enqueue_intents.enqueue_request` holds the submitted request. A
-//!   column-restricted fragment bounds which columns a login reads; it is not a
-//!   payload-secrecy, row-level or tenant-isolation claim.
-//! * Required `UPDATE` and `DELETE` privileges remain arbitrary SQL authority
-//!   over those rows. [`RunledgerOperation::DirectJobExecution`] needs `DELETE`
-//!   on `job_attempts` so an unstarted claim can be released, and no general
-//!   history-protection claim follows from the narrower column lists.
-//! * [`RunledgerOperation::SchemaSnapshot`] needs relation-level `SELECT`
-//!   because `LOCK TABLE ... IN ACCESS SHARE MODE` checks relation privileges
-//!   rather than column privileges. It is a separate selection, never a hidden
-//!   prerequisite of intent submission.
-//! * Catalog synchronization and scheduled dispatch take table locks stronger
-//!   than `ACCESS SHARE` on `job_definitions` and `job_schedules`. PostgreSQL
-//!   checks those against relation-level `UPDATE`, `DELETE`, `TRUNCATE` or
-//!   `MAINTAIN`, never column privileges, so the requirement is relation-level
-//!   `MAINTAIN`: it admits the lock without widening data mutation to every
-//!   column. `MAINTAIN` is still real authority, including `VACUUM`, `ANALYZE`,
-//!   `REINDEX` and `CLUSTER` on those relations.
-//! * Job cancellation is outside the supported direct-job contract. The
-//!   installed release trigger's cancellation branch marks a resource claim with
-//!   `release_after` instead of deleting it, and that write is deliberately not
-//!   required here.
-//! * Installed trigger ownership and body safety stay application prerequisites.
-//!   Native trigger functions need no serving `EXECUTE`, so none is declared.
+//! Exact-role [`GrantFragment`] requirements published for this Runledger schema version.
+//! Describes required SQL privileges per operation, not applied migrations or tenant isolation.
+//! Row-locking `SELECT` and `MAINTAIN` grants still confer underlying SQL mutation authority.
 
 mod inventory;
 
@@ -88,15 +46,9 @@ impl From<ManifestError> for RunledgerGrantError {
     }
 }
 
-/// Build the additive grant requirements for an explicit operation selection.
-///
-/// The returned fragment declares only objects. The application's
-/// current-database declaration, discovery scope and defaults, role ceilings and
-/// ownership guard stay on its own manifest, and the supplied
-/// [`FragmentObjectPolicy`] carries its schema, PUBLIC-delivery, row-type and
-/// ownership choices. Overlapping selections are normalized by the manifest
-/// compiler, so a worker that also promotes intents renders one deterministic
-/// grant plan.
+/// Builds an additive [`GrantFragment`] for the selected Runledger operations.
+/// Returns [`RunledgerGrantError::EmptySelection`] on an empty selection or
+/// [`RunledgerGrantError::Declaration`] if declarations exceed the manifest bound.
 ///
 /// ```
 /// use batter_sqlx::verification::{
@@ -119,11 +71,6 @@ impl From<ManifestError> for RunledgerGrantError {
 /// assert!(!rendered.contains("job_queue"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-///
-/// # Errors
-/// Returns [`RunledgerGrantError::EmptySelection`] for an empty selection, or
-/// [`RunledgerGrantError::Declaration`] when the declarations cannot be
-/// expressed within the manifest's declaration bound.
 pub fn grant_fragment(
     policy: &FragmentObjectPolicy,
     operations: impl IntoIterator<Item = RunledgerOperation>,

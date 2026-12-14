@@ -2,17 +2,8 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use std::fmt;
 
-/// What one send established. Every variant is local evidence about this
-/// attempt, never a statement about what the provider did.
-///
-/// The enum is exhaustive: a new variant would be a breaking change, so a
-/// `match` over it needs no wildcard arm that could silently absorb one.
-///
-/// Only this package produces the two outcomes that prove nothing was sent:
-/// [`NotStarted`] and [`NotDispatched`] have no public constructor, so code
-/// that wraps an exchange cannot turn an interruption into proof that a request
-/// was unsent. A wrapper that loses an exchange may build
-/// `Exchange::Unknown(..)`, the conservative outcome.
+/// Local transport evidence for a single send attempt, never proof of provider state.
+/// Only this crate constructs [`NotStarted`] and [`NotDispatched`].
 ///
 /// ```compile_fail,E0451
 /// use batter_outbound_http::{Exchange, NotStarted, StartRefusal};
@@ -25,10 +16,8 @@ pub enum Exchange {
     NotStarted(NotStarted),
     /// Connection establishment failed, so this attempt wrote no request bytes.
     NotDispatched(NotDispatched),
-    /// The request may have reached the peer, and no response head that the
-    /// HTTP client accepted arrived. The request may also still reach the peer
-    /// after this outcome is returned, so reconciliation must tolerate a late
-    /// arrival.
+    /// The request may have reached the peer (or still arrive later) without an accepted
+    /// response head; reconciliation must tolerate late arrival.
     Unknown(UnknownReason),
     /// A response head arrived. Its status may come from an intermediary, so
     /// this does not show that the provider processed the request.
@@ -36,14 +25,8 @@ pub enum Exchange {
 }
 
 impl Exchange {
-    /// `true` only for [`Exchange::NotStarted`] and [`Exchange::NotDispatched`],
-    /// the outcomes proving that this attempt wrote no request bytes.
-    ///
-    /// It says nothing about earlier attempts or other requests in the same
-    /// operation. A [`StartRefusal`] stands for the deadline or context it was
-    /// given and returns without yielding, so sending again with the same
-    /// deadline or a cancelled context returns it again at once: retry a
-    /// [`ConnectFailure`] only, with a backoff and a fresh budget check.
+    /// `true` only for [`Exchange::NotStarted`] and [`Exchange::NotDispatched`], proving this
+    /// attempt wrote no bytes; it says nothing about prior attempts.
     pub fn proves_unsent(&self) -> bool {
         matches!(self, Self::NotStarted(_) | Self::NotDispatched(_))
     }
@@ -93,10 +76,8 @@ impl NotStarted {
     }
 }
 
-/// Evidence that connection establishment failed before any request byte of
-/// this attempt was written.
-///
-/// Only this package constructs it, and it is not `Clone`.
+/// Evidence that connection setup failed before any request byte of this attempt was
+/// written. Crate-constructed only and not `Clone`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotDispatched {
     failure: ConnectFailure,
@@ -126,13 +107,9 @@ pub enum StartRefusal {
 /// How connection establishment failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectFailure {
-    /// The [`crate::ConnectTimeout`] elapsed (tested for a stalled TLS
-    /// handshake). An operating-system connect timeout is classified the same
-    /// way by source inspection, not by a test.
+    /// The [`crate::ConnectTimeout`] or OS connect timeout elapsed during connection setup.
     TimedOut,
-    /// The TCP connection or the TLS handshake failed (both tested). A DNS
-    /// resolution failure and an HTTP/1 setup failure are classified the same
-    /// way by source inspection, not by a test.
+    /// DNS resolution, TCP connection, TLS handshake, or HTTP/1 setup failed.
     Failed,
 }
 
@@ -143,12 +120,8 @@ pub enum UnknownReason {
     Deadline,
     /// The operation context was cancelled after handoff (`operation` feature).
     Cancelled,
-    /// The connection failed after the request was handed to it, the peer
-    /// closed it without a complete response head, or the HTTP client rejected
-    /// the head that arrived (for example a malformed head, which is tested, or
-    /// too many headers or a conflicting `Content-Length`, source-inspected). By
-    /// source inspection, even an unwritten request that fails after handoff
-    /// is conservatively unknown. No error-kind inference grants unsent proof.
+    /// The connection failed, closed before a complete response head, or delivered an
+    /// unaccepted head after handoff; conservatively treated as unknown even if unwritten.
     Transport,
 }
 
@@ -196,15 +169,9 @@ impl fmt::Debug for Response {
 /// The result of reading a response body under the exchange's limit and
 /// deadline.
 pub enum Body {
-    /// The body as received, within the [`crate::ResponseLimit`], after
-    /// HTTP/1.1 chunked framing is removed. A response with neither
-    /// `Content-Length` nor chunked framing ends when the peer closes the
-    /// connection, so its truncation cannot be detected.
-    ///
-    /// This package zeroes the body's allocation when the last clone or slice
-    /// of these [`Bytes`] is released. A copy made from them, including through
-    /// `Vec::from` or `BytesMut::from`, is the caller's to wipe. See
-    /// [Response-body storage](crate#response-body-storage).
+    /// Received body within [`crate::ResponseLimit`], with chunked framing removed (close-
+    /// delimited bodies cannot detect truncation). The crate zeroes the underlying buffer
+    /// when the last [`Bytes`] handle drops; copies made by the caller are not wiped.
     Complete(Bytes),
     /// The declared or streamed length exceeded the [`crate::ResponseLimit`].
     TooLarge,
