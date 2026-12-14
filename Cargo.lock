@@ -299,6 +299,7 @@ dependencies = [
  "batter-test-support",
  "chrono",
  "futures-util",
+ "proc-macro2",
  "runlimit-axum",
  "runlimit-core",
  "runlimit-http",

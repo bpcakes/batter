@@ -7,9 +7,12 @@ mod inventory;
 #[path = "panic_hook_ownership/modules.rs"]
 mod modules;
 
+use proc_macro2::TokenTree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use syn::{Expr, LitStr, Macro, Token, UseRename, punctuated::Punctuated, visit::Visit};
+use syn::ext::IdentExt;
+use syn::parse::{ParseStream, Parser};
+use syn::{LitStr, Macro, Token, UseRename, punctuated::Punctuated, visit::Visit};
 
 #[derive(Default)]
 struct Macros {
@@ -17,19 +20,31 @@ struct Macros {
     calls: Vec<Macro>,
 }
 
+// Macro arms can mix arbitrary tokens with calls. Walking groups leaves literals intact.
+fn nested_calls(input: ParseStream<'_>) -> syn::Result<Vec<Macro>> {
+    let mut calls = Vec::new();
+    while !input.is_empty() {
+        if input.peek(syn::Ident) && input.peek2(Token![!]) && input.fork().parse::<Macro>().is_ok()
+        {
+            calls.push(input.parse()?);
+        } else if let TokenTree::Group(group) = input.parse()? {
+            calls.extend(nested_calls.parse2(group.stream())?);
+        }
+    }
+    Ok(calls)
+}
+
 impl<'ast> Visit<'ast> for Macros {
     fn visit_use_rename(&mut self, rename: &'ast UseRename) {
-        if rename.ident == "migrate" {
-            self.aliases.insert(rename.rename.to_string());
+        if rename.ident.unraw() == "migrate" {
+            self.aliases.insert(rename.rename.unraw().to_string());
         }
     }
 
     fn visit_macro(&mut self, call: &'ast Macro) {
         self.calls.push(call.clone());
-        if let Ok(args) = call.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
-            for arg in args {
-                self.visit_expr(&arg);
-            }
+        for nested in call.parse_body_with(nested_calls).expect("macro body") {
+            self.visit_macro(&nested);
         }
     }
 }
@@ -39,7 +54,7 @@ fn direct_bundles(source: &str) -> Vec<PathBuf> {
     macros.visit_file(&syn::parse_file(source).expect("valid Rust source"));
     let mut paths = Vec::new();
     for call in macros.calls {
-        let name = &call.path.segments.last().expect("macro path").ident;
+        let name = call.path.segments.last().expect("macro path").ident.unraw();
         if name != "migrate" && !macros.aliases.contains(&name.to_string()) {
             continue;
         }
@@ -100,11 +115,23 @@ fn rust_syntax_distinguishes_calls_from_text() {
             apply![r#"../../migrations"#];
             ::sqlx::migrate! { "other" }
             assert!(migrate!());
+            macro_rules! wrap {
+                () => {{ sqlx::r#migrate!("wrapped") }};
+            }
+            register!(schema => [apply!("registered")]);
         }
     "##;
     assert_eq!(
         direct_bundles(source),
-        ["./migrations", "../../migrations", "other", "migrations"].map(PathBuf::from),
+        [
+            "./migrations",
+            "../../migrations",
+            "other",
+            "migrations",
+            "wrapped",
+            "registered"
+        ]
+        .map(PathBuf::from),
         "check real calls including aliases and nested expressions"
     );
 }
