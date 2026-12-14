@@ -1,11 +1,14 @@
 //! Catalog invariants and SQLx parity.
 
-use batter_migrations::{Catalog, Direction, Error, PendingPack, embed};
+#[cfg(feature = "pack")]
+use batter_migrations::Direction;
+use batter_migrations::{Catalog, Error, embed};
+#[cfg(feature = "pack")]
 use sqlx::migrate::MigrationSource;
 use std::fs;
-use std::path::Path;
 use tempfile::{TempDir, tempdir};
 
+#[cfg(feature = "pack")]
 const REV: &str = "1111111111111111111111111111111111111111";
 const SQL: &str = "-- no-transaction\r\nSELECT '☀';\r\n";
 
@@ -22,19 +25,7 @@ fn release() -> TempDir {
     dir
 }
 
-fn install(root: &Path, pending: PendingPack) {
-    fs::create_dir_all(root.join("history")).expect("create history");
-    fs::write(
-        root.join("history").join(pending.pack.filename()),
-        pending.bytes,
-    )
-    .expect("install archive");
-    fs::write(root.join("history.json"), pending.inventory).expect("install inventory");
-    for name in pending.names {
-        fs::remove_file(root.join(name)).expect("remove loose copy");
-    }
-}
-
+#[cfg(feature = "pack")]
 fn packed() -> TempDir {
     let source = release();
     let dir = source.path();
@@ -45,11 +36,12 @@ fn packed() -> TempDir {
     let change = before.prepare_pack(&old, REV).expect("prepare pack");
     let again = before.prepare_pack(&old, REV).expect("repeat pack");
     assert_eq!(
-        change.bytes, again.bytes,
-        "repeated packs must be deterministic"
+        change.pack(),
+        again.pack(),
+        "deterministic metadata and digest"
     );
-    assert_eq!(change.inventory, again.inventory, "inventories must match");
-    install(dir, change);
+    let published = change.publish(dir).expect("publish pack");
+    assert_eq!(&published, again.pack(), "publish the prepared pack");
     let after = Catalog::load(dir).expect("read packed directory");
     after
         .verify_repack(&before)
@@ -68,6 +60,7 @@ fn packed() -> TempDir {
     source
 }
 
+#[cfg(feature = "pack")]
 #[tokio::test]
 async fn sqlx_resolves_identical_migrations_after_export() {
     let original = release();
@@ -112,6 +105,7 @@ async fn sqlx_resolves_identical_migrations_after_export() {
     );
 }
 
+#[cfg(feature = "pack")]
 #[test]
 fn rejects_missing_corrupt_extra_or_replaced_history() {
     let dir = packed();
@@ -149,6 +143,7 @@ fn rejects_missing_corrupt_extra_or_replaced_history() {
     );
 }
 
+#[cfg(feature = "pack")]
 #[test]
 fn validates_names_directions_utf8_and_cross_source_collisions() {
     for name in [
@@ -243,6 +238,7 @@ fn bundle_case_alias_is_rejected_before_touching_output() -> std::io::Result<()>
     Ok(())
 }
 
+#[cfg(feature = "pack")]
 #[test]
 fn release_must_match_exact_live_files() {
     let dir = release();
@@ -297,6 +293,7 @@ fn rejects_links() {
     );
 }
 
+#[cfg(feature = "pack")]
 #[test]
 fn rejects_valid_pack_substituted_under_original_digest() {
     let dir = packed();
@@ -306,22 +303,29 @@ fn rejects_valid_pack_substituted_under_original_digest() {
 
     let other = release();
     fs::write(other.path().join("10_coffee.sql"), "SELECT 99;\n").expect("edit replacement");
-    let replacement = Catalog::plain(other.path()).expect("read replacement");
+    Catalog::init(other.path()).expect("adopt replacement");
+    let replacement = Catalog::load(other.path()).expect("read replacement");
     let alternate = replacement
         .prepare_pack(&replacement, REV)
-        .expect("prepare canonical replacement pack");
+        .expect("prepare canonical replacement pack")
+        .publish(other.path())
+        .expect("publish replacement");
     assert_eq!(
-        alternate.pack.files(),
+        alternate.files(),
         original.packs()[0].files(),
         "keep identical member count"
     );
     assert_ne!(
-        alternate.pack.sha256(),
+        alternate.sha256(),
         original.packs()[0].sha256(),
         "produce distinct digest"
     );
 
-    fs::write(&pack, alternate.bytes).expect("substitute valid canonical pack");
+    fs::copy(
+        other.path().join("history").join(alternate.filename()),
+        &pack,
+    )
+    .expect("substitute valid canonical pack");
     let error = Catalog::load(root).expect_err("reject substituted pack");
     assert!(
         matches!(error, Error::DigestMismatch(_)),

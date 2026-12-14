@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
     format: u32,
@@ -31,18 +31,6 @@ pub struct Pack {
     pub(super) revision: String,
     pub(super) sha256: String,
     pub(super) files: usize,
-}
-
-/// An inventory update to publish before removing the selected loose files.
-pub struct PendingPack {
-    /// Metadata for the new archive.
-    pub pack: Pack,
-    /// Compressed tar stream.
-    pub bytes: Vec<u8>,
-    /// Complete replacement for history.json.
-    pub inventory: Vec<u8>,
-    /// Loose files represented by the new archive.
-    pub names: BTreeSet<String>,
 }
 
 impl Inventory {
@@ -106,45 +94,6 @@ impl Inventory {
         bytes.push(b'\n');
         Ok(bytes)
     }
-
-    pub(super) fn append(
-        &self,
-        revision: &str,
-        entries: BTreeMap<&str, &[u8]>,
-    ) -> Result<PendingPack> {
-        if !valid_revision(revision) {
-            return Err(Error::Validation(
-                "expected a full release commit hash".into(),
-            ));
-        }
-        if entries.is_empty() {
-            return Err(Error::Validation(format!(
-                "no loose migrations to pack at {revision}"
-            )));
-        }
-        let names: BTreeSet<_> = entries.keys().map(|name| (*name).to_owned()).collect();
-        let raw = format::encode(entries)?;
-        let bytes = zstd::bulk::compress(&raw, 19).map_err(Error::Archive)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(Error::CompressedLimit);
-        }
-        let pack = Pack {
-            revision: revision.to_owned(),
-            sha256: hex(&Sha256::digest(&bytes)),
-            files: names.len(),
-        };
-        let mut next = Self {
-            format: self.format,
-            packs: self.packs.clone(),
-        };
-        next.packs.push(pack.clone());
-        Ok(PendingPack {
-            pack,
-            bytes,
-            inventory: next.bytes()?,
-            names,
-        })
-    }
 }
 
 impl Pack {
@@ -203,6 +152,6 @@ fn is_digest(value: &str, length: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-fn valid_revision(value: &str) -> bool {
+pub(super) fn valid_revision(value: &str) -> bool {
     is_digest(value, 40) || is_digest(value, 64)
 }

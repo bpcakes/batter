@@ -10,6 +10,19 @@ pub enum Error {
     /// A concurrent publication invalidated the snapshot. Reload before retrying.
     #[error("migration inventory changed during resolution, retry")]
     InventoryChanged,
+    /// Only an adopted catalog can publish packs.
+    #[error("packing requires a catalog loaded with history.json")]
+    NotAdopted,
+    /// A moved loose file could not be safely discarded.
+    #[cfg(feature = "pack")]
+    #[error("packing stopped, recover the file at {}", path.display())]
+    Recovery {
+        /// Retained original or editor replacement.
+        path: PathBuf,
+        /// The verification or removal failure.
+        #[source]
+        source: Box<Error>,
+    },
     /// An invalid input, layout, or release comparison.
     #[error("{0}")]
     Validation(String),

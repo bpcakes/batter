@@ -13,13 +13,7 @@ fn pack_finishing_between_inventory_and_loose_scan_cannot_hide_sql() -> anyhow::
     let mut reader = Catalog::archived(root)?;
     let mut interrupted = Catalog::archived(root)?;
 
-    fs::create_dir(root.join("history"))?;
-    fs::write(
-        root.join("history").join(change.pack.filename()),
-        change.bytes,
-    )?;
-    fs::write(root.join("history.json"), change.inventory)?;
-    fs::remove_file(loose)?;
+    change.publish(root)?;
 
     let error = reader
         .read_loose(root, Layout::Adopted)

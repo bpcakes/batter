@@ -30,6 +30,7 @@ fn header(name: &[u8], size: usize, kind: u8) -> Header {
     block
 }
 
+#[cfg(any(test, feature = "pack"))]
 pub(super) fn encode(entries: BTreeMap<&str, &[u8]>) -> Result<Vec<u8>> {
     fn append(raw: &mut Vec<u8>, name: &[u8], data: &[u8], kind: u8) -> Result<()> {
         let size = data.len() + usize::from(kind == b'L');

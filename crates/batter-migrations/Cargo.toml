@@ -8,7 +8,11 @@ repository.workspace = true
 description = "Resolve loose and archived SQLx migrations for build scripts and tooling"
 readme = "README.md"
 
+[features]
+pack = ["dep:tempfile"]
+
 [dependencies]
+tempfile = { version = "3.20", optional = true }
 thiserror.workspace = true
 pathdiff = "0.2.3"
 serde = { workspace = true, features = ["derive"] }

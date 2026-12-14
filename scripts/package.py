@@ -10,17 +10,16 @@ import stat
 import zipfile
 
 EXCLUDED_PARTS = {".git", "target", "__pycache__", ".venv"}
-EXCLUDED_PART_PREFIXES = (".batter-recovery-", ".batter-stage-")
 AGENT_TRANSIENT = {".cache", "runtime", "tmp", "state", "plans"}
 
 
-def excluded_part(name: str) -> bool:
-    return name in EXCLUDED_PARTS or name.startswith(EXCLUDED_PART_PREFIXES)
+def excluded_directory(name: str) -> bool:
+    return name in EXCLUDED_PARTS or name.startswith(".batter-")
 
 
 def eligible(path: Path, root: Path) -> bool:
     relative = path.relative_to(root)
-    if any(excluded_part(part) for part in relative.parts) or path.is_symlink() or not path.is_file():
+    if any(excluded_directory(part) for part in relative.parent.parts) or path.is_symlink() or not path.is_file():
         return False
     if len(relative.parts) > 1 and relative.parts[0] == ".agent":
         if relative.parts[1] in AGENT_TRANSIENT:
@@ -55,7 +54,7 @@ def source_files(root: Path, skip_top_level=frozenset()):
         relative = Path(directory).relative_to(root)
         names[:] = sorted(
             name for name in names
-            if not excluded_part(name)
+            if not excluded_directory(name)
             and not (relative.parts == (".agent",) and name in AGENT_TRANSIENT)
             and not (not relative.parts and name in skip_top_level))
         for name in sorted(files):

@@ -4,12 +4,16 @@ mod archive;
 mod build;
 mod error;
 mod format;
-#[cfg(test)]
+#[cfg(feature = "pack")]
+mod pack;
+#[cfg(all(test, feature = "pack"))]
 mod tests;
 
-pub use archive::{Pack, PendingPack};
+pub use archive::Pack;
 pub use build::embed;
 pub use error::Error;
+#[cfg(feature = "pack")]
+pub use pack::PendingPack;
 
 use archive::Inventory;
 use error::{IoResult, Result};
@@ -321,30 +325,6 @@ impl Catalog {
             )));
         }
         Ok(file)
-    }
-
-    /// Select precisely the released files still loose, preserving complete reversible pairs.
-    pub fn prepare_pack(&self, release: &Self, revision: &str) -> Result<PendingPack> {
-        let mut entries = BTreeMap::new();
-        for released in release.files() {
-            let file = self.require(released)?;
-            if file.pack.is_some() {
-                continue;
-            }
-            if self.get(file.version, Direction::Down).is_some()
-                && release.get(file.version, Direction::Down).is_none()
-            {
-                return Err(Error::Validation(format!(
-                    "release splits reversible version {}",
-                    file.version
-                )));
-            }
-            entries.insert(file.name.as_str(), file.sql.as_bytes());
-        }
-        self.inventory
-            .as_ref()
-            .unwrap_or(&Inventory::default())
-            .append(revision, entries)
     }
 }
 
