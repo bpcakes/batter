@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 #[test]
 fn format_one_writer_matches_the_frozen_tar_streams() -> std::io::Result<()> {
     let mut packs = 0;
-    for pack in std::fs::read_dir("tests/consumer/fixtures/mixed/history")? {
+    for pack in std::fs::read_dir("tests/fixtures/mixed/history")? {
         let raw = zstd::decode_all(std::fs::File::open(pack?.path())?)?;
         let files = decode(raw.as_slice()).expect("format 1");
         let entries = files

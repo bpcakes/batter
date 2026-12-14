@@ -1,10 +1,8 @@
 //! Compare compiled history with the consumer's original flat SQLx source.
 
-use sqlx::migrate::{MigrationSource, Migrator};
+use batter_migrations_consumer::{MIXED, OTHER};
+use sqlx::migrate::MigrationSource;
 use std::fs;
-
-static MIXED: Migrator = include!(concat!(env!("OUT_DIR"), "/mixed.rs"));
-static OTHER: Migrator = include!(concat!(env!("OUT_DIR"), "/other.rs"));
 
 #[tokio::test]
 async fn compiled_pack_matches_the_original_sqlx_source() {

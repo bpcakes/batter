@@ -6,17 +6,11 @@ rust-version = "1.100.0"
 license.workspace = true
 publish = false
 
-[[test]]
-name = "compiled"
-path = "compiled.rs"
-
 [build-dependencies]
 batter-migrations.workspace = true
 
-[dev-dependencies]
+[dependencies]
 sqlx = { workspace = true, features = ["migrate", "macros", "runtime-tokio", "postgres"] }
-tempfile = "3"
-tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]
 workspace = true

@@ -433,6 +433,7 @@ name = "batter-migrations"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "batter-migrations-consumer",
  "pathdiff",
  "serde",
  "serde_json",
@@ -451,8 +452,6 @@ version = "0.0.1"
 dependencies = [
  "batter-migrations",
  "sqlx",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
