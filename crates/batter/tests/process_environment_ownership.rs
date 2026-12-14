@@ -17,7 +17,9 @@ use std::{
 
 use inventory::{executable_roots, members, production_sources, workspace_root};
 
-const DECLARED_SEAMS: [(&str, usize); 2] = [
+const DECLARED_SEAMS: [(&str, usize); 3] = [
+    // SQLx resolves build-script output against Cargo's per-consumer manifest directory.
+    ("crates/batter-migrations/src/build.rs", 1),
     ("crates/batter-otlp/src/lib.rs", 1),
     ("crates/batter-sqlx/src/test_support/plan.rs", 1),
 ];
@@ -152,6 +154,7 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
     for package in [
         "crates/batter",
         "crates/batter-core",
+        "crates/batter-migrations",
         "crates/batter-axum",
         "crates/batter-sqlx",
         "crates/batter-otlp",
