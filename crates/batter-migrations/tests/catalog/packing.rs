@@ -40,6 +40,30 @@ fn packed() -> TempDir {
     source
 }
 
+#[cfg(unix)]
+#[test]
+fn publication_rejects_linked_roots_before_resolving_or_staging() -> anyhow::Result<()> {
+    let dir = packed();
+    let catalog = Catalog::load(dir.path())?;
+    let workspace = tempdir()?;
+    let target = workspace.path().join("empty");
+    let link = workspace.path().join("migrations");
+    let dangling = workspace.path().join("dangling");
+    fs::create_dir(&target)?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    std::os::unix::fs::symlink(workspace.path().join("missing"), &dangling)?;
+    for root in [link.clone(), link.join(""), link.join("."), dangling] {
+        let pending = catalog.prepare_pack(&catalog, &"2".repeat(40))?;
+        let result = pending.publish(&root);
+        assert!(
+            matches!(result, Err(Error::Validation(_))),
+            "reject {} before resolving the link or staging a missing pack: {result:?}",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sqlx_resolves_identical_migrations_after_export() {
     let original = release();

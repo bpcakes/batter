@@ -90,6 +90,7 @@ impl PendingPack<'_> {
     /// On interruption, inspect the bundle and any sibling recovery directory before retrying.
     pub fn publish(self, root: impl AsRef<Path>) -> Result<Pack> {
         let root = root.as_ref();
+        Directory::validate_root(root)?;
         let physical = root.canonicalize().at(root)?;
         let parent = physical
             .parent()

@@ -11,11 +11,16 @@ pub(super) struct Directory<'a> {
 }
 
 impl<'a> Directory<'a> {
-    fn open(root: &'a Path) -> Result<Self> {
+    pub(super) fn validate_root(root: &Path) -> Result<()> {
         let normalized: PathBuf = root.components().collect();
         if !fs::symlink_metadata(&normalized).at(root)?.is_dir() {
             return Err(Error::Validation("expected a migration directory".into()));
         }
+        Ok(())
+    }
+
+    fn open(root: &'a Path) -> Result<Self> {
+        Self::validate_root(root)?;
         Ok(Self {
             root,
             handle: File::open(root).at(root)?,
