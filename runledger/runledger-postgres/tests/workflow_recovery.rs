@@ -11,7 +11,7 @@ use runledger_postgres::jobs::{
     recover_workflow_run_tx, update_workflow_step_and_pending_job_payload_tx,
     upsert_job_definition_tx,
 };
-use runledger_postgres::{DbPool, Error, QueryErrorCategory};
+use runledger_postgres::{DbPool, Error, QueryError, QueryErrorCategory};
 use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
@@ -51,7 +51,8 @@ async fn register_definitions_with_defaults(
     tx.commit().await.expect("commit definition transaction");
 }
 
-async fn terminal_source_with_append_history(pool: &DbPool) -> (Uuid, Uuid, Value) {
+async fn terminal_source_with_append_history(pool: &DbPool) -> (Uuid, Uuid) {
+    register_definitions(pool).await;
     let metadata = json!({"source": "recovery-test"});
     let gate_payload = json!({"step": "gate"});
     let gate = WorkflowStepEnqueueBuilder::new_external(StepKey::new("gate"), &gate_payload)
@@ -128,32 +129,58 @@ async fn terminal_source_with_append_history(pool: &DbPool) -> (Uuid, Uuid, Valu
     .expect("cancel source");
     tx.commit().await.expect("commit cancellation");
 
-    let immutable_source = sqlx::query_scalar::<_, Value>(
-        "SELECT to_jsonb(wr)
-         FROM workflow_runs wr
-         WHERE id = $1",
+    (source.id, source_step.id)
+}
+
+async fn source_snapshot(pool: &DbPool, run_id: Uuid) -> Value {
+    sqlx::query_scalar("SELECT to_jsonb(wr) FROM workflow_runs wr WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(pool)
+        .await
+        .expect("snapshot source row")
+}
+
+fn full_replay<'a>(run_id: Uuid, key: &'a str, reason: &'a str) -> WorkflowRecoveryRequest<'a> {
+    WorkflowRecoveryRequest::new(run_id, key, WorkflowRecoveryMode::FullReplay, reason)
+}
+
+async fn assert_rejected(
+    pool: &DbPool,
+    request: WorkflowRecoveryRequest<'_>,
+    category: QueryErrorCategory,
+    code: &str,
+) -> QueryError {
+    let error = recover_workflow_run(pool, &request)
+        .await
+        .expect_err("reject invalid recovery");
+    let Error::QueryError(error) = error else {
+        panic!("expected {code}, got {error:?}");
+    };
+    assert_eq!(error.category(), category, "{}", request.request_key);
+    assert_eq!(error.code(), code, "{}", request.request_key);
+    error
+}
+
+async fn recovery_count(pool: &DbPool, request: &WorkflowRecoveryRequest<'_>) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM workflow_recoveries
+         WHERE source_run_id = $1 AND request_key = $2",
     )
-    .bind(source.id)
+    .bind(request.source_run_id)
+    .bind(request.request_key)
     .fetch_one(pool)
     .await
-    .expect("snapshot source row");
-    (source.id, source_step.id, immutable_source)
+    .expect("count recovery lineage")
 }
 
 #[tokio::test]
 async fn recovery_replays_canonical_enqueue_and_append_history_without_reopening_source() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_replay", 12).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, source_before) =
-        terminal_source_with_append_history(&pool).await;
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
+    let source_before = source_snapshot(&pool, source_run_id).await;
     register_definitions_with_defaults(&pool, 2, 9, 900, -100).await;
-    let request = WorkflowRecoveryRequest::new(
-        source_run_id,
-        "recover-once",
-        WorkflowRecoveryMode::FullReplay,
-        "provider state repaired",
-    )
-    .source_step_id(source_step_id);
+    let request = full_replay(source_run_id, "recover-once", "provider state repaired")
+        .source_step_id(source_step_id);
 
     let outcome = recover_workflow_run(&pool, &request)
         .await
@@ -184,29 +211,20 @@ async fn recovery_replays_canonical_enqueue_and_append_history_without_reopening
         .await
         .expect("list recovery steps");
     assert_eq!(steps.len(), 3);
-    let step_a = steps
-        .iter()
-        .find(|step| step.step_key.as_str() == "a")
-        .expect("recovered step a");
-    assert!(step_a.allow_handler_continuation);
-    assert_eq!(
-        step_a.execution_resource_key.as_deref(),
-        Some("provider-account:recovery")
-    );
-    assert_eq!(step_a.priority, Some(100));
-    assert_eq!(step_a.max_attempts, Some(3));
-    assert_eq!(step_a.timeout_seconds, Some(60));
-    let step_b = steps
-        .iter()
-        .find(|step| step.step_key.as_str() == "b")
-        .expect("recovered step b");
-    assert_eq!(
-        step_b.execution_resource_key.as_deref(),
-        Some("provider-account:recovery")
-    );
-    assert_eq!(step_b.priority, Some(100));
-    assert_eq!(step_b.max_attempts, Some(3));
-    assert_eq!(step_b.timeout_seconds, Some(60));
+    for key in ["a", "b"] {
+        let step = steps
+            .iter()
+            .find(|step| step.step_key.as_str() == key)
+            .unwrap_or_else(|| panic!("missing recovered step {key}"));
+        assert_eq!(step.allow_handler_continuation, key == "a");
+        assert_eq!(
+            step.execution_resource_key.as_deref(),
+            Some("provider-account:recovery")
+        );
+        assert_eq!(step.priority, Some(100));
+        assert_eq!(step.max_attempts, Some(3));
+        assert_eq!(step.timeout_seconds, Some(60));
+    }
     let dependencies = list_workflow_step_dependencies(&pool, None, outcome.run.id)
         .await
         .expect("list recovery dependencies");
@@ -242,16 +260,7 @@ async fn recovery_replays_canonical_enqueue_and_append_history_without_reopening
         .expect("load recovery active claim"),
         outcome.run.id
     );
-    let source_after = sqlx::query_scalar::<_, Value>(
-        "SELECT to_jsonb(wr)
-         FROM workflow_runs wr
-         WHERE id = $1",
-    )
-    .bind(source_run_id)
-    .fetch_one(&pool)
-    .await
-    .expect("reload source row");
-    assert_eq!(source_after, source_before);
+    assert_eq!(source_snapshot(&pool, source_run_id).await, source_before);
 
     let existing = recover_workflow_run(&pool, &request)
         .await
@@ -259,25 +268,14 @@ async fn recovery_replays_canonical_enqueue_and_append_history_without_reopening
     assert_eq!(existing.disposition, WorkflowRecoveryDisposition::Existing);
     assert_eq!(existing.run.id, outcome.run.id);
 
-    let conflict = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
-            source_run_id,
-            "recover-once",
-            WorkflowRecoveryMode::FullReplay,
-            "different reason",
-        )
-        .source_step_id(source_step_id),
+        full_replay(source_run_id, request.request_key, "different reason")
+            .source_step_id(source_step_id),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_request_conflict",
     )
-    .await
-    .expect_err("conflicting request key must fail");
-    match conflict {
-        Error::QueryError(error) => {
-            assert_eq!(error.category(), QueryErrorCategory::Conflict);
-            assert_eq!(error.code(), "workflow.recovery_request_conflict");
-        }
-        other => panic!("expected recovery conflict, got {other:?}"),
-    }
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -362,10 +360,9 @@ async fn recovery_uses_the_source_steps_latest_persisted_payload() {
 
     let recovered = recover_workflow_run(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        &full_replay(
             source.id,
             "recover-corrected-payload",
-            WorkflowRecoveryMode::FullReplay,
             "retain operator correction",
         )
         .source_step_id(persisted_source_step.id),
@@ -386,27 +383,20 @@ async fn recovery_uses_the_source_steps_latest_persisted_payload() {
 #[tokio::test]
 async fn concurrent_equal_recovery_requests_create_exactly_one_new_run() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_race", 24).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
+    let request = full_replay(source_run_id, "concurrent-recovery", "retry together")
+        .source_step_id(source_step_id);
     let barrier = Arc::new(Barrier::new(50));
     let mut tasks = Vec::new();
     for _ in 0..50 {
         let pool = pool.clone();
         let barrier = barrier.clone();
+        let request = request.clone();
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            recover_workflow_run(
-                &pool,
-                &WorkflowRecoveryRequest::new(
-                    source_run_id,
-                    "concurrent-recovery",
-                    WorkflowRecoveryMode::FullReplay,
-                    "retry together",
-                )
-                .source_step_id(source_step_id),
-            )
-            .await
-            .expect("concurrent recovery")
+            recover_workflow_run(&pool, &request)
+                .await
+                .expect("concurrent recovery")
         }));
     }
 
@@ -421,19 +411,7 @@ async fn concurrent_equal_recovery_requests_create_exactly_one_new_run() {
         assert_eq!(recovery_run_id, Some(outcome.run.id));
     }
     assert_eq!(inserted, 1);
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)
-             FROM workflow_recoveries
-             WHERE source_run_id = $1
-               AND request_key = 'concurrent-recovery'",
-        )
-        .bind(source_run_id)
-        .fetch_one(&pool)
-        .await
-        .expect("count lineage rows"),
-        1
-    );
+    assert_eq!(recovery_count(&pool, &request).await, 1);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -441,12 +419,10 @@ async fn concurrent_equal_recovery_requests_create_exactly_one_new_run() {
 #[tokio::test]
 async fn deleting_only_the_recovery_run_cannot_erase_request_idempotency() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_retention", 8).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
-    let request = WorkflowRecoveryRequest::new(
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
+    let request = full_replay(
         source_run_id,
         "retained-recovery-request",
-        WorkflowRecoveryMode::FullReplay,
         "preserve recovery request identity",
     )
     .source_step_id(source_step_id);
@@ -487,22 +463,17 @@ async fn oversized_recovery_request_key_is_rejected_before_storage() {
     let pool = DbPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
     pool.close().await;
     let oversized_request_key = "x".repeat(513);
-    let error = recover_workflow_run(
+    let error = assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             Uuid::from_u128(999),
             &oversized_request_key,
-            WorkflowRecoveryMode::FullReplay,
             "validate request key",
         ),
+        QueryErrorCategory::Validation,
+        "workflow.invalid_recovery_request_key",
     )
-    .await
-    .expect_err("oversized recovery request key must fail validation");
-    let Error::QueryError(error) = error else {
-        panic!("expected recovery request validation error");
-    };
-    assert_eq!(error.category(), QueryErrorCategory::Validation);
-    assert_eq!(error.code(), "workflow.invalid_recovery_request_key");
+    .await;
     assert!(error.source_arc().is_none());
 }
 
@@ -524,24 +495,13 @@ async fn legacy_source_without_canonical_snapshot_is_rejected() {
     .await
     .expect("insert legacy source");
 
-    let error = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
-            source_run_id,
-            "legacy-recovery",
-            WorkflowRecoveryMode::FullReplay,
-            "try legacy",
-        ),
+        full_replay(source_run_id, "legacy-recovery", "try legacy"),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_snapshot_missing",
     )
-    .await
-    .expect_err("legacy recovery must fail");
-    match error {
-        Error::QueryError(error) => {
-            assert_eq!(error.category(), QueryErrorCategory::Conflict);
-            assert_eq!(error.code(), "workflow.recovery_snapshot_missing");
-        }
-        other => panic!("expected missing snapshot conflict, got {other:?}"),
-    }
+    .await;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workflow_recoveries")
             .fetch_one(&pool)
@@ -557,8 +517,7 @@ async fn legacy_source_without_canonical_snapshot_is_rejected() {
 async fn recovery_fails_closed_on_unknown_snapshot_fields_and_mutation_kinds() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_fail_closed", 8).await;
     assert_postgres_18(&pool, "workflow recovery strict snapshot schema").await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
 
     let mutation_kind_error = sqlx::query(
         "UPDATE workflow_run_mutations
@@ -591,22 +550,18 @@ async fn recovery_fails_closed_on_unknown_snapshot_fields_and_mutation_kinds() {
     .await
     .expect("inject unknown canonical snapshot field");
 
-    let error = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             source_run_id,
             "reject-unknown-snapshot-field",
-            WorkflowRecoveryMode::FullReplay,
             "prove fail-closed recovery",
         )
         .source_step_id(source_step_id),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_snapshot_unsafe",
     )
-    .await
-    .expect_err("unknown recovery snapshot fields must fail closed");
-    let Error::QueryError(error) = error else {
-        panic!("expected unsafe recovery snapshot error");
-    };
-    assert_eq!(error.code(), "workflow.recovery_snapshot_unsafe");
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -614,8 +569,7 @@ async fn recovery_fails_closed_on_unknown_snapshot_fields_and_mutation_kinds() {
 #[tokio::test]
 async fn recovery_rejects_live_continuation_and_resource_setting_drift() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_setting_drift", 8).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
 
     sqlx::query(
         "UPDATE workflow_steps
@@ -627,25 +581,18 @@ async fn recovery_rejects_live_continuation_and_resource_setting_drift() {
     .execute(&pool)
     .await
     .expect("simulate continuation setting drift");
-    let continuation_error = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             source_run_id,
             "reject-continuation-drift",
-            WorkflowRecoveryMode::FullReplay,
             "prove continuation setting integrity",
         )
         .source_step_id(source_step_id),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_snapshot_unsafe",
     )
-    .await
-    .expect_err("recovery must reject continuation setting drift");
-    let Error::QueryError(continuation_error) = continuation_error else {
-        panic!("expected unsafe continuation setting snapshot error");
-    };
-    assert_eq!(
-        continuation_error.code(),
-        "workflow.recovery_snapshot_unsafe"
-    );
+    .await;
 
     sqlx::query(
         "UPDATE workflow_steps
@@ -658,22 +605,18 @@ async fn recovery_rejects_live_continuation_and_resource_setting_drift() {
     .execute(&pool)
     .await
     .expect("simulate execution resource setting drift");
-    let resource_error = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             source_run_id,
             "reject-resource-drift",
-            WorkflowRecoveryMode::FullReplay,
             "prove resource setting integrity",
         )
         .source_step_id(source_step_id),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_snapshot_unsafe",
     )
-    .await
-    .expect_err("recovery must reject execution resource setting drift");
-    let Error::QueryError(resource_error) = resource_error else {
-        panic!("expected unsafe resource setting snapshot error");
-    };
-    assert_eq!(resource_error.code(), "workflow.recovery_snapshot_unsafe");
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -681,12 +624,10 @@ async fn recovery_rejects_live_continuation_and_resource_setting_drift() {
 #[tokio::test]
 async fn recovery_rejects_non_read_committed_transactions_up_front() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_isolation_guard", 8).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
-    let request = WorkflowRecoveryRequest::new(
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
+    let request = full_replay(
         source_run_id,
         "reject-repeatable-read",
-        WorkflowRecoveryMode::FullReplay,
         "unsupported isolation must be explicit",
     )
     .source_step_id(source_step_id);
@@ -705,18 +646,7 @@ async fn recovery_rejects_non_read_committed_transactions_up_front() {
     assert_eq!(error.code(), "workflow.recovery_unsupported_isolation");
     tx.rollback().await.expect("rollback isolation test");
 
-    let recovery_count = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)
-         FROM workflow_recoveries
-         WHERE source_run_id = $1
-           AND request_key = $2",
-    )
-    .bind(source_run_id)
-    .bind(request.request_key)
-    .fetch_one(&pool)
-    .await
-    .expect("count recoveries after rejected isolation");
-    assert_eq!(recovery_count, 0);
+    assert_eq!(recovery_count(&pool, &request).await, 0);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -724,8 +654,7 @@ async fn recovery_rejects_non_read_committed_transactions_up_front() {
 #[tokio::test]
 async fn recovery_rejects_nonterminal_sources_foreign_steps_and_active_key_collisions() {
     let (pool, database) = setup_ephemeral_pool("workflow_recovery_rejections", 8).await;
-    register_definitions(&pool).await;
-    let (source_run_id, source_step_id, _) = terminal_source_with_append_history(&pool).await;
+    let (source_run_id, source_step_id) = terminal_source_with_append_history(&pool).await;
 
     let blocker_metadata = json!({"source": "active-key-blocker"});
     let blocker_payload = json!({"step": "blocker"});
@@ -757,61 +686,39 @@ async fn recovery_rejects_nonterminal_sources_foreign_steps_and_active_key_colli
         .expect("active-key blocker step")
         .id;
 
-    let nonterminal = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
-            blocker.id,
-            "reject-nonterminal",
-            WorkflowRecoveryMode::FullReplay,
-            "source is still running",
-        ),
+        full_replay(blocker.id, "reject-nonterminal", "source is still running"),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_source_not_terminal",
     )
-    .await
-    .expect_err("nonterminal recovery source must fail");
-    let Error::QueryError(nonterminal) = nonterminal else {
-        panic!("expected nonterminal recovery query error");
-    };
-    assert_eq!(nonterminal.code(), "workflow.recovery_source_not_terminal");
+    .await;
 
-    let foreign_step = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             source_run_id,
             "reject-foreign-step",
-            WorkflowRecoveryMode::FullReplay,
             "source step belongs to another run",
         )
         .source_step_id(blocker_step_id),
+        QueryErrorCategory::Validation,
+        "workflow.recovery_source_step_not_found",
     )
-    .await
-    .expect_err("foreign recovery source step must fail");
-    let Error::QueryError(foreign_step) = foreign_step else {
-        panic!("expected foreign source-step query error");
-    };
-    assert_eq!(
-        foreign_step.code(),
-        "workflow.recovery_source_step_not_found"
-    );
+    .await;
 
-    let active_collision = recover_workflow_run(
+    assert_rejected(
         &pool,
-        &WorkflowRecoveryRequest::new(
+        full_replay(
             source_run_id,
             "reject-active-collision",
-            WorkflowRecoveryMode::FullReplay,
             "active key is occupied",
         )
         .source_step_id(source_step_id),
+        QueryErrorCategory::Conflict,
+        "workflow.recovery_active_constraint",
     )
-    .await
-    .expect_err("occupied recovery active key must fail");
-    let Error::QueryError(active_collision) = active_collision else {
-        panic!("expected recovery active-key query error");
-    };
-    assert_eq!(
-        active_collision.code(),
-        "workflow.recovery_active_constraint"
-    );
+    .await;
 
     teardown_ephemeral_pool(pool, database).await;
 }
