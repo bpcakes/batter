@@ -1,0 +1,56 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+/// A migration catalog, archive, or build output failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// A concurrent publication invalidated the snapshot. Reload before retrying.
+    #[error("migration inventory changed during resolution, retry")]
+    InventoryChanged,
+    /// An invalid input, layout, or release comparison.
+    #[error("{0}")]
+    Validation(String),
+    /// The inventory or archive contents violate the storage contract.
+    #[error("{0}")]
+    Integrity(String),
+    /// The history inventory could not be decoded or serialized.
+    #[error("invalid history.json")]
+    Inventory(#[from] serde_json::Error),
+    /// A pack's compressed bytes do not match its inventory digest.
+    #[error("digest mismatch for {0}")]
+    DigestMismatch(String),
+    /// The compressed archive exceeds the format limit.
+    #[error("compressed pack exceeds 64 MiB")]
+    CompressedLimit,
+    /// The uncompressed tar stream exceeds the format limit.
+    #[error("expanded pack exceeds 64 MiB, select an earlier release")]
+    ExpandedLimit,
+    /// The in-memory archive stream could not be encoded or decoded.
+    #[error("invalid migration archive")]
+    Archive(#[source] io::Error),
+    /// A filesystem operation failed.
+    #[error("accessing {}", path.display())]
+    Io {
+        /// The affected file or directory.
+        path: PathBuf,
+        /// Underlying operating system error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+pub(crate) trait IoResult<T> {
+    fn at(self, path: impl AsRef<Path>) -> Result<T>;
+}
+
+impl<T> IoResult<T> for io::Result<T> {
+    fn at(self, path: impl AsRef<Path>) -> Result<T> {
+        self.map_err(|source| Error::Io {
+            path: path.as_ref().to_owned(),
+            source,
+        })
+    }
+}

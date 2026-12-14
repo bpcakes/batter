@@ -1,6 +1,6 @@
 //! Catalog invariants and SQLx parity.
 
-use batter_migrations::{Catalog, Direction, PendingPack, embed};
+use batter_migrations::{Catalog, Direction, Error, PendingPack, embed};
 use sqlx::migrate::MigrationSource;
 use std::fs;
 use std::path::Path;
@@ -74,7 +74,7 @@ async fn sqlx_resolves_identical_migrations_after_export() {
     fs::write(original.path().join("1_late.sql"), "SELECT 1;").unwrap();
     let dir = packed();
     let catalog = Catalog::load(dir.path()).unwrap();
-    let names: Vec<_> = catalog.files().map(|file| file.version).collect();
+    let names: Vec<_> = catalog.files().map(|file| file.version()).collect();
     assert_eq!(
         names,
         [1, 3, 3, 10, 20],
@@ -102,12 +102,12 @@ async fn sqlx_resolves_identical_migrations_after_export() {
         assert_eq!(old.no_tx, new.no_tx, "preserve transaction mode");
     }
     assert_eq!(
-        catalog.get(3, Direction::Up).unwrap().sql,
+        catalog.get(3, Direction::Up).unwrap().sql(),
         SQL,
         "preserve CRLF"
     );
     assert!(
-        catalog.get(3, Direction::Down).unwrap().pack.is_some(),
+        catalog.get(3, Direction::Down).unwrap().pack().is_some(),
         "pair stays packed"
     );
 }
@@ -311,20 +311,20 @@ fn rejects_valid_pack_substituted_under_original_digest() {
         .prepare_pack(&replacement, REV)
         .expect("prepare canonical replacement pack");
     assert_eq!(
-        alternate.pack.files,
-        original.packs()[0].files,
+        alternate.pack.files(),
+        original.packs()[0].files(),
         "keep identical member count"
     );
     assert_ne!(
-        alternate.pack.sha256,
-        original.packs()[0].sha256,
+        alternate.pack.sha256(),
+        original.packs()[0].sha256(),
         "produce distinct digest"
     );
 
     fs::write(&pack, alternate.bytes).expect("substitute valid canonical pack");
     let error = Catalog::load(root).expect_err("reject substituted pack");
     assert!(
-        error.to_string().contains("digest mismatch"),
+        matches!(error, Error::DigestMismatch(_)),
         "expected digest mismatch, got {error}"
     );
 }
@@ -376,4 +376,31 @@ fn rejects_linked_roots_with_trailing_separators() {
             root.display()
         );
     }
+}
+
+#[test]
+fn distinguishes_filesystem_inventory_and_layout_failures() -> std::io::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    let missing = root.join("absent");
+    assert!(
+        matches!(Catalog::load(&missing), Err(Error::Io {path, source})
+            if path == missing && source.kind() == std::io::ErrorKind::NotFound),
+        "retain the failed path and cause"
+    );
+    fs::write(root.join("history.json"), "{")?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Inventory(_))),
+        "invalid JSON"
+    );
+    fs::write(root.join("history.json"), r#"{"format":2,"packs":[]}"#)?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "unsupported format"
+    );
+    assert!(
+        matches!(Catalog::plain(root), Err(Error::Validation(_))),
+        "reserved path"
+    );
+    Ok(())
 }

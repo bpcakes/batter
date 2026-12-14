@@ -183,19 +183,19 @@ fn snapshot(path: &Path, revision: &str, mode: SnapshotMode) -> Result<Catalog> 
     result?;
     ensure!(status.success(), "git cat-file failed");
     match mode {
-        SnapshotMode::Archived => Catalog::archived(temp.path()),
+        SnapshotMode::Archived => Ok(Catalog::archived(temp.path())?),
         SnapshotMode::Adopted => {
             ensure!(
                 temp.path().join("history.json").try_exists()?,
                 "commit history.json before packing"
             );
-            Catalog::load(temp.path())
+            Ok(Catalog::load(temp.path())?)
         }
         SnapshotMode::Any => {
             if temp.path().join("history.json").try_exists()? {
-                Catalog::load(temp.path())
+                Ok(Catalog::load(temp.path())?)
             } else {
-                Catalog::plain(temp.path())
+                Ok(Catalog::plain(temp.path())?)
             }
         }
     }

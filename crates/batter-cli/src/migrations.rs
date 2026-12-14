@@ -71,7 +71,7 @@ impl Arguments {
             ensure!(self.at.is_none(), "--at is only for inspection");
         }
         if matches!(self.command, Action::Init) {
-            return Catalog::init(&self.dir);
+            return Ok(Catalog::init(&self.dir)?);
         }
         let archived = matches!(self.command, Action::List { archived: true, .. });
         let catalog = match (self.at.as_deref(), archived) {
@@ -87,8 +87,8 @@ impl Arguments {
                     .files()
                     .map(|file| {
                         json!({
-                            "name": file.name, "version": file.version, "direction": file.direction,
-                            "bytes": file.sql.len(), "sha384": file.checksum(), "pack": file.pack
+                            "name": file.name(), "version": file.version(), "direction": file.direction(),
+                            "bytes": file.sql().len(), "sha384": file.checksum(), "pack": file.pack()
                         })
                     })
                     .collect();
@@ -100,7 +100,7 @@ impl Arguments {
             }
             Action::List { json: false, .. } => {
                 for file in catalog.files() {
-                    writeln!(out, "{}", file.name)?;
+                    writeln!(out, "{}", file.name())?;
                 }
             }
             Action::Show { version, down, .. } => {
@@ -108,18 +108,18 @@ impl Arguments {
                 let file = catalog
                     .get(version, direction)
                     .with_context(|| format!("no {direction:?} file at version {version}"))?;
-                out.write_all(file.sql.as_bytes())?;
+                out.write_all(file.sql().as_bytes())?;
             }
             Action::Search { text, limit } => {
                 ensure!(!text.is_empty(), "expected non-empty search text");
                 let mut remaining = limit.unwrap_or(usize::MAX);
                 'files: for file in catalog.files() {
-                    for (n, line) in file.sql.lines().enumerate() {
+                    for (n, line) in file.sql().lines().enumerate() {
                         if remaining == 0 {
                             break 'files;
                         }
                         if line.contains(&text) {
-                            writeln!(out, "{}:{}:{line}", file.name, n + 1)?;
+                            writeln!(out, "{}:{}:{line}", file.name(), n + 1)?;
                             remaining -= 1;
                         }
                     }
@@ -136,8 +136,8 @@ impl Arguments {
                         .enumerate()
                         .skip(parent.packs().len())
                     {
-                        git::check_ancestor(&pack.revision, self.at.as_deref().unwrap_or("HEAD"))?;
-                        let release = git::catalog(&self.dir, &pack.revision)?;
+                        git::check_ancestor(pack.revision(), self.at.as_deref().unwrap_or("HEAD"))?;
+                        let release = git::catalog(&self.dir, pack.revision())?;
                         catalog.verify_release(index, &release)?;
                     }
                 }
@@ -185,9 +185,9 @@ fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()>
     fs::write(next.join("history.json"), &pending.inventory)?;
     for file in original
         .files()
-        .filter(|f| f.pack.is_none() && !pending.names.contains(&f.name))
+        .filter(|f| f.pack().is_none() && !pending.names.contains(f.name()))
     {
-        fs::write(next.join(&file.name), &file.sql)?;
+        fs::write(next.join(file.name()), file.sql())?;
     }
     Catalog::load(next)?.verify_repack(original)?;
     let live = Catalog::load(root)?;
@@ -202,7 +202,7 @@ fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()>
     // Publish the verified pack before removing any loose copy. Interrupted writes fail closed.
     fs::rename(next.join("history.json"), root.join("history.json"))?;
     retire_loose(root, recovery, original, pending)?;
-    Catalog::load(root)?.verify_repack(original)
+    Ok(Catalog::load(root)?.verify_repack(original)?)
 }
 
 fn retire_loose(
@@ -215,12 +215,12 @@ fn retire_loose(
     let recovery = recovery.keep();
     for file in original
         .files()
-        .filter(|file| pending.names.contains(&file.name))
+        .filter(|file| pending.names.contains(file.name()))
     {
-        let claimed = recovery.join(&file.name);
-        fs::rename(root.join(&file.name), &claimed)
-            .with_context(|| format!("moving {} to {}", file.name, claimed.display()))?;
-        discard_verified(&claimed, &file.sql).with_context(|| {
+        let claimed = recovery.join(file.name());
+        fs::rename(root.join(file.name()), &claimed)
+            .with_context(|| format!("moving {} to {}", file.name(), claimed.display()))?;
+        discard_verified(&claimed, file.sql()).with_context(|| {
             format!("packing stopped, recover the file at {}", claimed.display())
         })?;
     }
