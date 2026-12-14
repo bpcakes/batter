@@ -34,7 +34,6 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 enum Layout {
     Plain,
-    Initializing,
     Adopted,
 }
 
@@ -56,7 +55,7 @@ impl Catalog {
     pub fn init(root: impl AsRef<Path>) -> Result<()> {
         let root = root.as_ref();
         let directory = Directory::writer(root)?;
-        Self::resolve(&directory, Layout::Initializing, None)?;
+        Self::resolve(&directory, Layout::Plain, None)?;
         use std::io::Write;
         let bytes = Inventory::default().bytes()?;
         let path = root.join("history.json");
@@ -83,12 +82,12 @@ impl Catalog {
         Self::resolve_source(source, Layout::Adopted, None, Consistency::Static)
     }
 
-    /// Read a pre-adoption release, ignoring regular non-SQL metadata but refusing history paths.
+    /// Read a pre-adoption release, refusing history paths.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Plain, None)
     }
 
-    /// Read a pre-adoption release from a custom source, ignoring regular non-SQL metadata.
+    /// Read a pre-adoption release from a custom source, refusing history paths.
     pub fn plain_from(source: &(impl BundleSource + ?Sized)) -> Result<Self> {
         Self::resolve_source(source, Layout::Plain, None, Consistency::Static)
     }
@@ -136,7 +135,7 @@ impl Catalog {
                 files: BTreeMap::new(),
             }
         };
-        catalog.read_loose(source, layout, consistency)?;
+        catalog.read_loose(source, consistency)?;
         verify_rollbacks(&catalog.files)?;
         Ok(catalog)
     }
@@ -144,10 +143,9 @@ impl Catalog {
     fn read_loose(
         &mut self,
         source: &(impl BundleSource + ?Sized),
-        layout: Layout,
         consistency: Consistency,
     ) -> Result<()> {
-        let scan = self.scan_loose(source, layout);
+        let scan = self.scan_loose(source);
         // A pack can replace the inventory and retire loose files even during a failed scan.
         if matches!(consistency, Consistency::RecheckInventory)
             && let Some(before) = &self.inventory
@@ -158,7 +156,7 @@ impl Catalog {
         scan
     }
 
-    fn scan_loose(&mut self, source: &(impl BundleSource + ?Sized), layout: Layout) -> Result<()> {
+    fn scan_loose(&mut self, source: &(impl BundleSource + ?Sized)) -> Result<()> {
         for entry in source.root_entries()? {
             let name = entry.name;
             if matches!(name.as_str(), "history" | "history.json") {
@@ -174,10 +172,8 @@ impl Catalog {
                     "expected a regular file: {name}"
                 )));
             }
-            if matches!(name.as_str(), ".gitkeep" | ".DS_Store")
-                || name.ends_with(".md")
-                || (matches!(layout, Layout::Plain) && !name.ends_with(".sql"))
-            {
+            // SQLx skips these too; editors and Finder leave them beside the SQL being edited.
+            if !name.ends_with(".sql") {
                 continue;
             }
             let bytes = source.read_root_file(&name)?;

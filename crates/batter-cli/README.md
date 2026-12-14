@@ -11,7 +11,7 @@ fn main() -> std::process::ExitCode {
 
 ## Read the complete migration history
 
-Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Git commands accept absolute paths and paths relative to the current directory, including `../../migrations`, within the worktree. Paths through symlinks in the checkout are rejected. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. Legacy releases may contain regular non-SQL metadata alongside the migrations.
+Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Git commands accept absolute paths and paths relative to the current directory, including `../../migrations`, within the worktree. Paths through symlinks in the checkout are rejected. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. A bundle may contain regular non-SQL files alongside the migrations.
 
 ```sh
 batter migrations list

@@ -88,7 +88,11 @@ impl Inventory {
             Some(_) => return Err(Error::Integrity("expected history directory".into())),
         }
         for entry in source.history_entries()? {
-            if !(entry.kind == EntryKind::File && expected.remove(&entry.name)) {
+            let is_file = entry.kind == EntryKind::File;
+            if is_file && matches!(entry.name.as_str(), ".gitkeep" | ".DS_Store") {
+                continue;
+            }
+            if !(is_file && expected.remove(&entry.name)) {
                 return Err(Error::Integrity(format!(
                     "unexpected history entry {:?}",
                     entry.name

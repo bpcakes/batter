@@ -36,7 +36,7 @@ The [lifecycle example](../../examples/postgres-lifecycle) shows the reader-only
 
 ## Bundle contract
 
-The root holds `history.json`, loose SQLx files and an optional `history/` directory. Regular Markdown files, `.gitkeep` and `.DS_Store` are ignored. Before running `init`, move other metadata outside the bundle. Reading a pre-adoption release ignores regular non-SQL files as SQLx does, except for the reserved paths `history` and `history.json`.
+The root holds `history.json`, loose SQLx files and an optional `history/` directory. Regular files in the root whose names do not end in `.sql` are ignored, as SQLx ignores them, so notes, `.gitkeep`, `.DS_Store` and editor swap or backup files do not affect the catalog. A pre-adoption release may not contain the reserved paths `history` and `history.json`. `history/` holds only the packs listed in the inventory. `.gitkeep` and `.DS_Store` are ignored there and any other entry fails resolution.
 
 Migration filenames use a nonnegative decimal `i64` version, an underscore, an ASCII description made of letters, digits, dots, underscores or hyphens, and `.sql`. Reversible files end in `.up.sql` and `.down.sql`. A forward file may stand alone. A rollback must have its matching up file in the same source. Duplicate numeric versions in either direction, directories in place of files, links and invalid UTF-8 SQL fail resolution.
 
