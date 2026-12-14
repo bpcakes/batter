@@ -108,18 +108,8 @@ impl PendingPack<'_> {
         live.verify_repack(self.original)?;
         drop(live);
         let recovery = private_directory(parent, ".batter-recovery-")?;
-        let history = root.join("history");
-        fs::create_dir_all(&history).at(&history)?;
-        let path = history.join(self.pack.filename());
-        fs::hard_link(
-            stage.path().join("history").join(self.pack.filename()),
-            &path,
-        )
-        .at(&path)?;
-        sync_directory(&history)?;
         // Readers must see the durable pack and inventory before any loose copy disappears.
-        let inventory = root.join("history.json");
-        fs::rename(stage.path().join("history.json"), &inventory).at(&inventory)?;
+        install(stage.path(), root, &self.pack.filename())?;
         directory.sync()?;
         self.retire_loose(root, recovery)?;
         directory.sync()?;
@@ -173,6 +163,21 @@ impl PendingPack<'_> {
         let path = recovery.path().to_owned();
         recovery.close().at(path)
     }
+}
+
+fn install(stage: &Path, root: &Path, filename: &str) -> Result<()> {
+    let history = root.join("history");
+    fs::create_dir_all(&history).at(&history)?;
+    let pack = history.join(filename);
+    fs::hard_link(stage.join("history").join(filename), &pack).at(&pack)?;
+    let inventory = root.join("history.json");
+    let installed = sync_directory(&history)
+        .and_then(|()| fs::rename(stage.join("history.json"), &inventory).at(&inventory));
+    if installed.is_err() {
+        // A pack the inventory does not list fails every later load, including a retry.
+        let _ = fs::remove_file(&pack);
+    }
+    installed
 }
 
 fn discard_verified(claimed: &Path, sql: &str) -> Result<()> {
