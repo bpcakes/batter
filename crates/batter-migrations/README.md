@@ -28,7 +28,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator =
 5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` for file identities, or [export](../batter-cli/README.md) a temporary directory.
 6. Verify fresh, already-current and upgrade databases before packing anything. Check SQLx descriptions, transaction markers and all ledger rows, including installation timestamps on rerun. Compare schema definitions and any separate managed-object state.
 
-If a pack changes the inventory during resolution, `Catalog::load` returns `Error::InventoryChanged`. Reload the catalog after the pack finishes. Inspect other errors before retrying.
+Readers can share a bundle while a publisher stages its changes. If the publisher holds the directory lock or the inventory changes during resolution, the reader returns `Error::InventoryChanged`. Reload the catalog after the pack finishes. Inspect other errors before retrying.
 
 The [lifecycle example](../../examples/postgres-lifecycle) shows the reader-only state.
 
@@ -38,7 +38,9 @@ The root holds `history.json`, loose SQLx files and an optional `history/` direc
 
 Migration filenames use a nonnegative decimal `i64` version, an underscore, an ASCII description made of letters, digits, dots, underscores or hyphens, and `.sql`. Reversible files end in `.up.sql` and `.down.sql`. A forward file may stand alone. A rollback must have its matching up file in the same source. Duplicate numeric versions in either direction, directories in place of files, links and invalid UTF-8 SQL fail resolution.
 
-Inventory format 1 records the release commit, compressed SHA-256 and member count for each append-only pack. A pack is a sorted, canonical GNU tar of regular files with fixed headers, compressed with Zstandard. Format 1 uses a GNU long-name record for filenames over 100 bytes, zero padding and exactly two final zero blocks. The reader checks headers and boundaries as it decompresses each pack. Both compressed and expanded sizes are limited to 64 MiB **per pack**. Choose smaller release steps when needed. Original paths and SQL bytes, including line endings, remain unchanged. The reader validates all members before writing any file and never extracts archive paths directly.
+Inventory format 1 records the release commit, compressed SHA-256 and member count for each append-only pack. A pack is a sorted, canonical GNU tar of regular files with fixed headers, compressed with Zstandard. Format 1 uses a GNU long-name record for filenames over 100 bytes, zero padding and exactly two final zero blocks. The reader checks headers and boundaries as it decompresses each pack. It validates all members before writing any file and never extracts archive paths directly. Original paths and SQL bytes, including line endings, remain unchanged.
+
+Both compressed and expanded sizes are limited to 64 MiB **per pack**. Choose smaller release steps when needed. A catalog retains the SQL of all its files in memory, so total memory use grows with the complete migration history.
 
 The inventory detects a missing `history.json` or missing, extra, or corrupt packs under `history/`; like stock SQLx, standalone catalog resolution cannot detect an individually omitted loose `.sql` file. In CI, run `batter migrations verify --at HEAD --base <parent>` on the committed packing change to compare the inventory and SQL with the parent. Keep the existing append-only policy on ordinary SQL changes. A pack is a storage change only. It never authorizes removing a migration from a ledger or editing SQL that a shared database has applied.
 

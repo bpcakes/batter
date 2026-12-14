@@ -7,8 +7,8 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A concurrent publication invalidated the snapshot. Reload before retrying.
-    #[error("migration inventory changed during resolution, retry")]
+    /// A publication is in progress or invalidated the snapshot. Reload before retrying.
+    #[error("migration inventory changed or is being published. Retry after packing finishes")]
     InventoryChanged,
     /// Only an adopted catalog can publish packs.
     #[error("packing requires a catalog loaded with history.json")]

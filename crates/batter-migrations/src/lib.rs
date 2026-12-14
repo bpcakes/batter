@@ -2,6 +2,7 @@
 
 mod archive;
 mod build;
+mod directory;
 mod error;
 mod format;
 #[cfg(feature = "pack")]
@@ -16,11 +17,12 @@ pub use error::Error;
 pub use pack::PendingPack;
 
 use archive::Inventory;
+use directory::Directory;
 use error::{IoResult, Result};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 enum Layout {
@@ -125,10 +127,11 @@ impl Catalog {
     }
 
     fn read(root: &Path, layout: Layout, previous: Option<&Self>) -> Result<Self> {
-        let normalized: PathBuf = root.components().collect();
-        if !fs::symlink_metadata(&normalized).at(root)?.is_dir() {
-            return Err(Error::Validation("expected a migration directory".into()));
-        }
+        Self::resolve(&Directory::reader(root)?, layout, previous)
+    }
+
+    fn resolve(directory: &Directory<'_>, layout: Layout, previous: Option<&Self>) -> Result<Self> {
+        let root = directory.path();
         let mut catalog = Self::default();
         if matches!(layout, Layout::Adopted | Layout::Archived) {
             let inventory = Inventory::load(root)?;

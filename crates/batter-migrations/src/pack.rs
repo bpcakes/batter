@@ -1,7 +1,7 @@
 use crate::archive::{Inventory, valid_revision};
 use crate::error::{IoResult, Result};
 use crate::format::{self, MAX_BYTES};
-use crate::{Catalog, Direction, Error, Pack, hex};
+use crate::{Catalog, Direction, Directory, Error, Layout, Pack, hex};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -97,11 +97,8 @@ impl PendingPack<'_> {
         let stage = private_directory(parent, ".batter-stage-")?;
         let staged = self.stage(root, stage.path())?;
 
-        // The directory inode survives inventory replacement. Hold its lock
-        // across the final stale check, both publications and retirement.
-        let directory = fs::File::open(root).at(root)?;
-        directory.lock().at(root)?;
-        let live = self.original.reload(root)?;
+        let directory = Directory::writer(root)?;
+        let live = Catalog::resolve(&directory, Layout::Adopted, Some(self.original))?;
         if live.packs() != self.original.packs() {
             return Err(Error::InventoryChanged);
         }
@@ -120,10 +117,10 @@ impl PendingPack<'_> {
         // Readers must see the durable pack and inventory before any loose copy disappears.
         let inventory = root.join("history.json");
         fs::rename(stage.path().join("history.json"), &inventory).at(&inventory)?;
-        directory.sync_all().at(root)?;
+        directory.sync()?;
         self.retire_loose(root, recovery)?;
-        directory.sync_all().at(root)?;
-        let published = staged.reload(root)?;
+        directory.sync()?;
+        let published = Catalog::resolve(&directory, Layout::Adopted, Some(&staged))?;
         if published.packs() != staged.packs() {
             return Err(Error::InventoryChanged);
         }

@@ -40,6 +40,36 @@ fn ignored_os_metadata_is_safe_before_and_after_adoption() -> std::io::Result<()
 }
 
 #[test]
+fn overlapping_publication_is_retryable_but_abandoned_history_is_corrupt() -> anyhow::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    Catalog::init(root)?;
+    let directory = fs::File::open(root)?;
+    directory.lock_shared()?;
+    let before = Catalog::load(root)?;
+    directory.unlock()?;
+    directory.lock()?;
+    fs::create_dir(root.join("history"))?;
+    fs::write(root.join("history/unlisted.tar.zst"), b"staged")?;
+    for result in [
+        Catalog::load(root),
+        Catalog::archived(root),
+        before.reload(root),
+    ] {
+        assert!(
+            matches!(result, Err(Error::InventoryChanged)),
+            "publisher still holds the directory: {result:?}"
+        );
+    }
+    drop(directory);
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "unlisted pack without an active publisher"
+    );
+    Ok(())
+}
+
+#[test]
 fn legacy_filter_does_not_silently_relax_the_adopted_layout() -> std::io::Result<()> {
     let dir = release();
     let root = dir.path();
