@@ -1,11 +1,15 @@
 """Failure controls for the workspace contract gate."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from check_workspace_contracts import READERS, ROOT, history_errors, manifest_errors
+from check_workspace_contracts import (
+    READERS, ROOT, history_errors, manifest_errors, toolchain_channel, verify_adopted_bundle,
+)
 
 
 class WorkspaceContractTests(unittest.TestCase):
@@ -182,6 +186,20 @@ class WorkspaceContractTests(unittest.TestCase):
             (repo / "runledger/migrations/history.json").unlink()
             self.assertTrue(any("requires a regular history.json" in line
                                 for line in history_errors(repo, at, verify)))
+
+    def test_bundle_verifier_keeps_the_pinned_toolchain_outside_this_checkout(self):
+        pinned = toolchain_channel(ROOT / "rust-toolchain.toml")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        for inherited, expected in [(None, pinned), ("nightly", "nightly")]:
+            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ), \
+                    patch("check_workspace_contracts.subprocess.run", return_value=done) as run:
+                os.environ.pop("RUSTUP_TOOLCHAIN", None)
+                if inherited:
+                    os.environ["RUSTUP_TOOLCHAIN"] = inherited
+                self.assertIsNone(verify_adopted_bundle(Path(tmp), Path("migrations"), "HEAD"))
+                self.assertEqual(run.call_args.kwargs["cwd"], Path(tmp))
+                self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_TOOLCHAIN"], expected)
 
     def test_real_cli_verifier_enforces_committed_bytes_and_reader_adoption(self):
         with tempfile.TemporaryDirectory() as directory:
