@@ -269,11 +269,14 @@ fn nested_checkout_supports_parent_and_absolute_paths_even_after_removal() {
     );
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(root.parent().unwrap(), &bundle).unwrap();
-        rejected(
-            &nested,
-            &["list", "--dir", relative, "--at", "HEAD"],
-            "outside the worktree",
-        );
+        for target in [root.parent().unwrap(), &nested] {
+            std::os::unix::fs::symlink(target, &bundle).unwrap();
+            rejected(
+                &nested,
+                &["list", "--dir", relative, "--at", "HEAD"],
+                "symbolic link in migration path",
+            );
+            fs::remove_file(&bundle).unwrap();
+        }
     }
 }

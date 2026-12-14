@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::Catalog;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn git(args: &[&str]) -> Result<String> {
@@ -33,22 +33,24 @@ pub(crate) fn commit(revision: &str) -> Result<String> {
 fn directory(path: &Path) -> Result<String> {
     let top = git(&["rev-parse", "--show-toplevel"])?;
     let root = Path::new(top.trim_end_matches('\n')).canonicalize()?;
-    // A historical bundle can be absent from this checkout. Resolve existing
-    // ancestors physically before appending the missing components.
-    let absolute = std::path::absolute(path)?;
-    let mut missing = Vec::new();
-    let mut existing = absolute.as_path();
-    while !existing.try_exists()? {
-        ensure!(!existing.is_symlink(), "dangling link in migration path");
-        missing.push(
-            existing
-                .file_name()
-                .context("invalid migration directory")?,
-        );
-        existing = existing.parent().context("missing directory parent")?;
+    // A historical path may have disappeared. Resolve host aliases like
+    // /var on macOS, but never let checkout links redirect a Git tree lookup.
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+            if resolved.is_symlink() {
+                ensure!(
+                    !resolved.starts_with(&root),
+                    "symbolic link in migration path: {}",
+                    resolved.display()
+                );
+                resolved = resolved.canonicalize()?;
+            }
+        }
     }
-    let mut resolved = existing.canonicalize()?;
-    resolved.extend(missing.into_iter().rev());
     let relative = resolved
         .strip_prefix(&root)
         .context("migration directory outside the worktree")?;
