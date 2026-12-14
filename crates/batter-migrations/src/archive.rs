@@ -1,222 +1,173 @@
-use crate::{hex, parse_name};
-use anyhow::{Context, Result, ensure};
+use crate::Error;
+use crate::error::Result;
+use crate::file::{FileMap, hex, insert_file};
+use crate::format::{self, MAX_BYTES};
+use crate::source::{BundleSource, EntryKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::sync::Arc;
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Inventory {
-    format: u32,
     pub(super) packs: Vec<Pack>,
 }
 
-impl Default for Inventory {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            packs: Vec::new(),
-        }
-    }
-}
-
 /// A content-addressed, released subset of the logical directory.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Pack {
-    /// Full release commit ID.
-    pub revision: String,
-    /// Lowercase SHA-256 of the compressed bytes.
-    pub sha256: String,
-    /// Number of original SQL files, including rollbacks.
-    pub files: usize,
+    pub(super) revision: String,
+    pub(super) sha256: String,
+    pub(super) files: usize,
 }
 
-/// An inventory update to publish before removing the selected loose files.
-pub struct PendingPack {
-    /// Metadata for the new archive.
-    pub pack: Pack,
-    /// Compressed tar stream.
-    pub bytes: Vec<u8>,
-    /// Complete replacement for history.json.
-    pub inventory: Vec<u8>,
-    /// Loose files represented by the new archive.
-    pub names: BTreeSet<String>,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryRecord {
+    format: u32,
+    packs: Vec<PackRecord>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackRecord {
+    revision: String,
+    sha256: String,
+    files: usize,
 }
 
 impl Inventory {
-    pub(super) fn load(root: &Path) -> Result<Self> {
-        let path = root.join("history.json");
-        ensure!(
-            fs::symlink_metadata(&path)
-                .context("missing history.json; restore it or initialize the loose bundle")?
-                .is_file(),
-            "history.json must be a regular file"
-        );
-        let value: Self =
-            serde_json::from_slice(&fs::read(path)?).context("invalid history.json")?;
-        ensure!(value.format == 1, "unsupported migration inventory format");
+    pub(super) fn load(source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+        match source.root_entry_kind("history.json")? {
+            None => {
+                return Err(Error::Validation(
+                    "missing history.json; restore it or initialize the loose bundle".into(),
+                ));
+            }
+            Some(EntryKind::File) => {}
+            Some(_) => {
+                return Err(Error::Integrity(
+                    "history.json must be a regular file".into(),
+                ));
+            }
+        }
+        let raw = source.read_root_file("history.json")?;
+        let record: InventoryRecord =
+            serde_json::from_slice(&raw).map_err(|error| Error::Inventory(error.to_string()))?;
+        if record.format != 1 {
+            return Err(Error::Integrity(
+                "unsupported migration inventory format".into(),
+            ));
+        }
+        let mut packs = Vec::with_capacity(record.packs.len());
         let mut expected = BTreeSet::new();
-        for pack in &value.packs {
-            ensure!(
-                valid_revision(&pack.revision) && is_digest(&pack.sha256, 64) && pack.files > 0,
-                "invalid pack metadata in history.json"
-            );
-            ensure!(
-                expected.insert(pack.filename()),
-                "duplicate archive in history.json"
-            );
+        for item in record.packs {
+            if !(valid_revision(&item.revision) && is_digest(&item.sha256, 64) && item.files > 0) {
+                return Err(Error::Integrity(
+                    "invalid pack metadata in history.json".into(),
+                ));
+            }
+            let pack = Pack {
+                revision: item.revision,
+                sha256: item.sha256,
+                files: item.files,
+            };
+            if !expected.insert(pack.filename()) {
+                return Err(Error::Integrity("duplicate archive in history.json".into()));
+            }
+            packs.push(pack);
         }
-        let history = root.join("history");
-        if !history.try_exists()? && !history.is_symlink() && expected.is_empty() {
-            return Ok(value);
+        match source.root_entry_kind("history")? {
+            None if expected.is_empty() => return Ok(Self { packs }),
+            None => {
+                return Err(Error::Integrity(format!(
+                    "missing history packs: {expected:?}"
+                )));
+            }
+            Some(EntryKind::Directory) => {}
+            Some(_) => return Err(Error::Integrity("expected history directory".into())),
         }
-        ensure!(
-            fs::symlink_metadata(&history)
-                .context("missing history directory")?
-                .is_dir(),
-            "expected history directory"
-        );
-        for item in fs::read_dir(history)? {
-            let item = item?;
-            let name = item.file_name();
-            ensure!(
-                item.file_type()?.is_file() && expected.remove(name.to_string_lossy().as_ref()),
-                "unexpected history entry {name:?}"
-            );
+        for entry in source.history_entries()? {
+            if !(entry.kind == EntryKind::File && expected.remove(&entry.name)) {
+                return Err(Error::Integrity(format!(
+                    "unexpected history entry {:?}",
+                    entry.name
+                )));
+            }
         }
-        ensure!(expected.is_empty(), "missing history packs: {expected:?}");
-        Ok(value)
+        if !expected.is_empty() {
+            return Err(Error::Integrity(format!(
+                "missing history packs: {expected:?}"
+            )));
+        }
+        Ok(Self { packs })
     }
 
     pub(super) fn bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec_pretty(self)?;
+        let record = InventoryRecord {
+            format: 1,
+            packs: self
+                .packs
+                .iter()
+                .map(|pack| PackRecord {
+                    revision: pack.revision.clone(),
+                    sha256: pack.sha256.clone(),
+                    files: pack.files,
+                })
+                .collect(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| Error::Inventory(error.to_string()))?;
         bytes.push(b'\n');
         Ok(bytes)
-    }
-
-    pub(super) fn append(
-        &self,
-        revision: &str,
-        entries: BTreeMap<&str, &[u8]>,
-    ) -> Result<PendingPack> {
-        ensure!(
-            valid_revision(revision),
-            "expected a full release commit hash"
-        );
-        ensure!(
-            !entries.is_empty(),
-            "no loose migrations to pack at {revision}"
-        );
-        let names: BTreeSet<_> = entries.keys().map(|name| (*name).to_owned()).collect();
-        let raw = tar_bytes(entries)?;
-        ensure!(
-            raw.len() as u64 <= MAX_BYTES,
-            "pack exceeds 64 MiB; select an earlier release"
-        );
-        let bytes = zstd::bulk::compress(&raw, 19)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_BYTES,
-            "compressed pack exceeds 64 MiB"
-        );
-        let pack = Pack {
-            revision: revision.to_owned(),
-            sha256: hex(&Sha256::digest(&bytes)),
-            files: names.len(),
-        };
-        let mut next = Self {
-            format: self.format,
-            packs: self.packs.clone(),
-        };
-        next.packs.push(pack.clone());
-        Ok(PendingPack {
-            pack,
-            bytes,
-            inventory: next.bytes()?,
-            names,
-        })
     }
 }
 
 impl Pack {
+    /// Full release commit ID.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Lowercase SHA-256 of the compressed bytes.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Number of original SQL files, including rollbacks.
+    pub fn files(&self) -> usize {
+        self.files
+    }
+
     /// Filename within the history directory.
     pub fn filename(&self) -> String {
         format!("{}.tar.zst", self.sha256)
     }
 
-    pub(super) fn read(&self, root: &Path) -> Result<BTreeMap<String, String>> {
-        let path = root.join("history").join(self.filename());
-        ensure!(
-            fs::metadata(&path)?.len() <= MAX_BYTES,
-            "oversized pack {}",
-            path.display()
-        );
-        let bytes = fs::read(&path)?;
-        ensure!(
-            hex(&Sha256::digest(&bytes)) == self.sha256,
-            "digest mismatch for {}",
-            self.filename()
-        );
-        let mut decoder = zstd::Decoder::new(bytes.as_slice())?;
-        decoder.window_log_max(26)?;
-        let mut raw = Vec::new();
-        decoder.take(MAX_BYTES + 1).read_to_end(&mut raw)?;
-        ensure!(
-            raw.len() as u64 <= MAX_BYTES,
-            "expanded pack exceeds 64 MiB"
-        );
-        let mut archive = tar::Archive::new(raw.as_slice());
-        let mut files = BTreeMap::new();
-        for member in archive.entries()? {
-            let member = member?;
-            ensure!(
-                member.header().entry_type().is_file(),
-                "non-file archive entry"
-            );
-            let name = std::str::from_utf8(&member.path_bytes())?.to_owned();
-            parse_name(&name)?;
-            let mut sql = String::new();
-            member.take(MAX_BYTES + 1).read_to_string(&mut sql)?;
-            ensure!(
-                files.insert(name, sql).is_none(),
-                "duplicate archive member"
-            );
+    pub(super) fn verified_bytes(&self, source: &(impl BundleSource + ?Sized)) -> Result<Vec<u8>> {
+        let filename = self.filename();
+        let bytes = source.read_history_file(&filename, MAX_BYTES)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(Error::CompressedLimit);
         }
-        ensure!(
-            files.len() == self.files,
-            "member count mismatch for {}",
-            self.filename()
-        );
-        // Tar readers can silently ignore trailing members, path aliases and extended headers.
-        let canonical = tar_bytes(
-            files
-                .iter()
-                .map(|(name, sql)| (name.as_str(), sql.as_bytes())),
-        )?;
-        ensure!(
-            canonical == raw,
-            "non-canonical archive {}",
-            self.filename()
-        );
+        if hex(&Sha256::digest(&bytes)) != self.sha256 {
+            return Err(Error::DigestMismatch(filename));
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn decode(&self, bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+        let mut decoder = zstd::Decoder::with_buffer(bytes).map_err(Error::Archive)?;
+        decoder.window_log_max(26).map_err(Error::Archive)?;
+        let files = format::decode(decoder)?;
+        if files.len() != self.files {
+            return Err(Error::Integrity(format!(
+                "member count mismatch for {}",
+                self.filename()
+            )));
+        }
         Ok(files)
     }
-}
-
-fn tar_bytes<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (name, data) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
-        header.set_size(data.len() as u64);
-        header.set_mtime(0);
-        builder.append_data(&mut header, name, data)?;
-    }
-    Ok(builder.into_inner()?)
 }
 
 fn is_digest(value: &str, length: usize) -> bool {
@@ -226,6 +177,47 @@ fn is_digest(value: &str, length: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-fn valid_revision(value: &str) -> bool {
+pub(super) fn valid_revision(value: &str) -> bool {
     is_digest(value, 40) || is_digest(value, 64)
+}
+
+pub(crate) fn load_packs(
+    source: &(impl BundleSource + ?Sized),
+    previous: Option<(&[Pack], &FileMap)>,
+) -> Result<(Inventory, FileMap)> {
+    let inventory = Inventory::load(source)?;
+    let mut files = BTreeMap::new();
+    let shared = previous.map_or(0, |(packs, old_files)| {
+        share_prefix(&mut files, packs, old_files, &inventory)
+    });
+    for (index, pack) in inventory.packs.iter().enumerate() {
+        let bytes = pack.verified_bytes(source)?;
+        if index < shared {
+            continue;
+        }
+        for (name, sql) in pack.decode(&bytes)? {
+            insert_file(&mut files, name, sql, Some(pack.sha256.clone()))?;
+        }
+    }
+    Ok((inventory, files))
+}
+
+fn share_prefix(
+    files: &mut FileMap,
+    previous_packs: &[Pack],
+    previous_files: &FileMap,
+    inventory: &Inventory,
+) -> usize {
+    let shared: BTreeSet<_> = previous_packs
+        .iter()
+        .zip(&inventory.packs)
+        .take_while(|(old, new)| old == new)
+        .map(|(pack, _)| pack.sha256())
+        .collect();
+    for (key, file) in previous_files {
+        if file.pack().is_some_and(|digest| shared.contains(digest)) {
+            files.insert(*key, Arc::clone(file));
+        }
+    }
+    shared.len()
 }

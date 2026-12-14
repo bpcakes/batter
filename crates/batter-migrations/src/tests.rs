@@ -1,5 +1,14 @@
-use super::{Catalog, Layout};
+use super::{Catalog, Consistency, Directory, Layout, archive::load_packs};
 use std::fs;
+
+fn pre_loose_snapshot(root: &std::path::Path) -> crate::error::Result<Catalog> {
+    let dir = Directory::reader(root)?;
+    let (inventory, files) = load_packs(&dir, None)?;
+    Ok(Catalog {
+        inventory: Some(inventory),
+        files,
+    })
+}
 
 #[test]
 fn pack_finishing_between_inventory_and_loose_scan_cannot_hide_sql() -> anyhow::Result<()> {
@@ -10,19 +19,23 @@ fn pack_finishing_between_inventory_and_loose_scan_cannot_hide_sql() -> anyhow::
     fs::write(&loose, "SELECT 1;")?;
     let before = Catalog::load(root)?;
     let change = before.prepare_pack(&before, &"1".repeat(40))?;
-    let mut reader = Catalog::archived(root)?;
+    let mut reader = pre_loose_snapshot(root)?;
+    let mut interrupted = pre_loose_snapshot(root)?;
 
-    fs::create_dir(root.join("history"))?;
-    fs::write(
-        root.join("history").join(change.pack.filename()),
-        change.bytes,
-    )?;
-    fs::write(root.join("history.json"), change.inventory)?;
-    fs::remove_file(loose)?;
+    change.publish(root)?;
 
+    let live = Directory::reader(root)?;
     let error = reader
-        .read_loose(root, Layout::Adopted)
+        .read_loose(&live, Layout::Adopted, Consistency::RecheckInventory)
         .expect_err("stale inventory");
-    assert!(error.to_string().contains("inventory changed"), "{error}");
-    Catalog::load(root)?.verify_repack(&before)
+    assert!(matches!(error, crate::Error::InventoryChanged), "{error}");
+    drop(live);
+    Catalog::load(root)?.verify_repack(&before)?;
+    fs::write(root.join("invalid.sql"), "")?;
+    let live = Directory::reader(root)?;
+    let error = interrupted
+        .read_loose(&live, Layout::Adopted, Consistency::RecheckInventory)
+        .expect_err("stale inventory during a failed scan");
+    assert!(matches!(error, crate::Error::InventoryChanged), "{error}");
+    Ok(())
 }

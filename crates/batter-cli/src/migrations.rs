@@ -1,10 +1,9 @@
-use crate::git;
+use crate::git::{GitBundle, Snapshot};
 use anyhow::{Context, Result, ensure};
-use batter_migrations::{Catalog, Direction, PendingPack};
+use batter_migrations::{ArchivedCatalog, Catalog, Direction, File, Pack};
 use clap::Subcommand;
 use serde_json::json;
-use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -15,13 +14,17 @@ pub(crate) struct Arguments {
     #[arg(help = "Directory of this SQLx bundle.")]
     #[arg(long, default_value = "migrations", global = true)]
     dir: PathBuf,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(clap::Args, Default)]
+struct Inspect {
     #[arg(
         help = "Inspect a Git tree without checking it out (also accepts pre-adoption releases)."
     )]
-    #[arg(long, global = true)]
+    #[arg(long)]
     at: Option<String>,
-    #[command(subcommand)]
-    command: Action,
 }
 
 #[derive(Subcommand)]
@@ -30,6 +33,8 @@ enum Action {
     Init,
     #[command(about = "List every original migration file in execution order.")]
     List {
+        #[command(flatten)]
+        inspect: Inspect,
         #[arg(help = "Include SHA-384 checksums and pack membership in machine-readable output.")]
         #[arg(long)]
         json: bool,
@@ -38,6 +43,8 @@ enum Action {
     },
     #[command(about = "Print one original SQL file verbatim. Defaults to forward.")]
     Show {
+        #[command(flatten)]
+        inspect: Inspect,
         version: i64,
         #[arg(long, conflicts_with = "down")]
         up: bool,
@@ -46,15 +53,23 @@ enum Action {
     },
     #[command(about = "Find a literal string in the complete SQL history, including rollbacks.")]
     Search {
+        #[command(flatten)]
+        inspect: Inspect,
         text: String,
         #[arg(help = "Stop after this many matching lines.")]
         #[arg(long)]
         limit: Option<usize>,
     },
     #[command(about = "Export a flat SQLx directory. The destination must not exist.")]
-    Export { destination: PathBuf },
+    Export {
+        #[command(flatten)]
+        inspect: Inspect,
+        destination: PathBuf,
+    },
     #[command(about = "Validate all inputs. With --base also prove a storage-only change.")]
     Verify {
+        #[command(flatten)]
+        inspect: Inspect,
         #[arg(long)]
         base: Option<String>,
     },
@@ -66,81 +81,87 @@ enum Action {
 }
 
 impl Arguments {
-    pub(crate) fn execute(self) -> Result<()> {
-        if matches!(self.command, Action::Init | Action::Pack { .. }) {
-            ensure!(self.at.is_none(), "--at is only for inspection");
-        }
-        if matches!(self.command, Action::Init) {
-            return Catalog::init(&self.dir);
-        }
-        let archived = matches!(self.command, Action::List { archived: true, .. });
-        let catalog = match (self.at.as_deref(), archived) {
-            (Some(revision), true) => git::archived(&self.dir, revision)?,
-            (Some(revision), false) => git::catalog(&self.dir, revision)?,
-            (None, true) => Catalog::archived(&self.dir)?,
-            (None, false) => Catalog::load(&self.dir)?,
-        };
-        let mut out = io::stdout().lock();
+    pub(crate) fn execute(self, mut out: impl Write) -> Result<()> {
         match self.command {
-            Action::Init => unreachable!(),
-            Action::List { json: true, .. } => {
-                let files: Vec<_> = catalog
-                    .files()
-                    .map(|file| {
-                        json!({
-                            "name": file.name, "version": file.version, "direction": file.direction,
-                            "bytes": file.sql.len(), "sha384": file.checksum(), "pack": file.pack
-                        })
-                    })
-                    .collect();
-                serde_json::to_writer(
-                    &mut out,
-                    &json!({"files": files, "packs": catalog.packs()}),
-                )?;
-                writeln!(out)?;
-            }
-            Action::List { json: false, .. } => {
-                for file in catalog.files() {
-                    writeln!(out, "{}", file.name)?;
+            Action::Init => return Ok(Catalog::init(&self.dir)?),
+            Action::List {
+                inspect,
+                json,
+                archived,
+            } => {
+                let format = if json {
+                    ListFormat::Json
+                } else {
+                    ListFormat::Plain
+                };
+                if archived {
+                    let catalog = match inspect.at.as_deref() {
+                        Some(revision) => GitBundle::open(&self.dir)?.archived_catalog(revision)?,
+                        None => ArchivedCatalog::load(&self.dir)?,
+                    };
+                    write_list(catalog.files(), catalog.packs(), format, &mut out)?;
+                } else {
+                    let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
+                    write_list(catalog.files(), catalog.packs(), format, &mut out)?;
                 }
             }
-            Action::Show { version, down, .. } => {
+            Action::Show {
+                inspect,
+                version,
+                down,
+                ..
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
                 let direction = if down { Direction::Down } else { Direction::Up };
                 let file = catalog
                     .get(version, direction)
                     .with_context(|| format!("no {direction:?} file at version {version}"))?;
-                write_sql(&mut out, &file.sql)?;
+                out.write_all(file.sql().as_bytes())?;
             }
-            Action::Search { text, limit } => {
+            Action::Search {
+                inspect,
+                text,
+                limit,
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
                 ensure!(!text.is_empty(), "expected non-empty search text");
                 let mut remaining = limit.unwrap_or(usize::MAX);
-                for file in catalog.files() {
-                    for (n, line) in file.sql.lines().enumerate() {
+                'files: for file in catalog.files() {
+                    for (n, line) in file.sql().lines().enumerate() {
                         if remaining == 0 {
-                            return Ok(());
+                            break 'files;
                         }
                         if line.contains(&text) {
-                            writeln!(out, "{}:{}:{line}", file.name, n + 1)?;
+                            writeln!(out, "{}:{}:{line}", file.name(), n + 1)?;
                             remaining -= 1;
                         }
                     }
                 }
             }
-            Action::Export { destination } => catalog.export(destination)?,
-            Action::Verify { base } => {
-                if let Some(base) = base {
-                    let parent = git::catalog(&self.dir, &base)?;
-                    catalog.verify_repack(&parent)?;
-                    for (index, pack) in catalog
-                        .packs()
-                        .iter()
-                        .enumerate()
-                        .skip(parent.packs().len())
-                    {
-                        git::check_ancestor(&pack.revision, self.at.as_deref().unwrap_or("HEAD"))?;
-                        let release = git::catalog(&self.dir, &pack.revision)?;
-                        catalog.verify_release(index, &release)?;
+            Action::Export {
+                inspect,
+                destination,
+            } => {
+                let catalog = load_catalog(&self.dir, inspect.at.as_deref())?;
+                catalog.export(destination)?;
+            }
+            Action::Verify { inspect, base } => {
+                let git = (inspect.at.is_some() || base.is_some())
+                    .then(|| GitBundle::open(&self.dir))
+                    .transpose()?;
+                let catalog = match (inspect.at.as_deref(), git.as_ref()) {
+                    (Some(revision), Some(bundle)) => {
+                        bundle.catalog(revision, Snapshot::Inspect)?
                     }
+                    _ => Catalog::load(&self.dir)?,
+                };
+                if let (Some(base), Some(bundle)) = (base.as_deref(), git.as_ref()) {
+                    verify_base(
+                        &catalog,
+                        bundle,
+                        base,
+                        inspect.at.as_deref().unwrap_or("HEAD"),
+                    )?;
                 }
                 writeln!(
                     out,
@@ -150,94 +171,116 @@ impl Arguments {
                 )?;
             }
             Action::Pack { revision } => {
-                let commit = git::commit(&revision)?;
-                git::check_release(&self.dir, &commit)?;
-                catalog.verify_repack(&git::adopted_catalog(&self.dir, "HEAD")?)?;
-                let release = git::catalog(&self.dir, &commit)?;
-                let pending = catalog.prepare_pack(&release, &commit)?;
-                git::check_pack_not_ignored(&self.dir, &pending.pack.filename())?;
-                publish(&self.dir, &catalog, &pending)?;
-                writeln!(
-                    out,
-                    "Packed {} files from {commit} into history/{} ({} bytes)",
-                    pending.names.len(),
-                    pending.pack.filename(),
-                    pending.bytes.len()
-                )?;
+                let catalog = Catalog::load(&self.dir)?;
+                pack(&self.dir, &revision, &catalog, &mut out)?;
             }
         }
+        out.flush()?;
         Ok(())
     }
 }
 
-fn write_sql(mut out: impl Write, sql: &str) -> io::Result<()> {
-    out.write_all(sql.as_bytes())?;
-    out.flush()
+fn load_catalog(dir: &Path, at: Option<&str>) -> Result<Catalog> {
+    match at {
+        Some(revision) => GitBundle::open(dir)?.catalog(revision, Snapshot::Inspect),
+        None => Ok(Catalog::load(dir)?),
+    }
 }
 
-fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()> {
-    let physical = root.canonicalize()?;
-    let parent = physical.parent().context("missing bundle parent")?;
-    let stage = crate::private_directory(".batter-stage-").tempdir_in(parent)?;
-    let next = stage.path();
-    let pack_path = Path::new("history").join(pending.pack.filename());
-    fs::create_dir(next.join("history"))?;
-    for previous in original.packs() {
-        let path = Path::new("history").join(previous.filename());
-        fs::copy(root.join(&path), next.join(path))?;
-    }
-    fs::write(next.join(&pack_path), &pending.bytes)?;
-    fs::write(next.join("history.json"), &pending.inventory)?;
-    for file in original
-        .files()
-        .filter(|f| f.pack.is_none() && !pending.names.contains(&f.name))
-    {
-        fs::write(next.join(&file.name), &file.sql)?;
-    }
-    Catalog::load(next)?.verify_repack(original)?;
-    let live = Catalog::load(root)?;
-    live.verify_repack(original)?;
-    ensure!(
-        live.packs() == original.packs(),
-        "inventory changed during packing"
-    );
-    let recovery = crate::private_directory(".batter-recovery-").tempdir_in(parent)?;
-    fs::create_dir_all(root.join("history"))?;
-    fs::hard_link(next.join(&pack_path), root.join(&pack_path))?;
-    // Publish the verified pack before removing any loose copy. Interrupted writes fail closed.
-    fs::rename(next.join("history.json"), root.join("history.json"))?;
-    retire_loose(root, recovery, original, pending)?;
-    Catalog::load(root)?.verify_repack(original)
+enum ListFormat {
+    Plain,
+    Json,
 }
 
-fn retire_loose(
-    root: &Path,
-    recovery: tempfile::TempDir,
-    original: &Catalog,
-    pending: &PendingPack,
+fn write_list<'a>(
+    files: impl Iterator<Item = &'a File>,
+    packs: &[Pack],
+    format: ListFormat,
+    out: &mut impl Write,
 ) -> Result<()> {
-    // Cleanup on drop would destroy an editor's replacement on verification failure.
-    let recovery = recovery.keep();
-    for file in original
-        .files()
-        .filter(|file| pending.names.contains(&file.name))
-    {
-        let claimed = recovery.join(&file.name);
-        fs::rename(root.join(&file.name), &claimed)
-            .with_context(|| format!("moving {} to {}", file.name, claimed.display()))?;
-        discard_verified(&claimed, &file.sql).with_context(|| {
-            format!("packing stopped, recover the file at {}", claimed.display())
-        })?;
+    match format {
+        ListFormat::Json => {
+            let files: Vec<_> = files
+                .map(|file| {
+                    let direction = match file.direction() {
+                        Direction::Up => "up",
+                        Direction::Down => "down",
+                    };
+                    json!({
+                        "name": file.name(),
+                        "version": file.version(),
+                        "direction": direction,
+                        "bytes": file.sql().len(),
+                        "sha384": file.checksum(),
+                        "pack": file.pack(),
+                    })
+                })
+                .collect();
+            let packs: Vec<_> = packs
+                .iter()
+                .map(|pack| {
+                    json!({
+                        "revision": pack.revision(),
+                        "sha256": pack.sha256(),
+                        "files": pack.files(),
+                    })
+                })
+                .collect();
+            serde_json::to_writer(&mut *out, &json!({"files": files, "packs": packs}))?;
+            writeln!(out)?;
+        }
+        ListFormat::Plain => {
+            for file in files {
+                writeln!(out, "{}", file.name())?;
+            }
+        }
     }
-    fs::remove_dir(recovery)?;
     Ok(())
 }
 
-fn discard_verified(claimed: &Path, sql: &str) -> Result<()> {
+fn verify_base(current: &Catalog, git: &GitBundle, base: &str, at: &str) -> Result<()> {
+    let parent = git.catalog(base, Snapshot::Compare(current))?;
+    current.verify_repack(&parent)?;
+    for (index, pack) in current
+        .packs()
+        .iter()
+        .enumerate()
+        .skip(parent.packs().len())
+    {
+        git.check_ancestor(pack.revision(), at)?;
+        let release = git.catalog(pack.revision(), Snapshot::Compare(current))?;
+        current.verify_release(index, &release)?;
+    }
+    Ok(())
+}
+
+fn pack(dir: &Path, revision: &str, catalog: &Catalog, mut out: impl Write) -> Result<()> {
+    let git = GitBundle::open(dir)?;
+    let commit = git.commit(revision)?;
+    let head_id = git.check_release(&commit)?;
+    let head = git.catalog(&head_id, Snapshot::BeforePack(catalog))?;
+    catalog.verify_repack(&head)?;
     ensure!(
-        fs::symlink_metadata(claimed)?.is_file() && fs::read(claimed)? == sql.as_bytes(),
-        "file changed during packing"
+        catalog.packs() == head.packs(),
+        "commit the current inventory before packing"
     );
-    fs::remove_file(claimed)?;
+    let release = if commit == head_id {
+        head
+    } else {
+        drop(head);
+        git.catalog(&commit, Snapshot::Compare(catalog))?
+    };
+    let pending = catalog.prepare_pack(&release, &commit)?;
+    drop(release);
+    git.check_pack_not_ignored(&pending.pack().filename())?;
+    let size = pending.compressed_len();
+    let pack = pending.publish(dir)?;
+    writeln!(
+        out,
+        "Packed {} files from {commit} into history/{} ({} bytes)",
+        pack.files(),
+        pack.filename(),
+        size
+    )?;
     Ok(())
 }

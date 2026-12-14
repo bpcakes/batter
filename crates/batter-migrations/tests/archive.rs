@@ -1,10 +1,10 @@
 //! Validate malformed packs even when the enclosing inventory is self-consistent.
 
-use batter_migrations::Catalog;
+use batter_migrations::{Catalog, Error};
 use sha2::{Digest, Sha256};
 use std::fs;
 
-fn corrupt(names: &[&str], trailing: &[u8]) -> anyhow::Result<()> {
+fn corrupt(names: &[&str], trailing: &[u8]) -> anyhow::Result<Error> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut tar = tar::Builder::new(Vec::new());
@@ -28,36 +28,25 @@ fn corrupt(names: &[&str], trailing: &[u8]) -> anyhow::Result<()> {
         "revision": "b".repeat(40), "sha256":hash, "files":names.len()
     }]});
     fs::write(root.join("history.json"), inventory.to_string())?;
-    Catalog::load(root)?;
-    Ok(())
+    Ok(Catalog::load(root).expect_err("malformed history"))
 }
 
 #[test]
 fn rejects_aliases_hidden_data_and_duplicates() {
-    for (names, trailing, expected) in [
-        (
-            vec!["1_nested/file.sql"],
-            &b""[..],
-            "invalid migration filename",
-        ),
-        (
-            vec!["1_a.sql", "1_a.sql"],
-            &b""[..],
-            "duplicate archive member",
-        ),
-        (vec!["1_a.sql"], &b"hidden"[..], "non-canonical archive"),
-        (
-            vec!["01_b.up.sql", "1_a.sql"],
-            &b""[..],
-            "duplicate migration version",
-        ),
-        (vec!["1_a.down.sql"], &b""[..], "orphan or split rollback"),
+    for names in [
+        vec!["1_nested/file.sql"],
+        vec!["01_b.up.sql", "1_a.sql"],
+        vec!["1_a.down.sql"],
     ] {
-        let error = corrupt(&names, trailing).expect_err("malformed history");
-        assert!(
-            error.to_string().contains(expected),
-            "expected {expected}, got {error}"
-        );
+        let error = corrupt(&names, &[]).expect("make invalid migrations");
+        assert!(matches!(error, Error::Validation(_)), "{names:?}: {error}");
+    }
+    for (names, trailing) in [
+        (vec!["1_a.sql", "1_a.sql"], &b""[..]),
+        (vec!["1_a.sql"], &b"hidden"[..]),
+    ] {
+        let error = corrupt(&names, trailing).expect("make invalid tar");
+        assert!(matches!(error, Error::Integrity(_)), "{names:?}: {error}");
     }
 }
 
@@ -77,7 +66,7 @@ fn rejects_oversized_compressed_pack() -> anyhow::Result<()> {
     fs::write(root.join("history.json"), inventory.to_string())?;
     let error = Catalog::load(root).expect_err("oversized compressed pack");
     assert!(
-        error.to_string().contains("oversized pack"),
+        matches!(error, Error::CompressedLimit),
         "expected oversized pack, got {error}"
     );
     Ok(())
@@ -89,7 +78,17 @@ fn rejects_oversized_expanded_pack() -> anyhow::Result<()> {
 
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let bytes = zstd::stream::encode_all(std::io::repeat(0).take(MAX_BYTES + 1), 1)?;
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_path("1_large.sql")?;
+    header.set_size(MAX_BYTES);
+    header.set_mtime(0);
+    header.set_cksum();
+    let tar = header
+        .as_bytes()
+        .as_slice()
+        .chain(std::io::repeat(0).take(MAX_BYTES + 1024));
+    let bytes = zstd::stream::encode_all(tar, 1)?;
     assert!(
         (bytes.len() as u64) < MAX_BYTES,
         "compressed fixture must stay under compressed limit"
@@ -107,7 +106,7 @@ fn rejects_oversized_expanded_pack() -> anyhow::Result<()> {
     fs::write(root.join("history.json"), inventory.to_string())?;
     let error = Catalog::load(root).expect_err("oversized expanded pack");
     assert!(
-        error.to_string().contains("expanded pack exceeds 64 MiB"),
+        matches!(error, Error::ExpandedLimit),
         "expected expanded pack limit, got {error}"
     );
     Ok(())

@@ -7,6 +7,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+READERS = Path("scripts/migration_readers.json")
 
 
 def toolchain_channel(path):
@@ -28,22 +29,34 @@ def toolchain_channel(path):
         return tomllib.load(stream)["toolchain"]["channel"]
 
 
-def manifest_errors(packages, channel):
+def manifest_errors(packages, channel, readers=()):
     errors = []
+    workspace = {package["name"] for package in packages}
+    remaining = set(readers)
     for package in packages:
         name = package["name"]
-        area = Path(package["manifest_path"]).relative_to(ROOT).parts[0]
+        directory = Path(package["manifest_path"]).relative_to(ROOT).parent
+        area = directory.parts[0]
+        if directory in remaining:
+            remaining.remove(directory)
+            build = any("custom-build" in target["kind"] for target in package["targets"])
+            dependency = any(dep["name"] == "batter-migrations" and dep["kind"] == "build"
+                             for dep in package["dependencies"])
+            if not build or not dependency:
+                errors.append(f"{name}: migration readers need a build script and batter-migrations build dependency")
         if package["rust_version"] != channel:
             errors.append(f"{name}: rust-version must match rust-toolchain.toml ({channel})")
         for dep in package["dependencies"]:
             target = dep["name"]  # Cargo reports the package identity even for renamed deps.
             if dep["kind"] == "dev":
                 continue
-            related = target == "batter" or target.startswith(("batter-", "runlimit-", "runledger-"))
+            related = target in workspace or target == "batter" or target.startswith(("batter-", "runlimit-", "runledger-"))
             if not related:
                 continue
-            if name in {"batter-core", "batter-test-support"}:
+            if name in {"batter-core", "batter-migrations", "batter-test-support"}:
                 errors.append(f"{name} cannot depend on {target}")
+            elif name == "batter-cli" and target != "batter-migrations":
+                errors.append(f"{name} may depend only on batter-migrations")
             elif name == "batter-outbound-http":
                 if target != "batter-core" or not dep["optional"] or dep["kind"] is not None:
                     errors.append(f"{name}: only the optional batter-core operation bridge is allowed")
@@ -53,27 +66,13 @@ def manifest_errors(packages, channel):
                 errors.append(f"{name} cannot depend on the facade")
             elif name.startswith("runlimit-") and target.startswith("batter-") and target != "batter-core":
                 errors.append(f"{name} may depend only on batter-core among Batter packages")
+    for directory in sorted(remaining):
+        errors.append(f"{directory}: declared migration reader is not a workspace package")
     return errors
 
 
 def git(root, *args):
     return subprocess.check_output(["git", *args], cwd=root)
-
-
-def migration_bundle(path):
-    for index in range(len(path.parts) - 2, -1, -1):
-        part = path.parts[index]
-        if part == "migrations" or part.endswith("-migrations"):
-            return Path(*path.parts[:index + 1])
-    return None
-
-
-def load_toml(data):
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        return None
-    return tomllib.loads(data.decode("utf-8"))
 
 
 def read_tree_blob(root, rev, relative):
@@ -82,236 +81,42 @@ def read_tree_blob(root, rev, relative):
         if path.is_symlink() or not path.is_file():
             return None
         return path.read_bytes()
-    posix = relative.as_posix()
-    listed = subprocess.run(
-        ["git", "ls-tree", "-z", rev, "--", posix],
-        cwd=root,
-        capture_output=True,
-        check=False,
-    )
-    if listed.returncode != 0 or not listed.stdout:
+    entry = git(root, "--literal-pathspecs", "ls-tree", "-z", rev, "--", relative.as_posix())
+    if not entry.startswith((b"100644 blob ", b"100755 blob ")):
         return None
-    entry = listed.stdout.split(b"\0", 1)[0]
-    if not (entry.startswith(b"100644 blob ") or entry.startswith(b"100755 blob ")):
-        return None
-    return git(root, "show", f"{rev}:{posix}")
+    oid = entry.partition(b"\t")[0].split()[2].decode()
+    return git(root, "cat-file", "blob", oid)
 
 
-def iter_crate_rust_sources(root, rev, crate_dir):
-    if rev is None:
-        base = root / crate_dir
-        if not base.is_dir():
-            return
-        for path in sorted(base.rglob("*.rs")):
-            rel = path.relative_to(base)
-            if "target" in rel.parts or path.is_symlink() or not path.is_file():
-                continue
-            yield rel, path.read_text(encoding="utf-8", errors="ignore")
-        return
-    target = crate_dir.as_posix()
-    args = ["ls-tree", "-rz", rev]
-    if target != ".":
-        args.extend(["--", target])
-    listed = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
-    if listed.returncode != 0:
-        return
-    for entry in filter(None, listed.stdout.split(b"\0")):
-        metadata, _, raw_name = entry.partition(b"\t")
-        if not (metadata.startswith(b"100644 blob ") or metadata.startswith(b"100755 blob ")):
-            continue
-        try:
-            name = raw_name.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not name.endswith(".rs"):
-            continue
-        path = Path(name)
-        rel = path if target == "." else path.relative_to(crate_dir)
-        if "target" in rel.parts:
-            continue
-        yield rel, git(root, "show", f"{rev}:{name}").decode("utf-8", errors="ignore")
+def migration_readers(root, rev):
+    data = read_tree_blob(root, rev, READERS)
+    if data is None:
+        return {}
+
+    def workspace_path(value):
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts or path.as_posix() != value:
+            raise ValueError(f"{READERS}: expected a normalized workspace path, got {value!r}")
+        return path
+
+    readers = {}
+    for bundle, packages in json.loads(data).items():
+        if not isinstance(packages, list) or not packages:
+            raise ValueError(f"{READERS}: {bundle} needs a reader package")
+        readers[workspace_path(bundle)] = {workspace_path(path) for path in packages}
+    return readers
 
 
-def strip_rust_comments(text):
-    out = []
-    i = 0
-    length = len(text)
-    while i < length:
-        if text.startswith("//", i):
-            end = text.find("\n", i)
-            i = length if end < 0 else end
-            continue
-        if text.startswith("/*", i):
-            depth = 1
-            i += 2
-            while i < length and depth:
-                if text.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif text.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            out.append(" ")
-            continue
-        raw = re.match(r'(?:br|r)(#*)"', text[i:])
-        if raw:
-            end_marker = '"' + raw.group(1)
-            end = text.find(end_marker, i + raw.end())
-            stop = length if end < 0 else end + len(end_marker)
-            out.append(text[i:stop])
-            i = stop
-            continue
-        if text[i] == '"':
-            start = i
-            i += 1
-            while i < length:
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            out.append(text[start:i])
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+def migration_bundle(path, declared):
+    # Only direct SQL children belong to a bundle. Everything below its
+    # reserved history paths is subject to verification, even nested extras.
+    def is_bundle(directory):
+        return directory in declared or directory.name == "migrations" or directory.name.endswith("-migrations")
 
-
-def rust_string(group):
-    return rf'(?:"(?P<{group}>[^"]*)"|r(?P<{group}_hashes>#*)"(?P<{group}_raw>.*?)"(?P={group}_hashes))'
-
-
-def string_value(match, group):
-    plain = match[group]
-    return plain if plain is not None else match[f"{group}_raw"]
-
-
-def is_package_manifest(manifest_bytes):
-    parsed = load_toml(manifest_bytes)
-    if parsed is not None:
-        return "package" in parsed
-    return any(
-        line.partition("#")[0].strip() == "[package]"
-        for line in manifest_bytes.decode("utf-8", errors="ignore").splitlines()
-    )
-
-
-def has_batter_migrations_build_dep(manifest_bytes):
-    parsed = load_toml(manifest_bytes)
-    if parsed is not None:
-        if "package" not in parsed:
-            return False
-        tables = [parsed.get("build-dependencies") or {}]
-        for target in (parsed.get("target") or {}).values():
-            if isinstance(target, dict):
-                tables.append(target.get("build-dependencies") or {})
-        return any(
-            name == "batter-migrations"
-            or (isinstance(spec, dict) and spec.get("package") == "batter-migrations")
-            for table in tables
-            for name, spec in table.items()
-        )
-    section = ""
-    has_package = False
-    has_dep = False
-    for line in manifest_bytes.decode("utf-8", errors="ignore").splitlines():
-        field = line.partition("#")[0].strip()
-        if field.startswith("["):
-            section = field
-            if section == "[package]":
-                has_package = True
-            continue
-        if section == "[build-dependencies]" or section.endswith(".build-dependencies]"):
-            if re.match(r"^batter-migrations\b", field) or re.search(
-                r'\bpackage\s*=\s*["\']batter-migrations["\']', field
-            ):
-                has_dep = True
-    return has_package and has_dep
-
-
-def manifest_build_script(manifest_bytes):
-    parsed = load_toml(manifest_bytes)
-    if parsed is not None:
-        build = parsed.get("package", {}).get("build")
-        if build is False:
-            return None
-        return Path(build) if isinstance(build, str) else Path("build.rs")
-    section = ""
-    for line in manifest_bytes.decode("utf-8", errors="ignore").splitlines():
-        field = line.partition("#")[0].strip()
-        if field.startswith("["):
-            section = field
-            continue
-        if section == "[package]":
-            if re.fullmatch(r"build\s*=\s*false", field):
-                return None
-            match = re.fullmatch(r"""build\s*=\s*["']([^"']+)["']""", field)
-            if match:
-                return Path(match[1])
-    return Path("build.rs")
-
-
-def normalize_rel(path_str):
-    parts = [part for part in Path(path_str).parts if part != "."]
-    return Path(*parts).as_posix() if parts else "."
-
-
-def crate_root_for_bundle(root, rev, bundle):
-    for candidate in (bundle.parent, *bundle.parent.parents):
-        manifest = read_tree_blob(root, rev, candidate / "Cargo.toml")
-        if manifest is not None and is_package_manifest(manifest):
-            return candidate, manifest
-    return None, None
-
-
-def has_embedded_reader(root, rev, bundle):
-    crate_dir, manifest = crate_root_for_bundle(root, rev, bundle)
-    if crate_dir is None or not has_batter_migrations_build_dep(manifest):
-        return False
-    build_rel = manifest_build_script(manifest)
-    if build_rel is None:
-        return False
-    build_bytes = read_tree_blob(root, rev, crate_dir / build_rel)
-    if build_bytes is None:
-        return False
-    expected = normalize_rel(bundle.relative_to(crate_dir).as_posix())
-    build_code = strip_rust_comments(build_bytes.decode("utf-8", errors="ignore"))
-    call = r"\bbatter_migrations\s*::\s*embed"
-    if re.search(r"\buse\s+batter_migrations\s*::\s*(?:\{[^}]*\bembed\b[^}]*\}|embed\b)", build_code):
-        call = r"\bembed"
-    arguments = rf"{call}\s*\(\s*{rust_string('path')}\s*,\s*{rust_string('name')}"
-    names = {
-        string_value(match, "name")
-        for match in re.finditer(arguments, build_code, re.DOTALL)
-        if normalize_rel(string_value(match, "path")) == expected
-    }
-    if not names:
-        return False
-    direct = rf"\bmigrate\s*!\s*[(\[{{]\s*(?:{rust_string('path')}\s*)?[)\]}}]"
-    included = False
-    for rel, source in iter_crate_rust_sources(root, rev, crate_dir):
-        if rel == build_rel:
-            continue
-        code = strip_rust_comments(source)
-        for match in re.finditer(direct, code, re.DOTALL):
-            target = string_value(match, "path")
-            if normalize_rel("migrations" if target is None else target) == expected:
-                return False
-        # The generated expression must replace the direct macro, as the reader README shows.
-        included = included or any(
-            re.search(rf'\binclude\s*!\s*\([^;]*"/{re.escape(name)}\.rs"', code) for name in names
-        )
-    return included
-
-
-def is_adopted_bundle(root, base, bundle, at=None):
-    if read_tree_blob(root, base, bundle / "history.json") is None:
-        return False
-    return has_embedded_reader(root, base, bundle) and has_embedded_reader(root, at, bundle)
+    for parent in path.parents:
+        if parent.name in {"history", "history.json"} and is_bundle(parent.parent):
+            return parent.parent
+    return path.parent if is_bundle(path.parent) else None
 
 
 def verify_adopted_bundle(root, bundle, base, at=None):
@@ -330,44 +135,72 @@ def verify_adopted_bundle(root, bundle, base, at=None):
     return None
 
 
-def history_errors(root, base, verify_adopted=verify_adopted_bundle, *, at=None):
-    # Disable rename detection so moving or replacing an applied file reports
-    # the original path. Without --at, compare the working tree including staged changes.
-    diff_args = ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=MDT", base]
+def changes(root, base, at):
+    args = ["diff", "--no-renames", "--name-status", "-z", "--diff-filter=AMDT", base]
     if at is not None:
-        diff_args.append(at)
-    diff_args.append("--")
-    changed = git(root, *diff_args).decode().split("\0")
+        args.append(at)
+    fields = iter(git(root, *args, "--").decode().split("\0")[:-1])
+    changed = {Path(name): status for status, name in zip(fields, fields)}
+    if at is None:
+        for name in git(root, "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0"):
+            if name:
+                changed.setdefault(Path(name), "A")
+    return changed
+
+
+def history_errors(root, base, verify_adopted=verify_adopted_bundle, *, at=None):
+    changed = changes(root, base, at)
+    before = migration_readers(root, base)
+    current = migration_readers(root, at)
+    declared = before.keys() | current.keys()
     errors = []
-    adopted = {}
-    adopted_bundles = set()
-    for name in filter(None, changed):
-        path = Path(name)
-        bundle = migration_bundle(path)
+    adopted = set()
+    for bundle in sorted(declared):
+        inventory = bundle / "history.json"
+        if bundle not in current:
+            errors.append(f"{bundle}: cannot remove an adopted migration reader")
+            continue
+        data = read_tree_blob(root, at, inventory)
+        if data is None:
+            errors.append(f"{bundle}: migration reader requires a regular history.json")
+        elif bundle in before and read_tree_blob(root, base, inventory) is not None:
+            adopted.add(bundle)
+        else:
+            try:
+                initial = json.loads(data)
+            except ValueError:
+                initial = None
+            if initial != {"format": 1, "packs": []} or type(initial["format"]) is not int:
+                errors.append(f"{inventory}: adopt the reader with an empty format-1 inventory before packing")
+
+    verify = set()
+    for path, status in changed.items():
+        bundle = migration_bundle(path, declared)
         if bundle is None:
             continue
-        relative = path.relative_to(bundle).parts
-        is_history_asset = relative == ("history.json",) or (len(relative) >= 2 and relative[0] == "history")
-        if path.suffix != ".sql" and not is_history_asset:
+        relative = path.relative_to(bundle)
+        if relative.parts[0] in {"history", "history.json"}:
+            if status == "A" and relative == Path("history.json") and bundle in current:
+                continue
+            if bundle not in adopted:
+                errors.append(f"{path}: migration history changed without an adopted batter-migrations reader")
+                continue
+        elif path.suffix != ".sql" or status == "A":
             continue
-        if bundle not in adopted:
-            adopted[bundle] = is_adopted_bundle(root, base, bundle, at=at)
-        if adopted[bundle]:
-            adopted_bundles.add(bundle)
-        elif path.suffix == ".sql":
-            errors.append(f"{name}: published migration changed; add a forward migration")
-        else:
-            errors.append(f"{name}: migration history changed without an adopted batter-migrations reader")
-    for bundle in sorted(adopted_bundles):
+        elif bundle not in adopted:
+            errors.append(f"{path}: published migration changed; add a forward migration")
+            continue
+        verify.add(bundle)
+
+    for bundle in sorted(verify):
         error = verify_adopted(root, bundle, base, at)
         if error:
             errors.append(error)
-    inventory = "runlimit/upstream-assets.json"
-    if inventory in changed:
-        previous = json.loads(git(root, "show", f"{base}:{inventory}"))
-        current = read_tree_blob(root, at, Path(inventory))
-        retained = json.loads(current) if current is not None else {}
-        # A retired statement may move under provenance/ with identical bytes.
+    inventory = Path("runlimit/upstream-assets.json")
+    if inventory in changed and changed[inventory] != "A":
+        previous = json.loads(read_tree_blob(root, base, inventory))
+        data = read_tree_blob(root, at, inventory)
+        retained = json.loads(data) if data is not None else {}
         if Counter(previous.values()) - Counter(retained.values()):
             errors.append(f"{inventory}: imported asset digests must survive relocation")
     return errors
@@ -382,7 +215,9 @@ def main():
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"], cwd=ROOT))
     channel = toolchain_channel(ROOT / "rust-toolchain.toml")
-    errors = manifest_errors(metadata["packages"], channel) + history_errors(ROOT, base, at=args.at)
+    readers = migration_readers(ROOT, args.at)
+    packages = {package for group in readers.values() for package in group}
+    errors = manifest_errors(metadata["packages"], channel, packages) + history_errors(ROOT, base, at=args.at)
     if errors:
         raise SystemExit("\n".join(errors))
     target = f"{base}..{args.at}" if args.at else base

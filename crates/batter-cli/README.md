@@ -1,10 +1,10 @@
 # Batter CLI
 
-Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. To share a lockfile with the [build helper](../batter-migrations/README.md), add `batter-cli` and `batter-core` at the same revision as direct dependencies of a small tools package. Its executable owns the panic hook.
+Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. To share a lockfile with the [build helper](../batter-migrations/README.md), add `batter-cli` at the same revision as a direct dependency of a small tools package. Its executable owns the panic hook.
 
 ```rust
 fn main() -> std::process::ExitCode {
-    std::panic::set_hook(batter_core::redacting_panic_hook());
+    std::panic::set_hook(batter_cli::redacting_panic_hook());
     batter_cli::run(std::env::args_os(), std::env::vars_os().map(|(key, _)| key))
 }
 ```
@@ -15,7 +15,7 @@ Use `batter schema table public.accounts` for current columns and keys. Ask for 
 
 ## Read the complete migration history
 
-Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. Legacy releases may contain regular non-SQL metadata alongside the migrations.
+Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Git commands accept absolute paths and paths relative to the current directory, including `../../migrations`, within the worktree. Paths through symlinks in the checkout are rejected. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. Legacy releases may contain regular non-SQL metadata alongside the migrations.
 
 ```sh
 batter migrations list
@@ -26,7 +26,7 @@ batter migrations search --limit 20 -- 'signup_follow_up_opt_outs'
 batter migrations export target/complete-migrations
 ```
 
-`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. Version allocators can use `list --archived` to read just the packs even while loose versions collide. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
+`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. Version allocators can use `list --archived` to read just the packs even while loose versions collide. `--archived` requires `history.json` both on disk and at the selected Git revision. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
 
 ## Pack a release
 

@@ -299,6 +299,7 @@ dependencies = [
  "batter-test-support",
  "chrono",
  "futures-util",
+ "proc-macro2",
  "runlimit-axum",
  "runlimit-core",
  "runlimit-http",
@@ -360,7 +361,6 @@ name = "batter-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "batter-core",
  "batter-migrations",
  "clap",
  "serde",
@@ -442,6 +442,7 @@ dependencies = [
  "sqlx",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
  "zstd",
 ]

@@ -1,12 +1,16 @@
 //! Catalog invariants and SQLx parity.
 
-use batter_migrations::{Catalog, Direction, PendingPack, embed};
-use sqlx::migrate::MigrationSource;
+#[cfg(feature = "pack")]
+#[path = "catalog/packing.rs"]
+mod packing;
+
+use batter_migrations::{
+    ArchivedCatalog, BundleSource, Catalog, Embedder, EntryKind, Error, SourceEntry,
+};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 use tempfile::{TempDir, tempdir};
 
-const REV: &str = "1111111111111111111111111111111111111111";
 const SQL: &str = "-- no-transaction\r\nSELECT '☀';\r\n";
 
 fn release() -> TempDir {
@@ -22,154 +26,6 @@ fn release() -> TempDir {
     dir
 }
 
-fn install(root: &Path, pending: PendingPack) {
-    fs::create_dir_all(root.join("history")).expect("create history");
-    fs::write(
-        root.join("history").join(pending.pack.filename()),
-        pending.bytes,
-    )
-    .expect("install archive");
-    fs::write(root.join("history.json"), pending.inventory).expect("install inventory");
-    for name in pending.names {
-        fs::remove_file(root.join(name)).expect("remove loose copy");
-    }
-}
-
-fn packed() -> TempDir {
-    let source = release();
-    let dir = source.path();
-    let old = Catalog::plain(dir).expect("read release");
-    Catalog::init(dir).expect("initialize catalog");
-    fs::write(dir.join("1_late.sql"), "SELECT 1;").expect("write late migration");
-    let before = Catalog::load(dir).expect("read loose directory");
-    let change = before.prepare_pack(&old, REV).expect("prepare pack");
-    let again = before.prepare_pack(&old, REV).expect("repeat pack");
-    assert_eq!(
-        change.bytes, again.bytes,
-        "repeated packs must be deterministic"
-    );
-    assert_eq!(change.inventory, again.inventory, "inventories must match");
-    install(dir, change);
-    let after = Catalog::load(dir).expect("read packed directory");
-    after
-        .verify_repack(&before)
-        .expect("verify storage-only change");
-    after
-        .verify_release(0, &old)
-        .expect("correct release attribution");
-    assert!(
-        after.verify_release(0, &before).is_err(),
-        "a later release also contains the late migration"
-    );
-    assert!(
-        after.prepare_pack(&old, REV).is_err(),
-        "empty repacks should fail"
-    );
-    source
-}
-
-#[tokio::test]
-async fn sqlx_resolves_identical_migrations_after_export() {
-    let original = release();
-    fs::write(original.path().join("1_late.sql"), "SELECT 1;").unwrap();
-    let dir = packed();
-    let catalog = Catalog::load(dir.path()).unwrap();
-    let names: Vec<_> = catalog.files().map(|file| file.version).collect();
-    assert_eq!(
-        names,
-        [1, 3, 3, 10, 20],
-        "loose and archived versions sort together"
-    );
-    let export = tempdir().unwrap();
-    let flat = export.path().join("sql");
-    catalog.export(&flat).unwrap();
-    assert!(
-        catalog.export(&flat).is_err(),
-        "never overwrite a directory"
-    );
-    let expected = original.path().resolve().await.unwrap();
-    let actual = flat.as_path().resolve().await.unwrap();
-    assert_eq!(actual.len(), expected.len(), "preserve all directions");
-    for (old, new) in expected.iter().zip(actual) {
-        assert_eq!(old, &new, "preserve version and type");
-        assert_eq!(
-            old.sql.as_str(),
-            new.sql.as_str(),
-            "preserve original UTF-8 bytes"
-        );
-        assert_eq!(old.description, new.description, "preserve descriptions");
-        assert_eq!(old.checksum, new.checksum, "preserve checksums");
-        assert_eq!(old.no_tx, new.no_tx, "preserve transaction mode");
-    }
-    assert_eq!(
-        catalog.get(3, Direction::Up).unwrap().sql,
-        SQL,
-        "preserve CRLF"
-    );
-    assert!(
-        catalog.get(3, Direction::Down).unwrap().pack.is_some(),
-        "pair stays packed"
-    );
-}
-
-#[test]
-fn rejects_missing_corrupt_extra_or_replaced_history() {
-    let dir = packed();
-    let root = dir.path();
-    let old = Catalog::load(root).unwrap();
-    let manifest = root.join("history.json");
-    let bytes = fs::read(&manifest).unwrap();
-    let pack = root.join("history").join(old.packs()[0].filename());
-    let archive = fs::read(&pack).unwrap();
-    fs::write(root.join("history/unlisted"), b"").unwrap();
-    assert!(Catalog::load(root).is_err(), "reject unexpected files");
-    fs::remove_file(root.join("history/unlisted")).unwrap();
-    fs::write(&pack, &archive[..archive.len() / 2]).unwrap();
-    assert!(Catalog::load(root).is_err(), "reject corrupt history");
-    fs::remove_file(&pack).unwrap();
-    assert!(Catalog::load(root).is_err(), "reject a missing pack");
-    fs::write(&pack, archive).unwrap();
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    value["packs"][0]["files"] = 2.into();
-    fs::write(&manifest, value.to_string()).unwrap();
-    assert!(Catalog::load(root).is_err(), "reject wrong member count");
-    value["packs"][0]["files"] = 4.into();
-    value["packs"][0]["revision"] = "2".repeat(40).into();
-    fs::write(&manifest, value.to_string()).unwrap();
-    let other = Catalog::load(root).unwrap();
-    assert!(
-        other.verify_repack(&old).is_err(),
-        "pack metadata is append-only"
-    );
-    fs::remove_dir_all(root.join("history")).unwrap();
-    fs::remove_file(manifest).unwrap();
-    assert!(
-        Catalog::load(root).is_err(),
-        "losing all history must fail the build"
-    );
-}
-
-#[test]
-fn validates_names_directions_utf8_and_cross_source_collisions() {
-    for name in [
-        "oops.sql",
-        "1_a.down.sql",
-        "03_tea_time.sql",
-        "3_b.down.sql",
-        "003_tea_time.up.sql",
-        "20_no_rollback.down.sql",
-        "10_tea.sql",
-        "99_bad name.sql",
-    ] {
-        let dir = packed();
-        fs::write(dir.path().join(name), SQL).unwrap();
-        assert!(Catalog::load(dir.path()).is_err(), "reject {name}");
-    }
-    let dir = release();
-    fs::write(dir.path().join("4_invalid.sql"), [0xff]).unwrap();
-    assert!(Catalog::plain(dir.path()).is_err(), "reject invalid UTF-8");
-}
-
 #[test]
 fn ignored_os_metadata_is_safe_before_and_after_adoption() -> std::io::Result<()> {
     let dir = release();
@@ -182,6 +38,41 @@ fn ignored_os_metadata_is_safe_before_and_after_adoption() -> std::io::Result<()
     assert!(
         legacy.verify_repack(&current).is_err(),
         "keep the adopted inventory"
+    );
+    Ok(())
+}
+
+#[test]
+fn overlapping_publication_is_retryable_but_abandoned_history_is_corrupt() -> anyhow::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    Catalog::init(root)?;
+    let directory = fs::File::open(root)?;
+    directory.lock_shared()?;
+    let before = Catalog::load(root)?;
+    directory.unlock()?;
+    directory.lock()?;
+    fs::create_dir(root.join("history"))?;
+    fs::write(root.join("history/unlisted.tar.zst"), b"staged")?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::InventoryChanged)),
+        "publisher still holds the directory during load"
+    );
+    assert!(
+        matches!(ArchivedCatalog::load(root), Err(Error::InventoryChanged)),
+        "publisher still holds the directory during archived load"
+    );
+    assert!(
+        matches!(
+            before.load_reusing_packs(root),
+            Err(Error::InventoryChanged)
+        ),
+        "publisher still holds the directory during reload"
+    );
+    drop(directory);
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "unlisted pack without an active publisher"
     );
     Ok(())
 }
@@ -220,10 +111,8 @@ fn bundle_case_alias_is_rejected_before_touching_output() -> std::io::Result<()>
     fs::create_dir(out.path().join("batter-ledger"))?;
     fs::write(&expression, "original expression")?;
     fs::write(&original, "original SQL")?;
-    assert!(
-        embed(root, "Ledger", out.path()).is_err(),
-        "reject case alias"
-    );
+    let mut embedder = Embedder::new(env!("CARGO_MANIFEST_DIR"), out.path()).expect("embedder");
+    assert!(embedder.embed(root, "Ledger").is_err(), "reject case alias");
     assert_eq!(
         fs::read_to_string(expression)?,
         "original expression",
@@ -243,43 +132,6 @@ fn bundle_case_alias_is_rejected_before_touching_output() -> std::io::Result<()>
     Ok(())
 }
 
-#[test]
-fn release_must_match_exact_live_files() {
-    let dir = release();
-    let root = dir.path();
-    let release = Catalog::plain(root).unwrap();
-    Catalog::init(root).unwrap();
-    assert!(Catalog::init(root).is_err(), "never replace an inventory");
-    let file = root.join("20_no_rollback.up.sql");
-    fs::write(&file, "select 4;").unwrap();
-    assert!(
-        Catalog::load(root)
-            .unwrap()
-            .prepare_pack(&release, REV)
-            .is_err(),
-        "edited bytes"
-    );
-    fs::remove_file(&file).unwrap();
-    assert!(
-        Catalog::load(root)
-            .unwrap()
-            .prepare_pack(&release, REV)
-            .is_err(),
-        "deleted file"
-    );
-    fs::write(&file, "SELECT 4;\n").unwrap();
-    fs::write(root.join("20_no_rollback.down.sql"), "SELECT 5;").unwrap();
-    let current = Catalog::load(root).unwrap();
-    assert!(
-        current.prepare_pack(&release, REV).is_err(),
-        "up and down must stay together"
-    );
-    assert!(
-        current.verify_repack(&release).is_err(),
-        "packing never adds SQL"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn rejects_links() {
@@ -294,38 +146,6 @@ fn rejects_links() {
     assert!(
         Catalog::plain(dir.path()).is_err(),
         "reject linked metadata"
-    );
-}
-
-#[test]
-fn rejects_valid_pack_substituted_under_original_digest() {
-    let dir = packed();
-    let root = dir.path();
-    let original = Catalog::load(root).expect("load packed bundle");
-    let pack = root.join("history").join(original.packs()[0].filename());
-
-    let other = release();
-    fs::write(other.path().join("10_coffee.sql"), "SELECT 99;\n").expect("edit replacement");
-    let replacement = Catalog::plain(other.path()).expect("read replacement");
-    let alternate = replacement
-        .prepare_pack(&replacement, REV)
-        .expect("prepare canonical replacement pack");
-    assert_eq!(
-        alternate.pack.files,
-        original.packs()[0].files,
-        "keep identical member count"
-    );
-    assert_ne!(
-        alternate.pack.sha256,
-        original.packs()[0].sha256,
-        "produce distinct digest"
-    );
-
-    fs::write(&pack, alternate.bytes).expect("substitute valid canonical pack");
-    let error = Catalog::load(root).expect_err("reject substituted pack");
-    assert!(
-        error.to_string().contains("digest mismatch"),
-        "expected digest mismatch, got {error}"
     );
 }
 
@@ -364,16 +184,150 @@ fn rejects_linked_roots_with_trailing_separators() {
 
     Catalog::init(&target).expect("init real bundle");
     let out = tempdir().expect("create build output");
-    for root in &spellings {
+    let mut embedder = Embedder::new(env!("CARGO_MANIFEST_DIR"), out.path()).expect("embedder");
+    for (index, root) in spellings.iter().enumerate() {
         assert!(
             Catalog::load(root).is_err(),
             "reject adopted linked root {}",
             root.display()
         );
+        let name = format!("linked_{index}");
         assert!(
-            embed(root, "linked", out.path()).is_err(),
+            matches!(embedder.embed(root, &name), Err(Error::Validation(_))),
             "refuse embed on linked root {}",
             root.display()
         );
+        embedder
+            .embed(&target, &name)
+            .expect("invalid input must leave the name available");
     }
+}
+
+#[test]
+fn distinguishes_filesystem_inventory_and_layout_failures() -> std::io::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    let missing = root.join("absent");
+    assert!(
+        matches!(Catalog::load(&missing), Err(Error::Io {path, source})
+            if path == missing && source.kind() == std::io::ErrorKind::NotFound),
+        "retain the failed path and cause"
+    );
+    fs::write(root.join("history.json"), "{")?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Inventory(_))),
+        "invalid JSON"
+    );
+    fs::write(root.join("history.json"), r#"{"format":2,"packs":[]}"#)?;
+    assert!(
+        matches!(Catalog::load(root), Err(Error::Integrity(_))),
+        "unsupported format"
+    );
+    assert!(
+        matches!(Catalog::plain(root), Err(Error::Validation(_))),
+        "reserved path"
+    );
+    Ok(())
+}
+
+#[test]
+fn custom_bundle_source_loads_without_reading_ignored_files() {
+    struct MemorySource {
+        root: BTreeMap<String, (EntryKind, Option<Vec<u8>>)>,
+    }
+
+    impl BundleSource for MemorySource {
+        fn root_entry_kind(&self, name: &str) -> Result<Option<EntryKind>, Error> {
+            Ok(self.root.get(name).map(|(kind, _)| *kind))
+        }
+
+        fn root_entries(&self) -> Result<Vec<SourceEntry>, Error> {
+            Ok(self
+                .root
+                .iter()
+                .map(|(name, (kind, _))| SourceEntry::new(name.clone(), *kind))
+                .collect())
+        }
+
+        fn history_entries(&self) -> Result<Vec<SourceEntry>, Error> {
+            Ok(Vec::new())
+        }
+
+        fn read_root_file(&self, name: &str) -> Result<Vec<u8>, Error> {
+            let bytes = self
+                .root
+                .get(name)
+                .and_then(|(_, data)| data.clone())
+                .unwrap_or_else(|| panic!("unexpected read of {name}"));
+            Ok(bytes)
+        }
+
+        fn read_history_file(&self, name: &str, _limit: u64) -> Result<Vec<u8>, Error> {
+            panic!("unexpected history read of {name}")
+        }
+    }
+
+    let plain = MemorySource {
+        root: BTreeMap::from([
+            (
+                "1_init.sql".to_owned(),
+                (EntryKind::File, Some(b"SELECT 1;".to_vec())),
+            ),
+            ("huge.bin".to_owned(), (EntryKind::File, None)),
+        ]),
+    };
+    let loaded = Catalog::plain_from(&plain).expect("plain load skips non-SQL");
+    assert_eq!(loaded.files().len(), 1, "one SQL file");
+
+    let adopted = MemorySource {
+        root: BTreeMap::from([
+            (
+                "history.json".to_owned(),
+                (
+                    EntryKind::File,
+                    Some(br#"{"format":1,"packs":[]}"#.to_vec()),
+                ),
+            ),
+            (
+                "1_init.sql".to_owned(),
+                (EntryKind::File, Some(b"SELECT 1;".to_vec())),
+            ),
+            ("README.md".to_owned(), (EntryKind::File, None)),
+        ]),
+    };
+    let full = Catalog::load_from(&adopted).expect("adopted load skips ignored markdown");
+    assert_eq!(full.files().len(), 1, "one SQL file in adopted bundle");
+    let archived = ArchivedCatalog::load_from(&adopted).expect("archived view");
+    assert_eq!(archived.files().len(), 0, "no archived packs yet");
+    assert!(archived.packs().is_empty(), "empty inventory");
+}
+
+#[test]
+fn init_acquires_the_exclusive_directory_lock() -> anyhow::Result<()> {
+    let dir = release();
+    let root = dir.path();
+    let guard = fs::File::open(root)?;
+    guard.lock_shared()?;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = done_tx.send(Catalog::init(root));
+        });
+        entered_rx.recv().expect("worker started");
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "init must wait for shared readers to release the bundle lock"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("init finishes after lock release")
+            .expect("init succeeds");
+    });
+    assert!(root.join("history.json").is_file(), "created history.json");
+    Ok(())
 }

@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::{TempDir, tempdir};
 
+#[path = "migrations/git_source.rs"]
+mod git_source;
 #[path = "migrations/verification.rs"]
 mod verification;
 

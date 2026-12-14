@@ -146,18 +146,18 @@ impl Ledger {
             let catalog =
                 Catalog::load(path).with_context(|| format!("reading {}", path.display()))?;
             for file in catalog.files() {
-                let key = (file.version, file.direction);
+                let key = (file.version(), file.direction());
                 let migration = Migration {
                     catalog: path.clone(),
-                    version: file.version,
-                    down: file.direction == Direction::Down,
-                    name: file.name.clone(),
+                    version: file.version(),
+                    down: file.direction() == Direction::Down,
+                    name: file.name().to_owned(),
                     sha384: file.checksum(),
                 };
                 ensure!(
                     by_version.insert(key, migration).is_none(),
                     "multiple inputs at version {}",
-                    file.version
+                    file.version()
                 );
             }
         }

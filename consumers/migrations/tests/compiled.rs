@@ -1,10 +1,8 @@
 //! Compare compiled history with the consumer's original flat SQLx source.
 
-use sqlx::migrate::{MigrationSource, Migrator};
+use batter_migrations_consumer::{MIXED, OTHER};
+use sqlx::migrate::MigrationSource;
 use std::fs;
-
-static MIXED: Migrator = include!(concat!(env!("OUT_DIR"), "/mixed.rs"));
-static OTHER: Migrator = include!(concat!(env!("OUT_DIR"), "/other.rs"));
 
 #[tokio::test]
 async fn compiled_pack_matches_the_original_sqlx_source() {
@@ -13,6 +11,14 @@ async fn compiled_pack_matches_the_original_sqlx_source() {
         ("2_late.sql", "SELECT 1;"),
         ("10_tea_time.up.sql", "-- no-transaction\r\nSELECT '☀';\r\n"),
         ("10_tea_time.down.sql", "SELECT 2;"),
+        (
+            "21_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sql",
+            "SELECT 2;",
+        ),
+        (
+            "20261214090000_preserve_the_original_description_and_checksum_for_previously_archived_long_migration_filenames.sql",
+            "SELECT 1;",
+        ),
     ] {
         fs::write(plain.path().join(name), sql).expect("original migration");
     }

@@ -2,22 +2,15 @@
 
 mod git;
 mod migrations;
+mod panic_hook;
 mod schema;
+
+pub use panic_hook::redacting_panic_hook;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
+use std::io::Write;
 use std::process::ExitCode;
-
-fn private_directory(prefix: &str) -> tempfile::Builder<'_, 'static> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(prefix);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    builder
-}
 
 #[derive(Parser)]
 #[command(
@@ -45,14 +38,30 @@ pub fn run(
     keys: impl Iterator<Item = OsString>,
 ) -> ExitCode {
     let result = match Arguments::parse_from(args).command {
-        Command::Migrations(args) => args.execute(),
+        Command::Migrations(args) => args.execute(std::io::stdout().lock()),
         Command::Schema(args) => args.execute(keys),
     };
+    report_exit(result, &mut std::io::stderr())
+}
+
+fn report_exit(result: anyhow::Result<()>, stderr: &mut impl Write) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("batter: {error:#}");
+            let _ = writeln!(stderr, "batter: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_exit;
+    use std::process::ExitCode;
+
+    #[test]
+    fn unavailable_stderr_does_not_panic_on_error_exit() {
+        let exit = report_exit(Err(anyhow::anyhow!("boom")), &mut &mut [][..]);
+        assert_eq!(exit, ExitCode::FAILURE, "retain failure exit code");
     }
 }

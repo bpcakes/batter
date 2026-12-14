@@ -35,15 +35,15 @@ jobs:
         run: |
           ruby scripts/test_ci_platforms.rb
           ruby scripts/check_ci_platforms.rb
+      - name: Cache dependencies for library Clippy and script controls
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Check workspace contracts against the base tree
         env:
           # A PR checks out its test merge, whose first parent is the base tip.
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || github.event.before || 'origin/master' }}
         run: python3 scripts/check_workspace_contracts.py --base "$BASE" --at HEAD
-      - name: Cache dependencies for library Clippy and script controls
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Check process-global installation in library targets
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/scripts/library-clippy

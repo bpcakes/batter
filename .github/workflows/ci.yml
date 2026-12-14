@@ -130,6 +130,9 @@ jobs:
       - name: Compile all workspace targets, including Unix signal examples
         if: steps.reuse.outcome == 'skipped'
         run: cargo check --workspace --all-features --all-targets --locked
+      - name: Exercise SQLx catalog and CLI filesystem contracts
+        if: steps.reuse.outcome == 'skipped'
+        run: python3 scripts/test.py -p batter-migrations -p batter-migrations-consumer -p batter-cli --all-features
       - name: Exercise Unix subprocess and scheduling contracts
         if: steps.reuse.outcome == 'skipped'
         run: python3 scripts/test.py -p batter-core --test non_yielding --test scheduling --test process_ownership --test component_ownership --test panic_hook
