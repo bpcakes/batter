@@ -9,14 +9,14 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     JobEnqueue, JobFailureCompletionDisposition, JobFailureRetry, JobFailureUpdate,
-    JobFailureUpdateKind, JobLeaseIdentity, claim_jobs,
+    JobFailureUpdateKind, JobLeaseIdentity, JobQueueRecord, claim_jobs,
     complete_job_failure_with_outcome_for_lease, enqueue_job, list_job_events, reap_expired_leases,
     reap_expired_leases_with_terminal_records,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory, QueryErrorKind};
 use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
-use sqlx::{Row, types::Uuid};
+use sqlx::types::Uuid;
 
 use support::{
     assert_event_types, assert_job_unchanged, claim_one_job, claimed_lease, expire_lease, load_job,
@@ -52,7 +52,7 @@ async fn enqueue_test_job(pool: &DbPool, case_name: &str) -> Uuid {
     enqueue_test_job_with_max_attempts(pool, case_name, None).await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct JobAttemptMutationSnapshot {
     finished_at: Option<DateTime<Utc>>,
     outcome: Option<String>,
@@ -70,7 +70,7 @@ async fn load_attempt_mutation_snapshot(
     run_number: i32,
     attempt: i32,
 ) -> JobAttemptMutationSnapshot {
-    let row = sqlx::query(
+    sqlx::query_as(
         "SELECT
             finished_at,
             outcome::text AS outcome,
@@ -90,37 +90,7 @@ async fn load_attempt_mutation_snapshot(
     .bind(attempt)
     .fetch_one(pool)
     .await
-    .expect("load job attempt mutation snapshot");
-
-    JobAttemptMutationSnapshot {
-        finished_at: row.try_get("finished_at").expect("finished_at column"),
-        outcome: row.try_get("outcome").expect("outcome column"),
-        error_code: row.try_get("error_code").expect("error_code column"),
-        error_message: row.try_get("error_message").expect("error_message column"),
-        retry_delay_ms: row
-            .try_get("retry_delay_ms")
-            .expect("retry_delay_ms column"),
-        requested_retry_not_before: row
-            .try_get("requested_retry_not_before")
-            .expect("requested_retry_not_before column"),
-        effective_next_run_at: row
-            .try_get("effective_next_run_at")
-            .expect("effective_next_run_at column"),
-        retry_timing_source: row
-            .try_get("retry_timing_source")
-            .expect("retry_timing_source column"),
-    }
-}
-
-fn assert_event_payload_keys(payload: &Value, expected: &[&str]) {
-    let actual = payload
-        .as_object()
-        .expect("event payload should be an object")
-        .keys()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let expected = expected.iter().copied().collect::<BTreeSet<_>>();
-    assert_eq!(actual, expected);
+    .expect("load job attempt mutation snapshot")
 }
 
 fn event_timestamp(payload: &Value, key: &str) -> DateTime<Utc> {
@@ -344,6 +314,69 @@ async fn terminal_panicked_and_exhausted_failures_dead_letter_without_retry_timi
     teardown_ephemeral_pool(pool, database).await;
 }
 
+fn policy_next_run(disposition: JobFailureCompletionDisposition) -> DateTime<Utc> {
+    let JobFailureCompletionDisposition::RetryScheduled {
+        retry_delay_ms,
+        next_run_at,
+    } = disposition
+    else {
+        panic!("expected a policy retry, got {disposition:?}");
+    };
+    assert_eq!(retry_delay_ms, 1_000);
+    next_run_at
+}
+
+async fn assert_retry_audit(
+    pool: &DbPool,
+    job: &JobQueueRecord,
+    next_run_at: DateTime<Utc>,
+    source: &str,
+) -> Option<DateTime<Utc>> {
+    let attempt = load_attempt_mutation_snapshot(pool, job.id, job.run_number, job.attempt).await;
+    assert_eq!(attempt.retry_delay_ms, Some(1_000));
+    assert_eq!(attempt.effective_next_run_at, Some(next_run_at));
+    assert_eq!(attempt.retry_timing_source.as_deref(), Some(source));
+
+    let event = list_job_events(pool, None, job.id, 10, None)
+        .await
+        .expect("list retry events")
+        .into_iter()
+        .find(|event| event.event_type == JobEventType::RetryScheduled)
+        .expect("retry event exists");
+    let payload = &event.payload;
+    let keys = payload
+        .as_object()
+        .expect("retry event object")
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let mut expected = BTreeSet::from([
+        "effective_next_run_at",
+        "next_run_at",
+        "retry_delay_ms",
+        "retry_timing_source",
+    ]);
+    if let Some(requested) = attempt.requested_retry_not_before {
+        for key in ["requested_retry_at", "requested_retry_not_before"] {
+            expected.insert(key);
+            assert_eq!(event_timestamp(payload, key), requested);
+        }
+    }
+    assert_eq!(keys, expected);
+    assert_eq!(
+        payload.get("retry_delay_ms").and_then(Value::as_i64),
+        Some(1_000)
+    );
+    assert_eq!(
+        payload.get("retry_timing_source").and_then(Value::as_str),
+        Some(source)
+    );
+    for key in ["effective_next_run_at", "next_run_at"] {
+        assert_eq!(event_timestamp(payload, key), next_run_at);
+    }
+    attempt.requested_retry_not_before
+}
+
 #[tokio::test]
 async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
     const FAILURE: JobFailureUpdate<'static> = JobFailureUpdate {
@@ -356,71 +389,19 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_test_job(&pool, "relative_retry_timing").await;
     let job = claim_one_job(&pool, "worker-relative-retry-timing").await;
+    assert_eq!(job.id, job_id);
 
     let outcome = complete_job_failure_with_outcome_for_lease(&pool, claimed_lease(&job), &FAILURE)
         .await
         .expect("persist relative retry timing");
 
-    let JobFailureCompletionDisposition::RetryScheduled {
-        retry_delay_ms,
-        next_run_at,
-    } = outcome.disposition
-    else {
-        panic!("expected relative retry disposition");
-    };
-    assert_eq!(retry_delay_ms, 1_000);
+    let next_run_at = policy_next_run(outcome.disposition);
     assert_eq!(load_job(&pool, job_id).await.next_run_at, next_run_at);
 
-    let attempt = load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await;
-    assert_eq!(attempt.retry_delay_ms, Some(1_000));
-    let requested_retry_not_before = attempt
-        .requested_retry_not_before
-        .expect("handler hint should be retained for audit");
-    assert_eq!(attempt.effective_next_run_at, Some(next_run_at));
-    assert_eq!(attempt.retry_timing_source.as_deref(), Some("POLICY"));
-    assert!(requested_retry_not_before < next_run_at);
-
-    let event = list_job_events(&pool, None, job_id, 10, None)
+    let requested = assert_retry_audit(&pool, &job, next_run_at, "POLICY")
         .await
-        .expect("list retry events")
-        .into_iter()
-        .find(|event| event.event_type == JobEventType::RetryScheduled)
-        .expect("retry event exists");
-    assert_event_payload_keys(
-        &event.payload,
-        &[
-            "effective_next_run_at",
-            "next_run_at",
-            "requested_retry_at",
-            "requested_retry_not_before",
-            "retry_delay_ms",
-            "retry_timing_source",
-        ],
-    );
-    assert_eq!(
-        event.payload.get("retry_delay_ms").and_then(Value::as_i64),
-        Some(1_000)
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "requested_retry_not_before"),
-        requested_retry_not_before
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "requested_retry_at"),
-        requested_retry_not_before
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "effective_next_run_at"),
-        next_run_at
-    );
-    assert_eq!(event_timestamp(&event.payload, "next_run_at"), next_run_at);
-    assert_eq!(
-        event
-            .payload
-            .get("retry_timing_source")
-            .and_then(Value::as_str),
-        Some("POLICY")
-    );
+        .expect("retain handler hint for audit");
+    assert!(requested < next_run_at);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -432,6 +413,7 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_test_job(&pool, "policy_only_retry_timing").await;
     let job = claim_one_job(&pool, "worker-policy-only-retry-timing").await;
+    assert_eq!(job.id, job_id);
 
     let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
@@ -445,52 +427,12 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
     .await
     .expect("persist policy-only retry timing");
 
-    let JobFailureCompletionDisposition::RetryScheduled {
-        retry_delay_ms,
-        next_run_at,
-    } = outcome.disposition
-    else {
-        panic!("expected policy-only retry disposition");
-    };
-    assert_eq!(retry_delay_ms, 1_000);
+    let next_run_at = policy_next_run(outcome.disposition);
     assert_eq!(load_job(&pool, job_id).await.next_run_at, next_run_at);
 
-    let attempt = load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await;
-    assert_eq!(attempt.retry_delay_ms, Some(1_000));
-    assert_eq!(attempt.requested_retry_not_before, None);
-    assert_eq!(attempt.effective_next_run_at, Some(next_run_at));
-    assert_eq!(attempt.retry_timing_source.as_deref(), Some("POLICY"));
-
-    let event = list_job_events(&pool, None, job_id, 10, None)
-        .await
-        .expect("list policy-only retry events")
-        .into_iter()
-        .find(|event| event.event_type == JobEventType::RetryScheduled)
-        .expect("policy-only retry event exists");
-    assert_event_payload_keys(
-        &event.payload,
-        &[
-            "effective_next_run_at",
-            "next_run_at",
-            "retry_delay_ms",
-            "retry_timing_source",
-        ],
-    );
     assert_eq!(
-        event.payload.get("retry_delay_ms").and_then(Value::as_i64),
-        Some(1_000)
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "effective_next_run_at"),
-        next_run_at
-    );
-    assert_eq!(event_timestamp(&event.payload, "next_run_at"), next_run_at);
-    assert_eq!(
-        event
-            .payload
-            .get("retry_timing_source")
-            .and_then(Value::as_str),
-        Some("POLICY")
+        assert_retry_audit(&pool, &job, next_run_at, "POLICY").await,
+        None
     );
 
     teardown_ephemeral_pool(pool, database).await;
@@ -503,6 +445,7 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_test_job(&pool, "absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-absolute-retry-timing").await;
+    assert_eq!(job.id, job_id);
     let database_now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await
@@ -538,54 +481,9 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
         persisted_retry_at
     );
 
-    let attempt = load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await;
-    assert_eq!(attempt.retry_delay_ms, Some(1_000));
-    assert_eq!(attempt.requested_retry_not_before, Some(persisted_retry_at));
-    assert_eq!(attempt.effective_next_run_at, Some(persisted_retry_at));
     assert_eq!(
-        attempt.retry_timing_source.as_deref(),
-        Some("HANDLER_NOT_BEFORE")
-    );
-
-    let event = list_job_events(&pool, None, job_id, 10, None)
-        .await
-        .expect("list absolute retry events")
-        .into_iter()
-        .find(|event| event.event_type == JobEventType::RetryScheduled)
-        .expect("absolute retry event exists");
-    assert_event_payload_keys(
-        &event.payload,
-        &[
-            "effective_next_run_at",
-            "next_run_at",
-            "requested_retry_at",
-            "requested_retry_not_before",
-            "retry_delay_ms",
-            "retry_timing_source",
-        ],
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "requested_retry_not_before"),
-        persisted_retry_at
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "requested_retry_at"),
-        persisted_retry_at
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "effective_next_run_at"),
-        persisted_retry_at
-    );
-    assert_eq!(
-        event_timestamp(&event.payload, "next_run_at"),
-        persisted_retry_at
-    );
-    assert_eq!(
-        event
-            .payload
-            .get("retry_timing_source")
-            .and_then(Value::as_str),
-        Some("HANDLER_NOT_BEFORE")
+        assert_retry_audit(&pool, &job, next_run_at, "HANDLER_NOT_BEFORE").await,
+        Some(persisted_retry_at)
     );
 
     teardown_ephemeral_pool(pool, database).await;
@@ -597,6 +495,7 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_test_job(&pool, "past_absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-past-absolute-retry-timing").await;
+    assert_eq!(job.id, job_id);
     let requested_retry_at = Utc::now()
         .with_nanosecond(0)
         .expect("whole-second timestamp")
@@ -622,14 +521,7 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
         .await
         .expect("load database clock after completion");
 
-    let JobFailureCompletionDisposition::RetryScheduled {
-        retry_delay_ms,
-        next_run_at,
-    } = outcome.disposition
-    else {
-        panic!("expected policy retry disposition");
-    };
-    assert_eq!(retry_delay_ms, 1_000);
+    let next_run_at = policy_next_run(outcome.disposition);
     assert!(next_run_at >= database_before + chrono::Duration::seconds(1));
     assert!(next_run_at <= database_after + chrono::Duration::seconds(1));
     let pending = load_job(&pool, job_id).await;
@@ -641,10 +533,10 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
             .expect("attempt claim before policy backoff")
             .is_empty()
     );
-    let attempt = load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await;
-    assert_eq!(attempt.requested_retry_not_before, Some(requested_retry_at));
-    assert_eq!(attempt.effective_next_run_at, Some(next_run_at));
-    assert_eq!(attempt.retry_timing_source.as_deref(), Some("POLICY"));
+    assert_eq!(
+        assert_retry_audit(&pool, &job, next_run_at, "POLICY").await,
+        Some(requested_retry_at)
+    );
 
     teardown_ephemeral_pool(pool, database).await;
 }
