@@ -204,3 +204,76 @@ fn packing_requires_committed_history_inventory_even_when_ignored() {
         "loose migration survives rejected pack"
     );
 }
+
+#[test]
+fn archived_inspection_requires_adoption_on_disk_and_in_git() {
+    let dir = repo();
+    let root = dir.path();
+    rejected(
+        root,
+        &["list", "--archived", "--at", "published"],
+        "missing history.json",
+    );
+    assert_eq!(
+        checked(run(root, &["list", "--archived", "--at", "HEAD"])),
+        "",
+        "empty inventory"
+    );
+    git(root, &["checkout", "-q", "--detach", "published"]);
+    rejected(root, &["list", "--archived"], "missing history.json");
+}
+
+#[test]
+fn missing_release_object_reports_git_failure() {
+    let dir = repo();
+    misattribute(dir.path(), &"a".repeat(40));
+    rejected(dir.path(), COMMITTED, "git merge-base failed");
+}
+
+#[test]
+fn nested_checkout_supports_parent_and_absolute_paths_even_after_removal() {
+    let dir = repo();
+    let root = dir.path();
+    let nested = root.join("apps/service");
+    fs::create_dir_all(&nested).unwrap();
+    let bundle = root.join("migrations");
+    let absolute = bundle.to_str().unwrap();
+    let relative = "../../migrations";
+    let expected = checked(run(root, &["list"]));
+    for path in [relative, absolute] {
+        assert_eq!(
+            checked(run(&nested, &["list", "--dir", path, "--at", "HEAD"])),
+            expected,
+            "from {path}"
+        );
+    }
+    checked(run(
+        &nested,
+        &["pack", "--dir", relative, "--revision", "published"],
+    ));
+    checked(run(
+        &nested,
+        &["verify", "--dir", absolute, "--base", "HEAD"],
+    ));
+    commit(root);
+    fs::remove_dir_all(&bundle).unwrap();
+    assert_eq!(
+        checked(run(&nested, &["list", "--dir", relative, "--at", "HEAD"])),
+        expected,
+        "absent bundle"
+    );
+    rejected(
+        &nested,
+        &["list", "--dir", "../../../other", "--at", "HEAD"],
+        "outside the worktree",
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.parent().unwrap(), &bundle).unwrap();
+        rejected(
+            &nested,
+            &["list", "--dir", relative, "--at", "HEAD"],
+            "outside the worktree",
+        );
+    }
+}

@@ -11,7 +11,7 @@ fn main() -> std::process::ExitCode {
 
 ## Read the complete migration history
 
-Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. Legacy releases may contain regular non-SQL metadata alongside the migrations.
+Run in the consumer repository. Choose a different bundle with `--dir path/to/migrations` or use `--dir .` inside it. Git commands accept absolute paths and paths relative to the current directory, including `../../migrations`, within the worktree. Use `--at <git-ref>` to inspect an older checkout, including releases before adoption. The CLI reads raw Git blobs without switching branches. Legacy releases may contain regular non-SQL metadata alongside the migrations.
 
 ```sh
 batter migrations list
@@ -22,7 +22,7 @@ batter migrations search --limit 20 -- 'signup_follow_up_opt_outs'
 batter migrations export target/complete-migrations
 ```
 
-`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. Version allocators can use `list --archived` to read just the packs even while loose versions collide. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
+`show` writes the original bytes. `search` is a literal, case-sensitive search over both directions, with the original filename and line number. JSON includes version, direction, filename, byte count, SHA-384, pack membership and the pack inventory. Version allocators can use `list --archived` to read just the packs even while loose versions collide. `--archived` requires `history.json` both on disk and at the selected Git revision. A plain SQLx CLI or directory glob sees only loose files. Point external tools at a new export directory and regenerate it after changes.
 
 ## Pack a release
 

@@ -37,7 +37,7 @@ enum Command {
 /// Run the CLI with process arguments and return an exit code suitable for main.
 pub fn run() -> ExitCode {
     let result = match Arguments::parse().command {
-        Command::Migrations(args) => args.execute(),
+        Command::Migrations(args) => args.execute(std::io::stdout().lock()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -30,13 +30,29 @@ pub(crate) fn commit(revision: &str) -> Result<String> {
     .to_owned())
 }
 
-fn directory(path: &Path) -> Result<&str> {
-    ensure!(
-        path.components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-        "use a relative directory inside the checkout"
-    );
-    path.to_str().context("non-UTF-8 directory")
+fn directory(path: &Path) -> Result<String> {
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let root = Path::new(top.trim_end_matches('\n')).canonicalize()?;
+    // A historical bundle can be absent from this checkout. Resolve existing
+    // ancestors physically before appending the missing components.
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    while !existing.try_exists()? {
+        ensure!(!existing.is_symlink(), "dangling link in migration path");
+        missing.push(
+            existing
+                .file_name()
+                .context("invalid migration directory")?,
+        );
+        existing = existing.parent().context("missing directory parent")?;
+    }
+    let mut resolved = existing.canonicalize()?;
+    resolved.extend(missing.into_iter().rev());
+    let relative = resolved
+        .strip_prefix(&root)
+        .context("migration directory outside the worktree")?;
+    Ok(relative.to_str().context("non-UTF-8 directory")?.to_owned())
 }
 
 pub(crate) fn check_release(path: &Path, revision: &str) -> Result<()> {
@@ -47,7 +63,9 @@ pub(crate) fn check_release(path: &Path, revision: &str) -> Result<()> {
         "--porcelain",
         "--untracked-files=all",
         "--",
-        directory(path)?,
+        path.canonicalize()?
+            .to_str()
+            .context("non-UTF-8 directory")?,
     ])?;
     ensure!(
         status.is_empty(),
@@ -57,18 +75,23 @@ pub(crate) fn check_release(path: &Path, revision: &str) -> Result<()> {
 }
 
 pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<()> {
-    ensure!(
-        Command::new("git")
-            .args(["merge-base", "--is-ancestor", revision, &commit(target)?])
-            .status()?
-            .success(),
-        "release {revision} must be an ancestor of {target}"
-    );
-    Ok(())
+    let output = Command::new("git")
+        .args(["merge-base", "--is-ancestor", revision, &commit(target)?])
+        .output()
+        .context("running git merge-base")?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => bail!("release {revision} must be an ancestor of {target}"),
+        _ => bail!(
+            "git merge-base failed for release {revision} and {target} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> {
-    let pack = Path::new(directory(path)?).join("history").join(filename);
+    let pack = path.canonicalize()?.join("history").join(filename);
     let pack = pack.to_str().context("non-UTF-8 pack path")?;
     let output = Command::new("git")
         .args(["check-ignore", "--", pack])
@@ -87,39 +110,33 @@ pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> 
 enum SnapshotMode {
     Any,
     Adopted,
+    Archived,
 }
 
 pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Any, |_| true)
+    snapshot(path, revision, SnapshotMode::Any)
 }
 
 pub(crate) fn adopted_catalog(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Adopted, |_| true)
+    snapshot(path, revision, SnapshotMode::Adopted)
 }
 
 pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Any, |name| {
-        matches!(name, "history" | "history.json")
-            || name.starts_with("history/")
-            || name.starts_with("history.json/")
-    })
+    snapshot(path, revision, SnapshotMode::Archived)
 }
 
-fn snapshot(
-    path: &Path,
-    revision: &str,
-    mode: SnapshotMode,
-    include: impl Fn(&str) -> bool,
-) -> Result<Catalog> {
+fn snapshot(path: &Path, revision: &str, mode: SnapshotMode) -> Result<Catalog> {
     let directory = directory(path)?;
-    let tree = format!("{}:./{directory}", commit(revision)?);
+    let tree = format!("{}:{directory}", commit(revision)?);
     let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
     let temp = crate::private_directory("batter-snapshot-").tempdir()?;
     let mut requests = tempfile::tempfile()?;
     let mut paths = Vec::new();
     for line in listing.split_terminator('\0') {
         let (metadata, filename) = line.split_once('\t').context("invalid git tree")?;
-        if !include(filename) {
+        if matches!(mode, SnapshotMode::Archived)
+            && !matches!(filename.split('/').next(), Some("history" | "history.json"))
+        {
             continue;
         }
         let oid = metadata
@@ -166,6 +183,7 @@ fn snapshot(
     result?;
     ensure!(status.success(), "git cat-file failed");
     match mode {
+        SnapshotMode::Archived => Catalog::archived(temp.path()),
         SnapshotMode::Adopted => {
             ensure!(
                 temp.path().join("history.json").try_exists()?,

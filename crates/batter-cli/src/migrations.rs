@@ -4,7 +4,7 @@ use batter_migrations::{Catalog, Direction, PendingPack};
 use clap::Subcommand;
 use serde_json::json;
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ enum Action {
 }
 
 impl Arguments {
-    pub(crate) fn execute(self) -> Result<()> {
+    pub(crate) fn execute(self, mut out: impl Write) -> Result<()> {
         if matches!(self.command, Action::Init | Action::Pack { .. }) {
             ensure!(self.at.is_none(), "--at is only for inspection");
         }
@@ -80,7 +80,6 @@ impl Arguments {
             (None, true) => Catalog::archived(&self.dir)?,
             (None, false) => Catalog::load(&self.dir)?,
         };
-        let mut out = io::stdout().lock();
         match self.command {
             Action::Init => unreachable!(),
             Action::List { json: true, .. } => {
@@ -109,15 +108,15 @@ impl Arguments {
                 let file = catalog
                     .get(version, direction)
                     .with_context(|| format!("no {direction:?} file at version {version}"))?;
-                write_sql(&mut out, &file.sql)?;
+                out.write_all(file.sql.as_bytes())?;
             }
             Action::Search { text, limit } => {
                 ensure!(!text.is_empty(), "expected non-empty search text");
                 let mut remaining = limit.unwrap_or(usize::MAX);
-                for file in catalog.files() {
+                'files: for file in catalog.files() {
                     for (n, line) in file.sql.lines().enumerate() {
                         if remaining == 0 {
-                            return Ok(());
+                            break 'files;
                         }
                         if line.contains(&text) {
                             writeln!(out, "{}:{}:{line}", file.name, n + 1)?;
@@ -166,13 +165,9 @@ impl Arguments {
                 )?;
             }
         }
+        out.flush()?;
         Ok(())
     }
-}
-
-fn write_sql(mut out: impl Write, sql: &str) -> io::Result<()> {
-    out.write_all(sql.as_bytes())?;
-    out.flush()
 }
 
 fn publish(root: &Path, original: &Catalog, pending: &PendingPack) -> Result<()> {
