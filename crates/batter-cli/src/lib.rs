@@ -3,6 +3,12 @@
 mod git;
 mod migrations;
 
+// Keep the same hook as batter-core without linking Tokio into synchronous tools.
+#[path = "../../batter-core/src/panic_hook/standard.rs"]
+mod panic_hook;
+
+pub use panic_hook::redacting_panic_hook;
+
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 

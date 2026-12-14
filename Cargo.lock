@@ -360,7 +360,6 @@ name = "batter-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "batter-core",
  "batter-migrations",
  "clap",
  "serde_json",

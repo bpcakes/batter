@@ -4,6 +4,8 @@ Keep new SQL reviewable and move released SQL into small, immutable archives. Ea
 
 ## Adopt the reader first
 
+The build host needs a C toolchain for the Zstandard decoder (`zstd-sys`), including when this crate is used only in `[build-dependencies]`. The optional `pack` feature adds the publication code and `tempfile` for tools.
+
 1. Add `batter-migrations` under `[build-dependencies]`, pinned to the same Batter revision as the [CLI](../batter-cli/README.md).
 2. Run `batter migrations init --dir migrations` once. Commit `migrations/history.json` even while its pack list is empty. A missing inventory fails the build.
 3. In `build.rs` call the build helper once per SQLx bundle. Relative paths use Cargo’s `CARGO_MANIFEST_DIR`. Reusing a name in the same output directory during one build fails before replacing the earlier export. Give each bundle a distinct name using only lowercase ASCII letters, digits and underscores so build outputs stay distinct on case-insensitive filesystems.

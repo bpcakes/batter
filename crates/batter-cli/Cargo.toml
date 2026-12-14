@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version = "1.100.0"
 license.workspace = true
 repository.workspace = true
-publish = ["crates-io"]
+publish = false
 description = "Manage, inspect, export, and verify SQLx migration bundles"
 readme = "README.md"
 
@@ -16,7 +16,6 @@ doc = false
 
 [dependencies]
 anyhow = "1"
-batter-core.workspace = true
 batter-migrations = { workspace = true, features = ["pack"] }
 clap = { version = "4.6", features = ["derive"] }
 serde_json = "1"

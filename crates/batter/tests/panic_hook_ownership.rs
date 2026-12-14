@@ -234,8 +234,13 @@ fn every_batter_consuming_root_installs_the_redacting_hook_first() {
     for path in checked {
         let source = fs::read_to_string(path).unwrap();
         let first = first_statement_of_main(&source);
+        let valid = if path.ends_with("crates/batter-cli/src/main.rs") {
+            first == Ok("std::panic::set_hook(batter_cli::redacting_panic_hook());")
+        } else {
+            first.is_ok_and(|statement| INSTALL_STATEMENTS.contains(&statement))
+        };
         assert!(
-            first.is_ok_and(|statement| INSTALL_STATEMENTS.contains(&statement)),
+            valid,
             "{}: first statement of main is {first:?}",
             path.display()
         );
