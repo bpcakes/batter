@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version = "1.100.0"
 license.workspace = true
 repository.workspace = true
+publish = ["crates-io"]
 description = "Resolve loose and archived SQLx migrations for build scripts and tooling"
 readme = "README.md"
 

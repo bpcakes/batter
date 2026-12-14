@@ -1,0 +1,3 @@
+{
+  "examples/postgres-lifecycle/migrations": ["examples/postgres-lifecycle"]
+}
