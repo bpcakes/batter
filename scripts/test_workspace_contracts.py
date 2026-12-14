@@ -110,9 +110,17 @@ class WorkspaceContractTests(unittest.TestCase):
                 "hashed": 'sqlx::migrate!(r#"migrations"#)',
                 "bracketed": 'sqlx::migrate!["./migrations"]',
                 "both": f'({generated}, sqlx::migrate! {{ r"migrations" }})',
+                # A quote character literal must not shift later strings into comment-hiding code.
+                "charquote": f"({generated}, '\"', \"src/*.sql\", sqlx::migrate!(\"./migrations\"))",
+                "bytequote": f"({generated}, b'\"', \"https://x\", sqlx::migrate!(\"./migrations\"))",
+                "escapedquote": f"({generated}, '\\\"', \"src/*.sql\", sqlx::migrate!(\"./migrations\"))",
                 "unused": "()",
             }
-            for name, expression in {**incomplete, "rawreader": generated}.items():
+            readers = {
+                "rawreader": generated,
+                "quotereader": f"(None::<&'static str>, '\"', {generated}) /* sqlx::migrate!(\"./migrations\") */",
+            }
+            for name, expression in {**incomplete, **readers}.items():
                 path = 'r#"./migrations"#' if name == "rawreader" else '"migrations"'
                 put(
                     f"examples/{name}/Cargo.toml",
@@ -126,6 +134,10 @@ class WorkspaceContractTests(unittest.TestCase):
                 put(f"examples/{name}/src/lib.rs", f"pub static M: _ = {expression.replace('{name}', name)};\n")
                 put(f"examples/{name}/migrations/1_init.sql", "SELECT 1;\n")
                 put(f"examples/{name}/migrations/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
+            fixture = "crates/demo-migrations/tests/fixtures/mixed"
+            put(f"{fixture}/1_init.sql", "SELECT 1;\n")
+            put(f"{fixture}/history.json", json.dumps({"format": 1, "packs": []}) + "\n")
+            put(f"{fixture}/history/{'b' * 64}.tar.zst", "pack-bytes")
             git("add", ".")
             git("-c", "user.name=Test", "-c", "user.email=test@localhost",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
@@ -194,10 +206,22 @@ class WorkspaceContractTests(unittest.TestCase):
                     )
                     git("checkout", "--", f"examples/{name}")
 
+            for name in readers:
+                with self.subTest(reader=name):
+                    calls.clear()
+                    (repo / f"examples/{name}/migrations/1_init.sql").unlink()
+                    self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
+                    self.assertEqual(calls, [(f"examples/{name}/migrations", "HEAD", None)])
+                    git("checkout", "--", f"examples/{name}")
+
+            # A crate named *-migrations is not the bundle of test fixtures nested inside it.
             calls.clear()
-            (repo / "examples/rawreader/migrations/1_init.sql").unlink()
+            put(f"{fixture}/1_init.sql", "SELECT 2;\n")
+            put(f"{fixture}/history.json", json.dumps({"format": 1, "packs": [{"files": 1}]}) + "\n")
+            put(f"{fixture}/history/{'b' * 64}.tar.zst", "tampered")
             self.assertEqual(history_errors(repo, "HEAD", verify_adopted=accept), [])
-            self.assertEqual(calls, [("examples/rawreader/migrations", "HEAD", None)])
+            self.assertEqual(calls, [])
+            git("checkout", "--", "crates/demo-migrations")
 
             calls.clear()
             git("checkout", "--", "examples/rawreader")

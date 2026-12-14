@@ -7,6 +7,9 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+RAW_STRING = re.compile(r'(?:br|r)(#*)"')
+# Match complete character literals, as check_package.py does, so lifetimes still expose later quotes.
+CHAR_LITERAL = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]+\}|x[0-9A-Fa-f]{2}|.)|[^'\\\n])'")
 
 
 def toolchain_channel(path):
@@ -61,10 +64,11 @@ def git(root, *args):
 
 
 def migration_bundle(path):
-    for index in range(len(path.parts) - 2, -1, -1):
-        part = path.parts[index]
-        if part == "migrations" or part.endswith("-migrations"):
-            return Path(*path.parts[:index + 1])
+    # SQLx reads one flat directory and packs sit directly in its history/, so an
+    # ancestor such as a crate named *-migrations never owns files nested below it.
+    bundle = path.parent.parent if path.parent.name == "history" else path.parent
+    if bundle.name == "migrations" or bundle.name.endswith("-migrations"):
+        return bundle
     return None
 
 
@@ -155,13 +159,18 @@ def strip_rust_comments(text):
                     i += 1
             out.append(" ")
             continue
-        raw = re.match(r'(?:br|r)(#*)"', text[i:])
+        raw = RAW_STRING.match(text, i)
         if raw:
             end_marker = '"' + raw.group(1)
-            end = text.find(end_marker, i + raw.end())
+            end = text.find(end_marker, raw.end())
             stop = length if end < 0 else end + len(end_marker)
             out.append(text[i:stop])
             i = stop
+            continue
+        char = CHAR_LITERAL.match(text, i)
+        if char:
+            out.append(char.group())
+            i = char.end()
             continue
         if text[i] == '"':
             start = i
