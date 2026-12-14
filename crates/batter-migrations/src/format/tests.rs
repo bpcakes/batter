@@ -72,3 +72,20 @@ fn independent_files_must_be_strictly_sorted() {
     raw[..2 * BLOCK].rotate_left(BLOCK);
     assert!(decode(raw.as_slice()).is_err(), "out of order");
 }
+
+#[test]
+fn padding_crossing_the_expanded_limit_reports_expanded_limit() {
+    use super::{MAX_BYTES, header};
+    use std::io::Read;
+
+    let size = MAX_BYTES as usize - 3 * BLOCK + 1;
+    let first = header(b"1_padded.sql", size, 0);
+    let stream = first
+        .as_slice()
+        .chain(std::io::repeat(0).take(MAX_BYTES + 2 * BLOCK as u64));
+    let error = decode(stream).expect_err("padded entry plus trailer crosses 64 MiB");
+    assert!(
+        matches!(error, crate::Error::ExpandedLimit),
+        "expected ExpandedLimit, got {error:?}"
+    );
+}

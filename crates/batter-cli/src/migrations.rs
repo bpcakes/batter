@@ -1,6 +1,6 @@
 use crate::git::{self, Snapshot};
 use anyhow::{Context, Result, ensure};
-use batter_migrations::{Catalog, Direction};
+use batter_migrations::{Catalog, Direction, File, Pack};
 use clap::Subcommand;
 use serde_json::json;
 use std::io::Write;
@@ -72,35 +72,37 @@ impl Arguments {
         if matches!(self.command, Action::Init) {
             return Ok(Catalog::init(&self.dir)?);
         }
-        let archived = matches!(self.command, Action::List { archived: true, .. });
-        let catalog = match (self.at.as_deref(), archived) {
-            (Some(revision), true) => git::catalog(&self.dir, revision, Snapshot::Archived)?,
-            (Some(revision), false) => git::catalog(&self.dir, revision, Snapshot::Inspect)?,
-            (None, true) => Catalog::archived(&self.dir)?,
-            (None, false) => Catalog::load(&self.dir)?,
+        if let Action::List {
+            json,
+            archived: true,
+        } = self.command
+        {
+            let catalog = match self.at.as_deref() {
+                Some(revision) => git::archived_catalog(&self.dir, revision)?,
+                None => Catalog::archived(&self.dir)?,
+            };
+            let format = if json {
+                ListFormat::Json
+            } else {
+                ListFormat::Plain
+            };
+            write_list(catalog.files(), catalog.packs(), format, &mut out)?;
+            out.flush()?;
+            return Ok(());
+        }
+        let catalog = match self.at.as_deref() {
+            Some(revision) => git::catalog(&self.dir, revision, Snapshot::Inspect)?,
+            None => Catalog::load(&self.dir)?,
         };
         match self.command {
-            Action::Init => unreachable!(),
-            Action::List { json: true, .. } => {
-                let files: Vec<_> = catalog
-                    .files()
-                    .map(|file| {
-                        json!({
-                            "name": file.name(), "version": file.version(), "direction": file.direction(),
-                            "bytes": file.sql().len(), "sha384": file.checksum(), "pack": file.pack()
-                        })
-                    })
-                    .collect();
-                serde_json::to_writer(
-                    &mut out,
-                    &json!({"files": files, "packs": catalog.packs()}),
-                )?;
-                writeln!(out)?;
-            }
-            Action::List { json: false, .. } => {
-                for file in catalog.files() {
-                    writeln!(out, "{}", file.name())?;
-                }
+            Action::Init | Action::List { archived: true, .. } => unreachable!(),
+            Action::List { json, .. } => {
+                let format = if json {
+                    ListFormat::Json
+                } else {
+                    ListFormat::Plain
+                };
+                write_list(catalog.files(), catalog.packs(), format, &mut out)?;
             }
             Action::Show { version, down, .. } => {
                 let direction = if down { Direction::Down } else { Direction::Up };
@@ -148,6 +150,57 @@ impl Arguments {
         out.flush()?;
         Ok(())
     }
+}
+
+enum ListFormat {
+    Plain,
+    Json,
+}
+
+fn write_list<'a>(
+    files: impl Iterator<Item = &'a File>,
+    packs: &[Pack],
+    format: ListFormat,
+    out: &mut impl Write,
+) -> Result<()> {
+    match format {
+        ListFormat::Json => {
+            let files: Vec<_> = files
+                .map(|file| {
+                    let direction = match file.direction() {
+                        Direction::Up => "up",
+                        Direction::Down => "down",
+                    };
+                    json!({
+                        "name": file.name(),
+                        "version": file.version(),
+                        "direction": direction,
+                        "bytes": file.sql().len(),
+                        "sha384": file.checksum(),
+                        "pack": file.pack(),
+                    })
+                })
+                .collect();
+            let packs: Vec<_> = packs
+                .iter()
+                .map(|pack| {
+                    json!({
+                        "revision": pack.revision(),
+                        "sha256": pack.sha256(),
+                        "files": pack.files(),
+                    })
+                })
+                .collect();
+            serde_json::to_writer(&mut *out, &json!({"files": files, "packs": packs}))?;
+            writeln!(out)?;
+        }
+        ListFormat::Plain => {
+            for file in files {
+                writeln!(out, "{}", file.name())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_base(current: &Catalog, dir: &Path, base: &str, at: &str) -> Result<()> {

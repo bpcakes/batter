@@ -1,17 +1,6 @@
 use super::{Action, Arguments};
-use crate::private_directory;
 use batter_migrations::Catalog;
 use std::{fs, io};
-
-#[cfg(unix)]
-#[test]
-fn snapshot_root_is_private_on_creation() -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = private_directory("batter-snapshot-").tempdir()?;
-    let permissions = fs::metadata(dir.path())?.permissions();
-    assert_eq!(permissions.mode() & 0o077, 0, "owner access only");
-    Ok(())
-}
 
 #[test]
 fn output_commands_report_a_failed_final_flush() -> anyhow::Result<()> {
@@ -26,6 +15,10 @@ fn output_commands_report_a_failed_final_flush() -> anyhow::Result<()> {
         Action::List {
             json: true,
             archived: false,
+        },
+        Action::List {
+            json: true,
+            archived: true,
         },
         Action::Show {
             version: 1,

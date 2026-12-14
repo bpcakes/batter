@@ -8,12 +8,14 @@ The build host needs a C toolchain for the Zstandard decoder (`zstd-sys`), inclu
 
 1. Add `batter-migrations` under `[build-dependencies]`, pinned to the same Batter revision as the [CLI](../batter-cli/README.md).
 2. Run `batter migrations init --dir migrations` once. Commit `migrations/history.json` even while its pack list is empty. A missing inventory fails the build.
-3. In `build.rs` call the build helper once per SQLx bundle. Relative paths use Cargo’s `CARGO_MANIFEST_DIR`. Reusing a name in the same output directory during one build fails before replacing the earlier export. Give each bundle a distinct name using only lowercase ASCII letters, digits and underscores so build outputs stay distinct on case-insensitive filesystems.
+3. In `build.rs` create one `Embedder` from `env!("CARGO_MANIFEST_DIR")` and `OUT_DIR`, then call `embed` once per SQLx bundle. Relative paths use the manifest directory. Reusing a name in the same build fails before replacing the earlier export. Give each bundle a distinct name using only lowercase ASCII letters, digits and underscores so build outputs stay distinct on case-insensitive filesystems.
 
 ```rust
 fn main() {
     let out = std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR");
-    batter_migrations::embed("../../migrations", "application", out)
+    batter_migrations::Embedder::new(env!("CARGO_MANIFEST_DIR"), out)
+        .expect("invalid Cargo build directories")
+        .embed("../../migrations", "application")
         .expect("invalid application migrations");
 }
 ```
@@ -25,7 +27,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator =
     include!(concat!(env!("OUT_DIR"), "/application.rs"));
 ```
 
-5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` for file identities, or [export](../batter-cli/README.md) a temporary directory.
+5. Include the whole migration directory in source snapshots, container builds and compiler cache keys. The helper registers the directory with Cargo. Switch test fixtures, version allocators, policy checks and release evidence to the same catalog. Inspect embedded migrations through the application's migrator, use `Catalog::load` or `Catalog::archived` (`ArchivedCatalog`) for file identities, implement `BundleSource` for non-filesystem readers, or [export](../batter-cli/README.md) a temporary directory.
 6. Verify fresh, already-current and upgrade databases before packing anything. Check SQLx descriptions, transaction markers and all ledger rows, including installation timestamps on rerun. Compare schema definitions and any separate managed-object state.
 
 Readers can share a bundle while a publisher stages its changes. If the publisher holds the directory lock or the inventory changes during resolution, the reader returns `Error::InventoryChanged`. Reload the catalog after the pack finishes. Inspect other errors before retrying.

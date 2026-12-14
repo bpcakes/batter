@@ -112,7 +112,7 @@ fn archived_git_inspection_validates_the_reserved_root() {
         fs::remove_file(&history).unwrap();
         std::os::unix::fs::symlink("history.json", &history).unwrap();
         commit(root);
-        rejected(root, args, "regular files");
+        rejected(root, args, "expected history directory");
     }
     fs::remove_file(&history).unwrap();
     let inventory = root.join("migrations/history.json");

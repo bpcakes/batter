@@ -11,6 +11,7 @@ pub enum Error {
     #[error("migration inventory changed or is being published. Retry after packing finishes")]
     InventoryChanged,
     /// Only an adopted catalog can publish packs.
+    #[cfg(feature = "pack")]
     #[error("packing requires a catalog loaded with history.json")]
     NotAdopted,
     /// A moved loose file could not be safely discarded.
@@ -30,8 +31,8 @@ pub enum Error {
     #[error("{0}")]
     Integrity(String),
     /// The history inventory could not be decoded or serialized.
-    #[error("invalid history.json")]
-    Inventory(#[from] serde_json::Error),
+    #[error("invalid history.json: {0}")]
+    Inventory(String),
     /// A pack's compressed bytes do not match its inventory digest.
     #[error("digest mismatch for {0}")]
     DigestMismatch(String),

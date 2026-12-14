@@ -1,83 +1,95 @@
-use crate::error::{IoResult, Result};
+use crate::error::Result;
 use crate::format::{self, MAX_BYTES};
+use crate::source::{BundleSource, EntryKind};
 use crate::{Error, hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
-use std::path::Path;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Inventory {
-    format: u32,
     pub(super) packs: Vec<Pack>,
 }
 
-impl Default for Inventory {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            packs: Vec::new(),
-        }
-    }
-}
-
 /// A content-addressed, released subset of the logical directory.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Pack {
     pub(super) revision: String,
     pub(super) sha256: String,
     pub(super) files: usize,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryRecord {
+    format: u32,
+    packs: Vec<PackRecord>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackRecord {
+    revision: String,
+    sha256: String,
+    files: usize,
+}
+
 impl Inventory {
-    pub(super) fn load(root: &Path) -> Result<Self> {
-        let path = root.join("history.json");
-        if !path.try_exists().at(&path)? && !path.is_symlink() {
-            return Err(Error::Validation(
-                "missing history.json; restore it or initialize the loose bundle".into(),
-            ));
+    pub(super) fn load(source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+        match source.root_entry_kind("history.json")? {
+            None => {
+                return Err(Error::Validation(
+                    "missing history.json; restore it or initialize the loose bundle".into(),
+                ));
+            }
+            Some(EntryKind::File) => {}
+            Some(_) => {
+                return Err(Error::Integrity(
+                    "history.json must be a regular file".into(),
+                ));
+            }
         }
-        if !fs::symlink_metadata(&path).at(&path)?.is_file() {
-            return Err(Error::Integrity(
-                "history.json must be a regular file".into(),
-            ));
-        }
-        let value: Self = serde_json::from_slice(&fs::read(&path).at(&path)?)?;
-        if value.format != 1 {
+        let raw = source.read_root_file("history.json")?;
+        let record: InventoryRecord =
+            serde_json::from_slice(&raw).map_err(|error| Error::Inventory(error.to_string()))?;
+        if record.format != 1 {
             return Err(Error::Integrity(
                 "unsupported migration inventory format".into(),
             ));
         }
+        let mut packs = Vec::with_capacity(record.packs.len());
         let mut expected = BTreeSet::new();
-        for pack in &value.packs {
-            if !(valid_revision(&pack.revision) && is_digest(&pack.sha256, 64) && pack.files > 0) {
+        for item in record.packs {
+            if !(valid_revision(&item.revision) && is_digest(&item.sha256, 64) && item.files > 0) {
                 return Err(Error::Integrity(
                     "invalid pack metadata in history.json".into(),
                 ));
             }
+            let pack = Pack {
+                revision: item.revision,
+                sha256: item.sha256,
+                files: item.files,
+            };
             if !expected.insert(pack.filename()) {
                 return Err(Error::Integrity("duplicate archive in history.json".into()));
             }
+            packs.push(pack);
         }
-        let history = root.join("history");
-        if !history.try_exists().at(&history)? && !history.is_symlink() && expected.is_empty() {
-            return Ok(value);
-        }
-        if !fs::symlink_metadata(&history).at(&history)?.is_dir() {
-            return Err(Error::Integrity("expected history directory".into()));
-        }
-        for item in fs::read_dir(&history).at(&history)? {
-            let item = item.at(&history)?;
-            let name = item.file_name();
-            if !(item.file_type().at(item.path())?.is_file()
-                && expected.remove(name.to_string_lossy().as_ref()))
-            {
+        match source.root_entry_kind("history")? {
+            None if expected.is_empty() => return Ok(Self { packs }),
+            None => {
                 return Err(Error::Integrity(format!(
-                    "unexpected history entry {name:?}"
+                    "missing history packs: {expected:?}"
+                )));
+            }
+            Some(EntryKind::Directory) => {}
+            Some(_) => return Err(Error::Integrity("expected history directory".into())),
+        }
+        for entry in source.history_entries()? {
+            if !(entry.kind == EntryKind::File && expected.remove(&entry.name)) {
+                return Err(Error::Integrity(format!(
+                    "unexpected history entry {:?}",
+                    entry.name
                 )));
             }
         }
@@ -86,11 +98,24 @@ impl Inventory {
                 "missing history packs: {expected:?}"
             )));
         }
-        Ok(value)
+        Ok(Self { packs })
     }
 
     pub(super) fn bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec_pretty(self)?;
+        let record = InventoryRecord {
+            format: 1,
+            packs: self
+                .packs
+                .iter()
+                .map(|pack| PackRecord {
+                    revision: pack.revision.clone(),
+                    sha256: pack.sha256.clone(),
+                    files: pack.files,
+                })
+                .collect(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| Error::Inventory(error.to_string()))?;
         bytes.push(b'\n');
         Ok(bytes)
     }
@@ -117,20 +142,14 @@ impl Pack {
         format!("{}.tar.zst", self.sha256)
     }
 
-    pub(super) fn verified_bytes(&self, root: &Path) -> Result<Vec<u8>> {
-        let path = root.join("history").join(self.filename());
-        let file = fs::File::open(&path).at(&path)?;
-        let size = file.metadata().at(&path)?.len();
-        if size > MAX_BYTES {
-            return Err(Error::CompressedLimit);
-        }
-        let mut bytes = Vec::with_capacity(size as usize + 1);
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).at(&path)?;
+    pub(super) fn verified_bytes(&self, source: &(impl BundleSource + ?Sized)) -> Result<Vec<u8>> {
+        let filename = self.filename();
+        let bytes = source.read_history_file(&filename, MAX_BYTES)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(Error::CompressedLimit);
         }
         if hex(&Sha256::digest(&bytes)) != self.sha256 {
-            return Err(Error::DigestMismatch(self.filename()));
+            return Err(Error::DigestMismatch(filename));
         }
         Ok(bytes)
     }

@@ -64,5 +64,4 @@ fn render(output: &mut dyn Write, site: Option<Site<'_>>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

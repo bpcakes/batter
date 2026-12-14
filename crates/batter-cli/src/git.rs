@@ -1,22 +1,40 @@
-use anyhow::{Context, Result, bail, ensure};
-use batter_migrations::Catalog;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+mod tree;
 
-fn git(args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .output()
-        .context("running git")?;
+use anyhow::{Context, Result, bail, ensure};
+use batter_migrations::{ArchivedCatalog, Catalog};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output};
+use tree::GitTree;
+
+fn git_output(worktree: Option<&Path>, args: &[&str]) -> Result<Output> {
+    let mut command = Command::new("git");
+    if let Some(root) = worktree {
+        command.current_dir(root);
+    }
+    command.args(args).output().context("running git")
+}
+
+fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
+    git_bytes_in(None, args)
+}
+
+fn git_bytes_in(worktree: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_output(worktree, args)?;
     ensure!(
         output.status.success(),
         "git {} failed: {}",
         args[0],
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(String::from_utf8(output.stdout)?)
+    Ok(output.stdout)
+}
+
+fn git(args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(args)?)?)
+}
+
+fn git_in(worktree: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes_in(Some(worktree), args)?)?)
 }
 
 pub(crate) fn commit(revision: &str) -> Result<String> {
@@ -30,7 +48,12 @@ pub(crate) fn commit(revision: &str) -> Result<String> {
     .to_owned())
 }
 
-fn directory(path: &Path) -> Result<String> {
+struct WorktreePath {
+    root: PathBuf,
+    relative: String,
+}
+
+fn worktree_path(path: &Path) -> Result<WorktreePath> {
     let top = git(&["rev-parse", "--show-toplevel"])?;
     let root = Path::new(top.trim_end_matches('\n')).canonicalize()?;
     // A historical path may have disappeared. Resolve host aliases like
@@ -54,21 +77,33 @@ fn directory(path: &Path) -> Result<String> {
     let relative = resolved
         .strip_prefix(&root)
         .context("migration directory outside the worktree")?;
-    Ok(relative.to_str().context("non-UTF-8 directory")?.to_owned())
+    let relative = relative.to_str().context("non-UTF-8 directory")?.to_owned();
+    Ok(WorktreePath { root, relative })
+}
+
+fn directory(path: &Path) -> Result<String> {
+    Ok(worktree_path(path)?.relative)
 }
 
 pub(crate) fn check_release(path: &Path, revision: &str) -> Result<String> {
     let head = check_ancestor(revision, "HEAD")?;
-    let status = git(&[
-        "--literal-pathspecs",
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        "--",
-        path.canonicalize()?
-            .to_str()
-            .context("non-UTF-8 directory")?,
-    ])?;
+    let target = worktree_path(path)?;
+    let pathspec = if target.relative.is_empty() {
+        "."
+    } else {
+        target.relative.as_str()
+    };
+    let status = git_in(
+        &target.root,
+        &[
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            pathspec,
+        ],
+    )?;
     ensure!(
         status.is_empty(),
         "commit the reader and any migration changes before packing"
@@ -78,10 +113,7 @@ pub(crate) fn check_release(path: &Path, revision: &str) -> Result<String> {
 
 pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<String> {
     let commit = commit(target)?;
-    let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", revision, &commit])
-        .output()
-        .context("running git merge-base")?;
+    let output = git_output(None, &["merge-base", "--is-ancestor", revision, &commit])?;
     match output.status.code() {
         Some(0) => Ok(commit),
         Some(1) => bail!("release {revision} must be an ancestor of {target}"),
@@ -94,12 +126,14 @@ pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<String> {
 }
 
 pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> {
-    let pack = path.canonicalize()?.join("history").join(filename);
-    let pack = pack.to_str().context("non-UTF-8 pack path")?;
-    let output = Command::new("git")
-        .args(["check-ignore", "--", pack])
-        .output()
-        .context("running git")?;
+    let target = worktree_path(path)?;
+    let pack = if target.relative.is_empty() {
+        format!("history/{filename}")
+    } else {
+        format!("{}/history/{filename}", target.relative)
+    };
+    // git check-ignore takes literal pathnames and rejects --literal-pathspecs.
+    let output = git_output(Some(&target.root), &["check-ignore", "--", &pack])?;
     match output.status.code() {
         Some(1) => Ok(()),
         Some(0) => bail!("git ignores {pack}; allow history packs before packing"),
@@ -112,81 +146,32 @@ pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> 
 
 pub(crate) enum Snapshot<'a> {
     Inspect,
-    Archived,
     Compare(&'a Catalog),
     BeforePack(&'a Catalog),
 }
 
+pub(crate) fn archived_catalog(path: &Path, revision: &str) -> Result<ArchivedCatalog> {
+    let tree = GitTree::open(path, revision)?;
+    let catalog = ArchivedCatalog::load_from(&tree)?;
+    tree.finish()?;
+    Ok(catalog)
+}
+
 pub(crate) fn catalog(path: &Path, revision: &str, mode: Snapshot<'_>) -> Result<Catalog> {
-    let directory = directory(path)?;
-    let tree = format!("{}:{directory}", commit(revision)?);
-    let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
-    let temp = crate::private_directory("batter-snapshot-").tempdir()?;
-    let mut requests = tempfile::tempfile()?;
-    let mut paths = Vec::new();
-    for line in listing.split_terminator('\0') {
-        let (metadata, filename) = line.split_once('\t').context("invalid git tree")?;
-        if matches!(mode, Snapshot::Archived)
-            && !matches!(filename.split('/').next(), Some("history" | "history.json"))
-        {
-            continue;
-        }
-        let oid = metadata
-            .strip_prefix("100644 blob ")
-            .or_else(|| metadata.strip_prefix("100755 blob "))
-            .context("migration inputs must be regular files")?;
-        let file = Path::new(filename);
-        ensure!(
-            file.components()
-                .all(|part| matches!(part, Component::Normal(_))),
-            "invalid git path"
-        );
-        writeln!(requests, "{oid}")?;
-        paths.push((oid, temp.path().join(file)));
-    }
-    // Read raw Git blobs. Archives and checkouts may substitute attributes or line endings.
-    requests.rewind()?;
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .stdin(requests)
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut reader = BufReader::new(child.stdout.take().context("missing git output")?);
-    let result: Result<()> = (|| {
-        for (oid, path) in paths {
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            let len = line
-                .trim_end()
-                .strip_prefix(&format!("{oid} blob "))
-                .context("missing git blob")?
-                .parse::<u64>()?;
-            fs::create_dir_all(path.parent().context("missing parent")?)?;
-            let mut file = fs::File::create_new(path)?;
-            let count = std::io::copy(&mut reader.by_ref().take(len), &mut file)?;
-            let mut delimiter = [0];
-            reader.read_exact(&mut delimiter)?;
-            ensure!(count == len && delimiter[0] == b'\n', "truncated git blob");
-        }
-        Ok(())
-    })();
-    drop(reader);
-    let status = child.wait()?;
-    result?;
-    ensure!(status.success(), "git cat-file failed");
-    let root = temp.path();
-    if matches!(mode, Snapshot::Archived) {
-        return Ok(Catalog::archived(root)?);
-    }
-    if !root.join("history.json").try_exists()? {
+    let tree = GitTree::open(path, revision)?;
+    if !tree.has_root_entry("history.json") {
         ensure!(
             !matches!(mode, Snapshot::BeforePack(_)),
             "commit history.json before packing"
         );
-        return Ok(Catalog::plain(root)?);
+        let catalog = Catalog::plain_from(&tree)?;
+        tree.finish()?;
+        return Ok(catalog);
     }
-    match mode {
-        Snapshot::Compare(current) | Snapshot::BeforePack(current) => Ok(current.reload(root)?),
-        _ => Ok(Catalog::load(root)?),
-    }
+    let catalog = match mode {
+        Snapshot::Compare(current) | Snapshot::BeforePack(current) => current.reload_from(&tree)?,
+        Snapshot::Inspect => Catalog::load_from(&tree)?,
+    };
+    tree.finish()?;
+    Ok(catalog)
 }

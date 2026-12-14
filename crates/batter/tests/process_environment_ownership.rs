@@ -17,9 +17,7 @@ use std::{
 
 use inventory::{executable_roots, members, production_sources, workspace_root};
 
-const DECLARED_SEAMS: [(&str, usize); 3] = [
-    // SQLx resolves build-script output against Cargo's per-consumer manifest directory.
-    ("crates/batter-migrations/src/build.rs", 1),
+const DECLARED_SEAMS: [(&str, usize); 2] = [
     ("crates/batter-otlp/src/lib.rs", 1),
     ("crates/batter-sqlx/src/test_support/plan.rs", 1),
 ];

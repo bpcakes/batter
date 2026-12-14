@@ -6,8 +6,6 @@ rust-version = "1.100.0"
 license.workspace = true
 repository.workspace = true
 publish = ["crates-io"]
-# Cargo drops the path-only consumer dev-dependency when packaging the crate.
-exclude = ["tests/compiled.rs"]
 description = "Resolve loose and archived SQLx migrations for build scripts and tooling"
 readme = "README.md"
 
@@ -24,7 +22,6 @@ sha2 = "0.11"
 zstd = { version = "0.13.4", default-features = false }
 
 [dev-dependencies]
-batter-migrations-consumer = { path = "../../consumers/migrations" }
 tar = { version = "0.4.46", default-features = false }
 anyhow = "1"
 tempfile = "3"

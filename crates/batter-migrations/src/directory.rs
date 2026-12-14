@@ -1,7 +1,8 @@
 use crate::Error;
 use crate::error::{IoResult, Result};
+use crate::source::{BundleSource, EntryKind, SourceEntry};
 use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 // The directory inode survives the publisher's atomic replacement of history.json.
@@ -41,19 +42,76 @@ impl<'a> Directory<'a> {
         }
     }
 
-    pub(super) fn path(&self) -> &Path {
-        self.root
-    }
-
-    #[cfg(feature = "pack")]
     pub(super) fn writer(root: &'a Path) -> Result<Self> {
         let directory = Self::open(root)?;
         directory.handle.lock().at(root)?;
         Ok(directory)
     }
 
-    #[cfg(feature = "pack")]
     pub(super) fn sync(&self) -> Result<()> {
         self.handle.sync_all().at(self.root)
+    }
+}
+
+fn kind_of(file_type: fs::FileType) -> EntryKind {
+    if file_type.is_file() {
+        EntryKind::File
+    } else if file_type.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::Other
+    }
+}
+
+fn read_entries(directory: &Path) -> Result<Vec<SourceEntry>> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(directory).at(directory)? {
+        let item = item.at(directory)?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Validation("non-UTF-8 filename".into()))?;
+        let kind = kind_of(item.file_type().at(item.path())?);
+        entries.push(SourceEntry { name, kind });
+    }
+    Ok(entries)
+}
+
+impl BundleSource for Directory<'_> {
+    fn root_entry_kind(&self, name: &str) -> Result<Option<EntryKind>> {
+        let path = self.root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => Ok(Some(kind_of(metadata.file_type()))),
+            Err(source) if source.kind() == ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::Io { path, source }),
+        }
+    }
+
+    fn root_entries(&self) -> Result<Vec<SourceEntry>> {
+        read_entries(self.root)
+    }
+
+    fn history_entries(&self) -> Result<Vec<SourceEntry>> {
+        read_entries(&self.root.join("history"))
+    }
+
+    fn read_root_file(&self, name: &str) -> Result<Vec<u8>> {
+        let path = self.root.join(name);
+        fs::read(&path).at(path)
+    }
+
+    fn read_history_file(&self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = self.root.join("history").join(name);
+        let file = File::open(&path).at(&path)?;
+        let size = file.metadata().at(&path)?.len();
+        if size > limit {
+            return Err(Error::CompressedLimit);
+        }
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        file.take(limit + 1).read_to_end(&mut bytes).at(&path)?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::CompressedLimit);
+        }
+        Ok(bytes)
     }
 }

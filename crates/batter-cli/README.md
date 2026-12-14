@@ -1,6 +1,6 @@
 # Batter CLI
 
-Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. The CLI shares the standard-library panic hook source with `batter-core` in the checkout and is distributed from Git. To share a lockfile with the [build helper](../batter-migrations/README.md), add `batter-cli` at the same revision as a direct dependency of a small tools package. Its executable owns the panic hook.
+Build the pinned tool with `cargo install --locked --path crates/batter-cli` from a Batter checkout. To share a lockfile with the [build helper](../batter-migrations/README.md), add `batter-cli` at the same revision as a direct dependency of a small tools package. Its executable owns the panic hook.
 
 ```rust
 fn main() -> std::process::ExitCode {

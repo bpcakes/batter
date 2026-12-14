@@ -1,108 +1,77 @@
 //! Resolve one SQLx migration bundle from loose files and immutable history packs.
 
 mod archive;
+mod archived;
 mod build;
 mod directory;
 mod error;
+mod file;
 mod format;
 #[cfg(feature = "pack")]
 mod pack;
+mod source;
 #[cfg(all(test, feature = "pack"))]
 mod tests;
 
 pub use archive::Pack;
-pub use build::embed;
+pub use archived::ArchivedCatalog;
+pub use build::Embedder;
 pub use error::Error;
+pub use file::{Direction, File};
 #[cfg(feature = "pack")]
 pub use pack::PendingPack;
+pub use source::{BundleSource, EntryKind, SourceEntry};
 
 use archive::Inventory;
+use archived::load_packs;
 use directory::Directory;
 use error::{IoResult, Result};
-use sha2::{Digest, Sha384};
-use std::collections::{BTreeMap, BTreeSet};
+use file::{FileMap, hex, insert_file, parse_name, verify_rollbacks};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
 enum Layout {
     Plain,
     Initializing,
     Adopted,
-    Archived,
 }
 
-/// Which half of a migration to inspect.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Direction {
-    /// A simple or reversible forward file.
-    Up,
-    /// A reversible rollback file.
-    Down,
-}
-
-/// A validated SQL file, including its original spelling and transaction marker.
-#[derive(Debug)]
-pub struct File {
-    name: String,
-    version: i64,
-    direction: Direction,
-    sql: String,
-    pack: Option<String>,
-}
-
-impl File {
-    /// Original filename relative to the SQLx directory.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// SQLx's numeric identity, independent of zero padding.
-    pub fn version(&self) -> i64 {
-        self.version
-    }
-
-    /// SQLx execution direction.
-    pub fn direction(&self) -> Direction {
-        self.direction
-    }
-
-    /// Unmodified UTF-8 input to SQLx.
-    pub fn sql(&self) -> &str {
-        &self.sql
-    }
-
-    /// SHA-256 of the containing pack, absent for loose files.
-    pub fn pack(&self) -> Option<&str> {
-        self.pack.as_deref()
-    }
-
-    /// The stock SQLx checksum, before any consumer-specific normalization.
-    pub fn checksum(&self) -> String {
-        hex(&Sha384::digest(self.sql.as_bytes()))
-    }
+#[derive(Clone, Copy)]
+enum Consistency {
+    Static,
+    RecheckInventory,
 }
 
 /// A complete bundle in numeric version order, with up before down.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Catalog {
     inventory: Option<Inventory>,
-    files: BTreeMap<(i64, Direction), Arc<File>>,
+    files: FileMap,
 }
 
 impl Catalog {
     /// Validate a plain directory and create its required, initially empty history inventory.
     pub fn init(root: impl AsRef<Path>) -> Result<()> {
         let root = root.as_ref();
-        Self::read(root, Layout::Initializing, None)?;
+        let directory = Directory::writer(root)?;
+        Self::resolve(&directory, Layout::Initializing, None)?;
         use std::io::Write;
+        let bytes = Inventory::default().bytes()?;
         let path = root.join("history.json");
-        fs::File::create_new(&path)
-            .at(&path)?
-            .write_all(&Inventory::default().bytes()?)
-            .at(path)?;
-        Ok(())
+        let mut file = fs::File::create_new(&path).at(&path)?;
+        let written = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .at(&path);
+        if let Err(error) = written {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        directory.sync()
     }
 
     /// Resolve an adopted bundle. Even an empty history requires a tracked inventory.
@@ -110,14 +79,24 @@ impl Catalog {
         Self::read(root.as_ref(), Layout::Adopted, None)
     }
 
+    /// Resolve an adopted bundle from a custom source.
+    pub fn load_from(source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+        Self::resolve_source(source, Layout::Adopted, None, Consistency::Static)
+    }
+
     /// Resolve only the archived files so a version allocator can diagnose conflicting loose names.
-    pub fn archived(root: impl AsRef<Path>) -> Result<Self> {
-        Self::read(root.as_ref(), Layout::Archived, None)
+    pub fn archived(root: impl AsRef<Path>) -> Result<ArchivedCatalog> {
+        ArchivedCatalog::load(root)
     }
 
     /// Read a pre-adoption release, ignoring regular non-SQL metadata but refusing history paths.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
         Self::read(root.as_ref(), Layout::Plain, None)
+    }
+
+    /// Read a pre-adoption release from a custom source, ignoring regular non-SQL metadata.
+    pub fn plain_from(source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+        Self::resolve_source(source, Layout::Plain, None, Consistency::Static)
     }
 
     /// Load another adopted snapshot, rechecking every digest and sharing the
@@ -126,89 +105,62 @@ impl Catalog {
         Self::read(root.as_ref(), Layout::Adopted, Some(self))
     }
 
+    /// Load another adopted snapshot from a custom source, sharing verified pack members.
+    pub fn reload_from(&self, source: &(impl BundleSource + ?Sized)) -> Result<Self> {
+        Self::resolve_source(source, Layout::Adopted, Some(self), Consistency::Static)
+    }
+
     fn read(root: &Path, layout: Layout, previous: Option<&Self>) -> Result<Self> {
         Self::resolve(&Directory::reader(root)?, layout, previous)
     }
 
     fn resolve(directory: &Directory<'_>, layout: Layout, previous: Option<&Self>) -> Result<Self> {
-        let root = directory.path();
-        let mut catalog = Self::default();
-        if matches!(layout, Layout::Adopted | Layout::Archived) {
-            let inventory = Inventory::load(root)?;
-            let shared = previous.map_or(0, |old| catalog.share_prefix(old, &inventory));
-            for (index, pack) in inventory.packs.iter().enumerate() {
-                let bytes = pack.verified_bytes(root)?;
-                if index < shared {
-                    continue;
-                }
-                for (name, sql) in pack.decode(&bytes)? {
-                    Self::insert(&mut catalog.files, name, sql, Some(pack.sha256.clone()))?;
-                }
+        Self::resolve_source(directory, layout, previous, Consistency::RecheckInventory)
+    }
+
+    fn resolve_source(
+        source: &(impl BundleSource + ?Sized),
+        layout: Layout,
+        previous: Option<&Self>,
+        consistency: Consistency,
+    ) -> Result<Self> {
+        let mut catalog = if matches!(layout, Layout::Adopted) {
+            let (inventory, files) = load_packs(source, previous)?;
+            Self {
+                inventory: Some(inventory),
+                files,
             }
-            catalog.inventory = Some(inventory);
-        }
-        if !matches!(layout, Layout::Archived) {
-            catalog.read_loose(root, layout)?;
-        }
-        for file in catalog
-            .files
-            .values()
-            .filter(|f| f.direction == Direction::Down)
-        {
-            let up = file
-                .name
-                .strip_suffix(".down.sql")
-                .ok_or_else(|| Error::Validation("missing down suffix".into()))?
-                .to_owned()
-                + ".up.sql";
-            if !catalog
-                .files
-                .get(&(file.version, Direction::Up))
-                .is_some_and(|other| other.name == up && other.pack == file.pack)
-            {
-                return Err(Error::Validation(format!(
-                    "orphan or split rollback {} (expected {up} in the same source)",
-                    file.name
-                )));
+        } else {
+            Self {
+                inventory: None,
+                files: BTreeMap::new(),
             }
-        }
+        };
+        catalog.read_loose(source, layout, consistency)?;
+        verify_rollbacks(&catalog.files)?;
         Ok(catalog)
     }
 
-    fn share_prefix(&mut self, old: &Self, inventory: &Inventory) -> usize {
-        let shared: BTreeSet<_> = old
-            .packs()
-            .iter()
-            .zip(&inventory.packs)
-            .take_while(|(old, new)| old == new)
-            .map(|(pack, _)| pack.sha256())
-            .collect();
-        for (key, file) in &old.files {
-            if file.pack().is_some_and(|digest| shared.contains(digest)) {
-                self.files.insert(*key, Arc::clone(file));
-            }
-        }
-        shared.len()
-    }
-
-    fn read_loose(&mut self, root: &Path, layout: Layout) -> Result<()> {
-        let scan = self.scan_loose(root, layout);
+    fn read_loose(
+        &mut self,
+        source: &(impl BundleSource + ?Sized),
+        layout: Layout,
+        consistency: Consistency,
+    ) -> Result<()> {
+        let scan = self.scan_loose(source, layout);
         // A pack can replace the inventory and retire loose files even during a failed scan.
-        if let Some(before) = &self.inventory
-            && before.packs != Inventory::load(root)?.packs
+        if matches!(consistency, Consistency::RecheckInventory)
+            && let Some(before) = &self.inventory
+            && before.packs != Inventory::load(source)?.packs
         {
             return Err(Error::InventoryChanged);
         }
         scan
     }
 
-    fn scan_loose(&mut self, root: &Path, layout: Layout) -> Result<()> {
-        for item in fs::read_dir(root).at(root)? {
-            let item = item.at(root)?;
-            let name = item
-                .file_name()
-                .into_string()
-                .map_err(|_| Error::Validation("non-UTF-8 filename".into()))?;
+    fn scan_loose(&mut self, source: &(impl BundleSource + ?Sized), layout: Layout) -> Result<()> {
+        for entry in source.root_entries()? {
+            let name = entry.name;
             if matches!(name.as_str(), "history" | "history.json") {
                 if self.inventory.is_none() {
                     return Err(Error::Validation(format!(
@@ -217,7 +169,7 @@ impl Catalog {
                 }
                 continue;
             }
-            if !item.file_type().at(item.path())?.is_file() {
+            if entry.kind != EntryKind::File {
                 return Err(Error::Validation(format!(
                     "expected a regular file: {name}"
                 )));
@@ -228,38 +180,11 @@ impl Catalog {
             {
                 continue;
             }
-            let path = item.path();
-            let bytes = fs::read(&path).at(path)?;
+            let bytes = source.read_root_file(&name)?;
             let sql = String::from_utf8(bytes)
                 .map_err(|_| Error::Validation(format!("invalid UTF-8 in {name}")))?;
-            Self::insert(&mut self.files, name, sql, None)?;
+            insert_file(&mut self.files, name, sql, None)?;
         }
-        Ok(())
-    }
-
-    fn insert(
-        files: &mut BTreeMap<(i64, Direction), Arc<File>>,
-        name: String,
-        sql: String,
-        pack: Option<String>,
-    ) -> Result<()> {
-        let (version, direction) = parse_name(&name)?;
-        if let Some(other) = files.get(&(version, direction)) {
-            return Err(Error::Validation(format!(
-                "duplicate migration version {version}: {} and {name}",
-                other.name
-            )));
-        }
-        files.insert(
-            (version, direction),
-            Arc::new(File {
-                name,
-                version,
-                direction,
-                sql,
-                pack,
-            }),
-        );
         Ok(())
     }
 
@@ -357,40 +282,4 @@ impl Catalog {
         }
         Ok(file)
     }
-}
-
-fn parse_name(name: &str) -> Result<(i64, Direction)> {
-    let (version, description) = name
-        .split_once('_')
-        .ok_or_else(|| Error::Validation(format!("invalid migration {name}")))?;
-    if !(version.bytes().all(|ch| ch.is_ascii_digit())
-        && description.ends_with(".sql")
-        && description
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || b"._-".contains(&ch)))
-    {
-        return Err(Error::Validation(format!(
-            "invalid migration filename {name}"
-        )));
-    }
-    let version = version
-        .parse::<i64>()
-        .map_err(|_| Error::Validation(format!("invalid version in {name}")))?;
-    Ok((
-        version,
-        if name.ends_with(".down.sql") {
-            Direction::Down
-        } else {
-            Direction::Up
-        },
-    ))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(result, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    result
 }

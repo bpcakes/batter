@@ -248,7 +248,7 @@ class WorkspaceContractTests(unittest.TestCase):
             )
             put_bytes(
                 "examples/app/build.rs",
-                b'fn main() { batter_migrations::embed("migrations", "app", "out").unwrap(); }\n',
+                b'fn main() { batter_migrations::Embedder::new(env!("CARGO_MANIFEST_DIR"), "out").unwrap().embed("migrations", "app").unwrap(); }\n',
             )
             put_bytes("examples/app/src/lib.rs", b'pub static M: () = include!(concat!(env!("OUT_DIR"), "/app.rs"));\n')
             put_bytes("examples/app/migrations/1_init.sql", b"SELECT 1;\r\n")

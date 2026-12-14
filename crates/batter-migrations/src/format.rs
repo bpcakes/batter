@@ -73,7 +73,11 @@ fn body(input: &mut Take<impl Read>, actual: &Header, name: &[u8], kind: u8) -> 
         .ok()
         .and_then(|value| usize::from_str_radix(value, 8).ok())
         .ok_or_else(noncanonical)?;
-    if size as u64 >= input.limit() {
+    let needed = size
+        .checked_next_multiple_of(BLOCK)
+        .and_then(|padded| padded.checked_add(2 * BLOCK))
+        .ok_or(Error::ExpandedLimit)?;
+    if needed as u64 >= input.limit() {
         return Err(Error::ExpandedLimit);
     }
     if *actual != header(name, size, kind) {
