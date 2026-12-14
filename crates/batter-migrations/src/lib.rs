@@ -3,6 +3,7 @@
 mod archive;
 mod build;
 mod error;
+mod format;
 #[cfg(test)]
 mod tests;
 

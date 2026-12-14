@@ -13,6 +13,14 @@ async fn compiled_pack_matches_the_original_sqlx_source() {
         ("2_late.sql", "SELECT 1;"),
         ("10_tea_time.up.sql", "-- no-transaction\r\nSELECT '☀';\r\n"),
         ("10_tea_time.down.sql", "SELECT 2;"),
+        (
+            "21_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sql",
+            "SELECT 2;",
+        ),
+        (
+            "20261214090000_preserve_the_original_description_and_checksum_for_previously_archived_long_migration_filenames.sql",
+            "SELECT 1;",
+        ),
     ] {
         fs::write(plain.path().join(name), sql).expect("original migration");
     }

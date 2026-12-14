@@ -1,13 +1,12 @@
 use crate::error::{IoResult, Result};
-use crate::{Error, hex, parse_name};
+use crate::format::{self, MAX_BYTES};
+use crate::{Error, hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -124,10 +123,7 @@ impl Inventory {
             )));
         }
         let names: BTreeSet<_> = entries.keys().map(|name| (*name).to_owned()).collect();
-        let raw = tar_bytes(entries)?;
-        if raw.len() as u64 > MAX_BYTES {
-            return Err(Error::ExpandedLimit);
-        }
+        let raw = format::encode(entries)?;
         let bytes = zstd::bulk::compress(&raw, 19).map_err(Error::Archive)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(Error::CompressedLimit);
@@ -174,77 +170,30 @@ impl Pack {
 
     pub(super) fn read(&self, root: &Path) -> Result<BTreeMap<String, String>> {
         let path = root.join("history").join(self.filename());
-        if fs::metadata(&path).at(&path)?.len() > MAX_BYTES {
+        let file = fs::File::open(&path).at(&path)?;
+        let size = file.metadata().at(&path)?.len();
+        if size > MAX_BYTES {
             return Err(Error::CompressedLimit);
         }
-        let bytes = fs::read(&path).at(&path)?;
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).at(&path)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(Error::CompressedLimit);
+        }
         if hex(&Sha256::digest(&bytes)) != self.sha256 {
             return Err(Error::DigestMismatch(self.filename()));
         }
-        let mut decoder = zstd::Decoder::new(bytes.as_slice()).map_err(Error::Archive)?;
+        let mut decoder = zstd::Decoder::with_buffer(bytes.as_slice()).map_err(Error::Archive)?;
         decoder.window_log_max(26).map_err(Error::Archive)?;
-        let mut raw = Vec::new();
-        decoder
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(Error::Archive)?;
-        if raw.len() as u64 > MAX_BYTES {
-            return Err(Error::ExpandedLimit);
-        }
-        let mut archive = tar::Archive::new(raw.as_slice());
-        let mut files = BTreeMap::new();
-        for member in archive.entries().map_err(Error::Archive)? {
-            let member = member.map_err(Error::Archive)?;
-            if !member.header().entry_type().is_file() {
-                return Err(Error::Integrity("non-file archive entry".into()));
-            }
-            let name = std::str::from_utf8(&member.path_bytes())
-                .map_err(|_| Error::Integrity("non-UTF-8 archive path".into()))?
-                .to_owned();
-            parse_name(&name)?;
-            let mut sql = String::new();
-            member
-                .take(MAX_BYTES + 1)
-                .read_to_string(&mut sql)
-                .map_err(Error::Archive)?;
-            if files.insert(name, sql).is_some() {
-                return Err(Error::Integrity("duplicate archive member".into()));
-            }
-        }
+        let files = format::decode(decoder)?;
         if files.len() != self.files {
             return Err(Error::Integrity(format!(
                 "member count mismatch for {}",
                 self.filename()
             )));
         }
-        // Tar readers can silently ignore trailing members, path aliases and extended headers.
-        let canonical = tar_bytes(
-            files
-                .iter()
-                .map(|(name, sql)| (name.as_str(), sql.as_bytes())),
-        )?;
-        if canonical != raw {
-            return Err(Error::Integrity(format!(
-                "non-canonical archive {}",
-                self.filename()
-            )));
-        }
         Ok(files)
     }
-}
-
-fn tar_bytes<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (name, data) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
-        header.set_size(data.len() as u64);
-        header.set_mtime(0);
-        builder
-            .append_data(&mut header, name, data)
-            .map_err(Error::Archive)?;
-    }
-    builder.into_inner().map_err(Error::Archive)
 }
 
 fn is_digest(value: &str, length: usize) -> bool {

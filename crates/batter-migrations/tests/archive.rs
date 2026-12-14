@@ -78,7 +78,17 @@ fn rejects_oversized_expanded_pack() -> anyhow::Result<()> {
 
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let bytes = zstd::stream::encode_all(std::io::repeat(0).take(MAX_BYTES + 1), 1)?;
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_path("1_large.sql")?;
+    header.set_size(MAX_BYTES);
+    header.set_mtime(0);
+    header.set_cksum();
+    let tar = header
+        .as_bytes()
+        .as_slice()
+        .chain(std::io::repeat(0).take(MAX_BYTES + 1024));
+    let bytes = zstd::stream::encode_all(tar, 1)?;
     assert!(
         (bytes.len() as u64) < MAX_BYTES,
         "compressed fixture must stay under compressed limit"
