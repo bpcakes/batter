@@ -90,11 +90,13 @@ TARGETS = {
         "swallowed_sql_error_and_application_error_are_terminal",
         "deferred_and_transport_commit_failures_are_unconfirmed",
         "unpolled_consuming_scopes_retire_the_owner",
+        "operation_interrupt_retires_and_keeps_any_observed_rejection",
         "cancelled_application_operation_and_snapshot_retire",
         "panicking_scope_retires_the_owner",
         "snapshot_is_coherent_read_only_and_normalized",
         "snapshot_transaction_control_never_returns_evidence",
         "commit_in_flight_cancellation_and_disconnect_are_uncertain",
+        "commit_until_reports_only_a_sent_commit_as_uncertain",
         "snapshot_error_requires_original_guard",
         "runner_releases_only_acknowledged_outputs",
         "runner_uncertainty_retains_output_and_rejection",
@@ -208,6 +210,14 @@ TARGETS = {
         "the_direct_job_worker_runs_every_selected_lifecycle_path",
         "maintained_limiters_clean_expired_rows_under_their_selections_until_drain",
         "maintenance_without_its_cleanup_selection_never_becomes_ready",
+        "flags_serving_and_operator_logins_run_their_operations_and_nothing_more",
+    },
+    # The flags control plane through the facade: the migration ledger shared
+    # with Runledger and Runlimit, and convergence after a restore, each in databases it
+    # creates and drops through BATTER_SQLX_ADMIN_URL.
+    "flags_live": {
+        "runledger_runlimit_and_flags_migrate_in_that_order_into_one_database",
+        "a_write_after_a_restore_below_the_fleet_is_numbered_above_it_and_the_process_converges",
     },
     "verification_live": {
         "verification_temporary_namespace_requests_are_incomplete",
@@ -251,7 +261,8 @@ TARGETS = {
 
 
 # Targets outside the owned-PostgreSQL adapter and the exact features they need.
-PACKAGES = {"grants_live": ("batter", ["--features", "runledger,runlimit-postgres"])}
+FACADE_FLAGS = ("batter", ["--features", "runledger,runlimit-postgres,flags-postgres"])
+PACKAGES = {"grants_live": FACADE_FLAGS, "flags_live": FACADE_FLAGS}
 
 
 def command(target):

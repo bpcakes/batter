@@ -47,16 +47,19 @@ pub enum PeriodicCompletion {
     Fatal,
 }
 
-/// Bounded, monotonically retained run evidence for one periodic component.
-/// Counters saturate (reported via flags) and exclude active or aborted/panicked runs;
-/// only library-held sample count is bounded, not application error payload size.
+/// Each recorded nonfatal run counts toward one outcome, including skips.
+/// Active runs, panics, aborts and saturation can make totals differ from `invocations`.
+/// Success preserves failures. Sample counts are bounded. Callers control payload size.
 #[derive(Clone, Debug, Default)]
 #[must_use = "inspect the retained periodic evidence"]
 pub struct PeriodicSummary {
     /// Admitted runs, including the run that ended the loop.
     pub invocations: u64,
-    /// Runs that returned success.
+    /// Runs that returned success after doing their work.
     pub succeeded: u64,
+    /// Admitted runs that skipped work.
+    /// Migration: add `skipped` to `PeriodicSummary` literals and patterns, or use `..`.
+    pub skipped: u64,
     /// Runs that returned a recoverable application failure.
     pub recoverable_failures: u64,
     /// Runs whose own deadline expired before they returned.
@@ -73,8 +76,9 @@ pub struct PeriodicSummary {
     /// Most recent recoverable failure from the second failure onward; `None` until then
     /// (check [`Self::first_failure`] for the first retained cause).
     pub last_failure: Option<PeriodicFailureSample>,
-    /// Terminal cause that ended the component (escalated run error or initialization expiry),
-    /// retained independently of task panics. On expiry, `invocation` counts prior admissions.
+    /// Fatal run or startup expiry error retained before a destructor panic can mask it.
+    /// On initialization expiry, `invocation` counts all prior admissions, including skips,
+    /// and is zero if no run started.
     pub terminal_failure: Option<PeriodicFailureSample>,
     /// Whether this component acknowledged its registered startup.
     pub acknowledged: bool,
@@ -225,6 +229,12 @@ impl History {
         let mut guard = self.lock();
         let state = &mut *guard;
         bump(&mut state.succeeded, &mut state.saturated);
+    }
+
+    pub(super) fn skipped(&self) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        bump(&mut state.skipped, &mut state.saturated);
     }
 
     pub(super) fn deadline_exceeded(&self) {

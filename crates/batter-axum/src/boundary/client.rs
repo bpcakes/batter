@@ -96,8 +96,8 @@ impl InProcessClient {
         }
     }
 
-    /// Dispatches a fresh request in the caller's task. Axum routing records, private Batter
-    /// records or a [`RequestInterruptionResponder`](crate::RequestInterruptionResponder) cause
+    /// Dispatches in the caller's task. Axum routing data, a [`crate::RequestInterruptionResponder`]
+    /// or private Batter records (observation, wrapper, admission, gate, credentials, quota) cause
     /// [`InProcessRefusal`] before routing. Copy application extensions individually.
     ///
     /// ```

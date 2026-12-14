@@ -1,0 +1,20 @@
+Comparison against PR head 0800351b using surface.py and nightly rustdoc JSON.
+Payload and field changes under existing paths, checked separately:
+  Precondition::UnchangedSince(Version) -> UnchangedSince(RevisionGuard)
+  KeyListing::revision: Version -> RevisionGuard
+
+## batter-flags-postgres: 613 -> 627 entries; 0 removed, 14 added
++ ADDED   enum batter_flags_postgres::RevisionGuard
++ ADDED   impl batter_flags_postgres::RevisionGuard: Clone
++ ADDED   impl batter_flags_postgres::RevisionGuard: Copy
++ ADDED   impl batter_flags_postgres::RevisionGuard: Debug
++ ADDED   impl batter_flags_postgres::RevisionGuard: Display
++ ADDED   impl batter_flags_postgres::RevisionGuard: Eq
++ ADDED   impl batter_flags_postgres::RevisionGuard: FromStr
++ ADDED   impl batter_flags_postgres::RevisionGuard: PartialEq
++ ADDED   impl batter_flags_postgres::RevisionGuard: StructuralPartialEq
++ ADDED   method batter_flags_postgres::RevisionGuard::version
++ ADDED   use batter_flags_postgres::RevisionGuard <- request::RevisionGuard
++ ADDED   variant batter_flags_postgres::Refusal::RevisionHistoryMismatch
++ ADDED   variant batter_flags_postgres::RevisionGuard::At
++ ADDED   variant batter_flags_postgres::RevisionGuard::Initial

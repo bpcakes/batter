@@ -3,6 +3,8 @@
 
 #[path = "grants_live/control_cases.rs"]
 mod control_cases;
+#[path = "grants_live/flags_cases.rs"]
+mod flags_cases;
 #[path = "grants_live/maintenance_cases.rs"]
 mod maintenance_cases;
 #[path = "grants_live/policy.rs"]

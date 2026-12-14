@@ -23,10 +23,10 @@ pub mod browser;
 
 pub use admitted::{AdmittedRequest, AdmittedRequestRejection};
 pub use boundary::{
-    AssembledHttp, BoundaryAssemblyError, BrowserPolicy, GroupPolicy, GuardedRouter, HttpBoundary,
-    InProcessClient, InProcessRefusal, MutationCheckWaiver, ProbeBoundary, ProbePath,
-    ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory,
-    RouteInventoryError,
+    AssembledHttp, BoundaryAssemblyError, BrowserPolicy, GateView, Gated, GroupGate, GroupPolicy,
+    GuardedRouter, HttpBoundary, InProcessClient, InProcessRefusal, MutationCheckWaiver,
+    ProbeBoundary, ProbePath, ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError,
+    RouteInventory, RouteInventoryError,
 };
 pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
@@ -56,9 +56,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sync;
 
-/// Response-extension override for HTTP completion-event severity (default: WARN for 5xx, INFO
-/// otherwise, WARN on drop). Set inside [`HttpBoundary`] or [`low_level::operational_http`];
-/// leaves the `batter.http` span level, HTTP status, and outcome unchanged.
+/// Overrides HTTP completion severity without changing the status, outcome or span level.
+/// The default is WARN for 5xx or dropped responses and INFO otherwise. When a [`GroupGate`]
+/// disables a request, its configured level (INFO by default) overrides the renderer's choice.
 ///
 /// ```
 /// use axum::{Extension, Router, http::StatusCode, middleware, routing::get};
@@ -93,9 +93,9 @@ pub struct RequestPolicy {
     failure_renderer: Option<Arc<FailureRenderer>>,
 }
 
-/// Opaque capability from [`low_level::request_admission`] to render cancellation or deadline
-/// expiry under the request's policy and entry metadata (excluding private records listed by
-/// [`InProcessClient::request`]); obtain via [`AdmittedRequest::interruption_responder`].
+/// Renders cancellation or deadline expiry under the request's original policy and metadata.
+/// Private records, including gate and cookie decisions, are excluded.
+/// Obtain via [`AdmittedRequest::interruption_responder`].
 ///
 /// ```
 /// use axum::response::Response;
@@ -278,6 +278,10 @@ pub enum HttpFailure {
     DeadlineExceeded,
     /// A concurrency/admission boundary rejected this request.
     Overloaded,
+    /// The group gate disabled the request. The default response is 503 with code `disabled`.
+    /// Migration: add `HttpFailure::Disabled` to exhaustive matches and review wildcard
+    /// handling.
+    Disabled,
     /// An unexpected internal problem with no safe client detail.
     Internal,
 }
@@ -287,7 +291,10 @@ impl HttpFailure {
     pub const fn status(self) -> StatusCode {
         match self {
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable | Self::Cancelled | Self::DeadlineExceeded | Self::Overloaded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -299,6 +306,7 @@ impl HttpFailure {
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::Overloaded => "overloaded",
             Self::Internal => "internal_error",
+            Self::Disabled => "disabled",
         }
     }
 }

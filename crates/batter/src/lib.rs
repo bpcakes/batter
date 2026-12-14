@@ -298,6 +298,14 @@ pub mod runlimit {
     pub use batter_runlimit::*;
 }
 
+/// Experimental typed flags and kill switches from [`batter_flags`]. Use `flags` for declared
+/// settings, `flags-postgres` for the control plane, `flags-axum` or `flags-runledger` for
+/// gates and `flags-test-support` for fixtures.
+#[cfg(feature = "flags")]
+pub mod flags {
+    pub use batter_flags::*;
+}
+
 /// Generic scripted outcomes and body/cleanup result combination for tests (`test-support`).
 ///
 /// ```
