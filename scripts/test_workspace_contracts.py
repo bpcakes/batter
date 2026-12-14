@@ -9,6 +9,20 @@ from check_workspace_contracts import READERS, ROOT, history_errors, manifest_er
 
 
 class WorkspaceContractTests(unittest.TestCase):
+    def test_migration_reader_and_cli_keep_separate_dependency_trees(self):
+        for package, excluded in [
+            ("batter-migrations", {"anyhow", "tar", "tempfile", "tokio"}),
+            ("batter-cli", {"batter-core", "tokio", "tokio-util", "tracing"}),
+        ]:
+            with self.subTest(package=package):
+                tree = subprocess.check_output([
+                    "cargo", "tree", "--locked", "-p", package, "--edges", "normal,build",
+                    "--prefix", "none", "--format", "{p}",
+                ], cwd=ROOT, text=True)
+                packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+                self.assertIn("batter-migrations", packages)
+                self.assertEqual(packages & excluded, set())
+
     def test_feature_target_and_build_edges_cannot_invert_ownership(self):
         def dependency(name, kind=None, optional=False):
             return dict(name=name, kind=kind, optional=optional, rename="alias", target="cfg(unix)")
