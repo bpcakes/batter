@@ -408,3 +408,46 @@ fn distinguishes_filesystem_inventory_and_layout_failures() -> std::io::Result<(
     );
     Ok(())
 }
+
+#[cfg(feature = "pack")]
+#[test]
+fn reload_reuses_only_verified_packs_and_rereads_loose_sql() -> anyhow::Result<()> {
+    let dir = packed();
+    let root = dir.path();
+    let before = Catalog::load(root)?;
+    fs::write(root.join("1_late.sql"), "changed")?;
+    let after = before.reload(root)?;
+    assert_eq!(
+        after.get(1, Direction::Up).unwrap().sql(),
+        "changed",
+        "fresh loose SQL"
+    );
+    for direction in [Direction::Up, Direction::Down] {
+        assert!(
+            std::ptr::eq(
+                before.get(3, direction).unwrap(),
+                after.get(3, direction).unwrap()
+            ),
+            "share previously validated members"
+        );
+    }
+    let inventory = root.join("history.json");
+    let bytes = fs::read(&inventory)?;
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    json["packs"][0]["files"] = 1.into();
+    fs::write(&inventory, json.to_string())?;
+    assert!(
+        matches!(before.reload(root), Err(Error::Integrity(_))),
+        "changed member count"
+    );
+    fs::write(&inventory, bytes)?;
+    fs::write(
+        root.join("history").join(before.packs()[0].filename()),
+        b"corrupt",
+    )?;
+    assert!(
+        matches!(before.reload(root), Err(Error::DigestMismatch(_))),
+        "same path, corrupt bytes"
+    );
+    Ok(())
+}

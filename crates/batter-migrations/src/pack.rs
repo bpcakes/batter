@@ -95,17 +95,18 @@ impl PendingPack<'_> {
             .parent()
             .ok_or_else(|| Error::Validation("missing bundle parent".into()))?;
         let stage = private_directory(parent, ".batter-stage-")?;
-        self.stage(root, stage.path())?;
+        let staged = self.stage(root, stage.path())?;
 
         // The directory inode survives inventory replacement. Hold its lock
         // across the final stale check, both publications and retirement.
         let directory = fs::File::open(root).at(root)?;
         directory.lock().at(root)?;
-        let live = Catalog::load(root)?;
+        let live = self.original.reload(root)?;
         if live.packs() != self.original.packs() {
             return Err(Error::InventoryChanged);
         }
         live.verify_repack(self.original)?;
+        drop(live);
         let recovery = private_directory(parent, ".batter-recovery-")?;
         let history = root.join("history");
         fs::create_dir_all(&history).at(&history)?;
@@ -122,11 +123,15 @@ impl PendingPack<'_> {
         directory.sync_all().at(root)?;
         self.retire_loose(root, recovery)?;
         directory.sync_all().at(root)?;
-        Catalog::load(root)?.verify_repack(self.original)?;
+        let published = staged.reload(root)?;
+        if published.packs() != staged.packs() {
+            return Err(Error::InventoryChanged);
+        }
+        published.verify_repack(self.original)?;
         Ok(self.pack)
     }
 
-    fn stage(&self, root: &Path, next: &Path) -> Result<()> {
+    fn stage(&self, root: &Path, next: &Path) -> Result<Catalog> {
         let history = next.join("history");
         fs::create_dir(&history).at(&history)?;
         for previous in self.original.packs() {
@@ -143,7 +148,9 @@ impl PendingPack<'_> {
             let path = next.join(file.name());
             fs::write(&path, file.sql()).at(path)?;
         }
-        Catalog::load(next)?.verify_repack(self.original)
+        let staged = self.original.reload(next)?;
+        staged.verify_repack(self.original)?;
+        Ok(staged)
     }
 
     fn retire_loose(&self, root: &Path, mut recovery: TempDir) -> Result<()> {

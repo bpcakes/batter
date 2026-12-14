@@ -117,7 +117,7 @@ impl Pack {
         format!("{}.tar.zst", self.sha256)
     }
 
-    pub(super) fn read(&self, root: &Path) -> Result<BTreeMap<String, String>> {
+    pub(super) fn verified_bytes(&self, root: &Path) -> Result<Vec<u8>> {
         let path = root.join("history").join(self.filename());
         let file = fs::File::open(&path).at(&path)?;
         let size = file.metadata().at(&path)?.len();
@@ -132,7 +132,11 @@ impl Pack {
         if hex(&Sha256::digest(&bytes)) != self.sha256 {
             return Err(Error::DigestMismatch(self.filename()));
         }
-        let mut decoder = zstd::Decoder::with_buffer(bytes.as_slice()).map_err(Error::Archive)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn decode(&self, bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+        let mut decoder = zstd::Decoder::with_buffer(bytes).map_err(Error::Archive)?;
         decoder.window_log_max(26).map_err(Error::Archive)?;
         let files = format::decode(decoder)?;
         if files.len() != self.files {

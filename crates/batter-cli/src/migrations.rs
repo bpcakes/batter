@@ -1,4 +1,4 @@
-use crate::git;
+use crate::git::{self, Snapshot};
 use anyhow::{Context, Result, ensure};
 use batter_migrations::{Catalog, Direction};
 use clap::Subcommand;
@@ -74,8 +74,8 @@ impl Arguments {
         }
         let archived = matches!(self.command, Action::List { archived: true, .. });
         let catalog = match (self.at.as_deref(), archived) {
-            (Some(revision), true) => git::archived(&self.dir, revision)?,
-            (Some(revision), false) => git::catalog(&self.dir, revision)?,
+            (Some(revision), true) => git::catalog(&self.dir, revision, Snapshot::Archived)?,
+            (Some(revision), false) => git::catalog(&self.dir, revision, Snapshot::Inspect)?,
             (None, true) => Catalog::archived(&self.dir)?,
             (None, false) => Catalog::load(&self.dir)?,
         };
@@ -142,21 +142,7 @@ impl Arguments {
                 )?;
             }
             Action::Pack { revision } => {
-                let commit = git::commit(&revision)?;
-                git::check_release(&self.dir, &commit)?;
-                catalog.verify_repack(&git::adopted_catalog(&self.dir, "HEAD")?)?;
-                let release = git::catalog(&self.dir, &commit)?;
-                let pending = catalog.prepare_pack(&release, &commit)?;
-                git::check_pack_not_ignored(&self.dir, &pending.pack().filename())?;
-                let size = pending.compressed_len();
-                let pack = pending.publish(&self.dir)?;
-                writeln!(
-                    out,
-                    "Packed {} files from {commit} into history/{} ({} bytes)",
-                    pack.files(),
-                    pack.filename(),
-                    size
-                )?;
+                pack(&self.dir, &revision, &catalog, &mut out)?;
             }
         }
         out.flush()?;
@@ -165,7 +151,7 @@ impl Arguments {
 }
 
 fn verify_base(current: &Catalog, dir: &Path, base: &str, at: &str) -> Result<()> {
-    let parent = git::catalog(dir, base)?;
+    let parent = git::catalog(dir, base, Snapshot::Compare(current))?;
     current.verify_repack(&parent)?;
     for (index, pack) in current
         .packs()
@@ -174,8 +160,38 @@ fn verify_base(current: &Catalog, dir: &Path, base: &str, at: &str) -> Result<()
         .skip(parent.packs().len())
     {
         git::check_ancestor(pack.revision(), at)?;
-        let release = git::catalog(dir, pack.revision())?;
+        let release = git::catalog(dir, pack.revision(), Snapshot::Compare(current))?;
         current.verify_release(index, &release)?;
     }
+    Ok(())
+}
+
+fn pack(dir: &Path, revision: &str, catalog: &Catalog, mut out: impl Write) -> Result<()> {
+    let commit = git::commit(revision)?;
+    let head_id = git::check_release(dir, &commit)?;
+    let head = git::catalog(dir, &head_id, Snapshot::BeforePack(catalog))?;
+    catalog.verify_repack(&head)?;
+    ensure!(
+        catalog.packs() == head.packs(),
+        "commit the current inventory before packing"
+    );
+    let release = if commit == head_id {
+        head
+    } else {
+        drop(head);
+        git::catalog(dir, &commit, Snapshot::Compare(catalog))?
+    };
+    let pending = catalog.prepare_pack(&release, &commit)?;
+    drop(release);
+    git::check_pack_not_ignored(dir, &pending.pack().filename())?;
+    let size = pending.compressed_len();
+    let pack = pending.publish(dir)?;
+    writeln!(
+        out,
+        "Packed {} files from {commit} into history/{} ({} bytes)",
+        pack.files(),
+        pack.filename(),
+        size
+    )?;
     Ok(())
 }

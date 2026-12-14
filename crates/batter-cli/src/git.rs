@@ -55,8 +55,8 @@ fn directory(path: &Path) -> Result<String> {
     Ok(relative.to_str().context("non-UTF-8 directory")?.to_owned())
 }
 
-pub(crate) fn check_release(path: &Path, revision: &str) -> Result<()> {
-    check_ancestor(revision, "HEAD")?;
+pub(crate) fn check_release(path: &Path, revision: &str) -> Result<String> {
+    let head = check_ancestor(revision, "HEAD")?;
     let status = git(&[
         "--literal-pathspecs",
         "status",
@@ -71,16 +71,17 @@ pub(crate) fn check_release(path: &Path, revision: &str) -> Result<()> {
         status.is_empty(),
         "commit the reader and any migration changes before packing"
     );
-    Ok(())
+    Ok(head)
 }
 
-pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<()> {
+pub(crate) fn check_ancestor(revision: &str, target: &str) -> Result<String> {
+    let commit = commit(target)?;
     let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", revision, &commit(target)?])
+        .args(["merge-base", "--is-ancestor", revision, &commit])
         .output()
         .context("running git merge-base")?;
     match output.status.code() {
-        Some(0) => Ok(()),
+        Some(0) => Ok(commit),
         Some(1) => bail!("release {revision} must be an ancestor of {target}"),
         _ => bail!(
             "git merge-base failed for release {revision} and {target} ({}): {}",
@@ -107,25 +108,14 @@ pub(crate) fn check_pack_not_ignored(path: &Path, filename: &str) -> Result<()> 
     }
 }
 
-enum SnapshotMode {
-    Any,
-    Adopted,
+pub(crate) enum Snapshot<'a> {
+    Inspect,
     Archived,
+    Compare(&'a Catalog),
+    BeforePack(&'a Catalog),
 }
 
-pub(crate) fn catalog(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Any)
-}
-
-pub(crate) fn adopted_catalog(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Adopted)
-}
-
-pub(crate) fn archived(path: &Path, revision: &str) -> Result<Catalog> {
-    snapshot(path, revision, SnapshotMode::Archived)
-}
-
-fn snapshot(path: &Path, revision: &str, mode: SnapshotMode) -> Result<Catalog> {
+pub(crate) fn catalog(path: &Path, revision: &str, mode: Snapshot<'_>) -> Result<Catalog> {
     let directory = directory(path)?;
     let tree = format!("{}:{directory}", commit(revision)?);
     let listing = git(&["ls-tree", "--full-tree", "-rz", &tree])?;
@@ -134,7 +124,7 @@ fn snapshot(path: &Path, revision: &str, mode: SnapshotMode) -> Result<Catalog> 
     let mut paths = Vec::new();
     for line in listing.split_terminator('\0') {
         let (metadata, filename) = line.split_once('\t').context("invalid git tree")?;
-        if matches!(mode, SnapshotMode::Archived)
+        if matches!(mode, Snapshot::Archived)
             && !matches!(filename.split('/').next(), Some("history" | "history.json"))
         {
             continue;
@@ -182,21 +172,19 @@ fn snapshot(path: &Path, revision: &str, mode: SnapshotMode) -> Result<Catalog> 
     let status = child.wait()?;
     result?;
     ensure!(status.success(), "git cat-file failed");
+    let root = temp.path();
+    if matches!(mode, Snapshot::Archived) {
+        return Ok(Catalog::archived(root)?);
+    }
+    if !root.join("history.json").try_exists()? {
+        ensure!(
+            !matches!(mode, Snapshot::BeforePack(_)),
+            "commit history.json before packing"
+        );
+        return Ok(Catalog::plain(root)?);
+    }
     match mode {
-        SnapshotMode::Archived => Ok(Catalog::archived(temp.path())?),
-        SnapshotMode::Adopted => {
-            ensure!(
-                temp.path().join("history.json").try_exists()?,
-                "commit history.json before packing"
-            );
-            Ok(Catalog::load(temp.path())?)
-        }
-        SnapshotMode::Any => {
-            if temp.path().join("history.json").try_exists()? {
-                Ok(Catalog::load(temp.path())?)
-            } else {
-                Ok(Catalog::plain(temp.path())?)
-            }
-        }
+        Snapshot::Compare(current) | Snapshot::BeforePack(current) => Ok(current.reload(root)?),
+        _ => Ok(Catalog::load(root)?),
     }
 }

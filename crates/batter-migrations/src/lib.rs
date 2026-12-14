@@ -18,9 +18,10 @@ pub use pack::PendingPack;
 use archive::Inventory;
 use error::{IoResult, Result};
 use sha2::{Digest, Sha384};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 enum Layout {
     Plain,
@@ -85,14 +86,14 @@ impl File {
 #[derive(Debug, Default)]
 pub struct Catalog {
     inventory: Option<Inventory>,
-    files: BTreeMap<(i64, Direction), File>,
+    files: BTreeMap<(i64, Direction), Arc<File>>,
 }
 
 impl Catalog {
     /// Validate a plain directory and create its required, initially empty history inventory.
     pub fn init(root: impl AsRef<Path>) -> Result<()> {
         let root = root.as_ref();
-        Self::read(root, Layout::Initializing)?;
+        Self::read(root, Layout::Initializing, None)?;
         use std::io::Write;
         let path = root.join("history.json");
         fs::File::create_new(&path)
@@ -104,20 +105,26 @@ impl Catalog {
 
     /// Resolve an adopted bundle. Even an empty history requires a tracked inventory.
     pub fn load(root: impl AsRef<Path>) -> Result<Self> {
-        Self::read(root.as_ref(), Layout::Adopted)
+        Self::read(root.as_ref(), Layout::Adopted, None)
     }
 
     /// Resolve only the archived files so a version allocator can diagnose conflicting loose names.
     pub fn archived(root: impl AsRef<Path>) -> Result<Self> {
-        Self::read(root.as_ref(), Layout::Archived)
+        Self::read(root.as_ref(), Layout::Archived, None)
     }
 
     /// Read a pre-adoption release, ignoring regular non-SQL metadata but refusing history paths.
     pub fn plain(root: impl AsRef<Path>) -> Result<Self> {
-        Self::read(root.as_ref(), Layout::Plain)
+        Self::read(root.as_ref(), Layout::Plain, None)
     }
 
-    fn read(root: &Path, layout: Layout) -> Result<Self> {
+    /// Load another adopted snapshot, rechecking every digest and sharing the
+    /// validated SQL of identical packs with this catalog.
+    pub fn reload(&self, root: impl AsRef<Path>) -> Result<Self> {
+        Self::read(root.as_ref(), Layout::Adopted, Some(self))
+    }
+
+    fn read(root: &Path, layout: Layout, previous: Option<&Self>) -> Result<Self> {
         let normalized: PathBuf = root.components().collect();
         if !fs::symlink_metadata(&normalized).at(root)?.is_dir() {
             return Err(Error::Validation("expected a migration directory".into()));
@@ -125,8 +132,13 @@ impl Catalog {
         let mut catalog = Self::default();
         if matches!(layout, Layout::Adopted | Layout::Archived) {
             let inventory = Inventory::load(root)?;
-            for pack in &inventory.packs {
-                for (name, sql) in pack.read(root)? {
+            let shared = previous.map_or(0, |old| catalog.share_prefix(old, &inventory));
+            for (index, pack) in inventory.packs.iter().enumerate() {
+                let bytes = pack.verified_bytes(root)?;
+                if index < shared {
+                    continue;
+                }
+                for (name, sql) in pack.decode(&bytes)? {
                     Self::insert(&mut catalog.files, name, sql, Some(pack.sha256.clone()))?;
                 }
             }
@@ -158,6 +170,22 @@ impl Catalog {
             }
         }
         Ok(catalog)
+    }
+
+    fn share_prefix(&mut self, old: &Self, inventory: &Inventory) -> usize {
+        let shared: BTreeSet<_> = old
+            .packs()
+            .iter()
+            .zip(&inventory.packs)
+            .take_while(|(old, new)| old == new)
+            .map(|(pack, _)| pack.sha256())
+            .collect();
+        for (key, file) in &old.files {
+            if file.pack().is_some_and(|digest| shared.contains(digest)) {
+                self.files.insert(*key, Arc::clone(file));
+            }
+        }
+        shared.len()
     }
 
     fn read_loose(&mut self, root: &Path, layout: Layout) -> Result<()> {
@@ -207,7 +235,7 @@ impl Catalog {
     }
 
     fn insert(
-        files: &mut BTreeMap<(i64, Direction), File>,
+        files: &mut BTreeMap<(i64, Direction), Arc<File>>,
         name: String,
         sql: String,
         pack: Option<String>,
@@ -221,25 +249,25 @@ impl Catalog {
         }
         files.insert(
             (version, direction),
-            File {
+            Arc::new(File {
                 name,
                 version,
                 direction,
                 sql,
                 pack,
-            },
+            }),
         );
         Ok(())
     }
 
     /// Iterate over the logical SQLx directory.
     pub fn files(&self) -> impl ExactSizeIterator<Item = &File> {
-        self.files.values()
+        self.files.values().map(Arc::as_ref)
     }
 
     /// Look up the forward or rollback file by version.
     pub fn get(&self, version: i64, direction: Direction) -> Option<&File> {
-        self.files.get(&(version, direction))
+        self.files.get(&(version, direction)).map(Arc::as_ref)
     }
 
     /// The append-only inventory in publication order.
