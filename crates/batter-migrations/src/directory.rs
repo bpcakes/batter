@@ -63,6 +63,15 @@ impl<'a> Directory<'a> {
     }
 }
 
+impl Drop for Directory<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        if self.locked {
+            let _ = self.handle.unlock();
+        }
+    }
+}
+
 fn kind_of(file_type: fs::FileType) -> EntryKind {
     if file_type.is_file() {
         EntryKind::File
@@ -124,4 +133,20 @@ impl BundleSource for Directory<'_> {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_lock_ends_even_if_a_subprocess_inherits_the_handle() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let writer = Directory::writer(dir.path())?;
+    let inherited = writer.handle.try_clone()?;
+    assert!(matches!(
+        Directory::reader(dir.path()),
+        Err(Error::InventoryChanged)
+    ));
+    drop(writer);
+    let _reader = Directory::reader(dir.path())?;
+    drop(inherited);
+    Ok(())
 }
