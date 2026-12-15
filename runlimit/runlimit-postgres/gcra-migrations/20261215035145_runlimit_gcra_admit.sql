@@ -8,7 +8,7 @@ CREATE FUNCTION runlimit_gcra_admit(
 RETURNS TABLE (
     input_index BIGINT, shard SMALLINT, shard_row_count BIGINT, shard_observed_at_ms BIGINT,
     tat_scaled TEXT, expires_at_ms BIGINT, database_now TIMESTAMPTZ, response_now TIMESTAMPTZ,
-    written_tat TEXT, written_expiry BIGINT
+    written_tat TEXT, written_expiry BIGINT, counters_complete BOOLEAN, watermarks_complete BOOLEAN
 )
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 AS $$
@@ -49,6 +49,12 @@ BEGIN
         locked := locked + 1;
     END LOOP;
 
+    FOREACH shard IN ARRAY shards LOOP
+        IF counts[shard] IS NULL THEN
+            RETURN;
+        END IF;
+    END LOOP;
+
     database_now := pg_catalog.clock_timestamp();
     logical_ms := greatest(logical_ms,
         pg_catalog.floor(extract(epoch FROM database_now) * 1000::numeric)::BIGINT);
@@ -60,8 +66,11 @@ BEGIN
     LEFT JOIN runlimit_gcra AS c ON c.config_fingerprint = k.fingerprint AND c.subject_key = k.subject;
 
     FOR i IN 1 .. n LOOP
-        IF counts[shards[i]] IS NULL THEN
-            RETURN;
+        -- Reject corrupt debt before even a trigger can observe a write.
+        -- Rust classifies the exact invariant from the returned prior state.
+        IF pg_catalog.div(prior_tats[i] + p_quotas[i] - 1, p_quotas[i]) <> prior_expiries[i] THEN
+            denied := true;
+            EXIT;
         END IF;
         -- Epoch milliseconds times a quota can exceed bigint. Keep the
         -- numerator integral through the final ceiling division.
@@ -91,14 +100,12 @@ BEGIN
         ON CONFLICT (config_fingerprint, subject_key) DO UPDATE
         SET tat_scaled = EXCLUDED.tat_scaled, expires_at_ms = EXCLUDED.expires_at_ms;
         GET DIAGNOSTICS changed = ROW_COUNT;
-        IF changed <> n THEN
-            RAISE EXCEPTION 'GCRA upsert count disagrees with the batch';
-        END IF;
-        UPDATE runlimit_gcra_shards AS g SET observed_at_ms = logical_ms
-        WHERE g.capacity_shard = ANY(shards);
-        GET DIAGNOSTICS changed = ROW_COUNT;
-        IF changed <> locked THEN
-            RAISE EXCEPTION 'GCRA watermark count disagrees with the shards';
+        counters_complete := changed = n;
+        IF counters_complete THEN
+            UPDATE runlimit_gcra_shards AS g SET observed_at_ms = logical_ms
+            WHERE g.capacity_shard = ANY(shards);
+            GET DIAGNOSTICS changed = ROW_COUNT;
+            watermarks_complete := changed = locked;
         END IF;
     END IF;
     response_now := pg_catalog.clock_timestamp();
@@ -110,10 +117,10 @@ BEGIN
         shard := shards[i];
         shard_row_count := counts[shard];
         shard_observed_at_ms := observed[shard];
-        tat_scaled := prior_tats[i]::TEXT;
+        tat_scaled := prior_tats[i]::pg_catalog.text;
         expires_at_ms := prior_expiries[i];
         IF NOT denied THEN
-            written_tat := next_tats[i]::TEXT;
+            written_tat := next_tats[i]::pg_catalog.text;
             written_expiry := next_expiries[i];
         END IF;
         RETURN NEXT;
@@ -124,3 +131,21 @@ $$;
 REVOKE ALL ON FUNCTION runlimit_gcra_admit(
     BYTEA[], BYTEA[], BIGINT[], BIGINT[], BIGINT[], BIGINT[], BIGINT
 ) FROM PUBLIC;
+
+-- A migration role may grant EXECUTE to named roles by default. Only the
+-- admission grant fragment may select a non-owner for this function.
+DO $revoke$
+DECLARE
+    admission CONSTANT pg_catalog.regprocedure :=
+        'runlimit_gcra_admit(bytea[],bytea[],bigint[],bigint[],bigint[],bigint[],bigint)';
+    grantee_name TEXT;
+BEGIN
+    FOR grantee_name IN
+        SELECT pg_catalog.pg_get_userbyid(a.grantee)
+        FROM pg_catalog.pg_proc AS p CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) AS a
+        WHERE p.oid = admission AND a.grantee <> p.proowner AND a.grantee <> 0
+    LOOP
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM %I', admission, grantee_name);
+    END LOOP;
+END;
+$revoke$;

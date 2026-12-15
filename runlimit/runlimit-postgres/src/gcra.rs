@@ -195,6 +195,14 @@ async fn run_transaction<D>(
     }
     let now = u128::try_from(now).map_err(|_| invariant("negative GCRA database time"))?;
     let pending = evaluate(checks, &rows, &stored_rows, maximum, now)?;
+    if matches!(pending, Pending::Allowed(_)) {
+        if !field::<bool>(first, "counters_complete")? {
+            return Err(invariant("GCRA upsert count disagrees with the batch"));
+        }
+        if !field::<bool>(first, "watermarks_complete")? {
+            return Err(invariant("GCRA watermark count disagrees with the shards"));
+        }
+    }
     verify_transition(&pending, &rows)?;
     finalize(
         transaction,

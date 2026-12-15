@@ -49,7 +49,7 @@ const PINNED_MIGRATIONS: [(&str, &[(i64, &str)]); 3] = [
             ),
             (
                 20_261_215_035_145,
-                "e376dd128b69869b679e03d83b2b24b68c8903192b1f1d0a2cb6b7941f828987d19836591bb7e8af52f7fef46d6a87de",
+                "938b1092695efa55777fee5b3dc2fd3514ab062dc30cca86ecd29a5cc27b757e2fd088b63810176be5f8bfc8ffc802d4",
             ),
         ],
     ),

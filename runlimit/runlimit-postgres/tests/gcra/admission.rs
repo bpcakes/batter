@@ -205,3 +205,136 @@ async fn disagreeing_expiry_rolls_back_before_consuming_quota() {
     assert_eq!(db.watermark().await, 0);
     db.teardown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn migration_removes_named_default_execute_grants() {
+    let db = Database::unmigrated().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT EXECUTE ON FUNCTIONS TO pg_monitor",
+        db.schema
+    )))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.limiter().migrate().await.unwrap();
+    let grants: (bool, bool) = sqlx::query_as(
+        "SELECT has_function_privilege('pg_monitor', 'runlimit_gcra_capacity_change()', 'EXECUTE'),
+                has_function_privilege('pg_monitor',
+                'runlimit_gcra_admit(bytea[],bytea[],bigint[],bigint[],bigint[],bigint[],bigint)', 'EXECUTE')",
+    ).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(grants, (true, false));
+    db.teardown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn missing_shard_is_rejected_before_touching_the_locked_counter_table() {
+    let db = Database::new().await;
+    sqlx::query("DELETE FROM runlimit_gcra_shards WHERE capacity_shard = 0")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE runlimit_gcra IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let policy = policy(1, 1000, 1);
+    let check = Check::new(subject(1, 0, &policy).bind(&policy));
+    let err = db.limiter().check(&check).await.unwrap_err();
+    blocker.rollback().await.unwrap();
+    assert_invariant(&err, "GCRA capacity ledger is missing a shard");
+    db.teardown().await;
+}
+
+fn assert_invariant(err: &runlimit_postgres::CheckError, expected: &str) {
+    assert_eq!(
+        err.consumption(),
+        runlimit_core::ConsumptionStatus::NotConsumed
+    );
+    let runlimit_postgres::CheckError::StorageInvariant(problem) = err else {
+        panic!("expected storage invariant, got {err:?}");
+    };
+    assert_eq!(problem.detail(), expected);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn inconsistent_expired_counter_is_rejected_before_any_write_trigger_runs() {
+    let db = Database::new().await;
+    let policy = policy(1, 1000, 1);
+    db.seed_historical_counter(&policy).await;
+    sqlx::raw_sql(
+        "UPDATE runlimit_gcra SET tat_scaled = 1000, expires_at_ms = 0;
+         CREATE FUNCTION forbid_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'inconsistent counter reached upsert'; END $$;
+         CREATE TRIGGER reject_counter BEFORE INSERT OR UPDATE ON runlimit_gcra
+         FOR EACH ROW EXECUTE FUNCTION forbid_write();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let check = Check::new(subject(1, 0, &policy).bind(&policy));
+    let err = db.limiter().check(&check).await.unwrap_err();
+    assert_invariant(&err, "GCRA expiry disagrees with theoretical arrival time");
+    db.teardown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn suppressed_writes_preserve_the_counter_and_watermark_invariants() {
+    let db = Database::new().await;
+    let policy = policy(1, 1000, 1);
+    let check = Check::new(subject(1, 0, &policy).bind(&policy));
+    let limiter = db.limiter();
+    sqlx::raw_sql(
+        "CREATE FUNCTION skip_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER skip_counter BEFORE INSERT ON runlimit_gcra
+         FOR EACH ROW EXECUTE FUNCTION skip_write();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let err = limiter.check(&check).await.unwrap_err();
+    assert_invariant(&err, "GCRA upsert count disagrees with the batch");
+    sqlx::raw_sql(
+        "DROP TRIGGER skip_counter ON runlimit_gcra;
+         CREATE TRIGGER skip_watermark BEFORE UPDATE OF observed_at_ms ON runlimit_gcra_shards
+         FOR EACH ROW EXECUTE FUNCTION skip_write();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let err = limiter.check(&check).await.unwrap_err();
+    assert_invariant(&err, "GCRA watermark count disagrees with the shards");
+    assert_eq!(db.row_count().await, 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn successful_admission_executes_only_the_opening_check_and_one_call() {
+    let mut db = Database::new().await;
+    let pool = db.additional_pool(1).await;
+    let policy = policy(1, 1000, 1);
+    let check = Check::new(subject(1, 0, &policy).bind(&policy));
+    let limiter = runlimit_postgres::PostgresGcraLimiter::new(pool.clone(), db.limiter_schema());
+    assert!(limiter.check(&check).await.unwrap().permits_request());
+    // On a dedicated connection the plan counters also catch repeated
+    // executions of one cached timeout refresh.
+    let executions: Vec<(bool, bool, i64)> = sqlx::query_as(
+        "SELECT statement LIKE '%WITH checked (schema_missing%',
+                statement LIKE '%FROM runlimit_gcra_admit(%', generic_plans + custom_plans
+         FROM pg_prepared_statements
+         WHERE statement NOT LIKE '%pg_prepared_statements%'
+           AND statement NOT LIKE 'SET search_path = %'
+           AND statement <> 'SELECT current_schemas(false)' ORDER BY 1 DESC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(executions, [(true, false, 1), (false, true, 1)]);
+    db.teardown().await;
+}

@@ -393,6 +393,13 @@ async fn before_commit<F, T>(
 where
     F: Family,
 {
+    // Tokio polls a ready future before checking its timer. Do not send
+    // a cached statement if the task resumed with an expired budget.
+    if Instant::now() >= deadline {
+        return Err(ConnectionOutcome::MustClose(F::timed_out_before_commit(
+            phase,
+        )));
+    }
     timeout_at(deadline, step)
         .await
         .map_err(|_| ConnectionOutcome::MustClose(F::timed_out_before_commit(phase)))?
