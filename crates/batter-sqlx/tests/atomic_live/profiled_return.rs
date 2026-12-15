@@ -9,7 +9,7 @@ use batter_sqlx::{
 };
 use sqlx::postgres::PgPoolOptions;
 
-fn database(fixture: &Fixture, schema: &str) -> Result<PgProfiledPool> {
+pub(super) fn database(fixture: &Fixture, schema: &str) -> Result<PgProfiledPool> {
     let options = fixture.pool.connect_options();
     let login = options.get_username();
     let profile = PgSessionProfile::new(
@@ -37,6 +37,8 @@ async fn only_the_owned_pool_reuses_a_commit_after_reset_even_on_fast_acquire() 
         }).await?;
         super::replacement(&fixture.pool, raw_pid).await?;
 
+        let baseline: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant', true), '')")
+            .fetch_one(database.pool()).await?;
         let key = fixture.key + 1;
         let original = run_atomic_profiled_pool(&database, async |scope| {
             scope.application(async |sql| {
@@ -60,7 +62,7 @@ async fn only_the_owned_pool_reuses_a_commit_after_reset_even_on_fast_acquire() 
                     current_setting('role'), current_schema()::text"
         ).fetch_one(&mut *next).await?;
         let login = fixture.pool.connect_options().get_username().to_owned();
-        assert_eq!(state, (original, true, String::new(), "clean".into(), login, "public".into()));
+        assert_eq!(state, (original, true, baseline, "clean".into(), login, "public".into()));
         let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(key).fetch_one(&mut fixture.observer).await?;
         assert!(free, "skipping DISCARD ALL leaves the session lock held");
@@ -192,6 +194,32 @@ async fn failed_release_verification_closes_without_reclassifying_commit() -> Re
             },
         )
         .await
+    }
+    .await;
+    fixture
+        .finish(combine(body, bounded(database.pool().close()).await))
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn release_exceeding_the_pool_budget_discards_the_checkout() -> Result {
+    let fixture = fixture().await?;
+    let database = database(&fixture, "public")?;
+    let body = async {
+        let committed = run_atomic_profiled_pool(&database, async |scope| {
+            scope.application(async |sql| pid(sql).await).await
+        })
+        .await?;
+        // On this single-thread runtime the release task cannot poll until we
+        // yield. Expire the entire cleanup budget before its first round trip.
+        tokio::time::pause();
+        tokio::time::advance(
+            database.pool().options().get_acquire_timeout() + std::time::Duration::from_secs(1),
+        )
+        .await;
+        tokio::time::resume();
+        assert_retired(&database, committed).await
     }
     .await;
     fixture

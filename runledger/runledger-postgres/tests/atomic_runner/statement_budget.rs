@@ -192,27 +192,16 @@ fn lazy_database(admin: &PgPool, kind: ProfileKind) -> RunledgerDatabase {
     .expect("lazy RunledgerDatabase")
 }
 
-async fn assert_retired(database: &RunledgerDatabase, admin: &PgPool, retired_pid: i32) {
-    assert_eq!(database.pool().num_idle(), 0);
+async fn assert_reused(database: &RunledgerDatabase, committed_pid: i32) {
+    wait_for_idle(database).await;
     let next_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(database.pool())
         .await
         .expect("next backend pid");
-    assert_ne!(next_pid, retired_pid);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
-        )
-        .bind(retired_pid)
-        .fetch_one(admin)
-        .await
-        .expect("check retired backend exit")
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retired PostgreSQL backend exited");
+    assert_eq!(
+        next_pid, committed_pid,
+        "confirmed atomic commit retired its session"
+    );
 }
 
 async fn wait_for_idle(database: &RunledgerDatabase) {
@@ -290,7 +279,7 @@ async fn measure_fresh(
             )
         }
     };
-    assert_retired(&db, admin, pid).await;
+    assert_reused(&db, pid).await;
     db.pool().close().await;
     checked_breakdown(label, &queries, body_sql)
 }
@@ -333,7 +322,7 @@ async fn measure_idle(admin: &PgPool, kind: ProfileKind) -> StatementBreakdown {
     };
     assert_ne!(tenant.as_deref(), Some("stale"));
     assert_eq!(tenant.as_deref(), Some(expected_tenant));
-    assert_retired(&db, admin, used_pid).await;
+    assert_reused(&db, used_pid).await;
     db.pool().close().await;
     let label = match kind {
         ProfileKind::Plain => "idle run_atomic (plain)",
