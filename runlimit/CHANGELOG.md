@@ -5,6 +5,17 @@ Batter workspace ([IMPORT.md](IMPORT.md)).
 
 ## Unreleased
 
+`runlimit-postgres` now calls `runlimit_gcra_admit` once after pinning the schema
+and timeouts. Apply the new GCRA migration and grant the admission role
+`EXECUTE` before updating clients. The function runs as the invoker and keeps
+the existing column grants. Older clients can continue using the same tables.
+
+A statement or client timeout during GCRA shard locking, evaluation or writes
+reports `CheckPhase::PreflightingCounters`, including writes previously reported
+as `UpdatingCounters`. The call and commit use the opening server timeouts
+under the same client deadline. Pre-commit failures still report `NotConsumed`,
+and a timeout after commit submission still reports `PossiblyConsumed`.
+
 `runlimit-postgres` supports a shared, opt-in `PostgresAdmissionLimit`.
 Exhaustive matches on `CheckError` must handle the new `Overloaded` variant,
 which reports `NotConsumed`.

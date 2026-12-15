@@ -38,7 +38,7 @@ async fn gcra_shard_lock_timeout_55p03_is_distinguished_from_57014_and_client_ti
         .await
         .expect_err("slow insert must trigger 57014");
     probe
-        .assert_check_statement(&stmt_error, CheckPhase::UpdatingCounters)
+        .assert_check_statement(&stmt_error, CheckPhase::PreflightingCounters)
         .await;
     assert_eq!(db.row_count().await, 0);
 

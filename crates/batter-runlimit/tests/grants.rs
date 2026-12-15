@@ -47,6 +47,10 @@ const PINNED_MIGRATIONS: [(&str, &[(i64, &str)]); 3] = [
                 20_260_922_000_001,
                 "ba41cdd57747de6ec69eddfeda3b9d41e486c890e2a0fc7fe825997e29edb25f7e3c73c00e6fc634e52ed6f3a719f9a8",
             ),
+            (
+                20_261_215_035_145,
+                "e376dd128b69869b679e03d83b2b24b68c8903192b1f1d0a2cb6b7941f828987d19836591bb7e8af52f7fef46d6a87de",
+            ),
         ],
     ),
     (
@@ -125,6 +129,7 @@ fn each_remaining_family_renders_its_own_independently_selected_authority() {
             "GRANT SELECT (\"capacity_shard\") ON TABLE \"quotas\".\"runlimit_gcra_shards\" TO \"quota_service\";\n",
             "GRANT SELECT (\"observed_at_ms\"), UPDATE (\"observed_at_ms\") ON TABLE \"quotas\".\"runlimit_gcra_shards\" TO \"quota_service\";\n",
             "GRANT SELECT (\"row_count\") ON TABLE \"quotas\".\"runlimit_gcra_shards\" TO \"quota_service\";\n",
+            "GRANT EXECUTE ON ROUTINE \"quotas\".\"runlimit_gcra_admit\"(\"pg_catalog\".\"bytea\"[], \"pg_catalog\".\"bytea\"[], \"pg_catalog\".\"int8\"[], \"pg_catalog\".\"int8\"[], \"pg_catalog\".\"int8\"[], \"pg_catalog\".\"int8\"[], \"pg_catalog\".\"int8\") TO \"quota_service\";\n",
         ),
     );
     assert_eq!(
