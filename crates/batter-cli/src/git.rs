@@ -1,4 +1,7 @@
+mod revision;
 mod tree;
+
+pub(crate) use revision::{Revision, WatchedPaths, revision};
 
 use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::{ArchivedCatalog, Catalog};
@@ -41,34 +44,6 @@ fn commit_in(worktree: Option<&Path>, revision: &str) -> Result<String> {
     )?
     .trim()
     .to_owned())
-}
-
-pub(crate) fn revision(
-    paths: &std::collections::BTreeSet<std::path::PathBuf>,
-    digest: &str,
-) -> Result<String> {
-    let Ok(head) = commit_in(None, "HEAD") else {
-        return Ok(format!("worktree-{}", &digest[..12]));
-    };
-    let status = Command::new("git")
-        .args([
-            "--literal-pathspecs",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--",
-        ])
-        .args(paths)
-        .output()?;
-    ensure!(
-        status.status.success(),
-        "failed to determine worktree status"
-    );
-    if status.stdout.is_empty() {
-        Ok(head)
-    } else {
-        Ok(format!("{head}+dirty-{}", &digest[..12]))
-    }
 }
 
 pub(crate) struct GitBundle {

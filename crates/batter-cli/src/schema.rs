@@ -1,17 +1,33 @@
 mod index;
 mod inputs;
 mod objects;
+mod paths;
+mod render;
+#[cfg(test)]
+mod tests;
 
-use anyhow::{Context, Result, ensure};
+pub(crate) use paths::FileId;
+
+use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use index::Postgres;
-use inputs::{Config, Worktree};
-use objects::Table;
-use serde_json::{Value, json};
-use std::io::{self, Write};
+use inputs::{RefreshWorktree, Worktree};
+use objects::{Routine, normalize_signature};
+use render::{Format, write_routine, write_search, write_summary, write_tables, write_view};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
+    #[arg(
+        long,
+        default_value = ".",
+        global = true,
+        help = "Directory containing batter.json"
+    )]
+    dir: PathBuf,
     #[arg(long, global = true, help = "Print JSON, one result per line")]
     json: bool,
     #[command(subcommand)]
@@ -45,7 +61,7 @@ enum Action {
     },
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 struct Details {
     #[arg(long)]
     constraints: bool,
@@ -60,191 +76,105 @@ struct Details {
 }
 
 impl Arguments {
-    pub(crate) fn execute(self, keys: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
-        let worktree = Worktree::read()?;
-        let source = source(&worktree);
-        let mut out = io::stdout().lock();
+    pub(crate) fn execute(
+        self,
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+        mut out: impl Write,
+    ) -> Result<()> {
+        let format = if self.json {
+            Format::Json
+        } else {
+            Format::Plain
+        };
         if matches!(self.action, Action::Refresh) {
-            let postgres = Postgres::refresh(worktree, keys)?;
-            return self.summary(&mut out, &source, &postgres);
+            let before = RefreshWorktree::read(&self.dir)?;
+            let source = before
+                .worktree
+                .revision
+                .label(&before.worktree.config.project);
+            let postgres = Postgres::refresh(before, env)?;
+            write_summary(&mut out, format, &source, &postgres)?;
+            out.flush()?;
+            return Ok(());
         }
+        let worktree = Worktree::read(&self.dir)?;
+        let source = worktree.revision.label(&worktree.config.project);
         let postgres = Postgres::open(&worktree)
             .context("run batter schema refresh to rebuild the local index")?;
         match &self.action {
             Action::Refresh => unreachable!(),
-            Action::Status => self.summary(&mut out, &source, &postgres)?,
+            Action::Status => write_summary(&mut out, format, &source, &postgres)?,
             Action::Table { names, details } => {
-                for name in names {
-                    let table = postgres
-                        .tables
-                        .get(name)
-                        .with_context(|| format!("unknown relation {name}"))?;
-                    let output = Output {
-                        source: &source,
-                        name,
-                        json: self.json,
-                        config: &worktree.config,
-                    };
-                    output.table(&mut out, table, details)?;
-                }
+                write_tables(
+                    &mut out, format, &source, &worktree, &postgres, names, details,
+                )?;
             }
             Action::Routine { signature } => {
-                let key = signature.replace(", ", ",");
-                let (name, routine) = postgres
-                    .routines
-                    .get_key_value(&key)
-                    .or_else(|| {
-                        postgres
-                            .routines
-                            .iter()
-                            .find(|(_, value)| value.identity == key)
-                    })
-                    .with_context(|| {
-                        format!("unknown signature {signature}; use batter schema search")
-                    })?;
-                let path = routine.source(&worktree.config);
-                if self.json {
-                    writeln!(
-                        out,
-                        "{}",
-                        json!({"source": source, "signature":name, "path":path, "definition":routine.definition})
-                    )?;
-                } else {
-                    writeln!(out, "{source} {name}")?;
-                    if let Some(path) = path {
-                        writeln!(out, "{}", path.display())?;
-                    }
-                    writeln!(out, "{}", routine.definition.trim_end())?;
-                }
+                let (name, routine) = resolve_routine(&postgres, signature)?;
+                write_routine(&mut out, format, &source, &worktree, name, routine)?;
             }
             Action::View { name } => {
-                let body = postgres
-                    .tables
-                    .get(name)
-                    .and_then(|table| table.definition.as_ref())
-                    .with_context(|| format!("unknown view {name}"))?;
-                if self.json {
-                    writeln!(
-                        out,
-                        "{}",
-                        json!({"source": source,"name":name,"definition":body})
-                    )?;
-                } else {
-                    writeln!(out, "{source} {name}\n{body}")?;
-                }
+                write_view(&mut out, format, &source, &postgres, name)?;
             }
             Action::Search { text, limit } => {
-                ensure!(
-                    !text.is_empty() && *limit > 0,
-                    "expected search text and a positive limit"
-                );
-                for name in postgres
-                    .tables
-                    .keys()
-                    .chain(postgres.routines.keys())
-                    .filter(|key| key.contains(text))
-                    .take(*limit)
-                {
-                    if self.json {
-                        writeln!(out, "{}", json!({"source":source,"name":name}))?;
-                    } else {
-                        writeln!(out, "{name}")?;
-                    }
-                }
+                write_search(&mut out, format, &source, &postgres, text, *limit)?;
             }
         }
-        Ok(())
-    }
-
-    fn summary(&self, out: &mut impl Write, source: &str, postgres: &Postgres) -> Result<()> {
-        if self.json {
-            writeln!(
-                out,
-                "{}",
-                json!({"source": source, "tables":postgres.tables.len(), "routines":postgres.routines.len()})
-            )?;
-        } else {
-            writeln!(out, "{source} • {}", postgres.summary())?;
-        }
+        out.flush()?;
         Ok(())
     }
 }
 
-fn source(tree: &Worktree) -> String {
-    let (commit, dirty) = tree
-        .revision
-        .split_once('+')
-        .unwrap_or((&tree.revision, ""));
-    let short = if commit.starts_with("worktree-") {
-        commit
-    } else {
-        &commit[..10]
-    };
-    let suffix = if dirty.is_empty() {
-        String::new()
-    } else {
-        format!("+{dirty}")
-    };
-    format!("{}@{short}{suffix}", tree.config.project)
-}
-
-struct Output<'a> {
-    source: &'a str,
-    name: &'a str,
-    config: &'a Config,
-    json: bool,
-}
-
-impl Output<'_> {
-    fn table(&self, out: &mut impl Write, table: &Table, details: &Details) -> Result<()> {
-        let mut value = if self.json {
-            json!({"source":self.source,"name":self.name,"kind":table.kind,"rls":table.rls,
-                "columns":table.columns,"primary_key":table.primary_key})
-        } else {
-            writeln!(out, "{} {} • RLS {}", self.source, self.name, table.rls)?;
-            for column in &table.columns {
-                writeln!(out, "{column}")?;
-            }
-            if let Some(key) = &table.primary_key {
-                writeln!(out, "{key}")?;
-            }
-            Value::Null
-        };
-        for (requested, field, lines) in [
-            (details.constraints, "constraints", &table.constraints),
-            (details.references, "references", &table.references),
-            (details.indexes, "indexes", &table.indexes),
-            (details.policies, "policies", &table.policies),
-        ] {
-            if requested && self.json {
-                value[field] = json!(lines);
-            } else if requested {
-                for line in lines {
-                    writeln!(out, "{line}")?;
-                }
-            }
-        }
-        if details.triggers {
-            let mut triggers = Vec::new();
-            for trigger in &table.triggers {
-                let path = trigger.source(self.config, self.name);
-                if self.json {
-                    triggers.push(json!({"name":trigger.name,"definition":trigger.definition,
-                        "enabled":trigger.enabled,"path":path}));
-                } else {
-                    writeln!(out, "{}", trigger.text())?;
-                    if let Some(path) = path {
-                        writeln!(out, "{}", path.display())?;
-                    }
-                }
-            }
-            if self.json {
-                value["triggers"] = json!(triggers);
-            }
-        }
-        if self.json {
-            writeln!(out, "{value}")?;
-        }
-        Ok(())
+fn resolve_routine<'a>(postgres: &'a Postgres, signature: &str) -> Result<(&'a str, &'a Routine)> {
+    let key = normalize_signature(signature);
+    if let Some((name, routine)) = postgres.routines.get_key_value(&key) {
+        return Ok((name.as_str(), routine));
     }
+    if let Some((name, routine)) = postgres
+        .routines
+        .iter()
+        .find(|(_, value)| value.identity == key)
+    {
+        return Ok((name.as_str(), routine));
+    }
+    let unquoted: Vec<_> = postgres
+        .routines
+        .iter()
+        .filter(|(_, value)| value.unquoted_identity() == key)
+        .collect();
+    if let [(name, routine)] = unquoted.as_slice() {
+        return Ok((name.as_str(), routine));
+    }
+    bail!("unknown signature {signature}; use batter schema search");
+}
+
+fn unique_map<'de, D, V>(deserializer: D) -> std::result::Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct Visitor<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a JSON object with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, V>()? {
+                if map.insert(key.clone(), value).is_some() {
+                    return Err(serde::de::Error::custom(format!("duplicate key {key}")));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
 }

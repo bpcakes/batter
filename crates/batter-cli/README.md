@@ -5,7 +5,7 @@ Build the pinned tool with `cargo install --locked --path crates/batter-cli` fro
 ```rust
 fn main() -> std::process::ExitCode {
     std::panic::set_hook(batter_cli::redacting_panic_hook());
-    batter_cli::run(std::env::args_os(), std::env::vars_os().map(|(key, _)| key))
+    batter_cli::run(std::env::args_os(), std::env::vars_os())
 }
 ```
 

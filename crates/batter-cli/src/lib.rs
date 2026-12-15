@@ -31,15 +31,15 @@ enum Command {
     Schema(schema::Arguments),
 }
 
-/// Run with the executable's arguments and inherited variable names.
-/// The setup command filters database settings without receiving their values here.
+/// Run with the executable's arguments and inherited environment.
+/// Disposable schema setup clears inherited `PG*` and `*DATABASE_URL` entries.
 pub fn run(
     args: impl IntoIterator<Item = OsString>,
-    keys: impl Iterator<Item = OsString>,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> ExitCode {
     let result = match Arguments::parse_from(args).command {
         Command::Migrations(args) => args.execute(std::io::stdout().lock()),
-        Command::Schema(args) => args.execute(keys),
+        Command::Schema(args) => args.execute(env, std::io::stdout()),
     };
     report_exit(result, &mut std::io::stderr())
 }
