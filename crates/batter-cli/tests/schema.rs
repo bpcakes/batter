@@ -122,6 +122,7 @@ fn projects_only_the_requested_data_and_never_implicitly_runs_setup() {
         query.contains("READ ONLY")
             && query.contains("search_path = pg_catalog, pg_temp")
             && query.contains("quote_all_identifiers = off")
+            && query.contains("row_security = off")
             && query.contains("json_object_agg(name, rows ORDER BY name) FROM ledgers")
             && query.contains("FROM ONLY \"jobs\".\"migrations\""),
         "read declared ledgers via CTE aggregation with pinned settings"

@@ -189,3 +189,56 @@ fn offline_status_falls_back_to_worktree_label_when_git_is_unavailable() {
         "missing git falls back to worktree label: {stdout}"
     );
 }
+
+#[test]
+fn git_labels_fall_back_to_worktree_for_inputs_inside_submodule() {
+    let sub = tempfile::tempdir().unwrap();
+    fs::write(sub.path().join("setup.sql"), "SELECT 1;").unwrap();
+    git(sub.path(), &["init", "-q"]);
+    git(sub.path(), &["add", "."]);
+    git(sub.path(), &["commit", "-qm", "sub"]);
+
+    let temp = fixture();
+    let root = temp.path();
+    fs::write(root.join(".gitignore"), "target/\npg.json\nquery.sql\n").unwrap();
+    let config_file = root.join("batter.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    config["schema"]["inputs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("vendor/db/setup.sql"));
+    write(&config_file, &config);
+
+    git(root, &["init", "-q"]);
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.path().to_str().unwrap(),
+            "vendor/db",
+        ],
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "initial"]);
+
+    let clean = ok(root, &["refresh"]);
+    assert!(
+        clean.starts_with("tea@worktree-"),
+        "submodule input must not claim clean parent commit: {clean}"
+    );
+
+    fs::write(root.join("vendor/db/setup.sql"), "SELECT 2;").unwrap();
+    assert!(
+        run(root, &["status"]).unwrap_err().contains("stale"),
+        "editing submodule input invalidates cached index"
+    );
+    let edited = ok(root, &["refresh"]);
+    assert!(
+        edited.starts_with("tea@worktree-") && edited != clean,
+        "dirty submodule input gets updated worktree digest: {edited}"
+    );
+}

@@ -74,6 +74,50 @@ fn postgres_catalog_supports_more_than_fifty_ledgers() {
     );
 }
 
+#[test]
+#[ignore = "requires Docker with the postgres:18 image"]
+fn postgres_catalog_rejects_rls_filtered_ledger() {
+    let dir = fixture();
+    let root = dir.path();
+    let config_file = root.join("batter.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    config["schema"]["ledgers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobs.migrations");
+    write(&config_file, &config);
+    let script = concat!(
+        "#!/usr/bin/env bash\n",
+        "set -euo pipefail\n",
+        "container=$(docker run --pull=never --rm --detach --network none -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18)\n",
+        "trap 'docker rm --force --volumes \"$container\" >/dev/null' EXIT\n",
+        "deadline=$((SECONDS + 120))\n",
+        "until docker exec \"$container\" pg_isready -qh 127.0.0.1 -U postgres; do ((SECONDS < deadline)) || { printf 'PostgreSQL container did not become ready\\n' >&2; exit 1; }; sleep 0.2; done\n",
+        "docker exec -i \"$container\" psql -XAtq -v ON_ERROR_STOP=1 -U postgres <<'SQL'\n",
+        "CREATE TABLE public._sqlx_migrations(version bigint, checksum bytea, success boolean);\n",
+        "INSERT INTO public._sqlx_migrations VALUES\n",
+        "    (1, sha384(convert_to('SELECT 1;', 'UTF8')), true),\n",
+        "    (2, sha384(convert_to('SELECT 2;', 'UTF8')), false);\n",
+        "ALTER TABLE public._sqlx_migrations ENABLE ROW LEVEL SECURITY;\n",
+        "CREATE POLICY only_succeeded ON public._sqlx_migrations FOR SELECT USING (success);\n",
+        "CREATE ROLE capture_reader LOGIN;\n",
+        "GRANT SELECT ON public._sqlx_migrations TO capture_reader;\n",
+        "SQL\n",
+        "docker exec -i \"$container\" psql -XAtq -v ON_ERROR_STOP=1 -U capture_reader -d postgres\n",
+    );
+    fs::write(root.join("setup.sh"), script).unwrap();
+    fs::set_permissions(root.join("setup.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let error = run(root, &["refresh"]).unwrap_err();
+    assert!(
+        error.contains("row-level security policy"),
+        "RLS-filtered ledger must fail closed instead of hiding failed migration: {error}"
+    );
+    assert!(
+        !root.join("target/batter/schema.json").exists(),
+        "rejected capture must not publish an index"
+    );
+}
+
 fn assert_relations_and_views(root: &Path) {
     let table = ok(
         root,

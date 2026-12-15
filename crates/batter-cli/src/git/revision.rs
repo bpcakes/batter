@@ -83,6 +83,12 @@ pub(crate) fn revision(root: &Path, watched: &WatchedPaths, digest: &str) -> Res
         });
     }
     let head = String::from_utf8(head_output.stdout)?.trim().to_owned();
+    // Parent git status omits paths inside submodules/nested repos; fall back to the digest label.
+    if has_nested_git_repo(root, watched)? {
+        return Ok(Revision::Worktree {
+            input_digest: digest.to_owned(),
+        });
+    }
     if status_is_dirty(root, &watched.direct)? || catalogs_are_dirty(root, &watched.catalogs)? {
         Ok(Revision::Dirty {
             head,
@@ -91,6 +97,28 @@ pub(crate) fn revision(root: &Path, watched: &WatchedPaths, digest: &str) -> Res
     } else {
         Ok(Revision::Commit { head })
     }
+}
+
+fn has_nested_git_repo(root: &Path, watched: &WatchedPaths) -> Result<bool> {
+    let mut checked = BTreeSet::new();
+    for path in watched.direct.iter().chain(watched.catalogs.keys()) {
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() || !checked.insert(ancestor) {
+                break;
+            }
+            match fs::symlink_metadata(root.join(ancestor).join(".git")) {
+                Ok(_) => return Ok(true),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("checking nested git repository at {}", ancestor.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn git_status<'a>(
