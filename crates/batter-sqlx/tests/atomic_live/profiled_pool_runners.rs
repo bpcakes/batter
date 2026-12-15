@@ -1,7 +1,9 @@
 use super::{
     fixture,
     policy::{Failure, Policy},
-    profiled_atomic::{Expected, assert_breakdown, assert_retired, record_queries, wait_for_idle},
+    profiled_atomic::{
+        Expected, assert_breakdown, assert_retired, assert_reused, record_queries, wait_for_idle,
+    },
     support::{Result, bounded, combine},
 };
 use batter_sqlx::{
@@ -40,8 +42,7 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 1,
         },
     );
-    assert_retired(database, pid).await?;
-    let _ = bounded(database.pool().acquire()).await??.detach();
+    assert_reused(database, pid).await?;
 
     let (result, queries) = record_queries(run_atomic_profiled_pool_with(
         database,
@@ -70,7 +71,8 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 1,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
 
     let (result, queries) = record_queries(run_atomic_profiled_pool_fail_fast_with(
         database,
@@ -99,7 +101,8 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 0,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
     Ok(())
 }
 
@@ -155,8 +158,7 @@ async fn check_idle(database: &PgProfiledPool, kind: ProfileKind) -> Result {
             releases: 1,
         },
     );
-    assert_retired(database, used_pid).await?;
-    let _ = bounded(database.pool().acquire()).await??.detach();
+    assert_reused(database, used_pid).await?;
     Ok(())
 }
 
