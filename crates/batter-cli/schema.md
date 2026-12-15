@@ -19,7 +19,7 @@ Each table lookup shows the current source revision, relation, kind (for non-pla
 
 ## Project configuration
 
-Add `batter.json` at the project root. Supply the actual inputs to your setup. Paths are relative to that root, must not traverse symlinks and must not overlap `target/batter` (including filesystem aliases). Only list source directories, files and dependency locks, since directory contents are hashed recursively, including untracked and ignored files and the owner executable bit. Duplicate JSON keys in `ledgers` and `managed` are rejected.
+Add `batter.json` at the project root. Supply the actual inputs to your setup. Paths are relative to that root, must match the on-disk spelling (including case), must not traverse symlinks and must not overlap `target/batter` (including filesystem aliases). Only list source directories, files and dependency locks, since directory contents are hashed recursively, including untracked and ignored files and the owner executable bit. Duplicate JSON keys in `ledgers` and `managed` are rejected.
 
 ```json
 {

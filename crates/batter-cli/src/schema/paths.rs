@@ -1,6 +1,7 @@
 use super::inputs::Config;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -69,6 +70,7 @@ impl<'a> ProjectPaths<'a> {
         let mut current = self.root.to_path_buf();
         let mut last = None;
         for component in normalized.components() {
+            let parent = current.clone();
             current.push(component);
             let metadata = fs::symlink_metadata(&current)
                 .with_context(|| format!("reading input {}", normalized.display()))?;
@@ -79,6 +81,12 @@ impl<'a> ProjectPaths<'a> {
             );
             let id = FileId::from_metadata(&metadata);
             self.reject_index_alias(&normalized, id)?;
+            ensure!(
+                has_entry(&parent, component.as_os_str())
+                    .with_context(|| format!("reading input {}", normalized.display()))?,
+                "schema input {} must use the exact on-disk name of each path component",
+                normalized.display()
+            );
             last = Some((metadata, id));
         }
         let (metadata, id) =
@@ -257,6 +265,17 @@ pub(super) fn normalize_relative(path: &Path) -> Result<PathBuf> {
         normalized.display()
     );
     Ok(normalized)
+}
+
+// Case-insensitive filesystems resolve another spelling, but Git pathspecs and
+// case-sensitive checkouts do not, so labels need the stored name.
+fn has_entry(dir: &Path, name: &OsStr) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn check_target_no_symlinks(root: &Path, relative: &Path) -> Result<()> {

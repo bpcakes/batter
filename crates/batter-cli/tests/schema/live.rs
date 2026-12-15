@@ -37,6 +37,7 @@ fn postgres_catalog_includes_derived_objects_partitions_reserved_names_and_exclu
     assert_relations_and_views(root);
     assert_partition_fks_and_not_valid_not_null(root);
     assert_routines_and_extensions(root);
+    assert_lists_use_c_collation(root);
 }
 
 #[test]
@@ -61,7 +62,7 @@ fn postgres_catalog_supports_more_than_fifty_ledgers() {
     }
     write(&config_file, &config);
     let script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\ncontainer=$(docker run --pull=never --rm --detach --network none -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18)\ntrap 'docker rm --force --volumes \"$container\" >/dev/null' EXIT\nfor ((i = 0; i < 100; i++)); do docker exec \"$container\" pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.1; done\npsql=(docker exec -i \"$container\" psql -XAtq -v ON_ERROR_STOP=1 -U postgres)\n\"${{psql[@]}}\" <<'SQL'\n{}\nSQL\n\"${{psql[@]}}\"\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncontainer=$(docker run --pull=never --rm --detach --network none -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18)\ntrap 'docker rm --force --volumes \"$container\" >/dev/null' EXIT\ndeadline=$((SECONDS + 120))\nuntil docker exec \"$container\" pg_isready -qh 127.0.0.1 -U postgres; do ((SECONDS < deadline)) || {{ printf 'PostgreSQL container did not become ready\\n' >&2; exit 1; }}; sleep 0.2; done\npsql=(docker exec -i \"$container\" psql -XAtq -v ON_ERROR_STOP=1 -U postgres)\n\"${{psql[@]}}\" <<'SQL'\n{}\nSQL\n\"${{psql[@]}}\"\n",
         sql_lines.join("\n")
     );
     fs::write(root.join("setup.sh"), script).unwrap();
@@ -179,6 +180,64 @@ fn assert_partition_fks_and_not_valid_not_null(root: &Path) {
         events_refs["references"].as_array().expect("refs").len(),
         1,
         "partitioned parent shows one logical incoming FK: {events_refs}"
+    );
+}
+
+fn assert_lists_use_c_collation(root: &Path) {
+    let lines = |value: &Value, field: &str| -> Vec<String> {
+        value[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("{field} array in {value}"))
+            .iter()
+            .map(|line| line.as_str().expect("text entry").to_owned())
+            .collect()
+    };
+    // The image's en_US.utf8 default would place "child_Zeta" and "Zed" last and
+    // list policy roles in creation order.
+    let child: Value = serde_json::from_str(&ok(
+        root,
+        &["table", "public.child", "--indexes", "--policies", "--json"],
+    ))
+    .expect("child JSON");
+    let indexes = lines(&child, "indexes");
+    let names: Vec<_> = ["\"child_Zeta\"", "child_parent", "child_pkey"]
+        .iter()
+        .map(|name| {
+            indexes
+                .iter()
+                .position(|index| index.contains(&format!(" {name} ON ")))
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [Some(0), Some(1), Some(2)],
+        "C-ordered indexes: {indexes:?}"
+    );
+    assert!(
+        lines(&child, "policies")
+            .iter()
+            .any(|policy| policy
+                .starts_with("POLICY writers AS PERMISSIVE FOR INSERT TO alpha, zeta ")),
+        "policy roles ordered by name: {child}"
+    );
+    let parent: Value = serde_json::from_str(&ok(
+        root,
+        &["table", "public.parent", "--references", "--json"],
+    ))
+    .expect("parent JSON");
+    let references = lines(&parent, "references");
+    let tables: Vec<_> = references
+        .iter()
+        .map(|reference| reference.split(' ').nth(1).expect("referencing table"))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            "public.\"Zed\"",
+            "public.child",
+            "public.partitioned_children"
+        ],
+        "C-ordered references: {references:?}"
     );
 }
 

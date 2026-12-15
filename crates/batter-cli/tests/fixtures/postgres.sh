@@ -4,18 +4,15 @@ set -euo pipefail
 container=$(docker run --pull=never --rm --detach --network none \
     -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18)
 trap 'docker rm --force --volumes "$container" >/dev/null' EXIT
-ready=false
-for ((i = 0; i < 100; i++)); do
-    if docker exec "$container" pg_isready -qh 127.0.0.1 -U postgres; then
-        ready=true
-        break
+# Docker Desktop can take tens of seconds to initialize a cluster under load.
+deadline=$((SECONDS + 120))
+until docker exec "$container" pg_isready -qh 127.0.0.1 -U postgres; do
+    if ((SECONDS >= deadline)); then
+        printf 'PostgreSQL container did not become ready\n' >&2
+        exit 1
     fi
-    sleep 0.1
+    sleep 0.2
 done
-if [[ "$ready" != true ]]; then
-    printf 'PostgreSQL container did not become ready\n' >&2
-    exit 1
-fi
 psql=(docker exec -i "$container" psql -XAtq -v ON_ERROR_STOP=1 -U postgres)
 "${psql[@]}" < migrations/1_parent.sql
 "${psql[@]}" <<'SQL'
@@ -32,9 +29,14 @@ CREATE TABLE child(
 );
 ALTER TABLE child ADD CONSTRAINT child_pending_note_nn NOT NULL pending_note NOT VALID;
 CREATE INDEX child_parent ON child(parent_id);
+CREATE INDEX "child_Zeta" ON child(amount);
+CREATE TABLE "Zed"(parent_id integer REFERENCES parent(id));
 ALTER TABLE child ENABLE ROW LEVEL SECURITY;
 ALTER TABLE child FORCE ROW LEVEL SECURITY;
 CREATE POLICY readers ON child FOR SELECT USING (true);
+CREATE ROLE zeta;
+CREATE ROLE alpha;
+CREATE POLICY writers ON child FOR INSERT TO zeta, alpha WITH CHECK (true);
 CREATE VIEW amounts AS SELECT amount FROM child;
 CREATE MATERIALIZED VIEW amount_totals AS SELECT sum(amount) AS total FROM child;
 CREATE TABLE events(

@@ -1,4 +1,6 @@
-use super::{fixture, ok, run};
+use super::{fixture, ok, run, write};
+use batter_migrations::{Catalog, Direction};
+use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -108,6 +110,60 @@ fn git_labels_track_commits_dirty_ignored_inputs_non_sql_bundle_files_and_dir_fl
         dirty_tracked.starts_with(&format!("tea@{second_short}+dirty-")),
         "modified tracked input marks revision dirty: {dirty_tracked}"
     );
+}
+
+#[test]
+fn git_labels_mark_modified_and_untracked_migration_sql_dirty() {
+    let temp = fixture();
+    let root = temp.path();
+    fs::write(root.join(".gitignore"), "target/\npg.json\nquery.sql\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "initial"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let clean = format!("tea@{} • ", &head[..10]);
+    let dirty = format!("tea@{}+dirty-", &head[..10]);
+    let committed = ok(root, &["refresh"]);
+    assert!(committed.starts_with(&clean), "clean label: {committed}");
+
+    fs::write(root.join("migrations/1_init.sql"), "SELECT 2;").unwrap();
+    record_ledger(root);
+    let modified = ok(root, &["refresh"]);
+    assert!(
+        modified.starts_with(&dirty),
+        "modified tracked migration marks revision dirty: {modified}"
+    );
+
+    git(root, &["checkout", "--", "migrations/1_init.sql"]);
+    fs::write(root.join("migrations/2_next.sql"), "SELECT 3;").unwrap();
+    record_ledger(root);
+    let untracked = ok(root, &["refresh"]);
+    assert!(
+        untracked.starts_with(&dirty),
+        "untracked migration marks revision dirty: {untracked}"
+    );
+
+    fs::remove_file(root.join("migrations/2_next.sql")).unwrap();
+    record_ledger(root);
+    let restored = ok(root, &["refresh"]);
+    assert!(
+        restored.starts_with(&clean),
+        "reverted migrations return to clean label: {restored}"
+    );
+}
+
+fn record_ledger(root: &Path) {
+    let catalog = Catalog::load(root.join("migrations")).expect("open catalog");
+    let rows: Vec<_> = [1, 2]
+        .into_iter()
+        .filter_map(|version| catalog.get(version, Direction::Up).map(|file| (version, file)))
+        .map(|(version, file)| json!({"version": version, "checksum": file.checksum(), "success": true}))
+        .collect();
+    let path = root.join("pg.json");
+    let mut snapshot: Value =
+        serde_json::from_slice(&fs::read(&path).expect("read snapshot")).expect("snapshot JSON");
+    snapshot["ledgers"]["public._sqlx_migrations"] = json!(rows);
+    write(&path, &snapshot);
 }
 
 #[test]

@@ -266,17 +266,21 @@ fn rejects_symlinks_filesystem_aliases_and_tracks_executable_bits() {
             "reject case-insensitive target/BATTER overlap"
         );
         let mut case_catalog = original.clone();
-        case_catalog["schema"]["ledgers"]["jobs.migrations"] =
+        case_catalog["schema"]["ledgers"]["public._sqlx_migrations"] =
             json!({ "catalogs": ["MIGRATIONS"] });
-        write_json(&root.join("batter.json"), &case_catalog);
-        assert!(
-            Worktree::read(root)
-                .err()
-                .expect("case-insensitive duplicate catalog must fail")
-                .to_string()
-                .contains("listed more than once"),
-            "reject case-insensitive duplicate catalog"
-        );
+        let mut case_input = original.clone();
+        case_input["schema"]["inputs"] = json!(["RUNNER.rs"]);
+        for (config, label) in [(case_catalog, "catalog"), (case_input, "input")] {
+            write_json(&root.join("batter.json"), &config);
+            assert!(
+                Worktree::read(root)
+                    .err()
+                    .unwrap_or_else(|| panic!("case-variant {label} must fail"))
+                    .to_string()
+                    .contains("exact on-disk name"),
+                "reject case-variant {label} that git status would not match"
+            );
+        }
     }
 
     write_json(&root.join("batter.json"), &original);

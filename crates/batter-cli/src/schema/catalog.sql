@@ -69,18 +69,20 @@ tables AS (
                 ORDER BY conname
             ),
             'references', ARRAY(
-                SELECT format('outgoing %I %s', conname, pg_get_constraintdef(oid))
-                FROM pg_catalog.pg_constraint
-                WHERE conrelid = r.oid AND contype = 'f' AND conparentid = 0
-                UNION ALL
-                SELECT format('incoming %s %I %s', conrelid::pg_catalog.regclass, conname, pg_get_constraintdef(oid))
-                FROM pg_catalog.pg_constraint
-                WHERE confrelid = r.oid AND contype = 'f' AND conparentid = 0
-                ORDER BY 1
+                SELECT reference FROM (
+                    SELECT format('outgoing %I %s', conname, pg_get_constraintdef(oid))
+                    FROM pg_catalog.pg_constraint
+                    WHERE conrelid = r.oid AND contype = 'f' AND conparentid = 0
+                    UNION ALL
+                    SELECT format('incoming %s %I %s', conrelid::pg_catalog.regclass, conname, pg_get_constraintdef(oid))
+                    FROM pg_catalog.pg_constraint
+                    WHERE confrelid = r.oid AND contype = 'f' AND conparentid = 0
+                ) AS refs(reference)
+                ORDER BY reference COLLATE pg_catalog."C"
             ),
             'indexes', ARRAY(
                 SELECT pg_get_indexdef(indexrelid) FROM pg_catalog.pg_index
-                WHERE indrelid = r.oid ORDER BY indexrelid::pg_catalog.regclass::text
+                WHERE indrelid = r.oid ORDER BY indexrelid::pg_catalog.regclass::text COLLATE pg_catalog."C"
             ),
             'triggers', ARRAY(
                 SELECT json_build_object('name', tgname, 'definition', pg_get_triggerdef(oid),
@@ -92,8 +94,10 @@ tables AS (
                     CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END,
                     CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT'
                         WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END,
-                    (SELECT string_agg(CASE WHEN role = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(role)) END,
-                        ', ' ORDER BY role) FROM unnest(p.polroles) role),
+                    (SELECT string_agg(grantee, ', ' ORDER BY grantee COLLATE pg_catalog."C") FROM (
+                        SELECT CASE WHEN role = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(role)) END
+                        FROM unnest(p.polroles) role
+                    ) AS grantees(grantee)),
                     CASE WHEN p.polqual IS NULL THEN '' ELSE format(' USING (%s)', pg_get_expr(p.polqual, r.oid)) END,
                     CASE WHEN p.polwithcheck IS NULL THEN '' ELSE format(' WITH CHECK (%s)', pg_get_expr(p.polwithcheck, r.oid)) END)
                 FROM pg_catalog.pg_policy p WHERE p.polrelid = r.oid ORDER BY p.polname
