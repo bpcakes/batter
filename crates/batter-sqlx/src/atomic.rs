@@ -51,6 +51,7 @@ pub struct PgAtomicTransaction {
     lease: PgLease,
     xid: String,
     profile: Option<crate::PgSessionProfile>,
+    release_on_commit: bool,
 }
 
 /// Acknowledgement of this owner's COMMIT, not an authorization to replay.
@@ -121,7 +122,9 @@ impl PgAtomicTransaction {
         let lease = PgLease {
             connection: Some(database.pool().acquire().await?),
         };
-        Self::begin_on_lease(lease, Some(database.profile())).await
+        let mut transaction = Self::begin_on_lease(lease, Some(database.profile())).await?;
+        transaction.release_on_commit = true;
+        Ok(transaction)
     }
 
     async fn begin_on_lease(
@@ -140,6 +143,7 @@ impl PgAtomicTransaction {
             lease,
             xid,
             profile: profile.cloned(),
+            release_on_commit: false,
         })
     }
 
@@ -225,8 +229,11 @@ impl PgAtomicTransaction {
         command(self.lease.connection_mut(), "COMMIT")
             .await
             .map_err(CommitUnconfirmed)?;
-        // The lease retires even after acknowledgement: arbitrary SQL may have
-        // changed session settings or acquired session advisory locks.
+        // A caller-supplied pool can have a profile without the release hook.
+        // Only PgProfiledPool guarantees reset and verification before idle reuse.
+        if self.release_on_commit {
+            drop(self.lease.connection.take());
+        }
         Ok(PgCommitConfirmed(()))
     }
 

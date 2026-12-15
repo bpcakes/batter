@@ -143,6 +143,18 @@ pub(super) async fn wait_for_idle(database: &PgProfiledPool) -> Result {
     .await
 }
 
+pub(super) async fn assert_reused(database: &PgProfiledPool, previous_pid: i32) -> Result {
+    let mut next = bounded(database.pool().acquire()).await??.detach();
+    let next_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut next)
+        .await?;
+    assert_eq!(
+        next_pid, previous_pid,
+        "confirmed commit retired a clean session"
+    );
+    Ok(())
+}
+
 pub(super) async fn assert_retired(database: &PgProfiledPool, previous_pid: i32) -> Result {
     assert_eq!(database.pool().num_idle(), 0);
     let mut next = bounded(database.pool().acquire()).await??;
@@ -218,8 +230,7 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
             releases: 1,
         },
     );
-    assert_retired(database, fresh_pid).await?;
-    let _ = bounded(database.pool().acquire()).await??.detach();
+    assert_reused(database, fresh_pid).await?;
 
     let (result, queries) = record_queries(run_atomic_profiled_with_in(
         database,
@@ -250,7 +261,8 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
             releases: 1,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
 
     let (result, queries) = record_queries(run_atomic_profiled_fail_fast_with_in(
         database,
@@ -281,7 +293,8 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
             releases: 0,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
     Ok(())
 }
 
@@ -360,7 +373,7 @@ async fn check_idle_runner(
         .bind(key)
         .execute(&mut *observer)
         .await?;
-    assert_retired(database, used_pid).await
+    assert_reused(database, used_pid).await
 }
 
 #[tokio::test]
