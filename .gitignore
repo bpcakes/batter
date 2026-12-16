@@ -10,6 +10,7 @@ target/
 # Local logs and validation artifacts.
 *.log
 /validation/local/
+/evals/results/
 
 # Python helper scripts.
 __pycache__/

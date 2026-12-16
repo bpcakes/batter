@@ -1,0 +1,13 @@
+{
+  "id": "outbound_dispatch_fence",
+  "package_name": "eval_outbound_dispatch_fence",
+  "batter_features": ["outbound-http"],
+  "dependencies": [
+    "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\", \"net\", \"io-util\", \"sync\"] }",
+    "serde_json = \"1\""
+  ],
+  "dev_dependencies": [
+    "tokio = { version = \"1\", features = [\"test-util\"] }"
+  ],
+  "expected_footgun_buckets": ["silent_footgun"]
+}

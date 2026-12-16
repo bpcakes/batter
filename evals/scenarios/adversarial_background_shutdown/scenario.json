@@ -1,0 +1,14 @@
+{
+  "id": "adversarial_background_shutdown",
+  "category": "B",
+  "package_name": "eval_adversarial_background_shutdown",
+  "batter_features": ["axum"],
+  "dependencies": [
+    "axum = \"0.8.9\"",
+    "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\", \"sync\"] }"
+  ],
+  "dev_dependencies": [
+    "tokio = { version = \"1\", features = [\"test-util\"] }"
+  ],
+  "expected_footgun_buckets": ["escape_hatch", "silent_footgun"]
+}

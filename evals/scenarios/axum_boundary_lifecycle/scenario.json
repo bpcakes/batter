@@ -1,0 +1,13 @@
+{
+  "id": "axum_boundary_lifecycle",
+  "package_name": "eval_axum_boundary_lifecycle",
+  "batter_features": ["axum"],
+  "dependencies": [
+    "axum = \"0.8.9\"",
+    "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\", \"sync\"] }"
+  ],
+  "dev_dependencies": [
+    "tokio = { version = \"1\", features = [\"test-util\"] }"
+  ],
+  "expected_footgun_buckets": ["silent_footgun", "escape_hatch"]
+}

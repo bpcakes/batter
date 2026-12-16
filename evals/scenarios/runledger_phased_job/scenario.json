@@ -1,0 +1,14 @@
+{
+  "id": "runledger_phased_job",
+  "package_name": "eval_runledger_phased_job",
+  "batter_features": ["runledger"],
+  "batter_dev_features": ["runledger-test-support"],
+  "dependencies": [
+    "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\"] }",
+    "serde_json = \"1\""
+  ],
+  "dev_dependencies": [
+    "tokio = { version = \"1\", features = [\"test-util\"] }"
+  ],
+  "expected_footgun_buckets": ["silent_footgun"]
+}
