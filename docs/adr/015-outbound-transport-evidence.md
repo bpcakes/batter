@@ -10,4 +10,4 @@ A decision before connection setup can expire during setup. A pre-handoff check 
 
 ## Response completeness and cancellation boundary (2026-12-16)
 
-Truncated or over-limit bodies are split into `Exchange::PartialResponse` / `Handed::PartialResponse` with a flat `IncompleteBody` reason so `Response` always owns a complete redacted `ResponseBody`. Bare-`Instant` sends live in `low_level`, leaving cancellation-propagating `send_in` and `send_decided_in` as the sole send methods on `PreparedRequest`.
+Detectably truncated or over-limit bodies (close-delimited bodies cannot detect truncation) are split into `Exchange::PartialResponse` / `Handed::PartialResponse` with a flat `IncompleteBody` reason so `Response` always owns a complete redacted `ResponseBody`. Bare-`Instant` sends live in `low_level`, leaving cancellation-propagating `send_in` and `send_decided_in` as the sole send methods on `PreparedRequest`.

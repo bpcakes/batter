@@ -2,7 +2,7 @@
 //! Prefer `PreparedRequest::send_in` and `PreparedRequest::send_decided_in` when the
 //! `operation` feature is enabled so parent cancellation propagates into the exchange.
 //!
-//! ```compile_fail,E0432
+//! ```compile_fail,E0603
 //! use batter_outbound_http::send;
 //! ```
 //!
@@ -27,10 +27,9 @@ use crate::{
 };
 use tokio::time::Instant;
 
-/// Send `request` once on a fresh connection using a bare deadline without cancellation
-/// propagation (aims to finish [`crate::RESERVE`] before `deadline`, best-effort across blocking
-/// polls). Refuses below `RESERVE + MINIMUM_ATTEMPT`; dropping after handoff forfeits evidence and
-/// must be treated as [`Exchange::Unknown`].
+/// Send `request` once on a fresh connection with a bare deadline and no cancellation
+/// propagation (aims to finish [`crate::RESERVE`] before `deadline`, best-effort). Refuses
+/// below `RESERVE + MINIMUM_ATTEMPT`; dropping after handoff forfeits evidence ([`Exchange::Unknown`]).
 ///
 /// ```no_run
 /// use batter_outbound_http::{Client, ConnectTimeout, Exchange, Origin, ResponseLimit, http::Method, low_level};
@@ -61,8 +60,8 @@ pub async fn send(request: PreparedRequest, deadline: Instant, limit: ResponseLi
 }
 
 /// Run an uncancelled bare-deadline exchange, invoking `decide` after setup with `deadline` minus
-/// [`crate::RESERVE`] (best-effort across blocking polls). Stops yield `NotAsked` or `Undecided`;
-/// dropping this future forfeits the outcome (treat as possibly handed off), and panics in `decide` propagate.
+/// [`crate::RESERVE`] (best-effort). Check [`DecidedExchange::proves_unsent`] for stops across
+/// phases; dropping forfeits evidence (treat as possibly handed off), and `decide` panics propagate.
 ///
 /// ```no_run
 /// use batter_outbound_http::{

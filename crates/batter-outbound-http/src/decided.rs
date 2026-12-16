@@ -107,7 +107,7 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// enum Fence { Released, Held, Settled }
 ///
 /// /// This example's provider protocol: a complete 2xx answer carries the receipt.
-/// /// A partial head without its full body arrives as `Handed::PartialResponse`, so
+/// /// An accepted head without its full body arrives as `Handed::PartialResponse`, so
 /// /// the fence stays held until the application reconciles.
 /// fn is_receipt(response: &Response) -> bool {
 ///     response.status().is_success()
