@@ -1,6 +1,9 @@
 use crate::{
-    PgAtomicError, PgAtomicScope, PgSessionProfile, run_atomic_profiled_in,
-    run_atomic_profiled_pool,
+    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeRolledBack,
+    PgSessionProfile,
+    atomic_context::{retain, retain_with_fallback},
+    atomic_policy::{RollbackSlot, fail_fast_profiled_pool, with_profiled_pool},
+    atomic_runner::atomic_profiled_pool,
 };
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
@@ -75,28 +78,111 @@ impl PgProfiledPool {
         Ok(Self { pool, profile })
     }
 
-    /// Run an atomic workflow preserving this pool's [`PgSessionProfile`].
+    /// Run an atomic workflow preserving this pool's [`PgSessionProfile`] without repeating
+    /// fresh-connection resets; prefer [`Self::run_atomic_in`] for cooperative budgets.
+    /// Outputs release only after `COMMIT`; dropping or panicking retires the connection.
     pub async fn run_atomic<T, E>(
         &self,
         work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
     ) -> Result<T, PgAtomicError<T, E>> {
-        run_atomic_profiled_pool(self, work).await
+        Box::pin(atomic_profiled_pool(self, work)).await
     }
 
-    /// Run an atomic workflow under `context` while preserving this pool's [`PgSessionProfile`].
-    /// Prefer this over `run_atomic_in(database.pool(), ...)`, which resets the session to defaults.
+    /// Run an atomic workflow under `context` preserving this pool's [`PgSessionProfile`]
+    /// without repeating fresh-connection resets; retains acknowledged outcomes on interruption.
+    ///
+    /// ```no_run
+    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
+    /// # context: &batter_core::operation::OperationContext) {
+    /// let _ = database.run_atomic_in(context, "audit.append", async |scope| {
+    ///     scope.application(async |sql| {
+    ///         sqlx::query("SELECT 1").execute(sql.executor()).await
+    ///     }).await
+    /// }).await;
+    /// # }
+    /// ```
     pub async fn run_atomic_in<T, E>(
         &self,
         context: &OperationContext,
         operation: &'static str,
         work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
     ) -> Result<T, OperationError<PgAtomicError<T, E>>> {
-        run_atomic_profiled_in(self, context, operation, work).await
+        Box::pin(retain(context, operation, || {
+            atomic_profiled_pool(self, work)
+        }))
+        .await
     }
 
-    /// Native access under the declared profile. Passing this raw pool to [`crate::run_atomic`]
-    /// or [`crate::run_atomic_in`] resets the session to defaults; prefer [`Self::run_atomic`]
-    /// or [`Self::run_atomic_in`] to preserve the profile inside atomic callbacks.
+    /// Policy-bound counterpart of [`Self::run_atomic`] mapping outcomes through
+    /// [`PgFailurePolicy`]; prefer [`Self::run_atomic_with_in`] for cooperative budgets.
+    pub async fn run_atomic_with<T, P: PgFailurePolicy<T>>(
+        &self,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, P::Error> {
+        Box::pin(with_profiled_pool(self, policy, work)).await
+    }
+
+    /// Policy-bound counterpart of [`Self::run_atomic_in`] within `context`'s budget,
+    /// preserving this pool's [`PgSessionProfile`] and mapping outcomes via [`PgFailurePolicy`].
+    pub async fn run_atomic_with_in<T, P: PgFailurePolicy<T>>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, OperationError<P::Error>> {
+        Box::pin(retain(context, operation, || {
+            with_profiled_pool(self, policy, work)
+        }))
+        .await
+    }
+
+    /// Fail-fast counterpart of [`Self::run_atomic_with`], rolling back the transaction on
+    /// scope rejection; prefer [`Self::run_atomic_fail_fast_with_in`] for cooperative budgets.
+    pub async fn run_atomic_fail_fast_with<T, P: PgFailurePolicy<T>>(
+        &self,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, P::Error>
+    where
+        P::Error: From<PgScopeRolledBack>,
+    {
+        Box::pin(fail_fast_profiled_pool(
+            self,
+            policy,
+            work,
+            RollbackSlot::default(),
+        ))
+        .await
+    }
+
+    /// Fail-fast counterpart of [`Self::run_atomic_with_in`] within `context`'s budget;
+    /// preserves acknowledged rollback on rejection, while interruption never proves rollback.
+    pub async fn run_atomic_fail_fast_with_in<T, P: PgFailurePolicy<T>>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, OperationError<P::Error>>
+    where
+        P::Error: From<PgScopeRolledBack>,
+    {
+        let rollback = RollbackSlot::default();
+        let retained = rollback.clone();
+        Box::pin(retain_with_fallback(
+            context,
+            operation,
+            || fail_fast_profiled_pool(self, policy, work, retained),
+            || rollback.get().map(|confirmed| Err(confirmed.into())),
+        ))
+        .await
+    }
+
+    /// Native access under the declared profile; raw SQL can mutate the current session until
+    /// acquisition/idle normalization. Unprofiled `&PgPool` runners (`run_atomic*`, [`crate::PgReadOnlySnapshot::inspect`],
+    /// [`crate::low_level::PgAtomicTransaction::begin`]) run `DISCARD ALL` and strip the profile; prefer this type's `run_atomic*` methods or `inspect_profiled`.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }

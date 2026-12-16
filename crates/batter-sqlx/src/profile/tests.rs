@@ -1,0 +1,143 @@
+use super::*;
+use batter_core::RedactedDiagnostic;
+use sqlx::postgres::PgConnectOptions;
+
+fn options(username: &str) -> PgConnectOptions {
+    PgConnectOptions::new_without_pgpass().username(username)
+}
+
+#[test]
+fn for_connect_options_snapshots_login_and_records_application_name() {
+    let opts = options("app_login");
+    let profile = PgSessionProfile::for_connect_options(
+        &opts,
+        "app_role",
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .expect("valid profile")
+    .with_application_name("eval-service 1.0")
+    .expect("valid application_name");
+    assert_eq!(
+        profile.login_role, "app_login",
+        "login comes from connect options"
+    );
+    assert_eq!(
+        profile.effective_role, "app_role",
+        "effective role preserved"
+    );
+    assert_eq!(
+        profile.settings.get("application_name").map(String::as_str),
+        Some("eval-service 1.0"),
+        "application_name recorded as a setting"
+    );
+}
+
+#[test]
+fn for_connect_options_rejects_invalid_usernames_with_redacted_error() {
+    let overlong = format!("secret-{}", "x".repeat(60));
+    for bad in ["", overlong.as_str(), "secret\0login"] {
+        let error = PgSessionProfile::for_connect_options(
+            &options(bad),
+            "app_role",
+            vec!["public".into()],
+            PgSessionTimeouts::disabled(),
+        )
+        .expect_err("invalid connect username must fail closed");
+        assert!(
+            !format!("{error} {error:?}").contains("secret"),
+            "invalid username error disclosed input"
+        );
+        assert_eq!(
+            error.diagnostic_cause().code,
+            "sqlx.profile_error",
+            "profile error must carry redacted diagnostic code"
+        );
+    }
+}
+
+#[test]
+fn application_name_enforces_printable_ascii_63_byte_limit_and_uniqueness() {
+    let base = || {
+        PgSessionProfile::for_connect_options(
+            &options("app_login"),
+            "app_role",
+            vec!["public".into()],
+            PgSessionTimeouts::disabled(),
+        )
+        .expect("valid profile")
+    };
+
+    for valid in ["", "svc", "a ~!@#", &"a".repeat(63)] {
+        let via_helper = base()
+            .with_application_name(valid)
+            .expect("valid printable ASCII application_name");
+        assert_eq!(
+            via_helper
+                .settings
+                .get("application_name")
+                .map(String::as_str),
+            Some(valid),
+            "helper must store exact application_name"
+        );
+        let via_setting = base()
+            .with_setting("APPLICATION_NAME", valid)
+            .expect("with_setting must accept same valid application_name");
+        assert_eq!(
+            via_setting
+                .settings
+                .get("application_name")
+                .map(String::as_str),
+            Some(valid),
+            "with_setting must normalize key case"
+        );
+    }
+
+    let overlong = format!("secret-{}", "x".repeat(57));
+    for invalid in [
+        overlong.as_str(),
+        "secret\0svc",
+        "secret\tsvc",
+        "secret\nsvc",
+        "secret\rsvc",
+        "secret\x1fsvc",
+        "secret\x7fsvc",
+        "secret-café",
+    ] {
+        for error in [
+            base()
+                .with_application_name(invalid)
+                .expect_err("invalid application_name must fail via helper"),
+            base()
+                .with_setting("application_name", invalid)
+                .expect_err("invalid application_name must fail via with_setting"),
+            base()
+                .with_setting("APPLICATION_NAME", invalid)
+                .expect_err("invalid application_name must fail via uppercase key"),
+        ] {
+            assert!(
+                !format!("{error} {error:?}").contains("secret"),
+                "application_name rejection disclosed input"
+            );
+            assert_eq!(
+                error.diagnostic_cause().code,
+                "sqlx.profile_error",
+                "application_name rejection must carry redacted diagnostic code"
+            );
+        }
+    }
+
+    let duplicate = base()
+        .with_application_name("first")
+        .expect("first application_name")
+        .with_application_name("second")
+        .expect_err("duplicate with_application_name must fail");
+    assert_eq!(duplicate.diagnostic_cause().code, "sqlx.profile_error");
+
+    let cross_case = base()
+        .with_setting("APPLICATION_NAME", "first")
+        .expect("initial uppercase application_name")
+        .with_application_name("second")
+        .expect_err("case-variant collision must fail");
+    assert_eq!(cross_case.diagnostic_cause().code, "sqlx.profile_error");
+}

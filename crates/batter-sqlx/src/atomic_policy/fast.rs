@@ -127,7 +127,7 @@ where
     run_owner(owner, policy, work, rolled_back).await
 }
 
-pub(super) async fn run_profiled_pool<T, P: PgFailurePolicy<T>>(
+pub(crate) async fn run_profiled_pool<T, P: PgFailurePolicy<T>>(
     database: &PgProfiledPool,
     policy: &P,
     work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
@@ -172,10 +172,10 @@ where
 
 // Shared with the budget resolver: acknowledgement must survive callback cancellation.
 #[derive(Clone, Default)]
-pub(super) struct RollbackSlot(Arc<Mutex<Option<PgScopeRolledBack>>>);
+pub(crate) struct RollbackSlot(Arc<Mutex<Option<PgScopeRolledBack>>>);
 
 impl RollbackSlot {
-    pub(super) fn get(&self) -> Option<PgScopeRolledBack> {
+    pub(crate) fn get(&self) -> Option<PgScopeRolledBack> {
         self.0.lock().expect("private rollback slot").clone()
     }
 

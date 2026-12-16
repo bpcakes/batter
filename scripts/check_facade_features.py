@@ -215,7 +215,9 @@ def facade_source(selected: tuple[str, ...]) -> str:
         # an opaque request client, and the raw helpers live in low_level.
         lines.insert(1, "use batter::axum::{AssembledHttp, HttpBoundary, InProcessClient, InProcessRefusal, RequestPolicy};")
     if chosen & ({"sqlx", "sqlx-test-support"} | RUNLEDGER_SELECTORS):
-        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgReadOnlySnapshot, run_atomic, pool_in};")
+        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgProfiledPool, PgProfileError, PgReadOnlySnapshot, PgSessionProfile, PgSessionTimeouts, run_atomic, pool_in};")
+        lines.append("#[allow(dead_code)]\nasync fn profiled_atomic_method(database: &PgProfiledPool, context: &OperationContext) { let _ = database.run_atomic_in(context, \"facade.atomic\", async |scope: &mut PgAtomicScope| { let _ = scope; Ok::<(), ()>(()) }).await; }")
+        lines.append("#[allow(dead_code)]\nfn profiled_application_name(profile: PgSessionProfile) -> Result<PgSessionProfile, PgProfileError> { profile.with_application_name(\"facade\") }")
     if chosen & RUNLEDGER_SELECTORS:
         lines.insert(1, "use batter::runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization, JobPhasesRejection, NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
@@ -502,6 +504,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "fn direct_to_facade_bindable<D: batter_sqlx::PgDecisionBindable>(q: batter::sqlx::PgDecisionQuery<D>) -> batter::sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
             "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
             "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
+            "fn profiled_pool_identity(_: &batter_sqlx::PgProfiledPool) {}",
+            "const _: for<'a> fn(&'a batter::sqlx::PgProfiledPool) = profiled_pool_identity;",
+            "async fn profiled_method_in(database: &batter::sqlx::PgProfiledPool, context: &OperationContext) -> Result<(), batter::operation::OperationError<batter_sqlx::PgAtomicError<(), ()>>> { database.run_atomic_in(context, \"facade.profiled\", async |_| Ok(())).await }",
         ]
     if "sqlx-test-support" in chosen:
         lines += [
