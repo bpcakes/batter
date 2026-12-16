@@ -1,5 +1,6 @@
 use super::*;
 
+mod encoding;
 mod framing;
 mod redaction;
 
