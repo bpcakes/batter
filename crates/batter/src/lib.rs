@@ -99,10 +99,13 @@ pub mod at_rest {
 }
 
 /// Send-once outbound provider HTTP exchange with exhaustive transport evidence.
-/// Enabled by `outbound-http`, re-exporting [`batter_outbound_http`] with `operation` support.
+/// Enabled by `outbound-http`, re-exporting [`batter_outbound_http`] with `operation` support;
+/// use `send_in` / `send_decided_in` (`low_level` holds uncancelled bare-`Instant` sends).
 ///
 /// ```no_run
-/// use batter::outbound_http::{Client, ConnectTimeout, Origin, ResponseLimit, http::Method};
+/// use batter::outbound_http::{
+///     Client, ConnectTimeout, Exchange, Origin, ResponseLimit, http::Method,
+/// };
 /// use std::time::Duration;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -113,17 +116,21 @@ pub mod at_rest {
 /// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
 /// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
 /// let phases = context.reserve_finalization(Duration::from_millis(500))?;
-/// let exchange = request.send_in(phases.work(), ResponseLimit::new(64 * 1024)?).await;
-/// // Settle or hold the application's dispatch fence from `exchange` in
-/// // `phases.finalization()`; a cancelled parent runs no recording step.
-/// # let _ = exchange;
+/// match request.send_in(phases.work(), ResponseLimit::new(64 * 1024)?).await {
+///     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
+///     Exchange::Unknown(_) | Exchange::PartialResponse(_) => {}
+///     Exchange::Responded(response) => {
+///         let _body = response.body().as_slice();
+///     }
+/// }
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// ```no_run
 /// use batter::outbound_http::{
-///     Client, ConnectTimeout, DecidedExchange, Origin, ResponseLimit, Verdict, http::Method,
+///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
+///     http::Method,
 /// };
 /// use std::time::Duration;
 ///
@@ -136,18 +143,28 @@ pub mod at_rest {
 /// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
 /// let phases = context.reserve_finalization(Duration::from_millis(500))?;
 /// let limit = ResponseLimit::new(64 * 1024)?;
-/// let outcome = request
+/// match request
 ///     .send_decided_in(phases.work(), limit, async |decision| {
-///         // The application's last check runs under `decision`, a child
-///         // context that ends at the exchange deadline.
 ///         let _ = decision;
 ///         Verdict::<(), &str>::Allow(())
 ///     })
-///     .await;
-/// // Only an outcome whose `proves_unsent()` holds may release the fence.
-/// let _: &DecidedExchange<(), &str> = &outcome;
+///     .await
+/// {
+///     DecidedExchange::NotAsked(_)
+///     | DecidedExchange::Undecided(_)
+///     | DecidedExchange::Refused(_, _)
+///     | DecidedExchange::AllowedUnsent(_, _) => {}
+///     DecidedExchange::Handed(_, Handed::Unknown(_) | Handed::PartialResponse(_)) => {}
+///     DecidedExchange::Handed(_, Handed::Responded(response)) => {
+///         let _body = response.body().as_slice();
+///     }
+/// }
 /// # Ok(())
 /// # }
+/// ```
+///
+/// ```compile_fail,E0432
+/// use batter::outbound_http::send;
 /// ```
 #[cfg(feature = "outbound-http")]
 pub mod outbound_http {

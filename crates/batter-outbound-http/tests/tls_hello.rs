@@ -94,9 +94,9 @@ async fn client_hello_offers_only_http1_and_modern_tls() {
         .request(Method::GET, ["v1"])
         .prepare()
         .expect("a valid request");
-    let outcome = prepared
-        .send(after(Duration::from_secs(3)), limit(1024))
-        .await;
+    let outcome =
+        batter_outbound_http::low_level::send(prepared, after(Duration::from_secs(3)), limit(1024))
+            .await;
     assert!(
         matches!(&outcome, Exchange::NotDispatched(failure) if failure.failure() == ConnectFailure::TimedOut),
         "{outcome:?}"

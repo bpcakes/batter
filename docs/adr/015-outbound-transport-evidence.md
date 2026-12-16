@@ -6,4 +6,8 @@ The experimental outbound HTTP package owns a single connection through request 
 
 ## Decision gate placement (2026-11-30)
 
-A decision before connection setup can expire during setup. A pre-handoff check inside the exchange lets the application make that decision at the last owned boundary. [Exchange API](../../crates/batter-outbound-http/src/request.rs)
+A decision before connection setup can expire during setup. A pre-handoff check inside the exchange lets the application make that decision at the last owned boundary. [Operation entry points](../../crates/batter-outbound-http/src/operation.rs), [low-level entry points](../../crates/batter-outbound-http/src/low_level.rs)
+
+## Response completeness and cancellation boundary (2026-12-16)
+
+Detectably truncated or over-limit bodies (close-delimited bodies cannot detect truncation) are split into `Exchange::PartialResponse` / `Handed::PartialResponse` with a flat `IncompleteBody` reason so `Response` always owns a complete redacted `ResponseBody`. Bare-`Instant` sends live in `low_level`, leaving cancellation-propagating `send_in` and `send_decided_in` as the sole send methods on `PreparedRequest`.
