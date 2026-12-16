@@ -33,6 +33,37 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ```no_run
+//! use batter::operation::OperationContext;
+//! use batter::retry::{
+//!     ReplaySafety, RetryDecision, RetryExecutionError, RetryOptions, RetryPolicy,
+//!     execute_with_options,
+//! };
+//! use std::time::Duration;
+//!
+//! # async fn example(context: &OperationContext) -> Result<u32, Box<dyn std::error::Error>> {
+//! let policy = RetryPolicy::new(3, Duration::from_millis(10), Duration::from_millis(40))?;
+//! let options = RetryOptions::new().with_attempt_maximum(Duration::from_millis(200))?;
+//! match execute_with_options(
+//!     context,
+//!     "upstream.read",
+//!     ReplaySafety::Idempotent,
+//!     &policy,
+//!     options,
+//!     |_attempt| async { Ok::<u32, std::io::Error>(7) },
+//!     |_| RetryDecision::Retry,
+//! )
+//! .await
+//! {
+//!     Ok(v) => Ok(v),
+//!     Err(RetryExecutionError::AttemptDeadlineExceeded { .. }) => Err("attempt timed out".into()),
+//!     Err(RetryExecutionError::Interrupted { .. }) => Err("interrupted".into()),
+//!     Err(RetryExecutionError::Stopped { error, .. }) => Err(error.into()),
+//!     Err(_) => Err("retry failed".into()),
+//! }
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -42,8 +73,25 @@ pub use batter_core::*;
 /// The `at-rest` feature re-exports [`batter_at_rest`] with identical type identity.
 ///
 /// ```
-/// let _: Option<batter::at_rest::Keyring> = None;
-/// assert!(batter::at_rest::constant_time_eq(&[7_u8; 32], &[7_u8; 32]));
+/// use batter::at_rest::{
+///     Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey, constant_time_eq,
+/// };
+///
+/// # fn example() -> Result<(), batter::at_rest::Error> {
+/// let old_id = KeyId::new("k1")?;
+/// let new_id = KeyId::new("k2")?;
+/// let keyring = Keyring::new(new_id.clone(), [
+///     (old_id, SecretKey::from_bytes([7_u8; 32])),
+///     (new_id, SecretKey::from_bytes([9_u8; 32])),
+/// ])?;
+/// let ctx = Context::for_row("svc", "record", b"tenant-1", b"rec-1", "v1")?;
+/// let sealed = keyring.seal(&ctx, b"secret")?;
+/// let rotated = Envelope::decode(&keyring.rewrap_envelope(&ctx, sealed.envelope())?.encode())?;
+/// let opened = keyring.open(&ctx, SealedPayloadRef::new(&rotated, sealed.ciphertext())?)?;
+/// assert!(constant_time_eq(opened.as_slice(), b"secret"));
+/// # Ok(())
+/// # }
+/// # example().unwrap();
 /// ```
 #[cfg(feature = "at-rest")]
 pub mod at_rest {
@@ -162,9 +210,37 @@ pub mod axum {
 
 /// Native SQLx PostgreSQL transaction, snapshot, verification, and pool disposition APIs.
 /// Enabled by `sqlx`; nested `test_support` additionally requires `sqlx-test-support`.
+/// Use `run_atomic_profiled_in` (not `run_atomic_in(db.pool(), ...)`) to keep `PgSessionProfile`.
 ///
-/// ```
-/// let _: Option<batter::sqlx::PgLease> = None;
+/// ```no_run
+/// use batter::cleanup::CleanupStack;
+/// use batter::operation::OperationContext;
+/// use batter::sqlx::{
+///     PgLease, PgSessionProfile, PgSessionTimeouts, pool_in, run_atomic_profiled_in,
+/// };
+/// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+/// use std::time::Duration;
+///
+/// # async fn example(ctx: &OperationContext) -> Result<(), batter::BoxError> {
+/// let _: Option<PgLease> = None;
+/// let mut cleanup = CleanupStack::new();
+/// let opts = PgConnectOptions::new().username("app");
+/// let timeouts = PgSessionTimeouts::new(
+///     Duration::from_secs(30),
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Duration::from_secs(60),
+/// )?;
+/// let profile = PgSessionProfile::new(opts.get_username(), "app", vec!["public".into()], timeouts)?
+///     .with_setting("application_name", "service")?;
+/// let db = pool_in(cleanup.reserve("postgres.pool")?, PgPoolOptions::new(), opts, profile)?;
+/// let _ = run_atomic_profiled_in(&db, ctx, "records.write", async |scope| {
+///     scope.application(async |sql| {
+///         sqlx::query("SELECT 1").execute(sql.executor()).await
+///     }).await
+/// }).await?;
+/// # Ok(())
+/// # }
 /// ```
 #[cfg(feature = "sqlx")]
 pub mod sqlx {
@@ -288,10 +364,39 @@ pub mod runledger {
 
 /// Runlimit quota admission, backends, and HTTP/error bridges (enabled by `runlimit`).
 /// Select storage (`runlimit-memory`, `runlimit-postgres`) and HTTP bridge features as needed.
+/// Distinguish `Denial::QuotaExceeded` (429) from `Denial::StorageCapacity` (503) on rejection.
 ///
 /// ```
 /// let _: Option<batter::runlimit::EmptyChecks> = None;
 /// let _: Option<batter::runlimit::native::PolicyId> = None;
+/// ```
+///
+/// ```no_run
+/// # #[cfg(feature = "runlimit-memory")]
+/// # async fn example(ctx: &batter::operation::OperationContext) -> Result<(), batter::BoxError> {
+/// use batter::runlimit::memory::{MemoryStore, MemoryStoreConfig};
+/// use batter::runlimit::native::{Check, Denial, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
+/// use batter::runlimit::{Checks, Quota, RunResult};
+/// use std::{convert::Infallible, time::Duration};
+///
+/// let policy = FixedWindowPolicy::new(
+///     PolicyId::new("api.read")?,
+///     ScopeId::new("tenant")?,
+///     5,
+///     Duration::from_secs(60),
+/// )?;
+/// let hasher = KeyHasher::new([7_u8; 32])?;
+/// let quota = Quota::new(MemoryStore::new(MemoryStoreConfig::new(1024)?));
+/// let checks = [Check::new(hasher.hash_for(&policy, "tenant-a"))];
+/// match quota.run(ctx, Checks::new(&checks)?, |_| async { Ok::<_, Infallible>(()) }).await {
+///     RunResult::Admitted { work: Ok(()), .. } => {}
+///     RunResult::Rejected { denial: Denial::QuotaExceeded(_), .. } => {}
+///     RunResult::Rejected { denial: Denial::StorageCapacity { .. }, .. }
+///     | RunResult::Backend { .. } => {}
+///     RunResult::Interrupted { .. } | RunResult::Admitted { work: Err(_), .. } => {}
+/// }
+/// # Ok(())
+/// # }
 /// ```
 #[cfg(feature = "runlimit")]
 pub mod runlimit {
