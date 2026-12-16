@@ -167,6 +167,26 @@ fn core_static_and_io_errors_classify_without_leaking_values() {
             .code,
         "service.stopped_before_ready"
     );
+    let Err(empty_err) = batter_core::lifecycle::Supervisor::new(
+        batter_core::lifecycle::ShutdownBudget::new(
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            batter_core::cleanup::CleanupBudget::new(
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .start_unapproved() else {
+        panic!("empty supervisor must reject start_unapproved");
+    };
+    let empty_cause = empty_err.diagnostic_cause();
+    assert_eq!(empty_cause.code, "shutdown.empty_supervisor");
+    assert_redacted(empty_cause);
 
     let io_err = io::Error::new(io::ErrorKind::PermissionDenied, format!("open {SECRET}"));
     let io_cause = io_err.diagnostic_cause();

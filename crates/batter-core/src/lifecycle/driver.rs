@@ -1,6 +1,6 @@
 use super::{
-    LifecycleStatus, OperationAdmission, ReadinessApproval, ShutdownHandle, ShutdownReport,
-    Supervisor,
+    EmptySupervisorError, LifecycleStatus, OperationAdmission, ReadinessApproval, ShutdownHandle,
+    ShutdownReport, Supervisor,
 };
 use crate::{completion::wait_published, scoped_dispatch};
 use std::{
@@ -415,24 +415,9 @@ impl RunningSupervisor {
     }
 }
 
-/// Returned by [`Supervisor::start_unapproved`] when no components or process capacity are
-/// registered, so the supervisor would immediately stop before readiness could be approved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EmptySupervisorError;
-
-impl std::fmt::Display for EmptySupervisorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "cannot start an unapproved supervisor with no registered components or process capacity; \
-             register a component or use ShutdownHandle::new_with_readiness_approval",
-        )
-    }
-}
-
-impl std::error::Error for EmptySupervisorError {}
-
 impl Supervisor {
-    /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved.
+    /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved
+    /// (an empty supervisor stops with `ShutdownCause::EmptySupervisor` after running cleanup).
     /// Use [`Self::start_unapproved`] when readiness approval is deferred to a later check.
     pub fn start(self) -> RunningSupervisor {
         let handle = self.handle();
@@ -448,11 +433,12 @@ impl Supervisor {
     /// Call [`UnapprovedSupervisor::approve_readiness`] once ready; dropping requests shutdown.
     ///
     /// # Errors
-    /// Returns [`EmptySupervisorError`] if no components or process capacity are registered,
-    /// because an empty supervisor stops immediately and could never become ready.
+    /// Returns [`EmptySupervisorError`] (retaining the unstarted [`Supervisor`] for
+    /// [`EmptySupervisorError::into_supervisor`] or [`EmptySupervisorError::into_cleanup`]) when no
+    /// components or process capacity are registered; dropping the error abandons unrun cleanup.
     pub fn start_unapproved(self) -> Result<UnapprovedSupervisor, EmptySupervisorError> {
         if self.is_empty() {
-            return Err(EmptySupervisorError);
+            return Err(EmptySupervisorError::new(self));
         }
         Ok(self.start_unapproved_unchecked())
     }

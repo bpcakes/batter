@@ -541,12 +541,3 @@ async fn forced_cancellation_begins_when_the_drain_phase_ends() {
         }
     }
 }
-
-#[tokio::test]
-async fn empty_supervisor_cannot_start_unapproved() {
-    let Err(error) = Supervisor::new(budget()).start_unapproved() else {
-        panic!("empty supervisor cannot become ready");
-    };
-    assert_eq!(error, batter_core::lifecycle::EmptySupervisorError);
-    let _: batter_core::BoxError = error.into();
-}
