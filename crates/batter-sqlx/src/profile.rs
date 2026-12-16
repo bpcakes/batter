@@ -406,8 +406,14 @@ mod tests {
         .expect("valid profile")
         .with_application_name("eval-service")
         .expect("valid application_name");
-        assert_eq!(profile.login_role, "app_login", "login comes from connect options");
-        assert_eq!(profile.effective_role, "app_role", "effective role preserved");
+        assert_eq!(
+            profile.login_role, "app_login",
+            "login comes from connect options"
+        );
+        assert_eq!(
+            profile.effective_role, "app_role",
+            "effective role preserved"
+        );
         assert_eq!(
             profile.settings.get("application_name").map(String::as_str),
             Some("eval-service"),
