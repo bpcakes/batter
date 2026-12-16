@@ -86,7 +86,7 @@ async fn readiness_responses() -> [String; 4] {
         .register_in(&mut harness, "http", listener)
         .unwrap();
     let serving = harness.start();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     let observer = pending.observer();
     let exercise_observer = observer.clone();
     let result: Result<_, Box<dyn std::error::Error + Send + Sync>> = async {

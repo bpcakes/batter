@@ -267,7 +267,7 @@ where
             let checked = check(&context, &handle);
             if checked.is_ok() && destruction_panic.is_none() {
                 let (supervisor, _) = scope.into_parts();
-                return Ok((supervisor.start_unapproved(), output));
+                return Ok((supervisor.start_unapproved_unchecked(), output));
             }
             discard(output, &mut destruction_panic);
             checked.err().unwrap_or(StartupCause::DestructionPanicked)

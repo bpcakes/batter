@@ -342,7 +342,7 @@ async fn drive_worker_lifecycle() -> Vec<ExpectedEvent> {
         LeaseState::Neither,
     );
     check_worker_surface(&client, starting, &mut events).await;
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     ack_rx.await.unwrap();
     check_worker_surface(&client, starting, &mut events).await;
 
