@@ -1,7 +1,7 @@
 mod revision;
 mod tree;
 
-pub(crate) use revision::{Revision, WatchedPaths, revision};
+pub(crate) use revision::{Revision, WatchedPaths, contains_git_marker, revision};
 
 use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::{ArchivedCatalog, Catalog};

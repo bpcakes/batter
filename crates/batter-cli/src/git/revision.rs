@@ -10,6 +10,7 @@ use std::process::Command;
 pub(crate) struct WatchedPaths {
     pub direct: BTreeSet<PathBuf>,
     pub catalogs: BTreeMap<PathBuf, FileId>,
+    pub nested_repositories: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -100,25 +101,32 @@ pub(crate) fn revision(root: &Path, watched: &WatchedPaths, digest: &str) -> Res
 }
 
 fn has_nested_git_repo(root: &Path, watched: &WatchedPaths) -> Result<bool> {
+    if !watched.nested_repositories.is_empty() {
+        return Ok(true);
+    }
     let mut checked = BTreeSet::new();
     for path in watched.direct.iter().chain(watched.catalogs.keys()) {
         for ancestor in path.ancestors() {
             if ancestor.as_os_str().is_empty() || !checked.insert(ancestor) {
                 break;
             }
-            match fs::symlink_metadata(root.join(ancestor).join(".git")) {
-                Ok(_) => return Ok(true),
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("checking nested git repository at {}", ancestor.display())
-                    });
-                }
+            if contains_git_marker(root, ancestor)? {
+                return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+pub(crate) fn contains_git_marker(root: &Path, relative: &Path) -> Result<bool> {
+    match fs::symlink_metadata(root.join(relative).join(".git")) {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("checking nested git repository at {}", relative.display())),
+    }
 }
 
 fn git_status<'a>(

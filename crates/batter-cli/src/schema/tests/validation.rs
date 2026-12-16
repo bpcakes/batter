@@ -8,6 +8,7 @@ use crate::schema::objects::{
 };
 use crate::schema::paths::{HashBudget, ProjectPaths};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -306,24 +307,35 @@ fn streaming_hash_enforces_entry_and_byte_budgets_during_directory_scan() {
         fs::write(root.join(format!("many/f{i}.txt")), "x").unwrap();
     }
     let project = ProjectPaths::open(root).unwrap();
+    let mut nested = BTreeSet::new();
     let mut byte_budget = HashBudget::new(32, 10);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("big.bin")], &mut byte_budget)
+            .hash_paths(
+                b"test",
+                [Path::new("big.bin")],
+                &mut byte_budget,
+                &mut nested
+            )
             .is_err(),
         "reject input exceeding byte budget"
     );
     let mut entry_budget = HashBudget::new(1024, 0);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("big.bin")], &mut entry_budget)
+            .hash_paths(
+                b"test",
+                [Path::new("big.bin")],
+                &mut entry_budget,
+                &mut nested
+            )
             .is_err(),
         "reject input exceeding entry budget"
     );
     let mut flat_budget = HashBudget::new(1024, 5);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("many")], &mut flat_budget)
+            .hash_paths(b"test", [Path::new("many")], &mut flat_budget, &mut nested)
             .is_err(),
         "reject flat directory exceeding remaining entry budget"
     );

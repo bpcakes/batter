@@ -1,6 +1,7 @@
 use super::inputs::Config;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -124,13 +125,14 @@ impl<'a> ProjectPaths<'a> {
         domain: &[u8],
         paths: impl IntoIterator<Item = &'p Path>,
         budget: &mut HashBudget,
+        nested_repositories: &mut BTreeSet<PathBuf>,
     ) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(domain);
         let paths: Vec<_> = paths.into_iter().collect();
         hash.update((paths.len() as u64).to_le_bytes());
         for path in paths {
-            self.hash_entry(path, 0, &mut hash, budget)
+            self.hash_entry(path, 0, &mut hash, budget, nested_repositories)
                 .with_context(|| format!("reading input {}", path.display()))?;
         }
         Ok(hex(hash.finalize().as_slice()))
@@ -151,6 +153,7 @@ impl<'a> ProjectPaths<'a> {
         depth: usize,
         hash: &mut Sha256,
         budget: &mut HashBudget,
+        nested_repositories: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         ensure!(
             depth <= MAX_INPUT_DEPTH,
@@ -192,9 +195,18 @@ impl<'a> ProjectPaths<'a> {
                 children.push(name);
             }
             children.sort();
+            if crate::git::contains_git_marker(self.root, relative)? {
+                nested_repositories.insert(relative.to_path_buf());
+            }
             hash.update((children.len() as u64).to_le_bytes());
             for child in children {
-                self.hash_entry(&relative.join(child), depth + 1, hash, budget)?;
+                self.hash_entry(
+                    &relative.join(child),
+                    depth + 1,
+                    hash,
+                    budget,
+                    nested_repositories,
+                )?;
             }
         }
         Ok(())

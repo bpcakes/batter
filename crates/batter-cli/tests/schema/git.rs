@@ -190,23 +190,24 @@ fn offline_status_falls_back_to_worktree_label_when_git_is_unavailable() {
     );
 }
 
-#[test]
-fn git_labels_fall_back_to_worktree_for_inputs_inside_submodule() {
-    let sub = tempfile::tempdir().unwrap();
-    fs::write(sub.path().join("setup.sql"), "SELECT 1;").unwrap();
+fn commit_with_vendored_submodule(root: &Path, list: &str, input: &str, files: &[(&str, &str)]) {
+    let sub = tempfile::tempdir().expect("create submodule source");
+    for (name, contents) in files {
+        fs::write(sub.path().join(name), contents).expect("write submodule file");
+    }
     git(sub.path(), &["init", "-q"]);
     git(sub.path(), &["add", "."]);
     git(sub.path(), &["commit", "-qm", "sub"]);
 
-    let temp = fixture();
-    let root = temp.path();
-    fs::write(root.join(".gitignore"), "target/\npg.json\nquery.sql\n").unwrap();
+    fs::write(root.join(".gitignore"), "target/\npg.json\nquery.sql\n").expect("write gitignore");
     let config_file = root.join("batter.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
-    config["schema"]["inputs"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("vendor/db/setup.sql"));
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&config_file).expect("read config")).expect("config JSON");
+    config
+        .pointer_mut(list)
+        .and_then(Value::as_array_mut)
+        .expect("configured path list")
+        .push(json!(input));
     write(&config_file, &config);
 
     git(root, &["init", "-q"]);
@@ -218,12 +219,24 @@ fn git_labels_fall_back_to_worktree_for_inputs_inside_submodule() {
             "submodule",
             "add",
             "-q",
-            sub.path().to_str().unwrap(),
+            sub.path().to_str().expect("UTF-8 submodule path"),
             "vendor/db",
         ],
     );
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "initial"]);
+}
+
+#[test]
+fn git_labels_fall_back_to_worktree_for_inputs_inside_submodule() {
+    let temp = fixture();
+    let root = temp.path();
+    commit_with_vendored_submodule(
+        root,
+        "/schema/inputs",
+        "vendor/db/setup.sql",
+        &[("setup.sql", "SELECT 1;")],
+    );
 
     let clean = ok(root, &["refresh"]);
     assert!(
@@ -241,4 +254,48 @@ fn git_labels_fall_back_to_worktree_for_inputs_inside_submodule() {
         edited.starts_with("tea@worktree-") && edited != clean,
         "dirty submodule input gets updated worktree digest: {edited}"
     );
+}
+
+#[test]
+fn git_labels_fall_back_to_worktree_for_directories_containing_submodule() {
+    for list in [
+        "/schema/inputs",
+        "/schema/dependencies",
+        "/schema/managed/public/triggers",
+    ] {
+        let temp = fixture();
+        let root = temp.path();
+        commit_with_vendored_submodule(
+            root,
+            list,
+            "vendor",
+            &[("setup.sql", "SELECT 1;"), (".gitignore", "build/\n")],
+        );
+
+        let clean = ok(root, &["refresh"]);
+        assert!(
+            clean.starts_with("tea@worktree-"),
+            "{list} directory containing a submodule must not claim clean parent commit: {clean}"
+        );
+
+        fs::create_dir(root.join("vendor/db/build")).unwrap();
+        fs::write(root.join("vendor/db/build/generated.sql"), "SELECT 2;").unwrap();
+        assert_eq!(
+            git(
+                root,
+                &["status", "--porcelain", "--ignored", "--", "vendor"]
+            ),
+            "",
+            "the parent status cannot see files the submodule ignores"
+        );
+        assert!(
+            run(root, &["status"]).unwrap_err().contains("stale"),
+            "ignored submodule file in {list} invalidates cached index"
+        );
+        let edited = ok(root, &["refresh"]);
+        assert!(
+            edited.starts_with("tea@worktree-") && edited != clean,
+            "hidden submodule change in {list} gets updated worktree digest: {edited}"
+        );
+    }
 }
