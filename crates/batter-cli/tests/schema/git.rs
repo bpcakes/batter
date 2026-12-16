@@ -299,3 +299,57 @@ fn git_labels_fall_back_to_worktree_for_directories_containing_submodule() {
         );
     }
 }
+
+#[test]
+fn git_metadata_of_nested_clone_is_not_a_schema_input() {
+    let temp = fixture();
+    let root = temp.path();
+    let clone = root.join("vendor/db");
+    fs::create_dir_all(&clone).unwrap();
+    fs::write(clone.join("setup.sql"), "SELECT 1;").unwrap();
+    git(&clone, &["init", "-q"]);
+    git(&clone, &["add", "."]);
+    git(&clone, &["commit", "-qm", "nested"]);
+
+    fs::write(root.join(".gitignore"), "target/\npg.json\nquery.sql\n").unwrap();
+    let config_file = root.join("batter.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    config["schema"]["inputs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("vendor"));
+    write(&config_file, &config);
+    git(root, &["init", "-q"]);
+    git(root, &["-c", "advice.addEmbeddedRepo=false", "add", "."]);
+    git(root, &["commit", "-qm", "initial"]);
+    let fifo = Command::new("mkfifo")
+        .arg(clone.join(".git/fsmonitor--daemon.ipc"))
+        .status()
+        .unwrap();
+    assert!(
+        fifo.success(),
+        "create a special file under the nested .git"
+    );
+
+    let clean = ok(root, &["refresh"]);
+    assert!(
+        clean.starts_with("tea@worktree-"),
+        "directory containing a nested clone must not claim clean parent commit: {clean}"
+    );
+
+    git(
+        &clone,
+        &["commit", "-q", "--allow-empty", "-m", "metadata only"],
+    );
+    let after_metadata = run(root, &["status"]);
+    assert!(
+        after_metadata.is_ok(),
+        "nested repository metadata is not a schema input: {after_metadata:?}"
+    );
+
+    fs::write(clone.join("setup.sql"), "SELECT 2;").unwrap();
+    assert!(
+        run(root, &["status"]).unwrap_err().contains("stale"),
+        "editing a file in the nested clone invalidates cached index"
+    );
+}

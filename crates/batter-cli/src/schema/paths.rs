@@ -192,7 +192,10 @@ impl<'a> ProjectPaths<'a> {
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("non-UTF-8 input path"))?;
-                children.push(name);
+                // Repository metadata is not schema input; the directory is labelled as nested.
+                if name != ".git" {
+                    children.push(name);
+                }
             }
             children.sort();
             if crate::git::contains_git_marker(self.root, relative)? {
