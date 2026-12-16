@@ -170,8 +170,10 @@ impl fmt::Debug for PgSessionProfile {
 }
 
 impl PgSessionProfile {
-    /// Declare roles, a trusted `search_path`, and validated [`PgSessionTimeouts`] for
-    /// PostgreSQL 18+. Use [`crate::run_atomic_profiled_in`] for cooperative Rust budgets.
+    /// Declare `login_role` (`session_user`), `effective_role` (`current_user`), a trusted
+    /// `search_path`, and validated [`PgSessionTimeouts`] for PostgreSQL 18+. Prefer
+    /// [`Self::for_connect_options`] to avoid mismatching `login_role`, and set
+    /// `application_name` via [`Self::with_application_name`].
     ///
     /// ```compile_fail,E0061
     /// use batter_sqlx::PgSessionProfile;
@@ -237,6 +239,23 @@ impl PgSessionProfile {
             timeouts,
             settings: BTreeMap::new(),
         })
+    }
+
+    /// Construct a session profile deriving `login_role` from `options.get_username()`.
+    /// Prevents passing `application_name` or a mismatched login as `login_role`.
+    pub fn for_connect_options(
+        options: &sqlx::postgres::PgConnectOptions,
+        effective_role: impl Into<String>,
+        schemas: Vec<String>,
+        timeouts: PgSessionTimeouts,
+    ) -> Result<Self, PgProfileError> {
+        Self::new(options.get_username(), effective_role, schemas, timeouts)
+    }
+
+    /// Declare PostgreSQL `application_name` on this profile (shorthand for
+    /// [`Self::with_setting`] with `"application_name"`).
+    pub fn with_application_name(self, name: impl Into<String>) -> Result<Self, PgProfileError> {
+        self.with_setting("application_name", name)
     }
 
     /// Declare a custom dotted GUC, `application_name`, or `timezone` (ASCII-lowercased;
@@ -368,4 +387,31 @@ const fn timeout_ms(value: Duration) -> Result<u32, PgProfileError> {
         ));
     }
     Ok(ms as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgConnectOptions;
+
+    #[test]
+    fn for_connect_options_derives_login_and_sets_application_name() {
+        let options = PgConnectOptions::new().username("app_login");
+        let profile = PgSessionProfile::for_connect_options(
+            &options,
+            "app_role",
+            vec!["public".into()],
+            PgSessionTimeouts::disabled(),
+        )
+        .expect("valid profile")
+        .with_application_name("eval-service")
+        .expect("valid application_name");
+        assert_eq!(profile.login_role, "app_login", "login comes from connect options");
+        assert_eq!(profile.effective_role, "app_role", "effective role preserved");
+        assert_eq!(
+            profile.settings.get("application_name").map(String::as_str),
+            Some("eval-service"),
+            "application_name recorded as a setting"
+        );
+    }
 }

@@ -1,4 +1,8 @@
-use crate::PgSessionProfile;
+use crate::{
+    PgAtomicError, PgAtomicScope, PgSessionProfile, run_atomic_profiled_in,
+    run_atomic_profiled_pool,
+};
+use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
     ConnectOptions, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -71,8 +75,28 @@ impl PgProfiledPool {
         Ok(Self { pool, profile })
     }
 
-    /// Native access under the declared profile. Raw SQL can change its current
-    /// session; normalization occurs before subsequent acquisition/idle reuse.
+    /// Run an atomic workflow preserving this pool's [`PgSessionProfile`].
+    pub async fn run_atomic<T, E>(
+        &self,
+        work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+    ) -> Result<T, PgAtomicError<T, E>> {
+        run_atomic_profiled_pool(self, work).await
+    }
+
+    /// Run an atomic workflow under `context` while preserving this pool's [`PgSessionProfile`].
+    /// Prefer this over `run_atomic_in(database.pool(), ...)`, which resets the session to defaults.
+    pub async fn run_atomic_in<T, E>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+    ) -> Result<T, OperationError<PgAtomicError<T, E>>> {
+        run_atomic_profiled_in(self, context, operation, work).await
+    }
+
+    /// Native access under the declared profile. Passing this raw pool to [`crate::run_atomic`]
+    /// or [`crate::run_atomic_in`] resets the session to defaults; prefer [`Self::run_atomic`]
+    /// or [`Self::run_atomic_in`] to preserve the profile inside atomic callbacks.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
