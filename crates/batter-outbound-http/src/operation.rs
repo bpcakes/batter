@@ -59,7 +59,7 @@ impl PreparedRequest {
         .await
     }
 
-    /// Like [`PreparedRequest::send_decided`] under `context`'s deadline and cancellation,
+    /// Like [`crate::low_level::send_decided`] under `context`'s deadline and cancellation,
     /// invoking `decide` after setup with a child context expiring [`crate::RESERVE`] before
     /// `context`. That child is cancelled right after handoff or return, before dropping the
     /// decision future; pass a work-phase context with reserved finalization.

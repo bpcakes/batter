@@ -7,7 +7,7 @@ const GRANT: &str = "grant-marker-c7";
 const REFUSAL: &str = "refusal-marker-d8";
 const RECEIVED: &str = "received-marker-e9";
 
-fn responded(body: Body) -> Handed {
+fn responded(body: Bytes) -> Handed {
     let mut headers = HeaderMap::new();
     let mut value = HeaderValue::from_static(RECEIVED);
     value.set_sensitive(true);
@@ -16,6 +16,18 @@ fn responded(body: Body) -> Handed {
         status: StatusCode::OK,
         headers,
         body,
+    })
+}
+
+fn partial(failure: IncompleteBody) -> Handed {
+    let mut headers = HeaderMap::new();
+    let mut value = HeaderValue::from_static(RECEIVED);
+    value.set_sensitive(true);
+    headers.insert("x-echo", value);
+    Handed::PartialResponse(PartialResponse {
+        status: StatusCode::OK,
+        headers,
+        failure,
     })
 }
 
@@ -43,11 +55,20 @@ fn every_outcome() -> Vec<DecidedExchange<String, String>> {
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Deadline)),
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Cancelled)),
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Transport)),
-        DecidedExchange::Handed(grant(), responded(Body::Complete(Bytes::from(RECEIVED)))),
-        DecidedExchange::Handed(grant(), responded(Body::TooLarge)),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Deadline))),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Cancelled))),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Transport))),
+        DecidedExchange::Handed(grant(), responded(Bytes::from(RECEIVED))),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::TooLarge)),
+        DecidedExchange::Handed(
+            grant(),
+            partial(IncompleteBody::Failed(BodyFailure::Deadline)),
+        ),
+        DecidedExchange::Handed(
+            grant(),
+            partial(IncompleteBody::Failed(BodyFailure::Cancelled)),
+        ),
+        DecidedExchange::Handed(
+            grant(),
+            partial(IncompleteBody::Failed(BodyFailure::Transport)),
+        ),
     ]
 }
 

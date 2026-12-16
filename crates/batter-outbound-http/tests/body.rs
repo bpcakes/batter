@@ -7,7 +7,7 @@
 mod peer;
 
 use batter_outbound_http::{
-    Body, BodyFailure, Exchange, RESERVE, Response,
+    BodyFailure, Exchange, IncompleteBody, PartialResponse, RESERVE, Response,
     http::{Method, StatusCode},
 };
 use peer::{Peer, Step, after, assert_within_reserve, limit, millis, write};
@@ -24,8 +24,14 @@ async fn respond_by(script: Vec<Step>, budget: Duration) -> (Exchange, Instant) 
         .prepare()
         .expect("a valid request");
     let deadline = after(budget);
-    let outcome = prepared.send(deadline, limit(LIMIT)).await;
-    assert!(matches!(outcome, Exchange::Responded(_)), "{outcome:?}");
+    let outcome = batter_outbound_http::low_level::send(prepared, deadline, limit(LIMIT)).await;
+    assert!(
+        matches!(
+            outcome,
+            Exchange::Responded(_) | Exchange::PartialResponse(_)
+        ),
+        "{outcome:?}"
+    );
     assert!(!outcome.proves_unsent());
     peer.single_request().await;
     (outcome, deadline)
@@ -38,7 +44,14 @@ async fn respond(script: Vec<Step>) -> Exchange {
 fn response(outcome: &Exchange) -> &Response {
     match outcome {
         Exchange::Responded(response) => response,
-        other => panic!("expected a response, got {other:?}"),
+        other => panic!("expected a complete response, got {other:?}"),
+    }
+}
+
+fn partial(outcome: &Exchange) -> &PartialResponse {
+    match outcome {
+        Exchange::PartialResponse(partial) => partial,
+        other => panic!("expected a partial response, got {other:?}"),
     }
 }
 
@@ -79,14 +92,11 @@ async fn complete_response_keeps_status_sensitive_headers_and_body() {
             .values()
             .all(|value| value.is_sensitive())
     );
-    assert_eq!(
-        response.body().complete().map(|b| &b[..]),
-        Some(&b"hello"[..])
-    );
+    assert_eq!(&response.body()[..], &b"hello"[..]);
     let (status, headers, body) = response.into_parts();
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(headers.len(), 3);
-    assert!(matches!(body, Body::Complete(bytes) if bytes == "hello"));
+    assert_eq!(body, "hello");
 }
 
 #[tokio::test]
@@ -99,9 +109,7 @@ async fn complete_body_clones_and_slices_outlive_the_exchange() {
     let Exchange::Responded(response) = outcome else {
         unreachable!("checked by respond");
     };
-    let (_, _, Body::Complete(bytes)) = response.into_parts() else {
-        panic!("expected a complete body");
-    };
+    let (_, _, bytes) = response.into_parts();
     let clone = bytes.clone();
     let slice = bytes.slice(6..);
     drop(bytes);
@@ -119,10 +127,7 @@ async fn chunked_body_growing_across_allocations_keeps_its_exact_bytes() {
         write([chunked(&chunks), LAST_CHUNK.to_vec()].concat()),
     ];
     let outcome = respond(script).await;
-    assert_eq!(
-        response(&outcome).body().complete().map(|b| &b[..]),
-        Some(&body[..])
-    );
+    assert_eq!(&response(&outcome).body()[..], &body[..]);
 }
 
 #[tokio::test]
@@ -130,7 +135,7 @@ async fn bodyless_status_is_complete_and_empty() {
     let outcome = respond(vec![Step::Read, write("HTTP/1.1 204 No Content\r\n\r\n")]).await;
     let response = response(&outcome);
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(matches!(response.body(), Body::Complete(bytes) if bytes.is_empty()));
+    assert!(response.body().is_empty());
 }
 
 #[tokio::test]
@@ -144,13 +149,13 @@ async fn stalled_body_keeps_the_status_and_one_deadline_bounds_head_and_body() {
     let (outcome, deadline) = respond_by(script, millis(700)).await;
     assert_within_reserve(deadline, Instant::now());
     assert_eq!(outcome.label(), "responded.body_deadline");
-    let response = response(&outcome);
+    let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.headers()["x-request-ref"], "ref-2");
-    assert!(matches!(
-        response.body(),
-        Body::Failed(BodyFailure::Deadline)
-    ));
+    assert_eq!(
+        response.failure(),
+        IncompleteBody::Failed(BodyFailure::Deadline)
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -162,7 +167,7 @@ async fn head_ready_with_the_expired_timer_is_kept() {
         .prepare()
         .unwrap();
     let deadline = after(millis(800));
-    let exchange = prepared.send(deadline, limit(LIMIT));
+    let exchange = batter_outbound_http::low_level::send(prepared, deadline, limit(LIMIT));
     tokio::pin!(exchange);
     tokio::select! {
         biased;
@@ -186,22 +191,22 @@ async fn short_body_then_close_is_a_transport_failure() {
     ];
     let outcome = respond(script).await;
     assert_eq!(outcome.label(), "responded.body_transport");
-    let response = response(&outcome);
+    let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(matches!(
-        response.body(),
-        Body::Failed(BodyFailure::Transport)
-    ));
+    assert_eq!(
+        response.failure(),
+        IncompleteBody::Failed(BodyFailure::Transport)
+    );
 }
 
 #[tokio::test]
 async fn unterminated_chunked_body_then_close_is_a_transport_failure() {
     let outcome = respond(vec![Step::Read, write(chunked(&[b"part"]))]).await;
-    let response = response(&outcome);
-    assert!(matches!(
-        response.body(),
-        Body::Failed(BodyFailure::Transport)
-    ));
+    let response = partial(&outcome);
+    assert_eq!(
+        response.failure(),
+        IncompleteBody::Failed(BodyFailure::Transport)
+    );
 }
 
 #[tokio::test]
@@ -217,9 +222,9 @@ async fn declared_length_above_the_limit_is_too_large_without_reading() {
     let (outcome, deadline) = respond_by(script, Duration::from_secs(3)).await;
     assert!(Instant::now() < deadline - RESERVE - Duration::from_secs(1));
     assert_eq!(outcome.label(), "responded.body_too_large");
-    let response = response(&outcome);
+    let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(matches!(response.body(), Body::TooLarge));
+    assert_eq!(response.failure(), IncompleteBody::TooLarge);
 }
 
 #[tokio::test]
@@ -228,9 +233,9 @@ async fn streamed_body_above_the_limit_stops_at_the_exceeding_chunk() {
     let script = vec![Step::Read, write(chunked(&[&full, b"b"])), Step::Hold];
     let (outcome, deadline) = respond_by(script, Duration::from_secs(3)).await;
     assert!(Instant::now() < deadline - RESERVE - Duration::from_secs(1));
-    let response = response(&outcome);
+    let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(matches!(response.body(), Body::TooLarge));
+    assert_eq!(response.failure(), IncompleteBody::TooLarge);
 }
 
 #[tokio::test]
@@ -247,8 +252,8 @@ async fn body_exactly_at_the_limit_is_complete() {
         ],
     ] {
         let outcome = respond(script).await;
-        let body = response(&outcome).body().complete();
-        assert_eq!(body.map(|b| &b[..]), Some(&full[..]));
+        let body = response(&outcome).body();
+        assert_eq!(&body[..], &full[..]);
     }
 }
 
@@ -267,9 +272,9 @@ async fn head_response_length_is_not_a_body() {
         .request(Method::HEAD, ["v1"])
         .prepare()
         .unwrap();
-    let outcome = prepared.send(after(SOON), limit(LIMIT)).await;
+    let outcome = batter_outbound_http::low_level::send(prepared, after(SOON), limit(LIMIT)).await;
     let response = response(&outcome);
-    assert!(matches!(response.body(), Body::Complete(bytes) if bytes.is_empty()));
+    assert!(response.body().is_empty());
     assert_eq!(
         peer.single_request().await.request_line(),
         "HEAD /v1 HTTP/1.1"
@@ -284,10 +289,7 @@ async fn an_undelimited_body_ends_at_connection_close() {
     ];
     let outcome = respond(script).await;
     assert_eq!(outcome.label(), "responded");
-    assert_eq!(
-        response(&outcome).body().complete().map(|b| &b[..]),
-        Some(&b"part"[..])
-    );
+    assert_eq!(&response(&outcome).body()[..], &b"part"[..]);
 }
 
 #[tokio::test]
@@ -299,10 +301,7 @@ async fn encoded_body_is_returned_as_received_bytes() {
     let outcome = respond(script).await;
     let response = response(&outcome);
     assert_eq!(response.headers()["content-encoding"], "gzip");
-    assert_eq!(
-        response.body().complete().map(|b| &b[..]),
-        Some(&b"not-gzip"[..])
-    );
+    assert_eq!(&response.body()[..], &b"not-gzip"[..]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -318,7 +317,7 @@ async fn ready_nonempty_body_is_kept_after_the_deadline() {
         .prepare()
         .unwrap();
     let deadline = after(millis(800));
-    let exchange = prepared.send(deadline, limit(LIMIT));
+    let exchange = batter_outbound_http::low_level::send(prepared, deadline, limit(LIMIT));
     tokio::pin!(exchange);
     tokio::select! {
         biased;
@@ -329,6 +328,6 @@ async fn ready_nonempty_body_is_kept_after_the_deadline() {
     tokio::time::sleep_until(deadline).await;
     let outcome = exchange.await;
     assert_eq!(outcome.label(), "responded", "{outcome:?}");
-    assert_eq!(response(&outcome).body().complete().unwrap(), "hello");
+    assert_eq!(response(&outcome).body(), "hello");
     peer.single_request().await;
 }

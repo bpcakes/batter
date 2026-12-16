@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    Body, DecidedExchange, Handed, ResponseLimit, StartRefusal, UnknownReason, UnsentReason,
-    Verdict,
+    DecidedExchange, Handed, ResponseLimit, StartRefusal, UnknownReason, UnsentReason, Verdict,
     send::{
         Connected,
         decided::{HANDOFFS, decide_on},
@@ -197,7 +196,7 @@ async fn an_allowed_request_is_handed_off_once_and_its_response_kept() {
         unreachable!("checked by the label");
     };
     assert_eq!(response.status(), http::StatusCode::OK);
-    assert!(matches!(response.body(), Body::Complete(body) if body == "ok"));
+    assert_eq!(response.body(), "ok");
     let received = String::from_utf8(peer.await.unwrap()).unwrap();
     let requests = received.matches("GET /effect HTTP/1.1\r\n").count();
     assert_eq!(requests, 1, "{received}");

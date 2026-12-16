@@ -29,10 +29,7 @@ async fn the_fixture_receipt_settles_the_fence_after_one_delivered_request() {
         panic!("{exchange:?}")
     };
     assert_eq!(response.status(), StatusCode::CREATED);
-    assert_eq!(
-        response.body().complete().map(|bytes| &bytes[..]),
-        Some(RECEIPT)
-    );
+    assert_eq!(&response.body()[..], RECEIPT);
 
     let request = String::from_utf8(received.unwrap().unwrap()).unwrap();
     let (head, body) = request.split_once("\r\n\r\n").unwrap();
@@ -62,7 +59,7 @@ async fn a_receipt_status_without_a_usable_body_keeps_the_fence_held() {
     );
     let (exchange, fence) = sent.unwrap();
     assert_eq!(exchange.label(), "responded.body_too_large");
-    let Exchange::Responded(response) = &exchange else {
+    let Exchange::PartialResponse(response) = &exchange else {
         panic!("{exchange:?}")
     };
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -168,10 +165,14 @@ async fn only_outcomes_that_prove_nothing_was_sent_release_the_fence() {
             .unwrap()
     };
     let limit = ResponseLimit::new(RESPONSE_LIMIT).unwrap();
-    let not_started = request().send(Instant::now(), limit).await;
-    let not_dispatched = request()
-        .send(Instant::now() + Duration::from_secs(2), limit)
-        .await;
+    let not_started =
+        batter::outbound_http::low_level::send(request(), Instant::now(), limit).await;
+    let not_dispatched = batter::outbound_http::low_level::send(
+        request(),
+        Instant::now() + Duration::from_secs(2),
+        limit,
+    )
+    .await;
     assert_eq!(not_started.label(), "not_started.deadline");
     assert_eq!(not_dispatched.label(), "not_dispatched.connect_failed");
     for exchange in [

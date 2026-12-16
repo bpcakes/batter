@@ -307,8 +307,8 @@ async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is
         };
         assert_eq!(handoffs(), before + 1, "not one send_request call");
         assert_eq!(
-            response.body().complete().map(|body| &body[..]),
-            Some(&b"hello"[..]),
+            &response.body()[..],
+            &b"hello"[..],
             "the answer was not read"
         );
         assert!(

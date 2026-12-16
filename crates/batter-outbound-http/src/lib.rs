@@ -4,8 +4,9 @@
 //!
 //! ```no_run
 //! use batter_outbound_http::{
-//!     Body, Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
+//!     Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
 //!     http::{HeaderName, HeaderValue, Method, StatusCode},
+//!     low_level,
 //! };
 //! use std::time::Duration;
 //!
@@ -20,14 +21,16 @@
 //!     .json(&serde_json::json!({ "effect": "example" }))
 //!     .prepare()?;
 //! let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-//! match request.send(deadline, ResponseLimit::new(64 * 1024)?).await {
+//! match low_level::send(request, deadline, ResponseLimit::new(64 * 1024)?).await {
 //!     // Provably unsent: the application may release its own dispatch fence.
 //!     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
-//!     // The provider may have acted: keep the fence and reconcile later.
-//!     Exchange::Unknown(_) => {}
-//!     // What a status and body mean is provider policy, decided here.
-//!     Exchange::Responded(response) => match (response.status(), response.body()) {
-//!         (StatusCode::OK, Body::Complete(_bytes)) => {}
+//!     // The provider may have acted, or the response body was incomplete: keep the fence.
+//!     Exchange::Unknown(_) | Exchange::PartialResponse(_) => {}
+//!     // Complete response head and body; what status and body mean is provider policy.
+//!     Exchange::Responded(response) => match response.status() {
+//!         StatusCode::OK => {
+//!             let _bytes = response.body();
+//!         }
 //!         _ => {}
 //!     },
 //! }
@@ -41,6 +44,7 @@ mod client;
 mod decided;
 mod exchange;
 mod limits;
+pub mod low_level;
 #[cfg(feature = "operation")]
 mod operation;
 mod origin;
@@ -57,8 +61,8 @@ pub use decided::{
     AllowedUnsent, DecidedExchange, Handed, NotAsked, Refused, Undecided, UnsentReason, Verdict,
 };
 pub use exchange::{
-    Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response, StartRefusal,
-    UnknownReason,
+    BodyFailure, ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted,
+    PartialResponse, Response, StartRefusal, UnknownReason,
 };
 pub use limits::{ConnectTimeout, LimitError, ResponseLimit};
 pub use origin::{Origin, OriginError};

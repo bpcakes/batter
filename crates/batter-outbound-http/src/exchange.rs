@@ -19,8 +19,11 @@ pub enum Exchange {
     /// The request may have reached the peer (or still arrive later) without an accepted
     /// response head; reconciliation must tolerate late arrival.
     Unknown(UnknownReason),
-    /// A response head arrived. Its status may come from an intermediary, so
-    /// this does not show that the provider processed the request.
+    /// A response head arrived, but reading the body stopped early or exceeded
+    /// [`crate::ResponseLimit`]; treat the remote effect as unconfirmed.
+    PartialResponse(PartialResponse),
+    /// A complete response head and body arrived within [`crate::ResponseLimit`].
+    /// Its status may still come from an intermediary; provider policy decides its meaning.
     Responded(Response),
 }
 
@@ -46,13 +49,13 @@ impl Exchange {
             Self::Unknown(UnknownReason::Deadline) => "unknown.deadline",
             Self::Unknown(UnknownReason::Cancelled) => "unknown.cancelled",
             Self::Unknown(UnknownReason::Transport) => "unknown.transport",
-            Self::Responded(response) => match response.body {
-                Body::Complete(_) => "responded",
-                Body::TooLarge => "responded.body_too_large",
-                Body::Failed(BodyFailure::Deadline) => "responded.body_deadline",
-                Body::Failed(BodyFailure::Cancelled) => "responded.body_cancelled",
-                Body::Failed(BodyFailure::Transport) => "responded.body_transport",
+            Self::PartialResponse(partial) => match partial.failure {
+                IncompleteBody::TooLarge => "responded.body_too_large",
+                IncompleteBody::Failed(BodyFailure::Deadline) => "responded.body_deadline",
+                IncompleteBody::Failed(BodyFailure::Cancelled) => "responded.body_cancelled",
+                IncompleteBody::Failed(BodyFailure::Transport) => "responded.body_transport",
             },
+            Self::Responded(_) => "responded",
         }
     }
 }
@@ -125,11 +128,21 @@ pub enum UnknownReason {
     Transport,
 }
 
-/// A received response head and the result of reading its body.
+/// A complete response head and body received within [`crate::ResponseLimit`] (close-delimited
+/// bodies cannot detect truncation). The crate zeroes the underlying buffer when the last
+/// [`Bytes`] handle drops; copies made by the caller are not wiped.
+///
+/// ```compile_fail,E0308
+/// use batter_outbound_http::{Exchange, PartialResponse};
+///
+/// fn cannot_treat_partial_as_complete(partial: PartialResponse) -> Exchange {
+///     Exchange::Responded(partial)
+/// }
+/// ```
 pub struct Response {
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
-    pub(crate) body: Body,
+    pub(crate) body: Bytes,
 }
 
 impl Response {
@@ -144,13 +157,13 @@ impl Response {
         &self.headers
     }
 
-    /// The result of reading the body.
-    pub fn body(&self) -> &Body {
+    /// The complete received body bytes, with chunked framing removed.
+    pub fn body(&self) -> &Bytes {
         &self.body
     }
 
-    /// Take the status, headers and body.
-    pub fn into_parts(self) -> (StatusCode, HeaderMap, Body) {
+    /// Take the status, headers, and complete body bytes.
+    pub fn into_parts(self) -> (StatusCode, HeaderMap, Bytes) {
         (self.status, self.headers, self.body)
     }
 }
@@ -161,42 +174,59 @@ impl fmt::Debug for Response {
             .debug_struct("Response")
             .field("status", &self.status.as_u16())
             .field("headers", &self.headers.len())
-            .field("body", &self.body)
+            .field("body_bytes", &self.body.len())
             .finish()
     }
 }
 
-/// The result of reading a response body under the exchange's limit and
-/// deadline.
-pub enum Body {
-    /// Received body within [`crate::ResponseLimit`], with chunked framing removed (close-
-    /// delimited bodies cannot detect truncation). The crate zeroes the underlying buffer
-    /// when the last [`Bytes`] handle drops; copies made by the caller are not wiped.
-    Complete(Bytes),
+/// A received response head whose body was truncated, failed, or exceeded [`crate::ResponseLimit`].
+pub struct PartialResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) failure: IncompleteBody,
+}
+
+impl PartialResponse {
+    /// The received status code from the response head.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The received headers. Every value is marked sensitive, so `Debug` output
+    /// of the map hides it.
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Why reading the body did not complete.
+    pub fn failure(&self) -> IncompleteBody {
+        self.failure
+    }
+
+    /// Take the status, headers, and incomplete-body reason.
+    pub fn into_parts(self) -> (StatusCode, HeaderMap, IncompleteBody) {
+        (self.status, self.headers, self.failure)
+    }
+}
+
+impl fmt::Debug for PartialResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PartialResponse")
+            .field("status", &self.status.as_u16())
+            .field("headers", &self.headers.len())
+            .field("failure", &self.failure)
+            .finish()
+    }
+}
+
+/// Why reading a response body did not produce a complete [`Response`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncompleteBody {
     /// The declared or streamed length exceeded the [`crate::ResponseLimit`].
     TooLarge,
     /// Reading stopped before the end of the body.
     Failed(BodyFailure),
-}
-
-impl Body {
-    /// The bytes of a complete body.
-    pub fn complete(&self) -> Option<&Bytes> {
-        match self {
-            Self::Complete(bytes) => Some(bytes),
-            Self::TooLarge | Self::Failed(_) => None,
-        }
-    }
-}
-
-impl fmt::Debug for Body {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Complete(bytes) => write!(formatter, "Complete({} bytes)", bytes.len()),
-            Self::TooLarge => formatter.write_str("TooLarge"),
-            Self::Failed(failure) => formatter.debug_tuple("Failed").field(failure).finish(),
-        }
-    }
 }
 
 /// Why reading a body stopped early.

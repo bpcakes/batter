@@ -88,10 +88,12 @@ fn assert_one_request(received: &[u8]) {
 
 fn assert_responded(outcome: &Exchange, label: &str, status: StatusCode, received: &[u8]) {
     assert_eq!(outcome.label(), label, "{outcome:?}");
-    let Exchange::Responded(response) = outcome else {
-        unreachable!("every expected label is a response");
+    let actual_status = match outcome {
+        Exchange::Responded(response) => response.status(),
+        Exchange::PartialResponse(partial) => partial.status(),
+        _ => unreachable!("every expected label is a response or partial response"),
     };
-    assert_eq!(response.status(), status);
+    assert_eq!(actual_status, status);
     assert_one_request(received);
 }
 
@@ -118,9 +120,7 @@ async fn a_complete_body_is_wiped_only_when_its_last_view_is_released() {
     let Exchange::Responded(response) = outcome else {
         unreachable!("checked above");
     };
-    let (_, _, Body::Complete(bytes)) = response.into_parts() else {
-        panic!("expected a complete body");
-    };
+    let (_, _, bytes) = response.into_parts();
     let clone = bytes.clone();
     let slice = bytes.slice(10..);
     drop(bytes);
@@ -141,7 +141,7 @@ async fn growth_wipes_each_allocation_it_replaces() {
     let Exchange::Responded(response) = outcome else {
         unreachable!("checked above");
     };
-    assert_eq!(response.body().complete().unwrap(), "abcdefg");
+    assert_eq!(response.body(), "abcdefg");
     drop(response);
     assert_eq!(probe::take(), [probe::wiped(b"abcdefg", 8)]);
 }
