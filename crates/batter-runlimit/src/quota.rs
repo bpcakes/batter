@@ -6,7 +6,7 @@ use observation::CheckObservation;
 
 use batter_core::operation::{Interruption, OperationContext, OperationError};
 use runlimit_core::{
-    Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Denial, Limiter,
+    Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Delay, Denial, Limiter,
     QuotaDenial, RateLimitPolicy,
 };
 use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
@@ -130,17 +130,41 @@ pub enum Admission {
 }
 
 /// A quota grant is kept separate from the outcome of the admitted application work.
+/// Storage-capacity exhaustion is a separate variant from quota rejection so callers cannot
+/// conflate backend capacity limits with tenant rate limits.
+///
+/// ```compile_fail,E0004
+/// use batter_runlimit::RunResult;
+///
+/// fn must_handle_storage_capacity<T, E, B>(result: RunResult<T, E, B>) {
+///     match result {
+///         RunResult::Admitted { .. }
+///         | RunResult::Rejected { .. }
+///         | RunResult::Backend { .. }
+///         | RunResult::Interrupted { .. } => {}
+///     }
+/// }
+/// ```
 #[must_use]
 #[derive(Debug)]
 pub enum RunResult<T, E, B> {
-    /// An enforced native decision prevented factory invocation.
+    /// An enforced quota denial prevented factory invocation.
     Rejected {
         /// Index of the denied check in the original batch.
         index: usize,
         /// Validated number of checks in the evaluated batch.
         batch_size: NonZeroUsize,
-        /// Native denial details, including any retry lower bound.
-        denial: Denial,
+        /// Native quota denial details, including any retry lower bound.
+        denial: QuotaDenial,
+    },
+    /// Bounded quota storage could not allocate state for a new key; distinct from quota denial.
+    StorageCapacity {
+        /// Index of the check that hit storage capacity in the original batch.
+        index: usize,
+        /// Validated number of checks in the evaluated batch.
+        batch_size: NonZeroUsize,
+        /// Delay until the backend's earliest known expiry, when known.
+        retry_after: Option<Delay>,
     },
     /// Native failure prevented work; no automatic retry follows.
     Backend {
@@ -266,12 +290,23 @@ where
                     BatchDecisionView::Denied {
                         index,
                         batch_size,
-                        denial,
+                        denial: Denial::QuotaExceeded(denial),
                     } => {
                         return RunResult::Rejected {
                             index,
                             batch_size,
                             denial,
+                        };
+                    }
+                    BatchDecisionView::Denied {
+                        index,
+                        batch_size,
+                        denial: Denial::StorageCapacity { retry_after },
+                    } => {
+                        return RunResult::StorageCapacity {
+                            index,
+                            batch_size,
+                            retry_after,
                         };
                     }
                     BatchDecisionView::Allowed { allowances } => Admission::Allowed {
