@@ -134,34 +134,38 @@ fn preparation_errors_do_not_echo_request_values() {
 async fn outcomes_without_a_head_show_no_request_values() {
     let silent = Peer::start([Step::Read, Step::Hold]).await;
     let expired = marked(&silent.client()).prepare().unwrap();
-    let not_started = expired.send(after(Duration::ZERO), limit(64)).await;
+    let not_started =
+        batter_outbound_http::low_level::send(expired, after(Duration::ZERO), limit(64)).await;
     assert_eq!(not_started.label(), "not_started.deadline");
     assert_debug_hidden(&not_started);
 
     let refusing = RefusingPort::bind().await;
-    let not_dispatched = marked(&refusing.client())
-        .prepare()
-        .unwrap()
-        .send(after(Duration::from_secs(2)), limit(64))
-        .await;
+    let not_dispatched = batter_outbound_http::low_level::send(
+        marked(&refusing.client()).prepare().unwrap(),
+        after(Duration::from_secs(2)),
+        limit(64),
+    )
+    .await;
     assert_eq!(not_dispatched.label(), "not_dispatched.connect_failed");
     assert_debug_hidden(&not_dispatched);
 
-    let deadline = marked(&silent.client())
-        .prepare()
-        .unwrap()
-        .send(after(millis(400)), limit(64))
-        .await;
+    let deadline = batter_outbound_http::low_level::send(
+        marked(&silent.client()).prepare().unwrap(),
+        after(millis(400)),
+        limit(64),
+    )
+    .await;
     assert_eq!(deadline.label(), "unknown.deadline");
     assert_debug_hidden(&deadline);
     assert_request_carried_markers(&silent).await;
 
     let closing = Peer::start([Step::Read]).await;
-    let transport = marked(&closing.client())
-        .prepare()
-        .unwrap()
-        .send(after(Duration::from_secs(2)), limit(64))
-        .await;
+    let transport = batter_outbound_http::low_level::send(
+        marked(&closing.client()).prepare().unwrap(),
+        after(Duration::from_secs(2)),
+        limit(64),
+    )
+    .await;
     assert_eq!(transport.label(), "unknown.transport");
     assert_debug_hidden(&transport);
     assert_request_carried_markers(&closing).await;
@@ -174,30 +178,30 @@ async fn decided_outcomes_show_no_application_request_or_received_values() {
         "HTTP/1.1 200 OK\r\nx-echo: {RESPONSE}\r\ncontent-length: {length}\r\n\r\n{RESPONSE}"
     );
     let peer = Peer::start([Step::Read, write(reply)]).await;
-    let handed = marked(&peer.client())
-        .prepare()
-        .unwrap()
-        .send_decided(after(Duration::from_secs(2)), limit(64), async |_| {
-            Verdict::<_, &str>::Allow(GRANT)
-        })
-        .await;
+    let handed = batter_outbound_http::low_level::send_decided(
+        marked(&peer.client()).prepare().unwrap(),
+        after(Duration::from_secs(2)),
+        limit(64),
+        async |_| Verdict::<_, &str>::Allow(GRANT),
+    )
+    .await;
     assert_eq!(handed.label(), "handed.responded");
     assert_debug_hidden(&handed);
     let DecidedExchange::Handed(grant, Handed::Responded(response)) = &handed else {
         panic!("{handed:?}");
     };
     assert_eq!(*grant, GRANT);
-    assert_eq!(response.body().complete().unwrap(), RESPONSE);
+    assert_eq!(response.body(), RESPONSE);
     assert_request_carried_markers(&peer).await;
 
     let silent = Peer::start([Step::Read, Step::Hold]).await;
-    let refused = marked(&silent.client())
-        .prepare()
-        .unwrap()
-        .send_decided(after(Duration::from_secs(2)), limit(64), async |_| {
-            Verdict::<&str, _>::Refuse(REFUSAL)
-        })
-        .await;
+    let refused = batter_outbound_http::low_level::send_decided(
+        marked(&silent.client()).prepare().unwrap(),
+        after(Duration::from_secs(2)),
+        limit(64),
+        async |_| Verdict::<&str, _>::Refuse(REFUSAL),
+    )
+    .await;
     assert!(matches!(refused, DecidedExchange::Refused(REFUSAL, _)));
     assert_debug_hidden(&refused);
     assert_debug_hidden(&Verdict::<&str, &str>::Allow(GRANT));
@@ -229,25 +233,33 @@ async fn responded_outcomes_show_no_received_values() {
     ];
     for (script, bytes, label) in cases {
         let peer = Peer::start([Step::Read, write(script)]).await;
-        let outcome = marked(&peer.client())
-            .prepare()
-            .unwrap()
-            .send(after(Duration::from_secs(2)), limit(bytes))
-            .await;
+        let outcome = batter_outbound_http::low_level::send(
+            marked(&peer.client()).prepare().unwrap(),
+            after(Duration::from_secs(2)),
+            limit(bytes),
+        )
+        .await;
         assert_eq!(outcome.label(), label);
         assert_debug_hidden(&outcome);
-        let Exchange::Responded(response) = &outcome else {
-            panic!("{outcome:?}");
-        };
-        assert_debug_hidden(response);
-        assert_debug_hidden(response.body());
-        assert_debug_hidden(response.headers());
-        assert_eq!(
-            response.headers()[HeaderName::from_static("x-echo")],
-            RESPONSE
-        );
-        if let Some(bytes) = response.body().complete() {
-            assert_eq!(bytes, RESPONSE);
+        match &outcome {
+            Exchange::Responded(response) => {
+                assert_debug_hidden(response);
+                assert_debug_hidden(response.headers());
+                assert_eq!(
+                    response.headers()[HeaderName::from_static("x-echo")],
+                    RESPONSE
+                );
+                assert_eq!(response.body(), RESPONSE);
+            }
+            Exchange::PartialResponse(partial) => {
+                assert_debug_hidden(partial);
+                assert_debug_hidden(partial.headers());
+                assert_eq!(
+                    partial.headers()[HeaderName::from_static("x-echo")],
+                    RESPONSE
+                );
+            }
+            other => panic!("{other:?}"),
         }
         assert_request_carried_markers(&peer).await;
     }

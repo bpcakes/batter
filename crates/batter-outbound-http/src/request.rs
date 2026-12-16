@@ -1,10 +1,4 @@
-use crate::{
-    client::Client,
-    decided::{DecidedExchange, Verdict},
-    exchange::{Exchange, StartRefusal},
-    limits::ResponseLimit,
-    send,
-};
+use crate::client::Client;
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method,
@@ -15,7 +9,6 @@ use http::{
 };
 use http_body_util::Full;
 use std::fmt;
-use tokio::time::Instant;
 use url::Url;
 
 fn reserved(name: &HeaderName) -> bool {
@@ -219,7 +212,8 @@ impl fmt::Debug for RequestDraft {
 }
 
 /// Validated single-use request (not `Clone`; re-prepare to retry). `Debug` redacts all
-/// request contents.
+/// request contents. Send with [`Self::send_in`] / [`Self::send_decided_in`] (`operation`
+/// feature) or [`crate::low_level::send`] / [`crate::low_level::send_decided`].
 ///
 /// ```compile_fail,E0599
 /// # use batter_outbound_http::PreparedRequest;
@@ -229,105 +223,27 @@ impl fmt::Debug for RequestDraft {
 /// ```
 ///
 /// ```compile_fail,E0382
-/// # use batter_outbound_http::{PreparedRequest, ResponseLimit};
+/// # use batter_outbound_http::{PreparedRequest, ResponseLimit, low_level};
 /// async fn twice(request: PreparedRequest, deadline: tokio::time::Instant, limit: ResponseLimit) {
-///     let _first = request.send(deadline, limit).await;
-///     let _second = request.send(deadline, limit).await;
+///     let _first = low_level::send(request, deadline, limit).await;
+///     let _second = low_level::send(request, deadline, limit).await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use batter_outbound_http::{PreparedRequest, ResponseLimit};
+/// async fn cannot_strip_cancellation_via_method(
+///     request: PreparedRequest,
+///     deadline: tokio::time::Instant,
+///     limit: ResponseLimit,
+/// ) {
+///     let _ = request.send(deadline, limit).await;
 /// }
 /// ```
 #[must_use = "a prepared request sends nothing until it is sent"]
 pub struct PreparedRequest {
     pub(crate) client: Client,
     pub(crate) request: http::Request<Full<Bytes>>,
-}
-
-impl PreparedRequest {
-    /// Send the request once on a fresh connection, finishing at least [`crate::RESERVE`] before
-    /// `deadline` (requires Tokio with time enabled). Refuses to start below `RESERVE +`
-    /// `MINIMUM_ATTEMPT`; dropping after handoff must be treated as [`Exchange::Unknown`].
-    pub async fn send(self, deadline: Instant, limit: ResponseLimit) -> Exchange {
-        send::run(
-            self.client,
-            self.request,
-            deadline,
-            limit,
-            std::future::pending(),
-            || false,
-        )
-        .await
-    }
-
-    /// Like [`PreparedRequest::send`], invoking `decide` inside the exchange after setup and
-    /// immediately before handoff with `deadline` minus [`crate::RESERVE`]. Stops yield
-    /// [`DecidedExchange::NotAsked`] or [`DecidedExchange::Undecided`]; dropping this future
-    /// forfeits the outcome (treat as possibly handed off), and panics in `decide` propagate.
-    ///
-    /// ```no_run
-    /// use batter_outbound_http::{
-    ///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
-    ///     http::Method,
-    /// };
-    /// use std::time::Duration;
-    /// use tokio::time::Instant;
-    ///
-    /// /// The application's own last check, bounded by the exchange deadline.
-    /// async fn still_authorized(_until: Instant) -> bool {
-    ///     true
-    /// }
-    ///
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let client = Client::new(
-    ///     Origin::https("https://provider.example")?,
-    ///     ConnectTimeout::new(Duration::from_secs(5))?,
-    /// )?;
-    /// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
-    /// let deadline = Instant::now() + Duration::from_secs(10);
-    /// let limit = ResponseLimit::new(16 * 1024)?;
-    /// let outcome = request
-    ///     .send_decided(deadline, limit, async |exchange_deadline| {
-    ///         if still_authorized(exchange_deadline).await {
-    ///             Verdict::Allow("authorized")
-    ///         } else {
-    ///             Verdict::Refuse("revoked")
-    ///         }
-    ///     })
-    ///     .await;
-    /// match outcome {
-    ///     // Nothing of this attempt was handed off.
-    ///     DecidedExchange::NotAsked(_) | DecidedExchange::Undecided(_) => {}
-    ///     DecidedExchange::Refused(_why, _) => {}
-    ///     DecidedExchange::AllowedUnsent(_grant, _unsent) => {}
-    ///     // Handed off: keep the dispatch fence, reconcile `Unknown`, and read
-    ///     // `Responded` as the provider documents it.
-    ///     DecidedExchange::Handed(_grant, Handed::Unknown(_)) => {}
-    ///     DecidedExchange::Handed(_grant, Handed::Responded(_response)) => {}
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn send_decided<A, R>(
-        self,
-        deadline: Instant,
-        limit: ResponseLimit,
-        decide: impl AsyncFnOnce(Instant) -> Verdict<A, R>,
-    ) -> DecidedExchange<A, R> {
-        send::decided::run(
-            self.client,
-            self.request,
-            deadline,
-            limit,
-            std::future::pending(),
-            || false,
-            move |exchange_deadline| {
-                if Instant::now() >= exchange_deadline {
-                    Err(StartRefusal::DeadlineTooClose)
-                } else {
-                    Ok(((), decide(exchange_deadline)))
-                }
-            },
-        )
-        .await
-    }
 }
 
 impl fmt::Debug for PreparedRequest {

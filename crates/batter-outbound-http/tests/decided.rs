@@ -97,9 +97,13 @@ async fn entry_refusal_never_invokes_the_decision() {
     let window = RESERVE + MINIMUM_ATTEMPT - millis(5);
     for deadline in [passed, after(window)] {
         let invoked = AtomicBool::new(false);
-        let outcome = effect(&peer.client())
-            .send_decided(deadline, limit(1024), recorded(&invoked))
-            .await;
+        let outcome = batter_outbound_http::low_level::send_decided(
+            effect(&peer.client()),
+            deadline,
+            limit(1024),
+            recorded(&invoked),
+        )
+        .await;
         assert!(
             matches!(&outcome, DecidedExchange::NotAsked(NotAsked::NotStarted(refusal)) if refusal.reason() == StartRefusal::DeadlineTooClose),
             "{outcome:?}"
@@ -115,13 +119,13 @@ async fn entry_refusal_never_invokes_the_decision() {
 async fn a_refused_connection_never_invokes_the_decision() {
     let mut refusing = RefusingPort::bind().await;
     let invoked = AtomicBool::new(false);
-    let outcome = effect(&refusing.client())
-        .send_decided(
-            after(Duration::from_secs(2)),
-            limit(1024),
-            recorded(&invoked),
-        )
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        effect(&refusing.client()),
+        after(Duration::from_secs(2)),
+        limit(1024),
+        recorded(&invoked),
+    )
+    .await;
     assert!(
         matches!(&outcome, DecidedExchange::NotAsked(NotAsked::NotDispatched(failure)) if failure.failure() == ConnectFailure::Failed),
         "{outcome:?}"
@@ -138,13 +142,13 @@ async fn a_refused_connection_never_invokes_the_decision() {
 async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let invoked = AtomicBool::new(false);
-    let outcome = effect(&peer.tls_client(millis(300)))
-        .send_decided(
-            after(Duration::from_secs(3)),
-            limit(1024),
-            recorded(&invoked),
-        )
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        effect(&peer.tls_client(millis(300))),
+        after(Duration::from_secs(3)),
+        limit(1024),
+        recorded(&invoked),
+    )
+    .await;
     assert!(
         matches!(&outcome, DecidedExchange::NotAsked(NotAsked::NotDispatched(failure)) if failure.failure() == ConnectFailure::TimedOut),
         "{outcome:?}"
@@ -163,9 +167,13 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let request = effect(&peer.tls_client(Duration::from_secs(10)));
     let deadline = after(millis(600));
-    let outcome = request
-        .send_decided(deadline, limit(1024), recorded(&invoked))
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        request,
+        deadline,
+        limit(1024),
+        recorded(&invoked),
+    )
+    .await;
     assert_eq!(outcome.label(), "not_asked.deadline", "{outcome:?}");
     assert!(
         !invoked.load(Ordering::SeqCst),
@@ -182,7 +190,12 @@ async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
     let invoked = AtomicBool::new(false);
     let request = effect(&peer.tls_client(Duration::from_secs(10)));
     let deadline = after(millis(600));
-    let exchange = request.send_decided(deadline, limit(1024), recorded(&invoked));
+    let exchange = batter_outbound_http::low_level::send_decided(
+        request,
+        deadline,
+        limit(1024),
+        recorded(&invoked),
+    );
     let mut exchange = pin!(exchange);
     let mut poll_starved = |cx: &mut std::task::Context<'_>| {
         while let Poll::Ready(unit) = coop::poll_proceed(cx) {
@@ -208,13 +221,17 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let request = effect(&peer.client());
     let deadline = after(Duration::from_secs(2));
-    let outcome = request
-        .send_decided(deadline, limit(1024), async |exchange_deadline| {
+    let outcome = batter_outbound_http::low_level::send_decided(
+        request,
+        deadline,
+        limit(1024),
+        async |exchange_deadline| {
             peer.wait_connections(1).await;
             tokio::time::sleep(millis(50)).await;
             Verdict::<_, ()>::Allow((exchange_deadline, peer.received()))
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(outcome.label(), "handed.responded", "{outcome:?}");
     assert!(!outcome.proves_unsent());
     let DecidedExchange::Handed((exchange_deadline, received), Handed::Responded(response)) =
@@ -225,7 +242,7 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     assert_eq!(exchange_deadline, deadline - RESERVE);
     assert_eq!(received, 0, "request bytes arrived while the decision ran");
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.body().complete().unwrap(), "origin");
+    assert_eq!(response.body(), "origin");
     let request = peer.single_request().await;
     assert_eq!(request.request_line(), "POST /v1/effects HTTP/1.1");
     assert_eq!(request.body(), br#"{"effect":"example"}"#);
@@ -235,17 +252,19 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
 async fn an_allowed_request_keeps_the_callers_response_limit() {
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let request = effect(&peer.client());
-    let outcome = request
-        .send_decided(after(Duration::from_secs(2)), limit(4), async |_| {
-            Verdict::<_, ()>::Allow("grant")
-        })
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        request,
+        after(Duration::from_secs(2)),
+        limit(4),
+        async |_| Verdict::<_, ()>::Allow("grant"),
+    )
+    .await;
     assert_eq!(
         outcome.label(),
         "handed.responded.body_too_large",
         "{outcome:?}"
     );
-    let DecidedExchange::Handed("grant", Handed::Responded(response)) = &outcome else {
+    let DecidedExchange::Handed("grant", Handed::PartialResponse(response)) = &outcome else {
         unreachable!("checked by the label");
     };
     assert_eq!(response.status(), StatusCode::OK);
@@ -256,11 +275,13 @@ async fn an_allowed_request_keeps_the_callers_response_limit() {
 #[tokio::test]
 async fn a_refusal_sends_no_request() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
-    let outcome = effect(&peer.client())
-        .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
-            Verdict::<(), _>::Refuse("revoked")
-        })
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        effect(&peer.client()),
+        after(Duration::from_secs(2)),
+        limit(1024),
+        async |_| Verdict::<(), _>::Refuse("revoked"),
+    )
+    .await;
     assert!(
         matches!(outcome, DecidedExchange::Refused("revoked", _)),
         "{outcome:?}"
@@ -275,11 +296,13 @@ async fn an_allowed_request_without_a_reply_is_handed_and_unknown() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
     let request = effect(&peer.client());
     let deadline = after(millis(600));
-    let outcome = request
-        .send_decided(deadline, limit(1024), async |_| {
-            Verdict::<_, ()>::Allow("grant")
-        })
-        .await;
+    let outcome = batter_outbound_http::low_level::send_decided(
+        request,
+        deadline,
+        limit(1024),
+        async |_| Verdict::<_, ()>::Allow("grant"),
+    )
+    .await;
     assert!(
         matches!(
             outcome,
@@ -299,12 +322,16 @@ async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
     let deadline = after(millis(600));
     let alive = Arc::new(AtomicBool::new(true));
     let decision = alive.clone();
-    let outcome = request
-        .send_decided(deadline, limit(1024), async move |_| {
+    let outcome = batter_outbound_http::low_level::send_decided(
+        request,
+        deadline,
+        limit(1024),
+        async move |_| {
             let _alive = Alive(decision);
             pending::<Verdict<(), ()>>().await
-        })
-        .await;
+        },
+    )
+    .await;
     assert!(
         matches!(&outcome, DecidedExchange::Undecided(undecided) if undecided.reason() == StartRefusal::DeadlineTooClose),
         "{outcome:?}"
@@ -349,12 +376,16 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
     for ending in [Ending::Close, Ending::Unsolicited] {
         for _ in 0..20 {
             let peer = Peer::start(ending.script()).await;
-            let outcome = effect(&peer.client())
-                .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
+            let outcome = batter_outbound_http::low_level::send_decided(
+                effect(&peer.client()),
+                after(Duration::from_secs(2)),
+                limit(1024),
+                async |_| {
                     peer.wait_writes(1).await;
                     Verdict::<_, ()>::Allow("grant")
-                })
-                .await;
+                },
+            )
+            .await;
             if outcome.proves_unsent() {
                 assert!(
                     matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
@@ -376,13 +407,13 @@ async fn a_panicking_decision_propagates_from_a_spawned_exchange() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
     let request = effect(&peer.client());
     let exchange = tokio::spawn(async move {
-        request
-            .send_decided(
-                after(Duration::from_secs(2)),
-                limit(1024),
-                async |_| -> Verdict<(), ()> { panic!("the decision failed") },
-            )
-            .await
+        batter_outbound_http::low_level::send_decided(
+            request,
+            after(Duration::from_secs(2)),
+            limit(1024),
+            async |_| -> Verdict<(), ()> { panic!("the decision failed") },
+        )
+        .await
     });
     let failure = exchange.await.expect_err("the decision panic was absorbed");
     assert!(failure.is_panic(), "{failure:?}");

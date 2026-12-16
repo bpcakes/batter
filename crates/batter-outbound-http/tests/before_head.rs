@@ -26,7 +26,7 @@ fn effect(client: &Client) -> PreparedRequest {
 }
 
 async fn send(prepared: PreparedRequest, deadline: Instant) -> Exchange {
-    prepared.send(deadline, limit(1024)).await
+    batter_outbound_http::low_level::send(prepared, deadline, limit(1024)).await
 }
 
 #[tokio::test]

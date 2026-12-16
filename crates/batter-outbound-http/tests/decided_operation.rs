@@ -65,7 +65,7 @@ async fn the_decision_context_ends_at_the_exchange_deadline_under_the_callers_ca
     };
     assert_eq!(deadline, operation.context().deadline() - RESERVE);
     assert_eq!(check, Ok(()));
-    assert_eq!(response.body().complete().unwrap(), "ok");
+    assert_eq!(response.body(), "ok");
     peer.single_request().await;
 }
 
@@ -108,7 +108,7 @@ async fn the_context_form_keeps_the_callers_response_limit() {
         "handed.responded.body_too_large",
         "{outcome:?}"
     );
-    let DecidedExchange::Handed("grant", Handed::Responded(response)) = &outcome else {
+    let DecidedExchange::Handed("grant", Handed::PartialResponse(response)) = &outcome else {
         unreachable!("checked by the label");
     };
     assert_eq!(response.status(), StatusCode::OK);

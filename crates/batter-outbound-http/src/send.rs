@@ -2,8 +2,8 @@ use crate::{
     client::Client,
     decided::{Handed, NotAsked},
     exchange::{
-        Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response,
-        StartRefusal, UnknownReason,
+        BodyFailure, ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted,
+        PartialResponse, Response, StartRefusal, UnknownReason,
     },
     limits::ResponseLimit,
     transport::{self, Gate, Io},
@@ -198,6 +198,7 @@ where
     let mut driver = Driver::Running(connection);
     match conclude(pending, &mut driver, limit, timer, cancelled).await {
         Handed::Unknown(reason) => Exchange::Unknown(reason),
+        Handed::PartialResponse(partial) => Exchange::PartialResponse(partial),
         Handed::Responded(response) => Exchange::Responded(response),
     }
 }
@@ -225,12 +226,18 @@ where
     };
     let status = response.status();
     let headers = sensitive(response.headers());
-    let body = read_body(response.into_body(), limit, timer, cancelled, driver).await;
-    Handed::Responded(Response {
-        status,
-        headers,
-        body,
-    })
+    match read_body(response.into_body(), limit, timer, cancelled, driver).await {
+        Ok(body) => Handed::Responded(Response {
+            status,
+            headers,
+            body,
+        }),
+        Err(failure) => Handed::PartialResponse(PartialResponse {
+            status,
+            headers,
+            failure,
+        }),
+    }
 }
 
 fn not_started(reason: StartRefusal) -> Exchange {
@@ -284,12 +291,12 @@ async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
     driver: &mut Driver<D>,
-) -> Body {
+) -> Result<Bytes, IncompleteBody> {
     use hyper::body::Body as _;
     let limit = limit.bytes();
     let declared = body.size_hint().exact();
     if declared.is_some_and(|length| length > limit as u64) {
-        return Body::TooLarge;
+        return Err(IncompleteBody::TooLarge);
     }
     let capacity = declared.map_or(0, |length| (length as usize).min(PREALLOCATE_MAX));
     let mut buffer = ZeroizingBuffer::with_capacity(capacity);
@@ -300,14 +307,14 @@ async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
                 Some(Ok(frame)) => {
                     let Ok(chunk) = frame.into_data() else { continue };
                     if buffer.append(&chunk, limit).is_err() {
-                        return Body::TooLarge;
+                        return Err(IncompleteBody::TooLarge);
                     }
                 }
-                None => return Body::Complete(buffer.into_bytes()),
-                Some(Err(_)) => return Body::Failed(BodyFailure::Transport),
+                None => return Ok(buffer.into_bytes()),
+                Some(Err(_)) => return Err(IncompleteBody::Failed(BodyFailure::Transport)),
             },
-            () = &mut cancelled => return Body::Failed(BodyFailure::Cancelled),
-            () = &mut timer => return Body::Failed(BodyFailure::Deadline),
+            () = &mut cancelled => return Err(IncompleteBody::Failed(BodyFailure::Cancelled)),
+            () = &mut timer => return Err(IncompleteBody::Failed(BodyFailure::Deadline)),
         }
     }
 }
