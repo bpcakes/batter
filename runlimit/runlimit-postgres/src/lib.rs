@@ -16,8 +16,8 @@ pub mod attempts;
 mod base;
 mod gcra;
 pub use gcra::{
-    CREATE_RUNLIMIT_GCRA_SQL, GCRA_MIGRATOR, INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL,
-    PostgresGcraLimiter,
+    ADMIT_RUNLIMIT_GCRA_SQL, CREATE_RUNLIMIT_GCRA_SQL, GCRA_MIGRATOR,
+    INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL, PostgresGcraLimiter,
 };
 mod config;
 mod errors;

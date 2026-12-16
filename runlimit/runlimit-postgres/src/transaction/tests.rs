@@ -363,3 +363,20 @@ async fn lock_timeout_preserves_native_source_and_reusable_connection() {
     assert!(!maint_stmt_err.may_have_removed_rows());
     assert_eq!(source_sqlstate(&maint_stmt_err), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn expired_preflight_does_not_poll_a_ready_admission_query() {
+    let expired = Instant::now();
+    let result = before_commit::<Check, ()>(expired, CheckPhase::PreflightingCounters, async {
+        panic!("expired admission reached the database");
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(ConnectionOutcome::MustClose(
+            CheckError::TimedOutBeforeCommit {
+                phase: CheckPhase::PreflightingCounters
+            }
+        ))
+    ));
+}

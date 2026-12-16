@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 /// Pool enforcing an immutable `PgSessionProfile` across connect, idle-release, and acquire
 /// hooks. Requires direct connections or session pooling (not transaction/statement pooling).
-/// Construct via [`crate::pool_in`] or [`crate::low_level`].
+/// Atomic runners return only confirmed commits to these hooks. Failed cleanup closes the session.
 #[derive(Clone)]
 pub struct PgProfiledPool {
     pool: PgPool,

@@ -5,7 +5,8 @@
 mod inventory;
 
 use batter_sqlx::verification::{
-    FragmentObjectPolicy, GrantFragment, ManifestError, ObjectPrivilege,
+    DeclarationPurpose, FragmentObjectPolicy, GrantFragment, ManifestError, ObjectPrivilege,
+    RoutineGrantSpec, RoutineSignature, RoutineType,
 };
 use std::collections::BTreeSet;
 
@@ -55,6 +56,9 @@ pub fn grant_fragment(
     }
     let mut fragment = policy.declare_schema(GrantFragment::new())?;
     for operation in operations {
+        if operation == RunlimitOperation::GcraAdmission {
+            fragment = fragment.with_routine(gcra_admission(policy)?)?;
+        }
         for requirement in inventory::requirements(operation) {
             fragment = policy.declare_relations(
                 fragment,
@@ -79,4 +83,27 @@ pub fn grant_fragment(
         }
     }
     Ok(fragment)
+}
+
+fn gcra_admission(policy: &FragmentObjectPolicy) -> Result<RoutineGrantSpec, ManifestError> {
+    let keys = RoutineType::array("pg_catalog", "bytea")?;
+    let values = RoutineType::array("pg_catalog", "int8")?;
+    let signature = RoutineSignature::new(
+        policy.schema().as_str(),
+        "runlimit_gcra_admit",
+        [
+            keys.clone(),
+            keys,
+            values.clone(),
+            values.clone(),
+            values.clone(),
+            values,
+            RoutineType::new("pg_catalog", "int8")?,
+        ],
+    )?;
+    RoutineGrantSpec::new(
+        signature,
+        [ObjectPrivilege::Execute],
+        DeclarationPurpose::RequiredAndProvisioned,
+    )
 }

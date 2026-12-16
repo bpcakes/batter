@@ -42,8 +42,7 @@ SELECT
 FROM checked
 ";
 
-    /// Refreshes the transaction's statement and lock timeouts before each
-    /// later statement and the commit.
+    // Multi-statement operations need fresh budgets before each phase.
     SET_LOCAL_TIMEOUTS_SQL = r"
 SELECT
     pg_catalog.set_config('statement_timeout', $1, true),

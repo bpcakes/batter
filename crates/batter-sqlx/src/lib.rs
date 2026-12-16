@@ -89,7 +89,7 @@ pub(crate) fn acquire(
     Box::pin(pool.acquire())
 }
 
-/// Checked-out connection retired on drop unless [`Self::with_connection`] proves it idle.
+/// Retired on drop unless proven idle or released by a profiled atomic runner after commit.
 /// Keep inside the bounded operation future; [`Self::with_retiring_connection`] always
 /// retires it, and upstream SQLx may still replay outside transactions on `26000`/`0A000`.
 ///

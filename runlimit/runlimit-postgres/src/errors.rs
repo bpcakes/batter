@@ -49,7 +49,7 @@ pub enum CheckPhase {
     AcquiringCounterRowLocks,
     /// Locking the capacity-ledger shards of keys that need a new row.
     AcquiringCapacityShardLocks,
-    /// Sampling database time and finding the first quota denial.
+    /// Sampling time and finding the first denial, or the entire GCRA admission call.
     PreflightingCounters,
     /// Inserting or updating the allowed counters.
     UpdatingCounters,
