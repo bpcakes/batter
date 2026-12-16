@@ -181,26 +181,28 @@ impl<'a> ProjectPaths<'a> {
                 relative.display()
             );
             hash.update(b"directory");
+            let git_marker = crate::git::git_marker_id(self.root, relative)?;
+            if git_marker.is_some() {
+                nested_repositories.insert(relative.to_path_buf());
+            }
             let mut children = Vec::new();
             for item in fs::read_dir(&full)? {
-                ensure!(
-                    children.len() < budget.remaining_entries,
-                    "schema input entry count exceeds budget"
-                );
                 let entry = item?;
                 let name = entry
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("non-UTF-8 input path"))?;
                 // Repository metadata is not schema input; the directory is labelled as nested.
-                if name != ".git" {
-                    children.push(name);
+                if is_git_marker(&full, &name, git_marker)? {
+                    continue;
                 }
+                ensure!(
+                    children.len() < budget.remaining_entries,
+                    "schema input entry count exceeds budget"
+                );
+                children.push(name);
             }
             children.sort();
-            if crate::git::contains_git_marker(self.root, relative)? {
-                nested_repositories.insert(relative.to_path_buf());
-            }
             hash.update((children.len() as u64).to_le_bytes());
             for child in children {
                 self.hash_entry(
@@ -258,6 +260,16 @@ fn existing_id(root: &Path, relative: &Path) -> Result<Option<FileId>> {
             Err(error).with_context(|| format!("checking schema index path {}", relative.display()))
         }
     }
+}
+
+fn is_git_marker(dir: &Path, name: &str, marker: Option<FileId>) -> Result<bool> {
+    let Some(marker) = marker else {
+        return Ok(false);
+    };
+    if !name.eq_ignore_ascii_case(".git") {
+        return Ok(false);
+    }
+    Ok(FileId::from_metadata(&fs::symlink_metadata(dir.join(name))?) == marker)
 }
 
 pub(super) fn normalize_relative(path: &Path) -> Result<PathBuf> {

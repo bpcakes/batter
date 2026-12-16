@@ -7,11 +7,9 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 fn write_json(path: &Path, value: &Value) {
     fs::write(path, value.to_string()).unwrap();
@@ -107,12 +105,10 @@ fn minimal_project() -> TempDir {
         }),
     );
     fs::write(root.join("setup.sh"), "#!/bin/sh\n/bin/cat pg.json\n").unwrap();
-    #[cfg(unix)]
     fs::set_permissions(root.join("setup.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     temp
 }
 
-#[cfg(unix)]
 #[test]
 fn output_commands_flush_and_reserved_identifiers_link_managed_sources() {
     let temp = minimal_project();
@@ -218,7 +214,6 @@ fn output_commands_flush_and_reserved_identifiers_link_managed_sources() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn refresh_with_empty_env_is_fail_closed_and_sets_sqlx_offline() {
     let temp = minimal_project();

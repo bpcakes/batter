@@ -1,5 +1,4 @@
 //! Exercise the offline index and the consumer-owned setup boundary.
-#![cfg(unix)]
 
 #[path = "schema/git.rs"]
 mod git_revision;

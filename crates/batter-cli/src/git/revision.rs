@@ -110,7 +110,7 @@ fn has_nested_git_repo(root: &Path, watched: &WatchedPaths) -> Result<bool> {
             if ancestor.as_os_str().is_empty() || !checked.insert(ancestor) {
                 break;
             }
-            if contains_git_marker(root, ancestor)? {
+            if git_marker_id(root, ancestor)?.is_some() {
                 return Ok(true);
             }
         }
@@ -118,11 +118,11 @@ fn has_nested_git_repo(root: &Path, watched: &WatchedPaths) -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn contains_git_marker(root: &Path, relative: &Path) -> Result<bool> {
+pub(crate) fn git_marker_id(root: &Path, relative: &Path) -> Result<Option<FileId>> {
     match fs::symlink_metadata(root.join(relative).join(".git")) {
-        Ok(_) => Ok(true),
+        Ok(metadata) => Ok(Some(FileId::from_metadata(&metadata))),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error)
             .with_context(|| format!("checking nested git repository at {}", relative.display())),
