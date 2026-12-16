@@ -49,7 +49,7 @@ async fn unapproved_owner_cannot_revive_a_stopped_process() {
     supervisor
         .register("short-lived", |startup| async { Ok(startup.abandon()) })
         .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     let status = pending.status();
     let report = pending.wait().await.unwrap();
     assert_eq!(report.cause, ShutdownCause::ComponentExit("short-lived"));
@@ -417,7 +417,7 @@ async fn dropping_unapproved_started_owner_requests_drain_before_driver_poll() {
         })
         .unwrap();
     let status = supervisor.status();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     let observer = pending.observer();
     assert_eq!(status.readiness(), Readiness::Starting);
 
@@ -540,4 +540,13 @@ async fn forced_cancellation_begins_when_the_drain_phase_ends() {
             assert_eq!(forced, stop);
         }
     }
+}
+
+#[tokio::test]
+async fn empty_supervisor_cannot_start_unapproved() {
+    let Err(error) = Supervisor::new(budget()).start_unapproved() else {
+        panic!("empty supervisor cannot become ready");
+    };
+    assert_eq!(error, batter_core::lifecycle::EmptySupervisorError);
+    let _: batter_core::BoxError = error.into();
 }

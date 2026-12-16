@@ -34,8 +34,8 @@ pub use capability::{
     ReadinessApproval, RunningComponent, ShutdownHandle, ShutdownSignal,
 };
 pub use driver::{
-    DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
-    SupervisorObserver, UnapprovedSupervisor, check_shutdown,
+    DriverOutcome, EmptySupervisorError, RunningSupervisor, SharedShutdownReport, ShutdownFailure,
+    ShutdownSuccess, SupervisorObserver, UnapprovedSupervisor, check_shutdown,
 };
 pub use process::{
     Fatal, ProcessAdmissionError, ProcessCapacity, ProcessHandle, ProcessReceipt, ProcessScope,
@@ -626,8 +626,12 @@ impl Supervisor {
         (report, self.coordinator)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.managed.is_empty() && self.components.is_empty() && self.process.is_none()
+    }
+
     fn start_driver(&self) -> Option<ShutdownCause> {
-        let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
+        let empty = self.is_empty();
         if empty {
             self.coordinator.shared.request();
         }

@@ -220,10 +220,15 @@ impl SupervisorObserver {
 /// # async fn example() -> Result<(), batter_core::BoxError> {
 /// let second = Duration::from_secs(1);
 /// let cleanup = CleanupBudget::new(second, second, second)?;
-/// let pending: UnapprovedSupervisor = Supervisor::new(ShutdownBudget::new(
+/// let mut supervisor = Supervisor::new(ShutdownBudget::new(
 ///     second, second, second, cleanup,
-/// )?)
-/// .start_unapproved();
+/// )?);
+/// supervisor.register("worker", |startup| async move {
+///     let running = startup.acknowledge_started();
+///     running.draining().await;
+///     Ok(running.stopped())
+/// })?;
+/// let pending: UnapprovedSupervisor = supervisor.start_unapproved()?;
 /// let running = pending.approve_readiness();
 /// running.shutdown_checked().await?;
 /// # Ok(()) }
@@ -410,6 +415,22 @@ impl RunningSupervisor {
     }
 }
 
+/// Returned by [`Supervisor::start_unapproved`] when no components or process capacity are
+/// registered, so the supervisor would immediately stop before readiness could be approved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmptySupervisorError;
+
+impl std::fmt::Display for EmptySupervisorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "cannot start an unapproved supervisor with no registered components or process capacity; \
+             register a component or use ShutdownHandle::new_with_readiness_approval",
+        )
+    }
+}
+
+impl std::error::Error for EmptySupervisorError {}
+
 impl Supervisor {
     /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved.
     /// Use [`Self::start_unapproved`] when readiness approval is deferred to a later check.
@@ -425,7 +446,18 @@ impl Supervisor {
 
     /// Start the supervisor driver on the current Tokio runtime with readiness still pending.
     /// Call [`UnapprovedSupervisor::approve_readiness`] once ready; dropping requests shutdown.
-    pub fn start_unapproved(self) -> UnapprovedSupervisor {
+    ///
+    /// # Errors
+    /// Returns [`EmptySupervisorError`] if no components or process capacity are registered,
+    /// because an empty supervisor stops immediately and could never become ready.
+    pub fn start_unapproved(self) -> Result<UnapprovedSupervisor, EmptySupervisorError> {
+        if self.is_empty() {
+            return Err(EmptySupervisorError);
+        }
+        Ok(self.start_unapproved_unchecked())
+    }
+
+    pub(crate) fn start_unapproved_unchecked(self) -> UnapprovedSupervisor {
         let handle = self.handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         UnapprovedSupervisor {
