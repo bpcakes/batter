@@ -8,8 +8,8 @@
 mod peer;
 
 use batter_outbound_http::{
-    Client, ConnectFailure, DecidedExchange, Handed, MINIMUM_ATTEMPT, NotAsked, PreparedRequest,
-    RESERVE, StartRefusal, UnknownReason, UnsentReason, Verdict,
+    Client, ConnectFailure, DecidedExchange, Handed, IncompleteBody, MINIMUM_ATTEMPT, NotAsked,
+    PreparedRequest, RESERVE, StartRefusal, UnknownReason, UnsentReason, Verdict,
     http::{Method, StatusCode},
 };
 use peer::{
@@ -261,13 +261,15 @@ async fn an_allowed_request_keeps_the_callers_response_limit() {
     .await;
     assert_eq!(
         outcome.label(),
-        "handed.responded.body_too_large",
+        "handed.partial_response.too_large",
         "{outcome:?}"
     );
+    assert!(!outcome.proves_unsent());
     let DecidedExchange::Handed("grant", Handed::PartialResponse(response)) = &outcome else {
         unreachable!("checked by the label");
     };
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.failure(), IncompleteBody::TooLarge);
     let request = peer.single_request().await;
     assert_eq!(request.request_line(), "POST /v1/effects HTTP/1.1");
 }

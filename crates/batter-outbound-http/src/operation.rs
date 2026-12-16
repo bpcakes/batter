@@ -10,9 +10,10 @@ use std::future::Future;
 use tokio::time::Instant;
 
 impl PreparedRequest {
-    /// Send the request once under `context`, finishing at least [`crate::RESERVE`] before its
-    /// deadline. Pass a work-phase context with reserved finalization to record the outcome;
-    /// cancellation before handoff returns [`crate::StartRefusal::Cancelled`].
+    /// Send once under `context` (aiming to finish [`crate::RESERVE`] before its deadline,
+    /// best-effort across blocking polls; pass a work-phase context with reserved finalization).
+    /// Refuses below `RESERVE + MINIMUM_ATTEMPT`; dropping after handoff forfeits evidence and
+    /// must be treated as [`Exchange::Unknown`].
     ///
     /// ```no_run
     /// use batter_outbound_http::{Client, ConnectTimeout, Origin, ResponseLimit, http::Method};
@@ -59,10 +60,10 @@ impl PreparedRequest {
         .await
     }
 
-    /// Like [`crate::low_level::send_decided`] under `context`'s deadline and cancellation,
-    /// invoking `decide` after setup with a child context expiring [`crate::RESERVE`] before
-    /// `context`. That child is cancelled right after handoff or return, before dropping the
-    /// decision future; pass a work-phase context with reserved finalization.
+    /// Send once under `context`, invoking `decide` after setup with a child context expiring
+    /// [`crate::RESERVE`] before `context` (best-effort across blocking polls; cancelled on return
+    /// before dropping `decide`). Stops yield `NotAsked` or `Undecided`; dropping this future
+    /// forfeits the outcome (treat as possibly handed off), and panics in `decide` propagate.
     ///
     /// ```no_run
     /// use batter_outbound_http::{

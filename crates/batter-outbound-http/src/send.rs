@@ -2,8 +2,8 @@ use crate::{
     client::Client,
     decided::{Handed, NotAsked},
     exchange::{
-        BodyFailure, ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted,
-        PartialResponse, Response, StartRefusal, UnknownReason,
+        ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted, PartialResponse,
+        Response, ResponseBody, StartRefusal, UnknownReason,
     },
     limits::ResponseLimit,
     transport::{self, Gate, Io},
@@ -230,7 +230,7 @@ where
         Ok(body) => Handed::Responded(Response {
             status,
             headers,
-            body,
+            body: ResponseBody::new(body),
         }),
         Err(failure) => Handed::PartialResponse(PartialResponse {
             status,
@@ -311,10 +311,10 @@ async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
                     }
                 }
                 None => return Ok(buffer.into_bytes()),
-                Some(Err(_)) => return Err(IncompleteBody::Failed(BodyFailure::Transport)),
+                Some(Err(_)) => return Err(IncompleteBody::Transport),
             },
-            () = &mut cancelled => return Err(IncompleteBody::Failed(BodyFailure::Cancelled)),
-            () = &mut timer => return Err(IncompleteBody::Failed(BodyFailure::Deadline)),
+            () = &mut cancelled => return Err(IncompleteBody::Cancelled),
+            () = &mut timer => return Err(IncompleteBody::Deadline),
         }
     }
 }

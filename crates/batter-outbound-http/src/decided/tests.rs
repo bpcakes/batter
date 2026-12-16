@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::ResponseBody;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ fn responded(body: Bytes) -> Handed {
     Handed::Responded(Response {
         status: StatusCode::OK,
         headers,
-        body,
+        body: ResponseBody::new(body),
     })
 }
 
@@ -57,18 +58,9 @@ fn every_outcome() -> Vec<DecidedExchange<String, String>> {
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Transport)),
         DecidedExchange::Handed(grant(), responded(Bytes::from(RECEIVED))),
         DecidedExchange::Handed(grant(), partial(IncompleteBody::TooLarge)),
-        DecidedExchange::Handed(
-            grant(),
-            partial(IncompleteBody::Failed(BodyFailure::Deadline)),
-        ),
-        DecidedExchange::Handed(
-            grant(),
-            partial(IncompleteBody::Failed(BodyFailure::Cancelled)),
-        ),
-        DecidedExchange::Handed(
-            grant(),
-            partial(IncompleteBody::Failed(BodyFailure::Transport)),
-        ),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Deadline)),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Cancelled)),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Transport)),
     ]
 }
 
@@ -92,10 +84,10 @@ fn eighteen_stable_labels_name_where_the_exchange_stopped() {
             "handed.unknown.cancelled",
             "handed.unknown.transport",
             "handed.responded",
-            "handed.responded.body_too_large",
-            "handed.responded.body_deadline",
-            "handed.responded.body_cancelled",
-            "handed.responded.body_transport",
+            "handed.partial_response.too_large",
+            "handed.partial_response.deadline",
+            "handed.partial_response.cancelled",
+            "handed.partial_response.transport",
         ],
         "label table changed"
     );

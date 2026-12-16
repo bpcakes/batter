@@ -7,7 +7,7 @@
 mod peer;
 
 use batter_outbound_http::{
-    BodyFailure, Exchange, IncompleteBody, PartialResponse, RESERVE, Response,
+    Exchange, IncompleteBody, PartialResponse, RESERVE, Response,
     http::{Method, StatusCode},
 };
 use peer::{Peer, Step, after, assert_within_reserve, limit, millis, write};
@@ -109,7 +109,8 @@ async fn complete_body_clones_and_slices_outlive_the_exchange() {
     let Exchange::Responded(response) = outcome else {
         unreachable!("checked by respond");
     };
-    let (_, _, bytes) = response.into_parts();
+    let (_, _, body) = response.into_parts();
+    let bytes = body.into_bytes();
     let clone = bytes.clone();
     let slice = bytes.slice(6..);
     drop(bytes);
@@ -148,14 +149,18 @@ async fn stalled_body_keeps_the_status_and_one_deadline_bounds_head_and_body() {
     ];
     let (outcome, deadline) = respond_by(script, millis(700)).await;
     assert_within_reserve(deadline, Instant::now());
-    assert_eq!(outcome.label(), "responded.body_deadline");
-    let response = partial(&outcome);
+    assert_eq!(outcome.label(), "partial_response.deadline");
+    let Exchange::PartialResponse(response) = outcome else {
+        panic!("expected partial response: {outcome:?}");
+    };
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.headers()["x-request-ref"], "ref-2");
-    assert_eq!(
-        response.failure(),
-        IncompleteBody::Failed(BodyFailure::Deadline)
-    );
+    assert_eq!(response.failure(), IncompleteBody::Deadline);
+    let (status, headers, failure) = response.into_parts();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(headers["x-request-ref"], "ref-2");
+    assert!(headers.values().all(|value| value.is_sensitive()));
+    assert_eq!(failure, IncompleteBody::Deadline);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -190,23 +195,17 @@ async fn short_body_then_close_is_a_transport_failure() {
         write("HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\npart"),
     ];
     let outcome = respond(script).await;
-    assert_eq!(outcome.label(), "responded.body_transport");
+    assert_eq!(outcome.label(), "partial_response.transport");
     let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.failure(),
-        IncompleteBody::Failed(BodyFailure::Transport)
-    );
+    assert_eq!(response.failure(), IncompleteBody::Transport);
 }
 
 #[tokio::test]
 async fn unterminated_chunked_body_then_close_is_a_transport_failure() {
     let outcome = respond(vec![Step::Read, write(chunked(&[b"part"]))]).await;
     let response = partial(&outcome);
-    assert_eq!(
-        response.failure(),
-        IncompleteBody::Failed(BodyFailure::Transport)
-    );
+    assert_eq!(response.failure(), IncompleteBody::Transport);
 }
 
 #[tokio::test]
@@ -221,7 +220,7 @@ async fn declared_length_above_the_limit_is_too_large_without_reading() {
     ];
     let (outcome, deadline) = respond_by(script, Duration::from_secs(3)).await;
     assert!(Instant::now() < deadline - RESERVE - Duration::from_secs(1));
-    assert_eq!(outcome.label(), "responded.body_too_large");
+    assert_eq!(outcome.label(), "partial_response.too_large");
     let response = partial(&outcome);
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.failure(), IncompleteBody::TooLarge);

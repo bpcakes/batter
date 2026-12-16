@@ -228,8 +228,8 @@ async fn responded_outcomes_show_no_received_values() {
     let short = format!("{head}{}", &RESPONSE[..length / 2]);
     let cases = [
         (whole.clone(), length, "responded"),
-        (whole, length - 1, "responded.body_too_large"),
-        (short, length, "responded.body_transport"),
+        (whole, length - 1, "partial_response.too_large"),
+        (short, length, "partial_response.transport"),
     ];
     for (script, bytes, label) in cases {
         let peer = Peer::start([Step::Read, write(script)]).await;
@@ -241,23 +241,30 @@ async fn responded_outcomes_show_no_received_values() {
         .await;
         assert_eq!(outcome.label(), label);
         assert_debug_hidden(&outcome);
-        match &outcome {
+        match outcome {
             Exchange::Responded(response) => {
-                assert_debug_hidden(response);
+                assert_debug_hidden(&response);
+                assert_debug_hidden(response.body());
                 assert_debug_hidden(response.headers());
                 assert_eq!(
                     response.headers()[HeaderName::from_static("x-echo")],
                     RESPONSE
                 );
                 assert_eq!(response.body(), RESPONSE);
+                let parts = response.into_parts();
+                assert_debug_hidden(&parts);
+                assert_debug_hidden(&parts.2);
+                assert_eq!(parts.2, RESPONSE);
             }
             Exchange::PartialResponse(partial) => {
-                assert_debug_hidden(partial);
+                assert_debug_hidden(&partial);
                 assert_debug_hidden(partial.headers());
                 assert_eq!(
                     partial.headers()[HeaderName::from_static("x-echo")],
                     RESPONSE
                 );
+                let parts = partial.into_parts();
+                assert_debug_hidden(&parts);
             }
             other => panic!("{other:?}"),
         }

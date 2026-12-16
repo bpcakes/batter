@@ -1,11 +1,10 @@
 use crate::exchange::{
-    BodyFailure, ConnectFailure, IncompleteBody, NotDispatched, NotStarted, PartialResponse,
-    Response, StartRefusal, UnknownReason,
+    ConnectFailure, IncompleteBody, NotDispatched, NotStarted, PartialResponse, Response,
+    StartRefusal, UnknownReason,
 };
 use std::fmt;
 
-/// Application decision returned to
-/// [`PreparedRequest::send_decided_in`](crate::PreparedRequest::send_decided_in) or
+/// Application decision returned to `PreparedRequest::send_decided_in` (`operation` feature) or
 /// [`crate::low_level::send_decided`] after connection setup. `Debug` shows only the variant name, never `A` or `R`.
 ///
 /// ```
@@ -190,10 +189,10 @@ impl<A, R> DecidedExchange<A, R> {
                 UnknownReason::Transport => "handed.unknown.transport",
             },
             Self::Handed(_, Handed::PartialResponse(partial)) => match partial.failure {
-                IncompleteBody::TooLarge => "handed.responded.body_too_large",
-                IncompleteBody::Failed(BodyFailure::Deadline) => "handed.responded.body_deadline",
-                IncompleteBody::Failed(BodyFailure::Cancelled) => "handed.responded.body_cancelled",
-                IncompleteBody::Failed(BodyFailure::Transport) => "handed.responded.body_transport",
+                IncompleteBody::TooLarge => "handed.partial_response.too_large",
+                IncompleteBody::Deadline => "handed.partial_response.deadline",
+                IncompleteBody::Cancelled => "handed.partial_response.cancelled",
+                IncompleteBody::Transport => "handed.partial_response.transport",
             },
             Self::Handed(_, Handed::Responded(_)) => "handed.responded",
         }
@@ -396,6 +395,13 @@ pub enum UnsentReason {
 /// }
 /// assert_eq!(record(&Handed::Unknown(UnknownReason::Deadline)), "stopped after handoff");
 /// ```
+/// ```compile_fail,E0308
+/// use batter_outbound_http::{Handed, PartialResponse};
+///
+/// fn cannot_treat_partial_as_handed_responded(partial: PartialResponse) -> Handed {
+///     Handed::Responded(partial)
+/// }
+/// ```
 #[derive(Debug)]
 pub enum Handed {
     /// The request may have reached the peer (or still arrive later), and no accepted response
@@ -404,7 +410,8 @@ pub enum Handed {
     /// A response head arrived, but reading the body stopped early or exceeded
     /// [`crate::ResponseLimit`].
     PartialResponse(PartialResponse),
-    /// A complete response head and body arrived within [`crate::ResponseLimit`].
+    /// A complete response head and body arrived within [`crate::ResponseLimit`]
+    /// (close-delimited bodies cannot detect truncation).
     Responded(Response),
 }
 

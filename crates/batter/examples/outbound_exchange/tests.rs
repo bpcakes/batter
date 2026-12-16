@@ -2,7 +2,7 @@ use super::*;
 use batter::outbound_http::{
     ConnectFailure, MINIMUM_ATTEMPT, RESERVE, StartRefusal, UnknownReason,
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::sync::oneshot;
 
 fn client(address: SocketAddr) -> Client {
     let timeout = ConnectTimeout::new(CONNECT_TIMEOUT).unwrap();
@@ -58,7 +58,7 @@ async fn a_receipt_status_without_a_usable_body_keeps_the_fence_held() {
         mutate(&client, &context),
     );
     let (exchange, fence) = sent.unwrap();
-    assert_eq!(exchange.label(), "responded.body_too_large");
+    assert_eq!(exchange.label(), "partial_response.too_large");
     let Exchange::PartialResponse(response) = &exchange else {
         panic!("{exchange:?}")
     };
@@ -165,14 +165,14 @@ async fn only_outcomes_that_prove_nothing_was_sent_release_the_fence() {
             .unwrap()
     };
     let limit = ResponseLimit::new(RESPONSE_LIMIT).unwrap();
-    let not_started =
-        batter::outbound_http::low_level::send(request(), Instant::now(), limit).await;
-    let not_dispatched = batter::outbound_http::low_level::send(
-        request(),
-        Instant::now() + Duration::from_secs(2),
-        limit,
-    )
-    .await;
+    let too_short = OperationOwner::new(Duration::from_millis(1))
+        .unwrap()
+        .into_context();
+    let not_started = request().send_in(&too_short, limit).await;
+    let enough = OperationOwner::new(Duration::from_secs(2))
+        .unwrap()
+        .into_context();
+    let not_dispatched = request().send_in(&enough, limit).await;
     assert_eq!(not_started.label(), "not_started.deadline");
     assert_eq!(not_dispatched.label(), "not_dispatched.connect_failed");
     for exchange in [

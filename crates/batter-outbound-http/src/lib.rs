@@ -1,16 +1,17 @@
 //! Send-once outbound HTTP/1.1 exchanges returning exhaustive local dispatch evidence over
-//! fresh TLS/TCP connections (no pools, redirects, proxies, or retries; requires Tokio with
-//! time enabled). Body buffers are zeroed on drop; replay and reconciliation stay caller-owned.
+//! fresh TLS/TCP connections (no pools, redirects, proxies, or retries; requires Tokio time).
+//! Prefer `PreparedRequest::send_in` / `send_decided_in` (`operation` feature) over [`low_level`].
 //!
 //! ```no_run
+//! # #[cfg(feature = "operation")]
+//! # async fn example(token: &str) -> Result<(), Box<dyn std::error::Error>> {
+//! use batter_core::operation::OperationOwner;
 //! use batter_outbound_http::{
 //!     Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
 //!     http::{HeaderName, HeaderValue, Method, StatusCode},
-//!     low_level,
 //! };
 //! use std::time::Duration;
 //!
-//! # async fn example(token: &str) -> Result<(), Box<dyn std::error::Error>> {
 //! let client = Client::new(
 //!     Origin::https("https://provider.example")?,
 //!     ConnectTimeout::new(Duration::from_secs(5))?,
@@ -20,8 +21,9 @@
 //!     .header(HeaderName::from_static("authorization"), HeaderValue::from_str(token)?)
 //!     .json(&serde_json::json!({ "effect": "example" }))
 //!     .prepare()?;
-//! let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-//! match low_level::send(request, deadline, ResponseLimit::new(64 * 1024)?).await {
+//! let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+//! let phases = context.reserve_finalization(Duration::from_millis(500))?;
+//! match request.send_in(phases.work(), ResponseLimit::new(64 * 1024)?).await {
 //!     // Provably unsent: the application may release its own dispatch fence.
 //!     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
 //!     // The provider may have acted, or the response body was incomplete: keep the fence.
@@ -29,7 +31,7 @@
 //!     // Complete response head and body; what status and body mean is provider policy.
 //!     Exchange::Responded(response) => match response.status() {
 //!         StatusCode::OK => {
-//!             let _bytes = response.body();
+//!             let _bytes = response.body().as_slice();
 //!         }
 //!         _ => {}
 //!     },
@@ -61,8 +63,8 @@ pub use decided::{
     AllowedUnsent, DecidedExchange, Handed, NotAsked, Refused, Undecided, UnsentReason, Verdict,
 };
 pub use exchange::{
-    BodyFailure, ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted,
-    PartialResponse, Response, StartRefusal, UnknownReason,
+    ConnectFailure, Exchange, IncompleteBody, NotDispatched, NotStarted, PartialResponse, Response,
+    ResponseBody, StartRefusal, UnknownReason,
 };
 pub use limits::{ConnectTimeout, LimitError, ResponseLimit};
 pub use origin::{Origin, OriginError};

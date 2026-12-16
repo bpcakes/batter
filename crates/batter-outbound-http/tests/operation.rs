@@ -9,7 +9,7 @@ mod peer;
 
 use batter_core::operation::{OperationOwner, RootDeadline};
 use batter_outbound_http::{
-    BodyFailure, Exchange, IncompleteBody, MINIMUM_ATTEMPT, PreparedRequest, RESERVE, StartRefusal,
+    Exchange, IncompleteBody, MINIMUM_ATTEMPT, PreparedRequest, RESERVE, StartRefusal,
     UnknownReason,
     http::{Method, StatusCode},
 };
@@ -115,15 +115,12 @@ async fn cancellation_while_the_body_stalls_keeps_the_status() {
         tokio::time::sleep(millis(300)).await;
         operation.cancel();
     });
-    assert_eq!(outcome.label(), "responded.body_cancelled");
+    assert_eq!(outcome.label(), "partial_response.cancelled");
     let Exchange::PartialResponse(response) = outcome else {
         panic!("{outcome:?}");
     };
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(
-        response.failure(),
-        IncompleteBody::Failed(BodyFailure::Cancelled)
-    );
+    assert_eq!(response.failure(), IncompleteBody::Cancelled);
     peer.single_request().await;
 }
 
@@ -199,7 +196,7 @@ async fn cancellation_ready_with_the_expired_timer_during_the_body_is_reported()
     tokio::time::sleep_until(exchange_deadline + millis(20)).await;
     operation.cancel();
     let outcome = exchange.await;
-    assert_eq!(outcome.label(), "responded.body_cancelled", "{outcome:?}");
+    assert_eq!(outcome.label(), "partial_response.cancelled", "{outcome:?}");
     peer.single_request().await;
 }
 
@@ -234,10 +231,7 @@ async fn context_deadline_bounds_a_stalled_body() {
         panic!("{outcome:?}");
     };
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.failure(),
-        IncompleteBody::Failed(BodyFailure::Deadline)
-    );
+    assert_eq!(response.failure(), IncompleteBody::Deadline);
 }
 
 #[tokio::test]

@@ -2,6 +2,8 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Breaking:** `batter_outbound_http` (also via `batter::outbound_http`) splits incomplete responses into `Exchange::PartialResponse(PartialResponse)` and `Handed::PartialResponse(PartialResponse)` with flat `IncompleteBody::{TooLarge, Deadline, Cancelled, Transport}`, removing `Body` and `BodyFailure`. `Response::body()` and `Response::into_parts()` now return redacted `ResponseBody` (use `.as_slice()`, `.as_bytes()`, or `.into_bytes()` for raw bytes), and incomplete-body labels changed from `responded.body_*` / `handed.responded.body_*` to `partial_response.*` / `handed.partial_response.*`. Bare-`Instant` `PreparedRequest::send` and `PreparedRequest::send_decided` moved to `batter_outbound_http::low_level::{send, send_decided}`; use `PreparedRequest::send_in` / `send_decided_in` with an `OperationContext` when `operation` is enabled. See [ADR-015](docs/adr/015-outbound-transport-evidence.md#response-completeness-and-cancellation-boundary-2026-12-16).
+
 **Changed:** `runlimit_postgres` (also via `batter::runlimit::postgres`) now
 returns `CheckError::DefinitelyNotConsumed(sqlx::Error)` (with
 `ConsumptionStatus::NotConsumed`) and `MaintenanceError::Database(sqlx::Error)`

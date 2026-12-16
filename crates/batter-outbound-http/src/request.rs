@@ -212,8 +212,8 @@ impl fmt::Debug for RequestDraft {
 }
 
 /// Validated single-use request (not `Clone`; re-prepare to retry). `Debug` redacts all
-/// request contents. Send with [`Self::send_in`] / [`Self::send_decided_in`] (`operation`
-/// feature) or [`crate::low_level::send`] / [`crate::low_level::send_decided`].
+/// request contents. Send with `PreparedRequest::send_in` / `PreparedRequest::send_decided_in`
+/// (`operation` feature) or [`crate::low_level::send`] / [`crate::low_level::send_decided`].
 ///
 /// ```compile_fail,E0599
 /// # use batter_outbound_http::PreparedRequest;
@@ -238,6 +238,19 @@ impl fmt::Debug for RequestDraft {
 ///     limit: ResponseLimit,
 /// ) {
 ///     let _ = request.send(deadline, limit).await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use batter_outbound_http::{PreparedRequest, ResponseLimit, Verdict};
+/// async fn cannot_strip_cancellation_via_decided_method(
+///     request: PreparedRequest,
+///     deadline: tokio::time::Instant,
+///     limit: ResponseLimit,
+/// ) {
+///     let _ = request
+///         .send_decided(deadline, limit, async |_| Verdict::<(), ()>::Allow(()))
+///         .await;
 /// }
 /// ```
 #[must_use = "a prepared request sends nothing until it is sent"]

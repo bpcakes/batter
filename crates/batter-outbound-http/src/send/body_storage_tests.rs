@@ -120,7 +120,8 @@ async fn a_complete_body_is_wiped_only_when_its_last_view_is_released() {
     let Exchange::Responded(response) = outcome else {
         unreachable!("checked above");
     };
-    let (_, _, bytes) = response.into_parts();
+    let (_, _, response_body) = response.into_parts();
+    let bytes = response_body.into_bytes();
     let clone = bytes.clone();
     let slice = bytes.slice(10..);
     drop(bytes);
@@ -153,7 +154,7 @@ async fn a_streamed_size_limit_failure_wipes_the_accumulated_bytes() {
     let (outcome, received) = outcome(writes, Then::Hold, LIMIT, pending()).await;
     assert_responded(
         &outcome,
-        "responded.body_too_large",
+        "partial_response.too_large",
         StatusCode::OK,
         &received,
     );
@@ -169,7 +170,7 @@ async fn truncated_bodies_wipe_the_accumulated_bytes() {
     ] {
         probe::take();
         let (outcome, received) = outcome(vec![write], Then::Close, LIMIT, pending()).await;
-        assert_responded(&outcome, "responded.body_transport", status, &received);
+        assert_responded(&outcome, "partial_response.transport", status, &received);
         assert_eq!(probe::take(), [probe::wiped(PART, allocated)]);
     }
 }
@@ -182,7 +183,7 @@ async fn deadline_expiry_during_the_body_wipes_the_accumulated_bytes() {
     let (outcome, received) = outcome(writes, Then::Hold, LIMIT, pending()).await;
     assert_responded(
         &outcome,
-        "responded.body_deadline",
+        "partial_response.deadline",
         StatusCode::ACCEPTED,
         &received,
     );
@@ -198,7 +199,7 @@ async fn cancellation_during_the_body_wipes_the_accumulated_bytes() {
     let (outcome, received) = outcome(writes, Then::Hold, LIMIT, cancelled).await;
     assert_responded(
         &outcome,
-        "responded.body_cancelled",
+        "partial_response.cancelled",
         StatusCode::ACCEPTED,
         &received,
     );
@@ -231,7 +232,7 @@ async fn a_declared_body_preallocates_no_more_than_the_cap() {
     let (outcome, received) = outcome(writes, Then::Hold, limit, pending()).await;
     assert_responded(
         &outcome,
-        "responded.body_deadline",
+        "partial_response.deadline",
         StatusCode::ACCEPTED,
         &received,
     );
@@ -245,7 +246,7 @@ async fn a_declared_length_above_the_limit_allocates_nothing() {
     let (outcome, received) = outcome(writes, Then::Hold, LIMIT, pending()).await;
     assert_responded(
         &outcome,
-        "responded.body_too_large",
+        "partial_response.too_large",
         StatusCode::ACCEPTED,
         &received,
     );

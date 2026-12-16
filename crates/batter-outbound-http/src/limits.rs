@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 /// Maximum response body size buffered per exchange. Exceeding it by `Content-Length` or
-/// streamed length stops reading and returns [`crate::IncompleteBody::TooLarge`] with status kept.
+/// streamed length stops reading and returns [`crate::Exchange::PartialResponse`] with
+/// [`crate::IncompleteBody::TooLarge`] and the status kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseLimit(usize);
 

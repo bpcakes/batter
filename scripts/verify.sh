@@ -74,5 +74,6 @@ esac
 if [[ "$suite" == all || "$suite" == checks ]]; then
   python3 scripts/test_matrix.py scripts
   RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
+  RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc -p batter-outbound-http --no-default-features --no-deps --locked
   python3 scripts/check_http_smokes.py
 fi

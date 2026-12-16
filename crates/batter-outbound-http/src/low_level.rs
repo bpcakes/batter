@@ -1,6 +1,22 @@
-//! Uncancelled `Instant`-deadline sends without an `OperationContext`.
-//! Prefer [`PreparedRequest::send_in`] and [`PreparedRequest::send_decided_in`] when
-//! the `operation` feature is enabled so parent cancellation propagates into the exchange.
+//! Uncancelled `Instant`-deadline sends for standalone callers without an `OperationContext`.
+//! Prefer `PreparedRequest::send_in` and `PreparedRequest::send_decided_in` when the
+//! `operation` feature is enabled so parent cancellation propagates into the exchange.
+//!
+//! ```compile_fail,E0432
+//! use batter_outbound_http::send;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use batter_outbound_http::send_decided;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use batter_outbound_http::Body;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use batter_outbound_http::BodyFailure;
+//! ```
 
 use crate::{
     decided::{DecidedExchange, Verdict},
@@ -12,7 +28,26 @@ use crate::{
 use tokio::time::Instant;
 
 /// Send `request` once on a fresh connection using a bare deadline without cancellation
-/// propagation, finishing at least [`crate::RESERVE`] before `deadline`.
+/// propagation (aims to finish [`crate::RESERVE`] before `deadline`, best-effort across blocking
+/// polls). Refuses below `RESERVE + MINIMUM_ATTEMPT`; dropping after handoff forfeits evidence and
+/// must be treated as [`Exchange::Unknown`].
+///
+/// ```no_run
+/// use batter_outbound_http::{Client, ConnectTimeout, Exchange, Origin, ResponseLimit, http::Method, low_level};
+/// use std::time::Duration;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let client = Client::new(Origin::https("https://provider.example")?, ConnectTimeout::new(Duration::from_secs(5))?)?;
+/// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
+/// let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+/// match low_level::send(request, deadline, ResponseLimit::new(64 * 1024)?).await {
+///     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
+///     Exchange::Unknown(_) | Exchange::PartialResponse(_) => {}
+///     Exchange::Responded(_response) => {}
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub async fn send(request: PreparedRequest, deadline: Instant, limit: ResponseLimit) -> Exchange {
     send::run(
         request.client,
@@ -25,8 +60,9 @@ pub async fn send(request: PreparedRequest, deadline: Instant, limit: ResponseLi
     .await
 }
 
-/// Like [`send`], invoking `decide` after setup and immediately before handoff with `deadline`
-/// minus [`crate::RESERVE`], without `OperationContext` cancellation propagation.
+/// Run an uncancelled bare-deadline exchange, invoking `decide` after setup with `deadline` minus
+/// [`crate::RESERVE`] (best-effort across blocking polls). Stops yield `NotAsked` or `Undecided`;
+/// dropping this future forfeits the outcome (treat as possibly handed off), and panics in `decide` propagate.
 ///
 /// ```no_run
 /// use batter_outbound_http::{
