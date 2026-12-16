@@ -1,8 +1,15 @@
-use super::*;
+use super::{encode::MAX_CANONICAL_ENVELOPE_BYTES, *};
+use crate::MAX_KEY_ID_BYTES;
 
 mod encoding;
 mod framing;
 mod redaction;
+
+fn push_u16_length(target: &mut Vec<u8>, value: &[u8]) {
+    let length = u16::try_from(value.len()).expect("validated encoding component fits u16");
+    target.extend_from_slice(&length.to_be_bytes());
+    target.extend_from_slice(value);
+}
 
 fn descriptor() -> ContentDescriptor {
     ContentDescriptor::new([0x11; NONCE_BYTES])

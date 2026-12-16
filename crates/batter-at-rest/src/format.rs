@@ -1,19 +1,14 @@
 use std::{fmt, str};
 
 use crate::{
-    Error, FORMAT_VERSION, MAX_BODY_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_ID_BYTES, NONCE_BYTES,
-    SECRET_KEY_BYTES, TAG_BYTES, key::KeyId,
+    Error, FORMAT_VERSION, MAX_BODY_BYTES, MAX_ENVELOPE_BYTES, NONCE_BYTES, SECRET_KEY_BYTES,
+    TAG_BYTES, key::KeyId,
 };
+
+mod encode;
 
 const DESCRIPTOR_BYTES: usize = 2 + NONCE_BYTES;
 pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
-const MAX_WRAPPED_KEY_BYTES: usize =
-    1 + MAX_KEY_ID_BYTES + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
-const MAX_CANONICAL_ENVELOPE_BYTES: usize = 4 + 2 + DESCRIPTOR_BYTES + 2 + MAX_WRAPPED_KEY_BYTES;
-const _: () = assert!(
-    MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
-    "the largest canonical header must fit the envelope limit"
-);
 const ENVELOPE_MAGIC: &[u8; 4] = b"ATRE";
 const SEALED_MAGIC: &[u8; 4] = b"ATRS";
 
@@ -49,16 +44,6 @@ impl ContentDescriptor {
             format_version,
             payload_nonce,
         })
-    }
-
-    /// Encodes the descriptor as exactly 14 canonical bytes.
-    #[must_use]
-    pub fn encode(&self) -> [u8; DESCRIPTOR_BYTES] {
-        let mut encoded = [0_u8; DESCRIPTOR_BYTES];
-        encoded[0] = self.format_version;
-        encoded[1] = NONCE_BYTES as u8;
-        encoded[2..].copy_from_slice(&self.payload_nonce);
-        encoded
     }
 
     /// Returns the cryptographic format version.
@@ -131,21 +116,6 @@ impl WrappedKey {
         })
     }
 
-    /// Encodes this wrapper without duplicating the descriptor's format version.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let key_id = self.key_id.as_str().as_bytes();
-        let mut encoded =
-            Vec::with_capacity(1 + key_id.len() + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES);
-        encoded.push(u8::try_from(key_id.len()).expect("validated key ID fits u8"));
-        encoded.extend_from_slice(key_id);
-        encoded.push(NONCE_BYTES as u8);
-        encoded.extend_from_slice(&self.nonce);
-        encoded.extend_from_slice(&(WRAPPED_DATA_KEY_BYTES as u16).to_be_bytes());
-        encoded.extend_from_slice(&self.encrypted_data_key);
-        encoded
-    }
-
     /// Returns the configured master-key ID needed to open this wrapper.
     #[must_use]
     pub fn key_id(&self) -> &KeyId {
@@ -208,22 +178,6 @@ impl Envelope {
         })
     }
 
-    /// Encodes the complete canonical envelope header.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let descriptor = self.descriptor.encode();
-        let wrapped_key = self.wrapped_key.encode();
-        let mut encoded = Vec::with_capacity(4 + 2 + descriptor.len() + 2 + wrapped_key.len());
-        encoded.extend_from_slice(ENVELOPE_MAGIC);
-        push_u16_length(&mut encoded, &descriptor);
-        push_u16_length(&mut encoded, &wrapped_key);
-        debug_assert!(
-            encoded.len() <= MAX_ENVELOPE_BYTES,
-            "encoded header exceeds the envelope limit"
-        );
-        encoded
-    }
-
     /// Returns the immutable content descriptor.
     #[must_use]
     pub fn content_descriptor(&self) -> &ContentDescriptor {
@@ -282,20 +236,6 @@ impl SealedPayload {
             envelope: borrowed.envelope,
             ciphertext: borrowed.ciphertext.to_vec(),
         })
-    }
-
-    /// Encodes the envelope and body into one canonical portable value.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let envelope = self.envelope.encode();
-        let body_length =
-            u32::try_from(self.ciphertext.len()).expect("validated ciphertext body fits u32");
-        let mut encoded = Vec::with_capacity(4 + 2 + envelope.len() + 4 + self.ciphertext.len());
-        encoded.extend_from_slice(SEALED_MAGIC);
-        push_u16_length(&mut encoded, &envelope);
-        encoded.extend_from_slice(&body_length.to_be_bytes());
-        encoded.extend_from_slice(&self.ciphertext);
-        encoded
     }
 
     /// Returns the validated envelope header.
@@ -493,12 +433,6 @@ fn validate_body_length(length: usize) -> Result<(), Error> {
         return Err(Error::MalformedEncoding);
     }
     Ok(())
-}
-
-fn push_u16_length(target: &mut Vec<u8>, value: &[u8]) {
-    let length = u16::try_from(value.len()).expect("validated encoding component fits u16");
-    target.extend_from_slice(&length.to_be_bytes());
-    target.extend_from_slice(value);
 }
 
 struct Decoder<'a> {
