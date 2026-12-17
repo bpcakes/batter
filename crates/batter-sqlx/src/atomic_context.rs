@@ -6,9 +6,9 @@ use batter_core::operation::{OperationContext, OperationError};
 use sqlx::PgPool;
 use std::{convert::Infallible, future::Future, sync::Mutex};
 
-/// Context-aware counterpart of [`crate::run_atomic`] using the parent operation deadline.
-/// Retains acknowledged disposition before cancellation resolution; dropping the future loses
-/// the result and retires the connection without proving rollback.
+/// Runs [`crate::run_atomic`] under the parent deadline, retaining acknowledged outcomes on cancellation.
+/// Passing `db.pool()` runs `DISCARD ALL` before `BEGIN`. Use [`PgProfiledPool::run_atomic_in`] to keep the profile.
+/// Dropping the future loses the result and retires the connection without proving rollback.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
