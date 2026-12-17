@@ -132,6 +132,7 @@ fn load(
     let mut watched = WatchedPaths {
         direct: BTreeSet::from([config_path]),
         catalogs: BTreeMap::new(),
+        nested_repositories: BTreeSet::new(),
     };
     validate_config(&project, &mut config, &mut watched)?;
     let LoadedLedgers { ledgers, catalogs } =
@@ -145,13 +146,21 @@ fn load(
         .collect();
     let dependency_paths: Vec<&Path> = config.dependencies.iter().map(PathBuf::as_path).collect();
     let managed = managed_paths(&config);
-    let setup_sha256 = project.hash_paths(b"batter.schema.setup.v1\0", setup_paths, &mut budget)?;
+    let nested = &mut watched.nested_repositories;
+    let setup_sha256 = project.hash_paths(
+        b"batter.schema.setup.v1\0",
+        setup_paths,
+        &mut budget,
+        nested,
+    )?;
     let dependencies_sha256 = project.hash_paths(
         b"batter.schema.dependencies.v1\0",
         dependency_paths,
         &mut budget,
+        nested,
     )?;
-    let managed_sha256 = project.hash_paths(b"batter.schema.managed.v1\0", managed, &mut budget)?;
+    let managed_sha256 =
+        project.hash_paths(b"batter.schema.managed.v1\0", managed, &mut budget, nested)?;
     let inputs = Inputs {
         format: 1,
         query_sha256: digest(include_bytes!("catalog.sql")),

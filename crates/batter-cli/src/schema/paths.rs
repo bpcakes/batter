@@ -1,6 +1,7 @@
 use super::inputs::Config;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -124,13 +125,14 @@ impl<'a> ProjectPaths<'a> {
         domain: &[u8],
         paths: impl IntoIterator<Item = &'p Path>,
         budget: &mut HashBudget,
+        nested_repositories: &mut BTreeSet<PathBuf>,
     ) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(domain);
         let paths: Vec<_> = paths.into_iter().collect();
         hash.update((paths.len() as u64).to_le_bytes());
         for path in paths {
-            self.hash_entry(path, 0, &mut hash, budget)
+            self.hash_entry(path, 0, &mut hash, budget, nested_repositories)
                 .with_context(|| format!("reading input {}", path.display()))?;
         }
         Ok(hex(hash.finalize().as_slice()))
@@ -151,6 +153,7 @@ impl<'a> ProjectPaths<'a> {
         depth: usize,
         hash: &mut Sha256,
         budget: &mut HashBudget,
+        nested_repositories: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         ensure!(
             depth <= MAX_INPUT_DEPTH,
@@ -178,23 +181,37 @@ impl<'a> ProjectPaths<'a> {
                 relative.display()
             );
             hash.update(b"directory");
+            let git_marker = crate::git::git_marker_id(self.root, relative)?;
+            if git_marker.is_some() {
+                nested_repositories.insert(relative.to_path_buf());
+            }
             let mut children = Vec::new();
             for item in fs::read_dir(&full)? {
-                ensure!(
-                    children.len() < budget.remaining_entries,
-                    "schema input entry count exceeds budget"
-                );
                 let entry = item?;
                 let name = entry
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("non-UTF-8 input path"))?;
+                // Repository metadata is not schema input; the directory is labelled as nested.
+                if is_git_marker(&full, &name, git_marker)? {
+                    continue;
+                }
+                ensure!(
+                    children.len() < budget.remaining_entries,
+                    "schema input entry count exceeds budget"
+                );
                 children.push(name);
             }
             children.sort();
             hash.update((children.len() as u64).to_le_bytes());
             for child in children {
-                self.hash_entry(&relative.join(child), depth + 1, hash, budget)?;
+                self.hash_entry(
+                    &relative.join(child),
+                    depth + 1,
+                    hash,
+                    budget,
+                    nested_repositories,
+                )?;
             }
         }
         Ok(())
@@ -243,6 +260,16 @@ fn existing_id(root: &Path, relative: &Path) -> Result<Option<FileId>> {
             Err(error).with_context(|| format!("checking schema index path {}", relative.display()))
         }
     }
+}
+
+fn is_git_marker(dir: &Path, name: &str, marker: Option<FileId>) -> Result<bool> {
+    let Some(marker) = marker else {
+        return Ok(false);
+    };
+    if !name.eq_ignore_ascii_case(".git") {
+        return Ok(false);
+    }
+    Ok(FileId::from_metadata(&fs::symlink_metadata(dir.join(name))?) == marker)
 }
 
 pub(super) fn normalize_relative(path: &Path) -> Result<PathBuf> {

@@ -8,6 +8,7 @@ use crate::schema::objects::{
 };
 use crate::schema::paths::{HashBudget, ProjectPaths};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -306,25 +307,89 @@ fn streaming_hash_enforces_entry_and_byte_budgets_during_directory_scan() {
         fs::write(root.join(format!("many/f{i}.txt")), "x").unwrap();
     }
     let project = ProjectPaths::open(root).unwrap();
+    let mut nested = BTreeSet::new();
     let mut byte_budget = HashBudget::new(32, 10);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("big.bin")], &mut byte_budget)
+            .hash_paths(
+                b"test",
+                [Path::new("big.bin")],
+                &mut byte_budget,
+                &mut nested
+            )
             .is_err(),
         "reject input exceeding byte budget"
     );
     let mut entry_budget = HashBudget::new(1024, 0);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("big.bin")], &mut entry_budget)
+            .hash_paths(
+                b"test",
+                [Path::new("big.bin")],
+                &mut entry_budget,
+                &mut nested
+            )
             .is_err(),
         "reject input exceeding entry budget"
     );
     let mut flat_budget = HashBudget::new(1024, 5);
     assert!(
         project
-            .hash_paths(b"test", [Path::new("many")], &mut flat_budget)
+            .hash_paths(b"test", [Path::new("many")], &mut flat_budget, &mut nested)
             .is_err(),
         "reject flat directory exceeding remaining entry budget"
     );
+}
+
+#[test]
+fn skipped_git_marker_matches_volume_case_and_does_not_exhaust_entry_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let nested_dir = root.join("nested");
+    fs::create_dir_all(nested_dir.join(".git")).unwrap();
+    fs::write(nested_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let project = ProjectPaths::open(root).unwrap();
+    let mut nested = BTreeSet::new();
+    let mut exact_budget = HashBudget::new(1024, 1);
+    project
+        .hash_paths(
+            b"test",
+            [Path::new("nested")],
+            &mut exact_budget,
+            &mut nested,
+        )
+        .expect("skipped .git entry must not consume the remaining entry budget");
+    assert!(
+        nested.contains(Path::new("nested")),
+        "record nested repository directory"
+    );
+
+    let upper_dir = root.join("upper");
+    fs::create_dir_all(upper_dir.join(".GIT")).unwrap();
+    fs::write(upper_dir.join(".GIT/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let case_insensitive = fs::symlink_metadata(upper_dir.join(".git")).is_ok();
+    let mut upper_nested = BTreeSet::new();
+    let mut upper_budget = HashBudget::new(1024, 1);
+    let result = project.hash_paths(
+        b"test",
+        [Path::new("upper")],
+        &mut upper_budget,
+        &mut upper_nested,
+    );
+    if case_insensitive {
+        result.expect("case-insensitive .GIT marker must be skipped like .git");
+        assert!(
+            upper_nested.contains(Path::new("upper")),
+            "record case-insensitive .GIT directory as nested repository"
+        );
+    } else {
+        assert!(
+            result.is_err(),
+            "case-sensitive volume must still hash a non-marker .GIT directory"
+        );
+        assert!(
+            upper_nested.is_empty(),
+            "case-sensitive volume must not treat .GIT as a git marker"
+        );
+    }
 }
