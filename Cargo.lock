@@ -363,7 +363,9 @@ dependencies = [
  "anyhow",
  "batter-migrations",
  "clap",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

@@ -3,10 +3,12 @@
 mod git;
 mod migrations;
 mod panic_hook;
+mod schema;
 
 pub use panic_hook::redacting_panic_hook;
 
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -14,7 +16,7 @@ use std::process::ExitCode;
 #[command(
     name = "batter",
     version,
-    about = "Manage complete SQLx migration bundles"
+    about = "Inspect SQLx migrations and current PostgreSQL schemas"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -25,12 +27,19 @@ struct Arguments {
 enum Command {
     #[command(about = "Manage one SQLx migration bundle.")]
     Migrations(migrations::Arguments),
+    #[command(about = "Inspect the current PostgreSQL schema offline")]
+    Schema(schema::Arguments),
 }
 
-/// Run the CLI with process arguments and return an exit code suitable for main.
-pub fn run() -> ExitCode {
-    let result = match Arguments::parse().command {
+/// Run with the executable's arguments and inherited environment.
+/// Disposable schema setup clears inherited `PG*` and `*DATABASE_URL` entries.
+pub fn run(
+    args: impl IntoIterator<Item = OsString>,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> ExitCode {
+    let result = match Arguments::parse_from(args).command {
         Command::Migrations(args) => args.execute(std::io::stdout().lock()),
+        Command::Schema(args) => args.execute(env, std::io::stdout()),
     };
     report_exit(result, &mut std::io::stderr())
 }

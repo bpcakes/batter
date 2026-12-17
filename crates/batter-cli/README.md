@@ -5,9 +5,13 @@ Build the pinned tool with `cargo install --locked --path crates/batter-cli` fro
 ```rust
 fn main() -> std::process::ExitCode {
     std::panic::set_hook(batter_cli::redacting_panic_hook());
-    batter_cli::run()
+    batter_cli::run(std::env::args_os(), std::env::vars_os())
 }
 ```
+
+## Look up the current schema
+
+Use `batter schema table public.accounts` for current columns and keys. Ask for `--references`, `--policies` or `--triggers` to investigate dependencies. [Configure a disposable setup](schema.md) and run `batter schema refresh` to build the local index. Lookups work offline and reject stale inputs.
 
 ## Read the complete migration history
 

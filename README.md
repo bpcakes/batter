@@ -17,7 +17,7 @@ The [examples](crates/batter/examples) include a finite command, a maintenance w
 
 ## SQLx migrations
 
-Use the [build helper](crates/batter-migrations/README.md) to archive released SQL while preserving SQLx history. The [Batter CLI](crates/batter-cli/README.md) inspects, exports and verifies complete migration bundles.
+Use the [build helper](crates/batter-migrations/README.md) to archive released SQL while preserving SQLx history. The [Batter CLI](crates/batter-cli/README.md) inspects, exports and verifies complete migration bundles. Use [schema lookups](crates/batter-cli/schema.md) to inspect a table, view or routine after application setup.
 
 For a bundle in this workspace, record its repository-relative directory and reader package directories in [the reader registry](scripts/migration_readers.json). Land the reader, a compiled catalog parity test and an empty `history.json` before packing. The [workspace checks](scripts/check_workspace_contracts.py) verify changes against the parent, and [the Rust source check](crates/batter/tests/migration_readers.rs) rejects direct SQLx macros that would bypass an adopted bundle.
 

@@ -1,4 +1,7 @@
+mod revision;
 mod tree;
+
+pub(crate) use revision::{Revision, WatchedPaths, revision};
 
 use anyhow::{Context, Result, bail, ensure};
 use batter_migrations::{ArchivedCatalog, Catalog};
@@ -27,6 +30,20 @@ fn git_bytes_in(worktree: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
 
 fn git_in(worktree: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_bytes_in(worktree, args)?)?)
+}
+
+fn commit_in(worktree: Option<&Path>, revision: &str) -> Result<String> {
+    Ok(git_in(
+        worktree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )?
+    .trim()
+    .to_owned())
 }
 
 pub(crate) struct GitBundle {
@@ -76,17 +93,7 @@ impl GitBundle {
     }
 
     pub(crate) fn commit(&self, revision: &str) -> Result<String> {
-        Ok(git_in(
-            Some(&self.root),
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{revision}^{{commit}}"),
-            ],
-        )?
-        .trim()
-        .to_owned())
+        commit_in(Some(&self.root), revision)
     }
 
     pub(crate) fn check_release(&self, revision: &str) -> Result<String> {

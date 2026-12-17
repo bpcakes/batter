@@ -2,5 +2,5 @@
 
 fn main() -> std::process::ExitCode {
     std::panic::set_hook(batter_cli::redacting_panic_hook());
-    batter_cli::run()
+    batter_cli::run(std::env::args_os(), std::env::vars_os())
 }
