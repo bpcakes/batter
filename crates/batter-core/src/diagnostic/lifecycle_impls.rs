@@ -1,8 +1,9 @@
 use crate::{
     DiagnosticCause, RedactedDiagnostic,
     lifecycle::{
-        Fatal, ManagedFailure, ProcessAdmissionError, ProcessTaskError, SharedShutdownReport,
-        ShutdownCause, ShutdownFailure, ShutdownReport, SignalRegistrationError, TaskOutcome,
+        EmptySupervisorError, Fatal, ManagedFailure, ProcessAdmissionError, ProcessTaskError,
+        SharedShutdownReport, ShutdownCause, ShutdownFailure, ShutdownReport,
+        SignalRegistrationError, TaskOutcome,
     },
 };
 use std::error::Error;
@@ -87,6 +88,15 @@ fn task_outcome_cause(outcome: TaskOutcome) -> DiagnosticCause {
 impl RedactedDiagnostic for SharedShutdownReport {
     fn diagnostic_cause(&self) -> DiagnosticCause {
         (**self).diagnostic_cause()
+    }
+}
+
+impl RedactedDiagnostic for EmptySupervisorError {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        DiagnosticCause::new(
+            "shutdown.empty_supervisor",
+            "supervisor started with no registered component or process capacity",
+        )
     }
 }
 

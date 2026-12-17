@@ -51,7 +51,7 @@ async fn the_first_run_is_admitted_while_the_process_is_still_starting() {
         |_| async { succeeded() },
     )
     .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     sleep(Duration::from_millis(1_500)).await;
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     assert!(reader.snapshot().succeeded >= 2);

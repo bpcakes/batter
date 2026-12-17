@@ -4,7 +4,7 @@ use batter::{
     BoxError,
     operation::{OperationContext, OperationError, OperationOwner},
     outbound_http::{
-        Body, Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
+        Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
         http::{HeaderName, HeaderValue, Method, StatusCode},
     },
 };
@@ -32,9 +32,9 @@ enum Fence {
 fn settle(exchange: &Exchange) -> Fence {
     match exchange {
         Exchange::NotStarted(_) | Exchange::NotDispatched(_) => Fence::Released,
-        Exchange::Unknown(_) => Fence::Held,
-        Exchange::Responded(response) => match (response.status(), response.body()) {
-            (StatusCode::CREATED, Body::Complete(_receipt)) => Fence::Settled,
+        Exchange::Unknown(_) | Exchange::PartialResponse(_) => Fence::Held,
+        Exchange::Responded(response) => match response.status() {
+            StatusCode::CREATED => Fence::Settled,
             _ => Fence::Held,
         },
     }

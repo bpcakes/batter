@@ -3,6 +3,8 @@
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "profile/hook_events.rs"]
 mod hook_events;
+#[path = "profile/methods.rs"]
+mod methods;
 
 use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
 use hook_events::HookEvents;

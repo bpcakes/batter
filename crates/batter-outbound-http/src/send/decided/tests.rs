@@ -337,10 +337,15 @@ async fn a_starved_setup_through_the_public_entry_ends_at_the_connect_timeout() 
         .prepare()
         .unwrap();
     let invoked = AtomicUsize::new(0);
-    let exchange = prepared.send_decided(Instant::now() + BUDGET * 10, limit(), async |_| {
-        invoked.fetch_add(1, Ordering::SeqCst);
-        Choice::Refuse(REFUSAL)
-    });
+    let exchange = crate::low_level::send_decided(
+        prepared,
+        Instant::now() + BUDGET * 10,
+        limit(),
+        async |_| {
+            invoked.fetch_add(1, Ordering::SeqCst);
+            Choice::Refuse(REFUSAL)
+        },
+    );
     let mut exchange = pin!(exchange);
     starve().await;
     assert!(

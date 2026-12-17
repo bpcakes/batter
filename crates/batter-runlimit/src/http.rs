@@ -19,7 +19,7 @@ use batter_core::{
     operation::{OperationContext, OperationError},
     registration::RegistrationTarget,
 };
-use runlimit_core::{Check, Denial, KeyHasher, Limiter, PolicySubject, QuotaMode, RateLimitPolicy};
+use runlimit_core::{Check, KeyHasher, Limiter, PolicySubject, QuotaMode, RateLimitPolicy};
 use std::{
     convert::Infallible,
     future::Future,
@@ -590,16 +590,15 @@ where
             response
         }
         RunResult::Rejected { denial, .. } => {
-            let (kind, retry_after) = match denial {
-                Denial::QuotaExceeded(details) => (
-                    BoundaryRejection::QuotaExhausted,
-                    Some(details.retry_after()),
-                ),
-                Denial::StorageCapacity { retry_after } => {
-                    (BoundaryRejection::QuotaStorageCapacity, retry_after)
-                }
-            };
-            let mut response = rejection(kind);
+            let mut response = rejection(BoundaryRejection::QuotaExhausted);
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(denial.retry_after().seconds()),
+            );
+            response
+        }
+        RunResult::StorageCapacity { retry_after, .. } => {
+            let mut response = rejection(BoundaryRejection::QuotaStorageCapacity);
             if let Some(seconds) = retry_after.map(|delay| delay.seconds()) {
                 response
                     .headers_mut()

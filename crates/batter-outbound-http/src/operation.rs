@@ -10,9 +10,9 @@ use std::future::Future;
 use tokio::time::Instant;
 
 impl PreparedRequest {
-    /// Send the request once under `context`, finishing at least [`crate::RESERVE`] before its
-    /// deadline. Pass a work-phase context with reserved finalization to record the outcome;
-    /// cancellation before handoff returns [`crate::StartRefusal::Cancelled`].
+    /// Send once under `context` (aims to finish [`crate::RESERVE`] before its deadline,
+    /// best-effort; pass a work-phase context with reserved finalization). Refuses below
+    /// `RESERVE + MINIMUM_ATTEMPT`; dropping after handoff forfeits evidence ([`Exchange::Unknown`]).
     ///
     /// ```no_run
     /// use batter_outbound_http::{Client, ConnectTimeout, Origin, ResponseLimit, http::Method};
@@ -59,10 +59,9 @@ impl PreparedRequest {
         .await
     }
 
-    /// Like [`PreparedRequest::send_decided`] under `context`'s deadline and cancellation,
-    /// invoking `decide` after setup with a child context expiring [`crate::RESERVE`] before
-    /// `context`. That child is cancelled right after handoff or return, before dropping the
-    /// decision future; pass a work-phase context with reserved finalization.
+    /// Send once under `context`, running `decide` after setup with a child expiring [`crate::RESERVE`]
+    /// early (cancelled at handoff or early return, before dropping `decide`). Check
+    /// [`DecidedExchange::proves_unsent`] for stops; dropping forfeits evidence, and `decide` panics propagate.
     ///
     /// ```no_run
     /// use batter_outbound_http::{

@@ -220,7 +220,7 @@ async fn native_busy_denial_invokes_neither_factory() {
     let error = failure_before_verification(&f.runner, &context(1000), f.subject()).await;
     assert!(matches!(
         error,
-        AttemptError::Denied(AttemptDenial::Busy { .. })
+        AttemptError::Denied(LeaseDenial::Busy { .. })
     ));
     f.pool.close().await;
 }

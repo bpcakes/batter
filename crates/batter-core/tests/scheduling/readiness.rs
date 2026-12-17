@@ -34,7 +34,7 @@ pub async fn approvals(case: Case, order: usize, delay: u64) {
         })
         .unwrap();
     assert_eq!(handle.status().readiness(), Readiness::Starting);
-    let mut pending = Some(supervisor.start_unapproved());
+    let mut pending = Some(supervisor.start_unapproved().unwrap());
     let mut running = if order == 0 {
         Some(pending.take().unwrap().approve_readiness())
     } else {
@@ -84,7 +84,7 @@ pub async fn acknowledgement_race(case: Case, delay: u64) {
             Ok(signal.stopped())
         })
         .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     assert_eq!(handle.status().readiness(), Readiness::Starting);
     let request_barrier = barrier.clone();
     let requesting = handle.clone();
