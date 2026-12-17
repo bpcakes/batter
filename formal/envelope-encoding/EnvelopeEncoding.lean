@@ -117,4 +117,5 @@ theorem encoded_size (h : Header) (body : Bytes) :
 #print axioms encoded_size
 #print axioms be16_roundtrip
 #print axioms be32_roundtrip
+#print axioms max_body_fits_u32
 end EnvelopeEncoding

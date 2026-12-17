@@ -1,7 +1,11 @@
 """Check the Lean envelope-encoding proof, its axiom set, and mutation controls."""
+from __future__ import annotations
+
 import argparse
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -15,31 +19,24 @@ REQUIRED_THEOREMS = {
     "EnvelopeEncoding.encoded_size",
     "EnvelopeEncoding.be16_roundtrip",
     "EnvelopeEncoding.be32_roundtrip",
+    "EnvelopeEncoding.max_body_fits_u32",
 }
 AXIOM_LINE = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
 NO_AXIOM_LINE = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
 
 
-def run_lean(lean: Path, source: str, *, expect_failure: str | None = None) -> str:
+def run_lean(lean: Path, source: str) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="batter-lean-check-") as work:
         path = Path(work) / PROOF.name
         path.write_text(source, encoding="utf-8")
-        result = subprocess.run(
+        return subprocess.run(
             [str(lean), "-DwarningAsError=true", str(path)],
-            cwd=work,
+            cwd=HERE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             timeout=120,
         )
-    if expect_failure is not None:
-        if result.returncode == 0:
-            raise SystemExit(f"Mutation control '{expect_failure}' unexpectedly succeeded:\n{result.stdout}")
-        print(f"Mutation control '{expect_failure}' rejected as expected")
-        return result.stdout
-    if result.returncode != 0:
-        raise SystemExit(f"Lean proof verification failed:\n{result.stdout}")
-    return result.stdout
 
 
 def verify_version(lean: Path) -> None:
@@ -49,28 +46,39 @@ def verify_version(lean: Path) -> None:
         raise SystemExit(f"Unexpected lean-toolchain format: {expected_tag!r}")
     expected_version = match.group(1)
     result = subprocess.run(
-        [str(lean), "--version"],
+        [str(lean), "--short-version"],
+        cwd=HERE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         timeout=30,
     )
-    if result.returncode != 0 or f"version {expected_version}" not in result.stdout:
+    actual_version = result.stdout.strip()
+    if result.returncode != 0 or actual_version != expected_version:
         raise SystemExit(
             f"Expected Lean version {expected_version} (from lean-toolchain), got:\n{result.stdout}"
         )
-    print(result.stdout.strip())
+    print(f"Lean {actual_version}")
 
 
-def verify_axioms(output: str) -> None:
+def parse_axioms(output: str) -> dict[str, set[str]]:
     seen: dict[str, set[str]] = {}
     for line in output.splitlines():
         if match := AXIOM_LINE.match(line):
             theorem, raw = match.group(1), match.group(2).strip()
             axioms = {item.strip() for item in raw.split(",") if item.strip()}
-            seen[theorem] = axioms
         elif match := NO_AXIOM_LINE.match(line):
-            seen[match.group(1)] = set()
+            theorem, axioms = match.group(1), set()
+        else:
+            continue
+        if theorem in seen:
+            raise SystemExit(f"Duplicate #print axioms output for: {theorem}\n{output}")
+        seen[theorem] = axioms
+    return seen
+
+
+def verify_axioms(output: str) -> None:
+    seen = parse_axioms(output)
     missing = REQUIRED_THEOREMS - set(seen)
     if missing:
         raise SystemExit(f"Missing #print axioms output for: {sorted(missing)}\n{output}")
@@ -81,30 +89,74 @@ def verify_axioms(output: str) -> None:
     print(f"Verified {len(seen)} theorems against standard axiom allowlist {sorted(ALLOWED_AXIOMS)}")
 
 
+def verify_mutation_control(
+    lean: Path,
+    source: str,
+    *,
+    label: str,
+    expected_diagnostics: tuple[str, ...],
+    broken_theorem: str,
+) -> None:
+    result = run_lean(lean, source)
+    if result.returncode != 1:
+        raise SystemExit(
+            f"Mutation control '{label}' exited with code {result.returncode} (expected 1):\n{result.stdout}"
+        )
+    missing_diagnostics = [text for text in expected_diagnostics if text not in result.stdout]
+    if missing_diagnostics:
+        raise SystemExit(
+            f"Mutation control '{label}' failed without expected diagnostics {missing_diagnostics}:\n{result.stdout}"
+        )
+    axioms = parse_axioms(result.stdout)
+    if "sorryAx" not in axioms.get(broken_theorem, set()):
+        raise SystemExit(
+            f"Mutation control '{label}' did not break {broken_theorem} as expected:\n{result.stdout}"
+        )
+    print(f"Mutation control '{label}' rejected ({broken_theorem}) as expected")
+
+
 def mutate_once(source: str, old: str, new: str, label: str) -> str:
     if source.count(old) != 1:
         raise SystemExit(f"Expected exactly one occurrence of {old!r} for mutation '{label}'")
     return source.replace(old, new, 1)
 
 
+def resolve_lean(raw: str) -> Path:
+    candidate = Path(raw)
+    if candidate.parent == Path(".") and not candidate.exists():
+        found = shutil.which(raw)
+        if found:
+            candidate = Path(found)
+    path = Path(os.path.abspath(candidate))
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise SystemExit(f"Lean executable not found or not executable: {raw}")
+    return path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("lean", type=Path, help="path to the pinned Lean binary")
-    lean = parser.parse_args().lean.resolve(strict=True)
+    parser.add_argument("lean", help="path to the pinned Lean binary")
+    lean = resolve_lean(parser.parse_args().lean)
     verify_version(lean)
     source = PROOF.read_text(encoding="utf-8")
-    output = run_lean(lean, source)
-    print(output.strip())
-    verify_axioms(output)
-    run_lean(
+    result = run_lean(lean, source)
+    if result.returncode != 0:
+        raise SystemExit(f"Lean proof verification failed:\n{result.stdout}")
+    print(result.stdout.strip())
+    verify_axioms(result.stdout)
+    verify_mutation_control(
         lean,
         mutate_once(source, "be16 48", "be16 47", "wrapped-key-length"),
-        expect_failure="wrapped-key-length",
+        label="wrapped-key-length",
+        expected_diagnostics=("error: unsolved goals", "be16 47 = be16 48"),
+        broken_theorem="EnvelopeEncoding.equivalent",
     )
-    run_lean(
+    verify_mutation_control(
         lean,
         mutate_once(source, "be16 (n / 65536)", "be16 0", "be32-high-word"),
-        expect_failure="be32-high-word",
+        label="be32-high-word",
+        expected_diagnostics=("error: omega could not prove the goal:",),
+        broken_theorem="EnvelopeEncoding.be32_roundtrip",
     )
 
 

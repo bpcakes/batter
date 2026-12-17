@@ -23,29 +23,35 @@ lengths first and append into a single preallocated destination.
 * `equivalent` composes both writers with the outer frame. `encoded_size`
   proves that the final byte count equals `sealedSize` (the same formula passed
   to `Array.emptyWithCapacity`); Lean's `Array` model erases runtime capacity,
-  so exact preallocation (`capacity() == len()`) and zero reallocation are
-  enforced directly by Rust tests and `debug_assert_eq!` checks.
+  so Rust `debug_assert_eq!` checks verify exact length reservations
+  (`encoded.len() == reserved`), while Rust unit tests assert exact output
+  capacities (`capacity() == len()`) and pointer-stable non-reallocation in
+  `encode_into`.
 
 The descriptor, nonce, encrypted key and body are opaque bytes. The Lean
 model covers framing and lengths and assumes the existing field validation.
 The Rust tests compare all permitted key ID lengths to an independent byte
 layout, assert exact capacities and prefix-preserving non-reallocation, and
 retain the cross-language v1 fixture. `check.py` runs in CI with a SHA-256
-pinned Lean 4.24.0 binary, checks the standard axiom allowlist, and verifies
-two negative mutation controls.
+pinned Lean 4.24.0 binary, audits all six top-level theorems against the
+standard axiom allowlist, and verifies two negative mutation controls.
 
 ## Release measurement
 
-Run from the repository root:
+Run the standalone release benchmark for the current direct-write encoder from
+the repository root:
 
 ```sh
 cargo bench --locked -p batter-at-rest --bench encoding
 ```
 
-Apple M5 Ultra, Rust 1.100.0. Results include allocation and dropping the
-encoded output. Each run takes the median of 15 batches. The table gives
-the median of three runs of each binary, interleaved in the order baseline,
-optimized, optimized, baseline, baseline, optimized.
+Historical comparison from the original implementation (Apple M5 Ultra, Rust
+1.100.0, comparing baseline commit `98047176` with nested vectors against
+direct-write commit `ac53477e` under the earlier release-mode test harness).
+Results include allocation and dropping the encoded output. Each run takes the
+median of 15 batches. The table gives the median of three runs of each binary,
+interleaved in the order baseline, optimized, optimized, baseline, baseline,
+optimized.
 
 | Encoded value | Nested vectors | Direct writes |
 | --- | ---: | ---: |

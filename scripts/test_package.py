@@ -107,7 +107,11 @@ class ArchiveTests(unittest.TestCase):
                         "examples/postgres-lifecycle/history/stray.tar.zst",
                         "examples/postgres-lifecycle/.batter-recovery-abc/1_saved.sql",
                         "examples/postgres-lifecycle/.batter-stage-xyz/history.json",
-                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst"]
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst",
+                        "local.cfg",
+                        "crates/batter/local.cfg",
+                        "nested/formal/RevisionGuard.cfg",
+                        "unrelated/lean-toolchain"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)

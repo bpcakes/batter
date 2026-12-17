@@ -28,9 +28,13 @@ def eligible(path: Path, root: Path) -> bool:
         return False
     if path.name.startswith(".env") or path.suffix in {".log", ".zip", ".pyc"}:
         return False
-    allowed = {".rs", ".md", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".jsonl", ".sql", ".txt", ".patch", ".lean", ".tla", ".cfg"}
-    named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep", "lean-toolchain"}
+    allowed = {".rs", ".md", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".jsonl", ".sql", ".txt", ".patch"}
+    named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
     if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
+        return True
+    if relative.parts and relative.parts[0] == "formal" and (
+        path.suffix in {".lean", ".tla", ".cfg"} or path.name == "lean-toolchain"
+    ):
         return True
     if (
         len(relative.parts) >= 2
