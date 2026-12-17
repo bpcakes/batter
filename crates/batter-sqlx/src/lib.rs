@@ -374,14 +374,11 @@ pub async fn probe(
 ///     Duration::from_secs(10),
 ///     Duration::from_secs(60),
 /// )?;
-/// let opts = PgConnectOptions::new().username("service");
-/// let profile = PgSessionProfile::for_connect_options(
-///     &opts,
-///     "service",
-///     vec!["public".into()],
-///     timeouts,
-/// )?
-/// .with_application_name("service")?;
+/// // service_login needs permission to SET ROLE app.
+/// let opts = PgConnectOptions::new().username("service_login");
+/// let profile =
+///     PgSessionProfile::for_connect_options(&opts, "app", vec!["public".into()], timeouts)?
+///         .with_application_name("records-service")?;
 /// let database = pool_in(cleanup.reserve("postgres.pool")?,
 ///     PgPoolOptions::new(), opts, profile)?;
 /// // Probe database.pool() before readiness. Stop dependents before cleanup.

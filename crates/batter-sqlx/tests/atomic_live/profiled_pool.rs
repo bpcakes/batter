@@ -2,7 +2,9 @@ use super::{
     fixture,
     support::{Result, bounded, require},
 };
-use batter_sqlx::{PgSessionProfile, PgSessionTimeouts, run_atomic_profiled_in};
+use batter_sqlx::{
+    PgAtomicScope, PgSessionProfile, PgSessionTimeouts, run_atomic_in, run_atomic_profiled_in,
+};
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
@@ -11,15 +13,16 @@ use std::time::Duration;
 async fn owned_pool_replaces_hooks_and_restores_fast_acquisition_and_atomic_policy() -> Result {
     let mut fixture = fixture().await?;
     let body = async {
-        let options = fixture.pool.connect_options();
-        let login = options.get_username();
+        let options = fixture.pool.connect_options().as_ref().clone().application_name("startup");
+        let login = options.get_username().to_owned();
         let timeouts = PgSessionTimeouts::new(
             Duration::from_secs(2),
             Duration::from_millis(250),
             Duration::ZERO,
             Duration::ZERO,
         )?;
-        let profile = PgSessionProfile::new(login, login, vec!["public".into()], timeouts)?
+        let profile = PgSessionProfile::for_connect_options(&options, &login, vec!["public".into()], timeouts)?
+            .with_application_name("profiled")?
             .with_setting("app.tenant", "expected")?;
         let mut cleanup = batter_core::cleanup::CleanupStack::new();
         let database = batter_sqlx::pool_in(cleanup.reserve("pool")?,
@@ -27,7 +30,7 @@ async fn owned_pool_replaces_hooks_and_restores_fast_acquisition_and_atomic_poli
                 .after_connect(|_, _| Box::pin(async { panic!("replaced connect hook") }))
                 .before_acquire(|_, _| Box::pin(async { panic!("replaced acquire hook") }))
                 .after_release(|_, _| Box::pin(async { panic!("replaced release hook") })),
-            (*options).clone(), profile)?;
+            options, profile)?;
         let mut connection = bounded(database.pool().acquire()).await??;
         let original: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *connection).await?;
@@ -84,7 +87,18 @@ async fn owned_pool_replaces_hooks_and_restores_fast_acquisition_and_atomic_poli
                     .fetch_one(sql.executor()).await
             }).await
         }).await?;
-        assert_eq!(observed, (login.into(), "public".into(), "expected".into()));
+        assert_eq!(observed, (login, "public".into(), "expected".into()));
+        let name = async |scope: &mut PgAtomicScope| {
+            scope.application(async |sql| {
+                sqlx::query_scalar::<_, String>("SHOW application_name")
+                    .fetch_one(sql.executor()).await
+            }).await
+        };
+        assert_eq!(database.run_atomic_in(&context, "test.method", name).await?, "profiled");
+        assert_eq!(run_atomic_in(database.pool(), &context, "test.raw", name).await?, "startup");
+        let checkout: String = bounded(sqlx::query_scalar("SHOW application_name")
+            .fetch_one(database.pool())).await??;
+        assert_eq!(checkout, "profiled");
         let budget = batter_core::cleanup::CleanupBudget::new(
             Duration::from_secs(3), Duration::from_secs(3), Duration::from_secs(1))?;
         assert!(cleanup.close(budget).await.is_success());
