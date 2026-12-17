@@ -144,10 +144,11 @@ fn no_batter_library_installs_takes_or_replaces_the_panic_hook() {
     assert!(exempt_installers > 0);
 }
 
-const TOOLING_ROOTS: [&str; 3] = [
+const TOOLING_ROOTS: [&str; 4] = [
     "examples/reference-service/examples/reference_preflight.rs",
     "consumers/single_facade_harness.rs",
     "crates/batter-axum/benches/declared_dispatch.rs",
+    "crates/batter-at-rest/benches/encoding.rs",
 ];
 
 const NATIVE_PREFIXES: [&str; 2] = ["runledger/", "runlimit/"];

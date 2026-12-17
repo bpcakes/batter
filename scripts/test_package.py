@@ -90,7 +90,12 @@ class ArchiveTests(unittest.TestCase):
                         "runledger/runledger-test-support/migrations/202603280001_runledger_baseline.up.sql",
                         "runledger/.sqlx/query-example.json",
                         "runledger/runledger-postgres/.sqlx/query-example.json",
-                        "runledger/runledger-runtime/.sqlx/query-example.json"]
+                        "runledger/runledger-runtime/.sqlx/query-example.json",
+                        "formal/envelope-encoding/EnvelopeEncoding.lean",
+                        "formal/envelope-encoding/lean-toolchain",
+                        "formal/envelope-encoding/check.py",
+                        "formal/flags-revision-guard/RevisionGuard.tla",
+                        "formal/flags-revision-guard/RevisionGuard.cfg"]
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",
@@ -102,7 +107,11 @@ class ArchiveTests(unittest.TestCase):
                         "examples/postgres-lifecycle/history/stray.tar.zst",
                         "examples/postgres-lifecycle/.batter-recovery-abc/1_saved.sql",
                         "examples/postgres-lifecycle/.batter-stage-xyz/history.json",
-                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst"]
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst",
+                        "local.cfg",
+                        "crates/batter/local.cfg",
+                        "nested/formal/RevisionGuard.cfg",
+                        "unrelated/lean-toolchain"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
