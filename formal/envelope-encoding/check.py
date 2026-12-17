@@ -49,14 +49,17 @@ def verify_version(lean: Path) -> None:
         [str(lean), "--short-version"],
         cwd=HERE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         timeout=30,
     )
     actual_version = result.stdout.strip()
     if result.returncode != 0 or actual_version != expected_version:
+        details = "\n".join(
+            part for part in (result.stdout.strip(), result.stderr.strip()) if part
+        )
         raise SystemExit(
-            f"Expected Lean version {expected_version} (from lean-toolchain), got:\n{result.stdout}"
+            f"Expected Lean version {expected_version} (from lean-toolchain), got:\n{details}"
         )
     print(f"Lean {actual_version}")
 
@@ -122,12 +125,14 @@ def mutate_once(source: str, old: str, new: str, label: str) -> str:
 
 
 def resolve_lean(raw: str) -> Path:
-    candidate = Path(raw)
-    if candidate.parent == Path(".") and not candidate.exists():
+    has_separator = os.sep in raw or (os.altsep is not None and os.altsep in raw)
+    if not has_separator:
         found = shutil.which(raw)
-        if found:
-            candidate = Path(found)
-    path = Path(os.path.abspath(candidate))
+        if not found:
+            raise SystemExit(f"Lean executable not found on PATH: {raw}")
+        path = Path(os.path.abspath(found))
+    else:
+        path = Path(os.path.abspath(raw))
     if not path.is_file() or not os.access(path, os.X_OK):
         raise SystemExit(f"Lean executable not found or not executable: {raw}")
     return path
