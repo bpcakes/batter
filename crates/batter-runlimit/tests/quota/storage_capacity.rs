@@ -80,9 +80,11 @@ async fn memory_store_storage_capacity_blocks_enforce_and_shadow_atomically() {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let follow_up = quota
-            .run(&context(100), Checks::new(&seed_first).unwrap(), |_| async {
-                Ok::<_, Infallible>(())
-            })
+            .run(
+                &context(100),
+                Checks::new(&seed_first).unwrap(),
+                |_| async { Ok::<_, Infallible>(()) },
+            )
             .await;
         assert!(matches!(
             follow_up,
