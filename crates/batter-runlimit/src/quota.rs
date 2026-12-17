@@ -9,7 +9,7 @@ use runlimit_core::{
     Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Delay, Denial, Limiter,
     QuotaDenial, RateLimitPolicy,
 };
-use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 
 type NativeCheck<'a, E> = Pin<Box<dyn Future<Output = Result<BatchDecision, E>> + Send + 'a>>;
 type AdmittedWork<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -131,7 +131,7 @@ pub enum Admission {
 
 /// A quota grant is kept separate from the outcome of the admitted application work.
 /// Storage-capacity exhaustion is a separate variant from quota rejection so callers cannot
-/// conflate backend capacity limits with tenant rate limits.
+/// silently treat backend capacity limits as tenant rate limits.
 ///
 /// ```compile_fail,E0004
 /// use batter_runlimit::RunResult;
@@ -145,8 +145,21 @@ pub enum Admission {
 ///     }
 /// }
 /// ```
+///
+/// ```
+/// use batter_runlimit::RunResult;
+///
+/// fn handles_storage_capacity<T, E, B>(result: RunResult<T, E, B>) {
+///     match result {
+///         RunResult::Admitted { .. }
+///         | RunResult::Rejected { .. }
+///         | RunResult::StorageCapacity { .. }
+///         | RunResult::Backend { .. }
+///         | RunResult::Interrupted { .. } => {}
+///     }
+/// }
+/// ```
 #[must_use]
-#[derive(Debug)]
 pub enum RunResult<T, E, B> {
     /// An enforced quota denial prevented factory invocation.
     Rejected {
@@ -157,7 +170,7 @@ pub enum RunResult<T, E, B> {
         /// Native quota denial details, including any retry lower bound.
         denial: QuotaDenial,
     },
-    /// Bounded quota storage could not allocate state for a new key; distinct from quota denial.
+    /// Bounded storage could not allocate state; prevents factory invocation even under `QuotaMode::Shadow`.
     StorageCapacity {
         /// Index of the check that hit storage capacity in the original batch.
         index: usize,
@@ -187,6 +200,58 @@ pub enum RunResult<T, E, B> {
         /// Work result under the same parent budget, preserving concrete errors.
         work: Result<T, OperationError<E>>,
     },
+}
+
+impl<T, E, B> fmt::Debug for RunResult<T, E, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected {
+                index,
+                batch_size,
+                denial,
+            } => f
+                .debug_struct("RunResult::Rejected")
+                .field("index", index)
+                .field("batch_size", batch_size)
+                .field("denial", denial)
+                .finish(),
+            Self::StorageCapacity {
+                index,
+                batch_size,
+                retry_after,
+            } => f
+                .debug_struct("RunResult::StorageCapacity")
+                .field("index", index)
+                .field("batch_size", batch_size)
+                .field("retry_after", retry_after)
+                .finish(),
+            Self::Backend { consumption, .. } => f
+                .debug_struct("RunResult::Backend")
+                .field("consumption", consumption)
+                .finish_non_exhaustive(),
+            Self::Interrupted { reason, check } => f
+                .debug_struct("RunResult::Interrupted")
+                .field("reason", reason)
+                .field("check", check)
+                .finish(),
+            Self::Admitted { admission, work } => {
+                let outcome = match work {
+                    Ok(_) => "Ok(..)",
+                    Err(OperationError::Failed(_)) => "Err(Failed(..))",
+                    Err(OperationError::Interrupted(Interruption::Cancelled)) => {
+                        "Err(Interrupted(Cancelled))"
+                    }
+                    Err(OperationError::Interrupted(Interruption::DeadlineExceeded)) => {
+                        "Err(Interrupted(DeadlineExceeded))"
+                    }
+                };
+                f.debug_struct("RunResult::Admitted")
+                    .field("admission", admission)
+                    .field("work", &outcome)
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Shared native limiter whose execution path owns admission before work.

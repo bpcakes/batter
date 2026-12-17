@@ -1,6 +1,8 @@
 //! Native quota admission runs before work and consumes nothing until polled.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+#[path = "quota/storage_capacity.rs"]
+mod storage_capacity;
 mod support;
 use batter_core::operation::{Interruption, OperationError};
 use batter_runlimit::quota::{Admission, Checks, InterruptedCheck, Quota, RunResult};

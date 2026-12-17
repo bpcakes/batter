@@ -60,7 +60,7 @@ use batter_core::operation::{Interruption, OperationContext, OperationError};
 use batter_sqlx::{PgAtomicError, PgProfiledPool, PgScopeError, PgScopedSql};
 use runlimit_core::attempts::{
     AttemptAdmission, AttemptCompletion, AttemptDenial, AttemptObservation, AttemptObserver,
-    AttemptOutcome, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
+    AttemptOutcome, AttemptSubject, LeaseDenial, StagedAttemptCompletion, observe_attempt_safely,
 };
 use runlimit_postgres::{
     CheckError, PostgresAdmissionLimit, PostgresConfig, PostgresSchema,
@@ -180,10 +180,42 @@ impl<E: Error + 'static> Error for AttemptWriteError<E> {
 }
 
 /// Every stopped phase is explicit, and uncertain atomic output is retained.
-/// No error authorizes retrying credential verification or application writes.
+/// Storage-capacity exhaustion is separate from lease throttling (`Denied`) so callers cannot
+/// silently treat backend capacity limits as subject lockouts; no error authorizes replay.
+///
+/// ```compile_fail,E0004
+/// use batter_runlimit::attempts::AttemptError;
+///
+/// fn must_handle_storage_capacity<T, R, V, E>(error: AttemptError<T, R, V, E>) {
+///     match error {
+///         AttemptError::Denied(_)
+///         | AttemptError::Admission(_)
+///         | AttemptError::Verification(_)
+///         | AttemptError::Interrupted { .. }
+///         | AttemptError::Atomic(_) => {}
+///     }
+/// }
+/// ```
+///
+/// ```
+/// use batter_runlimit::attempts::AttemptError;
+///
+/// fn handles_storage_capacity<T, R, V, E>(error: AttemptError<T, R, V, E>) {
+///     match error {
+///         AttemptError::Denied(_)
+///         | AttemptError::StorageCapacity
+///         | AttemptError::Admission(_)
+///         | AttemptError::Verification(_)
+///         | AttemptError::Interrupted { .. }
+///         | AttemptError::Atomic(_) => {}
+///     }
+/// }
+/// ```
 pub enum AttemptError<T, R, V, E> {
-    /// Native admission denied; neither application factory ran.
-    Denied(AttemptDenial),
+    /// Subject-level lease throttling (`Busy` or `Backoff`) prevented both factories.
+    Denied(LeaseDenial),
+    /// Bounded attempt storage could not allocate state for a new subject; neither factory ran.
+    StorageCapacity,
     /// Reservation failed. Inspect [`CheckError::consumption`] for commit certainty.
     /// [`CheckError::Overloaded`] skips both callbacks without requesting a pool connection.
     Admission(CheckError),
@@ -210,6 +242,7 @@ impl<T, R, V, E> fmt::Debug for AttemptError<T, R, V, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Denied(_) => "AttemptError::Denied",
+            Self::StorageCapacity => "AttemptError::StorageCapacity",
             Self::Admission(_) => "AttemptError::Admission",
             Self::Verification(_) => "AttemptError::Verification",
             Self::Interrupted { .. } => "AttemptError::Interrupted",
@@ -229,7 +262,7 @@ impl<T: 'static, R: 'static, V: Error + 'static, E: Error + 'static> Error
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Denied(_) | Self::Interrupted { .. } => None,
+            Self::Denied(_) | Self::StorageCapacity | Self::Interrupted { .. } => None,
             Self::Admission(error) => Some(error),
             Self::Verification(error) => Some(error),
             Self::Atomic(error) => Some(error),
@@ -311,7 +344,7 @@ impl AttemptRunner {
                 })?;
             let receipt = match admitted {
                 AttemptAdmission::Admitted(receipt) => receipt,
-                AttemptAdmission::Denied(denial) => return Err(AttemptError::Denied(denial)),
+                AttemptAdmission::Denied(denial) => return Err(map_denial(denial)),
             };
             let candidate =
                 context
@@ -399,6 +432,18 @@ impl AttemptRunner {
 
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
+    }
+}
+
+fn map_denial<T, R, V, E>(denial: AttemptDenial) -> AttemptError<T, R, V, E> {
+    match denial {
+        AttemptDenial::Busy { retry_after } => {
+            AttemptError::Denied(LeaseDenial::Busy { retry_after })
+        }
+        AttemptDenial::Backoff { retry_after } => {
+            AttemptError::Denied(LeaseDenial::Backoff { retry_after })
+        }
+        AttemptDenial::StorageCapacity => AttemptError::StorageCapacity,
     }
 }
 
