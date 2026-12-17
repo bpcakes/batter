@@ -380,7 +380,7 @@ pub mod runledger {
 
 /// Runlimit quota admission, backends, and HTTP/error bridges (enabled by `runlimit`).
 /// Select storage (`runlimit-memory`, `runlimit-postgres`) and HTTP bridge features as needed.
-/// Distinguish `Denial::QuotaExceeded` (429) from `Denial::StorageCapacity` (503) on rejection.
+/// Distinguish `RunResult::Rejected` (429) from `RunResult::StorageCapacity` (503).
 ///
 /// ```
 /// let _: Option<batter::runlimit::EmptyChecks> = None;
@@ -391,7 +391,7 @@ pub mod runledger {
 /// # #[cfg(feature = "runlimit-memory")]
 /// # async fn example(ctx: &batter::operation::OperationContext) -> Result<(), batter::BoxError> {
 /// use batter::runlimit::memory::{MemoryStore, MemoryStoreConfig};
-/// use batter::runlimit::native::{Check, Denial, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
+/// use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
 /// use batter::runlimit::{Checks, Quota, RunResult};
 /// use std::{convert::Infallible, time::Duration};
 ///
@@ -406,9 +406,8 @@ pub mod runledger {
 /// let checks = [Check::new(hasher.hash_for(&policy, "tenant-a"))];
 /// match quota.run(ctx, Checks::new(&checks)?, |_| async { Ok::<_, Infallible>(()) }).await {
 ///     RunResult::Admitted { work: Ok(()), .. } => {}
-///     RunResult::Rejected { denial: Denial::QuotaExceeded(_), .. } => {}
-///     RunResult::Rejected { denial: Denial::StorageCapacity { .. }, .. }
-///     | RunResult::Backend { .. } => {}
+///     RunResult::Rejected { .. } => {}
+///     RunResult::StorageCapacity { .. } | RunResult::Backend { .. } => {}
 ///     RunResult::Interrupted { .. } | RunResult::Admitted { work: Err(_), .. } => {}
 /// }
 /// # Ok(())

@@ -228,15 +228,18 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
         lines.insert(1, "use batter::runledger::test_support::{HandlerExit, HandlerInvocation, HandlerRun, PersistedProgress};")
     if "runlimit" in chosen or chosen & set(RUNLIMIT_BRIDGES):
-        lines.insert(1, "use batter::runlimit::{ConsumptionError, EmptyChecks, Quota};")
-        lines.insert(1, "use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};")
+        lines.insert(1, "use batter::runlimit::{ConsumptionError, EmptyChecks, Quota, RunResult};")
+        lines.insert(1, "use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, QuotaDenial, ScopeId};")
+        lines.append("#[allow(dead_code)]\nfn runlimit_storage_split<T, E, B>(result: RunResult<T, E, B>) { match result { RunResult::Rejected { denial, .. } => { let _: QuotaDenial = denial; } RunResult::StorageCapacity { .. } | RunResult::Backend { .. } | RunResult::Interrupted { .. } | RunResult::Admitted { .. } => {} } }")
     if "runlimit-axum" in chosen:
         lines.insert(1, "use batter::runlimit::http::{PreparedHttp, TestClient};")
     if "runlimit-memory" in chosen:
         lines.insert(1, "use batter::runlimit::memory::{GcraStore, MemoryStore, MemoryStoreConfig};")
     if "runlimit-postgres" in chosen:
-        lines.insert(1, "use batter::runlimit::attempts::{AttemptRunner, Authentication};")
+        lines.insert(1, "use batter::runlimit::attempts::{AttemptError, AttemptRunner, Authentication};")
+        lines.insert(1, "use batter::runlimit::native::attempts::LeaseDenial;")
         lines.insert(1, "use batter::runlimit::postgres::{MIGRATOR as RUNLIMIT_MIGRATOR, PostgresLimiter};")
+        lines.append("#[allow(dead_code)]\nfn attempt_storage_split<T, R, V, E>(error: AttemptError<T, R, V, E>) { match error { AttemptError::Denied(denial) => { let _: LeaseDenial = denial; } AttemptError::StorageCapacity | AttemptError::Admission(_) | AttemptError::Verification(_) | AttemptError::Interrupted { .. } | AttemptError::Atomic(_) => {} } }")
     if "runlimit-native-http" in chosen:
         lines.insert(1, "use batter::runlimit::native_transport::http::{EncodingError, HeaderField, draft_11, draft_11::QuotaState, draft_12};")
     if "runlimit-native-axum" in chosen:
