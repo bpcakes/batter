@@ -21,6 +21,23 @@ def be16 (n : Nat) : Bytes :=
 def be32 (n : Nat) : Bytes :=
   be16 (n / 65536) ++ be16 n
 
+def decodeBe16 : Bytes → Option Nat
+  | [b0, b1] => some (b0.toNat * 256 + b1.toNat)
+  | _ => none
+
+def decodeBe32 : Bytes → Option Nat
+  | [b0, b1, b2, b3] =>
+      some (b0.toNat * 16777216 + b1.toNat * 65536 + b2.toNat * 256 + b3.toNat)
+  | _ => none
+
+theorem be16_roundtrip (n : Nat) (h : n < 65536) : decodeBe16 (be16 n) = some n := by
+  simp [be16, decodeBe16]
+  omega
+
+theorem be32_roundtrip (n : Nat) (h : n < 4294967296) : decodeBe32 (be32 n) = some n := by
+  simp [be32, be16, decodeBe32]
+  omega
+
 def frame (xs : Bytes) : Bytes := be16 xs.length ++ xs
 
 def atre : Bytes := [65, 84, 82, 69]
@@ -40,6 +57,7 @@ def reference (h : Header) (body : Bytes) : Bytes :=
 /- Calculate length prefixes without constructing the nested buffers. -/
 def wrapperSize (h : Header) := 64 + h.keyId.length
 def envelopeSize (h : Header) := 22 + wrapperSize h
+def sealedSize (h : Header) (body : Bytes) := 10 + envelopeSize h + body.length
 
 theorem wrapper_size (h : Header) : (wrapper h).length = wrapperSize h := by
   simp [wrapper, wrapperSize, frame, be16, h.nonceLength, h.wrappedLength]
@@ -49,10 +67,14 @@ theorem envelope_size (h : Header) : (envelope h).length = envelopeSize h := by
   simp [envelope, envelopeSize, frame, atre, be16, h.descriptorLength, wrapper_size]
   omega
 
-theorem bounded (h : Header) : wrapperSize h < 65536 ∧ envelopeSize h ≤ 256 := by
+theorem bounded (h : Header) :
+    h.keyId.length < 256 ∧ wrapperSize h < 65536 ∧ envelopeSize h ≤ 256 := by
   have := h.idLength
   unfold envelopeSize wrapperSize
   omega
+
+theorem max_body_fits_u32 : 67108880 < 4294967296 := by
+  decide
 
 /-- Each writer appends to the supplied destination. -/
 def writeWrapper (out : Buffer) (h : Header) : Buffer :=
@@ -65,7 +87,7 @@ def writeEnvelope (out : Buffer) (h : Header) : Buffer :=
   writeWrapper (out ++ (be16 (wrapperSize h)).toArray) h
 
 def fast (h : Header) (body : Bytes) : Buffer :=
-  let out := Array.emptyWithCapacity (10 + envelopeSize h + body.length)
+  let out := Array.emptyWithCapacity (sealedSize h body)
   let out := out ++ atrs.toArray ++ (be16 (envelopeSize h)).toArray
   writeEnvelope out h ++ (be32 body.length).toArray ++ body.toArray
 
@@ -83,13 +105,16 @@ theorem equivalent (h : Header) (body : Bytes) :
   simp [fast, append_envelope, reference, frame, envelope_size, List.append_assoc,
     Array.emptyWithCapacity]
 
-theorem capacity (h : Header) (body : Bytes) :
-    (fast h body).size = 10 + envelopeSize h + body.length := by
+theorem encoded_size (h : Header) (body : Bytes) :
+    (fast h body).size = sealedSize h body := by
   have := congrArg List.length (equivalent h body)
   simp [reference, frame, atrs, be32, be16, envelope_size] at this
+  unfold sealedSize
   omega
 
 #print axioms equivalent
 #print axioms bounded
-#print axioms capacity
+#print axioms encoded_size
+#print axioms be16_roundtrip
+#print axioms be32_roundtrip
 end EnvelopeEncoding

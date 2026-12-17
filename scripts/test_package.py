@@ -90,7 +90,12 @@ class ArchiveTests(unittest.TestCase):
                         "runledger/runledger-test-support/migrations/202603280001_runledger_baseline.up.sql",
                         "runledger/.sqlx/query-example.json",
                         "runledger/runledger-postgres/.sqlx/query-example.json",
-                        "runledger/runledger-runtime/.sqlx/query-example.json"]
+                        "runledger/runledger-runtime/.sqlx/query-example.json",
+                        "formal/envelope-encoding/EnvelopeEncoding.lean",
+                        "formal/envelope-encoding/lean-toolchain",
+                        "formal/envelope-encoding/check.py",
+                        "formal/flags-revision-guard/RevisionGuard.tla",
+                        "formal/flags-revision-guard/RevisionGuard.cfg"]
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",

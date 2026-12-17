@@ -5,7 +5,10 @@ use crate::{
     TAG_BYTES, key::KeyId,
 };
 
+mod decode;
 mod encode;
+
+use decode::Decoder;
 
 const DESCRIPTOR_BYTES: usize = 2 + NONCE_BYTES;
 pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
@@ -433,69 +436,6 @@ fn validate_body_length(length: usize) -> Result<(), Error> {
         return Err(Error::MalformedEncoding);
     }
     Ok(())
-}
-
-struct Decoder<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> Decoder<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn byte(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Error> {
-        Ok(u16::from_be_bytes(self.array()?))
-    }
-
-    fn u32(&mut self) -> Result<u32, Error> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| Error::MalformedEncoding)
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
-        if length > self.remaining.len() {
-            return Err(Error::MalformedEncoding);
-        }
-        let (value, remaining) = self.remaining.split_at(length);
-        self.remaining = remaining;
-        Ok(value)
-    }
-
-    fn magic(&mut self, expected: &[u8]) -> Result<(), Error> {
-        if self.take(expected.len())? != expected {
-            return Err(Error::MalformedEncoding);
-        }
-        Ok(())
-    }
-
-    fn decode_length_prefixed_u16<T>(
-        &mut self,
-        decode: impl FnOnce(&'a [u8]) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let length = usize::from(self.u16()?);
-        let bytes = self.take(length)?;
-        decode(bytes).map_err(|error| match error {
-            Error::TrailingData => Error::MalformedEncoding,
-            other => other,
-        })
-    }
-
-    fn finish(self) -> Result<(), Error> {
-        if !self.remaining.is_empty() {
-            return Err(Error::TrailingData);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

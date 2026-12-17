@@ -1,37 +1,45 @@
 # Encoding nested v1 frames
 
-Run `lean -DwarningAsError=true EnvelopeEncoding.lean` in this directory
-with Lean 4.24.0 and its standard library.
+Run `python3 check.py /path/to/lean` (or `lean -DwarningAsError=true EnvelopeEncoding.lean`)
+in this directory with Lean 4.24.0 and its standard library.
 
 The [v1 format](../../crates/batter-at-rest/docs/format-v1.md) frames each
-nested value with its big-endian byte length. The reference forms the
+nested value with its big-endian byte length. The reference model forms the
 wrapper and header as lists, measures them and then combines them. The
-[writers](../../crates/batter-at-rest/src/format/encode.rs) calculate the
+[Rust writers](../../crates/batter-at-rest/src/format/encode.rs) calculate the
 lengths first and append into a single preallocated destination.
 
 ## Derivation
 
+* `be16_roundtrip` and `be32_roundtrip` prove that `be16` and `be32` encode
+  every representable length without loss (`max_body_fits_u32` checks the
+  64 MiB + 16-byte ciphertext bound).
 * `wrapper_size` and `envelope_size` replace the lengths of materialized
   components with 64 plus the ID size and 22 plus the wrapper size.
   `bounded` checks the nested length bounds for IDs of 1 through 128 bytes.
 * `append_wrapper` and `append_envelope` prove that the array writers
   preserve any destination prefix and append exactly the reference bytes.
   The latter theorem supplies the standalone header result at an empty prefix.
-* `equivalent` composes both writers with the outer frame. `capacity`
-  proves that the reserved byte count equals the final length.
+* `equivalent` composes both writers with the outer frame. `encoded_size`
+  proves that the final byte count equals `sealedSize` (the same formula passed
+  to `Array.emptyWithCapacity`); Lean's `Array` model erases runtime capacity,
+  so exact preallocation (`capacity() == len()`) and zero reallocation are
+  enforced directly by Rust tests and `debug_assert_eq!` checks.
 
 The descriptor, nonce, encrypted key and body are opaque bytes. The Lean
-model covers framing and lengths. It assumes the existing field validation,
-including the Rust body length limit for the four-byte prefix. The Rust
-tests compare all permitted key ID lengths to an independent byte layout
-and retain the cross-language v1 fixture.
+model covers framing and lengths and assumes the existing field validation.
+The Rust tests compare all permitted key ID lengths to an independent byte
+layout, assert exact capacities and prefix-preserving non-reallocation, and
+retain the cross-language v1 fixture. `check.py` runs in CI with a SHA-256
+pinned Lean 4.24.0 binary, checks the standard axiom allowlist, and verifies
+two negative mutation controls.
 
 ## Release measurement
 
-Run from the repository root at the benchmark commit and the optimized commit.
+Run from the repository root:
 
 ```sh
-cargo test --release --locked -p batter-at-rest --lib benchmark_encoding -- --ignored --nocapture
+cargo bench --locked -p batter-at-rest --bench encoding
 ```
 
 Apple M5 Ultra, Rust 1.100.0. Results include allocation and dropping the

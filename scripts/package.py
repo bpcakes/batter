@@ -28,8 +28,8 @@ def eligible(path: Path, root: Path) -> bool:
         return False
     if path.name.startswith(".env") or path.suffix in {".log", ".zip", ".pyc"}:
         return False
-    allowed = {".rs", ".md", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".jsonl", ".sql", ".txt", ".patch"}
-    named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
+    allowed = {".rs", ".md", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".jsonl", ".sql", ".txt", ".patch", ".lean", ".tla", ".cfg"}
+    named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep", "lean-toolchain"}
     if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
         return True
     if (
