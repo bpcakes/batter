@@ -217,6 +217,35 @@ async fn atomic_runner_futures_keep_callback_state_behind_one_allocation() {
             Ok::<_, ()>(state[0])
         }),
     );
+    bounded(
+        "PgProfiledPool::run_atomic",
+        database.run_atomic(async |scope| scope.fetch_one(query()).await),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_in",
+        database.run_atomic_in(context, "size.atomic.method", async |scope| {
+            scope.fetch_one(query()).await
+        }),
+    );
+    let captured = [7_u8; 512];
+    bounded(
+        "PgProfiledPool::run_atomic with 512 B capture",
+        database.run_atomic(async move |_| Ok::<_, ()>(captured[0])),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_in with 512 B capture",
+        database.run_atomic_in(context, "size.atomic.capture", async move |_| {
+            Ok::<_, ()>(captured[0])
+        }),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_in with 16 KiB of callback state",
+        database.run_atomic_in(context, "size.atomic.method", async |_| {
+            let state = [7_u8; 16 * 1024];
+            tokio::task::yield_now().await;
+            Ok::<_, ()>(state[0])
+        }),
+    );
     assert_eq!(pool.size() + database.pool().size(), 0);
 }
 
@@ -301,6 +330,54 @@ async fn policy_and_fail_fast_runner_futures_keep_one_allocation() {
             "size.fast",
             policy,
             async |mut scope| scope.fetch_one(query()).await,
+        ),
+    );
+    assert_eq!(pool.size() + database.pool().size(), 0);
+}
+
+#[tokio::test]
+async fn profiled_pool_policy_and_fail_fast_methods_keep_one_allocation() {
+    let fixture = Fixture::new();
+    let (pool, database, context) = (&fixture.pool, &fixture.database, fixture.context());
+    let policy = &Policy;
+    let captured = [7_u8; 512];
+    bounded(
+        "PgProfiledPool::run_atomic_with",
+        database.run_atomic_with(policy, async |mut scope| scope.fetch_one(query()).await),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_with_in",
+        database.run_atomic_with_in(context, "size.policy.method", policy, async |mut scope| {
+            scope.fetch_one(query()).await
+        }),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_with_in with 512 B capture",
+        database.run_atomic_with_in(context, "size.policy.capture", policy, async move |_| {
+            Ok(i64::from(captured[0]))
+        }),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_fail_fast_with",
+        database
+            .run_atomic_fail_fast_with(policy, async |mut scope| scope.fetch_one(query()).await),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_fail_fast_with_in",
+        database.run_atomic_fail_fast_with_in(
+            context,
+            "size.fast.method",
+            policy,
+            async |mut scope| scope.fetch_one(query()).await,
+        ),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_fail_fast_with_in with 512 B capture",
+        database.run_atomic_fail_fast_with_in(
+            context,
+            "size.fast.capture",
+            policy,
+            async move |_| Ok(i64::from(captured[0])),
         ),
     );
     assert_eq!(pool.size() + database.pool().size(), 0);

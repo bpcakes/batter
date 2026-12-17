@@ -13,6 +13,7 @@ pub use fast::{
     PgScopeRolledBack, run_atomic_fail_fast_with, run_atomic_profiled_fail_fast_with,
     run_atomic_profiled_pool_fail_fast_with,
 };
+pub(crate) use fast::{RollbackSlot, run_profiled_pool as fail_fast_profiled_pool};
 use sqlx::PgPool;
 use std::marker::PhantomData;
 
@@ -151,7 +152,7 @@ async fn with<T, P: PgFailurePolicy<T>>(
     )
 }
 
-async fn with_profiled_pool<T, P: PgFailurePolicy<T>>(
+pub(crate) async fn with_profiled_pool<T, P: PgFailurePolicy<T>>(
     database: &PgProfiledPool,
     policy: &P,
     work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,

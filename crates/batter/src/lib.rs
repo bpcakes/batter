@@ -227,14 +227,12 @@ pub mod axum {
 
 /// Native SQLx PostgreSQL transaction, snapshot, verification, and pool disposition APIs.
 /// Enabled by `sqlx`; nested `test_support` additionally requires `sqlx-test-support`.
-/// Use `run_atomic_profiled_in` (not `run_atomic_in(db.pool(), ...)`) to keep `PgSessionProfile`.
+/// Use `db.run_atomic_in(...)` (not `run_atomic_in(db.pool(), ...)`) to keep `PgSessionProfile`.
 ///
 /// ```no_run
 /// use batter::cleanup::CleanupStack;
 /// use batter::operation::OperationContext;
-/// use batter::sqlx::{
-///     PgLease, PgSessionProfile, PgSessionTimeouts, pool_in, run_atomic_profiled_in,
-/// };
+/// use batter::sqlx::{PgLease, PgSessionProfile, PgSessionTimeouts, pool_in};
 /// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 /// use std::time::Duration;
 ///
@@ -248,10 +246,11 @@ pub mod axum {
 ///     Duration::from_secs(10),
 ///     Duration::from_secs(60),
 /// )?;
-/// let profile = PgSessionProfile::new(opts.get_username(), "app", vec!["public".into()], timeouts)?
-///     .with_setting("application_name", "service")?;
+/// let profile =
+///     PgSessionProfile::for_connect_options(&opts, "app", vec!["public".into()], timeouts)?
+///         .with_application_name("service")?;
 /// let db = pool_in(cleanup.reserve("postgres.pool")?, PgPoolOptions::new(), opts, profile)?;
-/// let _ = run_atomic_profiled_in(&db, ctx, "records.write", async |scope| {
+/// let _ = db.run_atomic_in(ctx, "records.write", async |scope| {
 ///     scope.application(async |sql| {
 ///         sqlx::query("SELECT 1").execute(sql.executor()).await
 ///     }).await
