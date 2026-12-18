@@ -18,7 +18,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Build a client for `origin` without connecting until a request is sent.
+    /// Build with `Origin::https` or `Origin::loopback`. Connection setup waits for a send.
     /// Loads the host certificate store for HTTPS on Linux (failing with
     /// [`ClientError::Build`] if empty) and uses the macOS verifier per handshake.
     pub fn new(origin: Origin, connect_timeout: ConnectTimeout) -> Result<Self, ClientError> {
@@ -29,7 +29,7 @@ impl Client {
         })
     }
 
-    /// Start a request to `path` segments beneath this client's origin.
+    /// Build a path under this origin. With `operation`, prepare then use `send_in` or `send_decided_in`.
     /// Segments are percent-encoded; [`RequestDraft::prepare`] rejects empty, `.`, `..`,
     /// `;`-prefixed equivalent segments, and tabs or newlines.
     pub fn request<'a, I>(&self, method: Method, path: I) -> RequestDraft
