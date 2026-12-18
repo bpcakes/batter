@@ -59,9 +59,9 @@ impl PreparedRequest {
         .await
     }
 
-    /// Connect, then await `decide` with a child context expiring [`crate::RESERVE`] early.
-    /// Handoff or early return cancels it before dropping `decide`. Check
-    /// [`DecidedExchange::proves_unsent`] for stops. Dropping forfeits that evidence.
+    /// Send once under `context`, running `decide` after setup with a child expiring [`crate::RESERVE`]
+    /// early (cancelled at handoff or early return, before dropping `decide`). Check
+    /// [`DecidedExchange::proves_unsent`] for stops; dropping forfeits evidence, and `decide` panics propagate.
     ///
     /// ```no_run
     /// use batter_outbound_http::{
@@ -94,9 +94,6 @@ impl PreparedRequest {
     ///         }
     ///     })
     ///     .await;
-    /// if let DecidedExchange::Handed(_, Handed::Responded(response)) = &outcome {
-    ///     let _provider_reply = (response.status(), response.body().as_slice());
-    /// }
     /// let label = outcome.label();
     /// let release = outcome.proves_unsent();
     /// phases
@@ -110,9 +107,6 @@ impl PreparedRequest {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Panics
-    /// Panics from `decide` propagate.
     pub async fn send_decided_in<A, R>(
         self,
         context: &OperationContext,

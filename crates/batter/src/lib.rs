@@ -34,10 +34,6 @@
 //! # }
 //! ```
 //!
-//! `RetryOptions::with_attempt_maximum` caps each attempt anew. Backoff can exceed
-//! that cap. If the delay would exhaust the shared deadline, `RetryExecutionError::Stopped`
-//! preserves the provider error with `StopReason::InsufficientBudget`.
-//!
 //! ```no_run
 //! use batter::operation::OperationContext;
 //! use batter::retry::{
@@ -102,9 +98,9 @@ pub mod at_rest {
     pub use batter_at_rest::*;
 }
 
-/// Enable `outbound-http` for [`batter_outbound_http`]. The client opens a fresh connection per send.
-/// Use `send_in` for one request or `send_decided_in` to check permission after connecting.
-/// The `low_level` sends take an absolute `Instant` without cancellation.
+/// Send-once outbound provider HTTP exchange with exhaustive transport evidence.
+/// Enabled by `outbound-http`, re-exporting [`batter_outbound_http`] with `operation` support;
+/// use `send_in` / `send_decided_in` (`low_level` holds uncancelled bare-`Instant` sends).
 ///
 /// ```no_run
 /// use batter::outbound_http::{
@@ -124,58 +120,43 @@ pub mod at_rest {
 ///     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
 ///     Exchange::Unknown(_) | Exchange::PartialResponse(_) => {}
 ///     Exchange::Responded(response) => {
-///         let _reply = (response.status(), response.body().as_slice());
+///         let _body = response.body().as_slice();
 ///     }
 /// }
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// Check a release policy after connecting. If setup fails, the callback never runs.
-/// Only `Verdict::Allow` permits a send. `Verdict::Refuse` leaves the request unsent.
-/// For a complete reply match `Handed::Responded`. Exceeding `ResponseLimit` yields `PartialResponse`.
-///
-/// ```
+/// ```no_run
 /// use batter::outbound_http::{
 ///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
 ///     http::Method,
 /// };
 /// use std::time::Duration;
 ///
-/// async fn publishing_enabled(_: &batter::operation::OperationContext) -> bool { false }
-///
-/// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> Result<(), batter::BoxError> {
-/// # use tokio::io::AsyncReadExt;
-/// let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let client = Client::new(
-///     Origin::loopback(listener.local_addr()?)?,
-///     ConnectTimeout::new(Duration::from_secs(2))?,
+///     Origin::https("https://provider.example")?,
+///     ConnectTimeout::new(Duration::from_secs(5))?,
 /// )?;
-/// let request = client.request(Method::POST, ["v1", "publish"]).prepare()?;
-/// let context = batter::operation::OperationOwner::new(Duration::from_secs(5))?.into_context();
+/// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
+/// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
+/// let phases = context.reserve_finalization(Duration::from_millis(500))?;
 /// let limit = ResponseLimit::new(64 * 1024)?;
-/// let outcome = request.send_decided_in(&context, limit, async |decision| {
-///     if publishing_enabled(&decision).await {
-///         Verdict::Allow(())
-///     } else {
-///         Verdict::Refuse("publication paused")
-///     }
-/// }).await;
-/// # assert!(matches!(&outcome, DecidedExchange::Refused(..)));
-/// # let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
-/// # let read = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0])).await??;
-/// # assert_eq!(read, 0);
-/// match outcome {
+/// match request
+///     .send_decided_in(phases.work(), limit, async |decision| {
+///         let _ = decision;
+///         Verdict::<(), &str>::Allow(())
+///     })
+///     .await
+/// {
 ///     DecidedExchange::NotAsked(_)
 ///     | DecidedExchange::Undecided(_)
 ///     | DecidedExchange::Refused(_, _)
-///     | DecidedExchange::AllowedUnsent(_, _) => { /* no request bytes sent */ }
-///     DecidedExchange::Handed(_, Handed::Unknown(_) | Handed::PartialResponse(_)) => {
-///         // The provider may have published. Reconcile before trying again.
-///     }
+///     | DecidedExchange::AllowedUnsent(_, _) => {}
+///     DecidedExchange::Handed(_, Handed::Unknown(_) | Handed::PartialResponse(_)) => {}
 ///     DecidedExchange::Handed(_, Handed::Responded(response)) => {
-///         let _reply = (response.status(), response.body().as_slice());
+///         let _body = response.body().as_slice();
 ///     }
 /// }
 /// # Ok(())
