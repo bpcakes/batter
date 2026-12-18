@@ -17,7 +17,7 @@ Batter adds deadlines, process supervision and optional adapters to Rust service
 
 ## What the application still decides
 
-* **Retries.** Use `ReplaySafety::Never` unless your operation or provider gives a stronger guarantee. Each attempt gets a fresh cap within the shared deadline. Remote changes can survive a timeout. [Operation example](examples/operation_budget.rs)
+* **Retries.** Use `ReplaySafety::Never` unless your operation or provider gives a stronger guarantee. Set `RetryOptions::with_attempt_maximum` to cap each attempt within the shared deadline. Remote changes can survive a timeout. [Operation example](examples/operation_budget.rs)
 * **HTTP.** Set `ResponseLimit` to the largest body you will accept. A partial response can still have a success status. Match `Responded` before using a body. Your code decides how to recover from partial or unknown outcomes. [Exchange example](examples/outbound_exchange.rs)
 * **Resources.** Register work that depends on a resource with the supervisor. Inspect the shutdown report for failed tasks and skipped cleanup. An in-process caller owns its outstanding requests and bodies. [Service example](examples/http_service.rs)
 

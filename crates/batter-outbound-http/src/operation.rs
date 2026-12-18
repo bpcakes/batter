@@ -63,9 +63,6 @@ impl PreparedRequest {
     /// Handoff or early return cancels it before dropping `decide`. Check
     /// [`DecidedExchange::proves_unsent`] for stops. Dropping forfeits that evidence.
     ///
-    /// # Panics
-    /// Panics from `decide` propagate.
-    ///
     /// ```no_run
     /// use batter_outbound_http::{
     ///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
@@ -95,7 +92,8 @@ impl PreparedRequest {
     ///             Ok(false) => Verdict::Refuse("lease expired"),
     ///             Err(_) => Verdict::Refuse("lease unknown"),
     ///         }
-    ///     }).await;
+    ///     })
+    ///     .await;
     /// if let DecidedExchange::Handed(_, Handed::Responded(response)) = &outcome {
     ///     let _provider_reply = (response.status(), response.body().as_slice());
     /// }
@@ -112,6 +110,9 @@ impl PreparedRequest {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Panics
+    /// Panics from `decide` propagate.
     pub async fn send_decided_in<A, R>(
         self,
         context: &OperationContext,

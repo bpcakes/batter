@@ -102,8 +102,8 @@ pub mod at_rest {
     pub use batter_at_rest::*;
 }
 
-/// Send once with `outbound-http`. `Client::new` owns connection setup for [`batter_outbound_http`].
-/// Use `send_in` for one operation or `send_decided_in` to check permission after connecting.
+/// Enable `outbound-http` for [`batter_outbound_http`]. The client opens a fresh connection per send.
+/// Use `send_in` for one request or `send_decided_in` to check permission after connecting.
 /// The `low_level` sends take an absolute `Instant` without cancellation.
 ///
 /// ```no_run
@@ -131,7 +131,7 @@ pub mod at_rest {
 /// # }
 /// ```
 ///
-/// Check a release policy after connecting. A connection failure skips the callback.
+/// Check a release policy after connecting. If setup fails, the callback never runs.
 /// Only `Verdict::Allow` permits a send. `Verdict::Refuse` leaves the request unsent.
 /// For a complete reply match `Handed::Responded`. Exceeding `ResponseLimit` yields `PartialResponse`.
 ///
@@ -142,14 +142,14 @@ pub mod at_rest {
 /// };
 /// use std::time::Duration;
 ///
-/// # async fn publishing_enabled(_: &batter::operation::OperationContext) -> bool { false }
+/// async fn publishing_enabled(_: &batter::operation::OperationContext) -> bool { false }
+///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), batter::BoxError> {
 /// # use tokio::io::AsyncReadExt;
-/// # let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-/// # let address = listener.local_addr()?;
+/// let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
 /// let client = Client::new(
-///     Origin::loopback(address)?,
+///     Origin::loopback(listener.local_addr()?)?,
 ///     ConnectTimeout::new(Duration::from_secs(2))?,
 /// )?;
 /// let request = client.request(Method::POST, ["v1", "publish"]).prepare()?;
