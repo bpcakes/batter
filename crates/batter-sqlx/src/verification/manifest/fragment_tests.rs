@@ -210,7 +210,7 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         .unwrap();
     let oversized = ColumnGrantGroup::new(
         name("ledger"),
-        (0..MAX_MANIFEST_INPUTS).map(|index| identifier(format!("c{index}"))),
+        (0..20_000).map(|index| identifier(format!("c{index}"))),
         [ObjectPrivilege::Select],
         DeclarationPurpose::RequiredAndProvisioned,
     )
@@ -218,7 +218,10 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
 
     assert_eq!(
         bounded.clone().with_columns(oversized.clone()).unwrap_err(),
-        ManifestError::Policy(PolicyError::AuthorityCapacity),
+        ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_008,
+        }),
     );
     let compiled = manifest()
         .with_fragment(bounded)
@@ -227,7 +230,7 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         .unwrap();
     assert_eq!(compiled.grant_plan().len(), 2);
 
-    let half = MAX_MANIFEST_INPUTS / 2;
+    let half = 10_000;
     let bulk = |prefix: char| {
         ColumnGrantGroup::new(
             name("ledger"),
@@ -247,7 +250,10 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         .unwrap();
     assert_eq!(
         populated.with_fragment(large).unwrap_err(),
-        ManifestError::Policy(PolicyError::AuthorityCapacity),
+        ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_009,
+        }),
     );
 }
 

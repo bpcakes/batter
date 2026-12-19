@@ -10,6 +10,10 @@ impl RedactedDiagnostic for PolicyError {
                 "sqlx.verification_policy_authority_capacity",
                 "authority policy capacity exceeded",
             ),
+            Self::AuthorityInputs { .. } => DiagnosticCause::new(
+                "sqlx.verification_policy_authority_inputs",
+                "authority policy input capacity exceeded",
+            ),
             Self::DuplicateRequiredPrivilege => DiagnosticCause::new(
                 "sqlx.verification_policy_duplicate_required_privilege",
                 "duplicate required privilege",

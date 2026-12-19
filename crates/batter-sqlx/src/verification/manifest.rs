@@ -4,13 +4,12 @@ mod render;
 
 use super::{
     AuthorityPolicy, AuthorityPolicyBuilder, DiscoveryDefaults, DiscoveryScope, Identifier,
-    ObjectPrivilege, PolicyError, QualifiedName, RolePolicy, RoutineSignature,
+    MAX_AUTHORITY_INPUTS, ObjectPrivilege, PolicyError, QualifiedName, RolePolicy,
+    RoutineSignature, ensure_authority_inputs,
 };
 pub use fragment::{FragmentObjectPolicy, GrantFragment};
 pub use render::GrantRenderError;
 use std::fmt;
-
-const MAX_MANIFEST_INPUTS: usize = 10_000;
 
 /// Invalid exact-role manifest input, kept separate from [`PolicyError`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -455,25 +454,16 @@ impl ExactRoleManifest {
     }
 
     fn ensure_input_capacity(&self, additional: usize) -> Result<(), ManifestError> {
-        self.input_size()?
-            .checked_add(additional)
-            .filter(|size| *size <= MAX_MANIFEST_INPUTS)
-            .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))
-            .map(|_| ())
+        Ok(ensure_authority_inputs(
+            self.input_size().saturating_add(additional),
+        )?)
     }
 
-    fn input_size(&self) -> Result<usize, ManifestError> {
+    fn input_size(&self) -> usize {
         let discovery = match &self.discovery {
             DiscoveryScope::Schemas(schemas) => schemas.len(),
             DiscoveryScope::Declared | DiscoveryScope::UserSchemas => 0,
         };
-        let defaults = defaults_input_size(&self.defaults)?;
-        let roles = self
-            .roles
-            .allowed_admin_roles
-            .len()
-            .checked_add(self.roles.allowed_predefined_roles.len())
-            .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))?;
         self.databases
             .iter()
             .map(DatabaseGrantSpec::input_size)
@@ -481,7 +471,14 @@ impl ExactRoleManifest {
             .chain(self.relations.iter().map(RelationGrantGroup::input_size))
             .chain(self.columns.iter().map(ColumnGrantGroup::input_size))
             .chain(self.routines.iter().map(RoutineGrantSpec::input_size))
-            .try_fold(discovery + defaults + roles + 1, checked_add)
+            .chain([
+                discovery,
+                defaults_input_size(&self.defaults),
+                self.roles.allowed_admin_roles.len(),
+                self.roles.allowed_predefined_roles.len(),
+                1,
+            ])
+            .fold(0, usize::saturating_add)
     }
 }
 
@@ -605,22 +602,18 @@ struct GrantAtom {
 fn collect_bounded<T>(items: impl IntoIterator<Item = T>) -> Result<Vec<T>, ManifestError> {
     let mut collected = Vec::new();
     for item in items {
-        if collected.len() == MAX_MANIFEST_INPUTS {
-            return Err(ManifestError::Policy(PolicyError::AuthorityCapacity));
+        if collected.len() == MAX_AUTHORITY_INPUTS {
+            return Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+                limit: MAX_AUTHORITY_INPUTS,
+                count: MAX_AUTHORITY_INPUTS + 1,
+            }));
         }
         collected.push(item);
     }
     Ok(collected)
 }
 
-fn checked_add(total: usize, next: usize) -> Result<usize, ManifestError> {
-    total
-        .checked_add(next)
-        .filter(|size| *size <= MAX_MANIFEST_INPUTS)
-        .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))
-}
-
-fn defaults_input_size(defaults: &DiscoveryDefaults) -> Result<usize, ManifestError> {
+fn defaults_input_size(defaults: &DiscoveryDefaults) -> usize {
     [
         &defaults.schemas,
         &defaults.relations,
@@ -633,7 +626,7 @@ fn defaults_input_size(defaults: &DiscoveryDefaults) -> Result<usize, ManifestEr
     .into_iter()
     .flat_map(|entry| [&entry.privileges, &entry.public_privileges])
     .map(Vec::len)
-    .try_fold(0, checked_add)
+    .fold(0, usize::saturating_add)
 }
 
 impl DatabaseGrantSpec {

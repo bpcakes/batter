@@ -541,12 +541,12 @@ fn add_all_kind_group(policy: &mut AuthorityPolicyBuilder, ordinal: usize) {
 
 fn near_capacity_all_kind_policy() -> AuthorityPolicyBuilder {
     let mut policy = AuthorityPolicyBuilder::default();
-    for ordinal in 0..400 {
+    for ordinal in 0..800 {
         add_all_kind_group(&mut policy, ordinal);
     }
     policy
         .parameters
-        .extend((0..398).map(|ordinal| ParameterPolicy {
+        .extend((0..798).map(|ordinal| ParameterPolicy {
             parameter: ParameterName::new(format!("unused_{ordinal}")).unwrap(),
             privileges: Vec::new(),
         }));
@@ -562,7 +562,7 @@ fn near_capacity_all_kind_policy() -> AuthorityPolicyBuilder {
 fn near_capacity_validation_indexes_every_declared_object_kind_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const EXPECTED_LOGICAL_OPERATIONS: usize = 13_998;
+    const EXPECTED_LOGICAL_OPERATIONS: usize = 27_998;
     let policy = near_capacity_all_kind_policy().build().unwrap();
     let operations = AtomicUsize::new(0);
 
@@ -577,7 +577,13 @@ fn near_capacity_validation_indexes_every_declared_object_kind_once() {
         parameter: ParameterName::new("overflow").unwrap(),
         privileges: Vec::new(),
     });
-    assert_eq!(overflow.build(), Err(PolicyError::AuthorityCapacity));
+    assert_eq!(
+        overflow.build(),
+        Err(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        })
+    );
     let mut denied = policy.to_builder();
     denied.relations.last_mut().unwrap().columns[1]
         .privileges
@@ -595,31 +601,31 @@ fn near_capacity_public_discovery_policy() -> AuthorityPolicyBuilder {
     };
     let mut policy = AuthorityPolicyBuilder {
         discovery: DiscoveryScope::Schemas(
-            (0..2_000)
+            (0..4_000)
                 .map(|ordinal| Identifier::new(format!("schema_{ordinal}")).unwrap())
                 .collect(),
         ),
-        public_grants: (0..2_000)
+        public_grants: (0..4_000)
             .map(|ordinal| PublicGrant {
                 object: object("granted", ordinal),
                 privilege: select,
             })
             .collect(),
-        public_overrides: (0..2_000)
+        public_overrides: (0..4_000)
             .map(|ordinal| PublicAllowance {
                 object: object("denied", ordinal),
                 privileges: Vec::new(),
             })
             .collect(),
-        required_privileges: (0..3_999)
+        required_privileges: (0..7_999)
             .map(|ordinal| RequiredPrivilege {
-                object: object(&format!("schema_{}", ordinal % 2_000), ordinal),
+                object: object(&format!("schema_{}", ordinal % 4_000), ordinal),
                 privilege: ObjectPrivilege::Select,
             })
             .collect(),
         ..AuthorityPolicyBuilder::default()
     };
-    policy.required_privileges.last_mut().unwrap().object = object("granted", 1_999);
+    policy.required_privileges.last_mut().unwrap().object = object("granted", 3_999);
     policy.defaults.relations.privileges.push(select);
     policy
 }
@@ -631,7 +637,7 @@ fn near_capacity_validation_counts_public_conflicts_and_schema_discovery() {
     let policy = near_capacity_public_discovery_policy().build().unwrap();
     let operations = AtomicUsize::new(0);
     policy.validate_counted(&operations).unwrap();
-    assert_eq!(operations.load(Ordering::Relaxed), 13_999 + 3 * 3_998);
+    assert_eq!(operations.load(Ordering::Relaxed), 27_999 + 3 * 7_998);
 
     let mut duplicate = policy.to_builder();
     duplicate.public_overrides.last_mut().unwrap().object =
@@ -658,12 +664,39 @@ fn large_validation_preserves_user_schema_discovery_and_system_schema_rejection(
     let policy = draft.build().unwrap();
     let operations = AtomicUsize::new(0);
     policy.validate_counted(&operations).unwrap();
-    assert_eq!(operations.load(Ordering::Relaxed), 11_999 + 3 * 3_998);
+    assert_eq!(operations.load(Ordering::Relaxed), 23_999 + 3 * 7_998);
     let mut rejected = policy.to_builder();
     rejected.required_privileges.last_mut().unwrap().object =
         PublicObject::Relation(QualifiedName::new("pg_catalog", "records").unwrap());
     assert_eq!(
         rejected.build(),
         Err(PolicyError::ContradictoryRequiredPrivilege)
+    );
+}
+
+#[test]
+fn authority_inputs_accept_the_limit_and_report_the_refused_count() {
+    let parameters = |count: usize| AuthorityPolicyBuilder {
+        parameters: (0..count)
+            .map(|ordinal| ParameterPolicy {
+                parameter: ParameterName::new(format!("unused_{ordinal}")).unwrap(),
+                privileges: Vec::new(),
+            })
+            .collect(),
+        ..AuthorityPolicyBuilder::default()
+    };
+
+    assert_eq!(parameters(20_000).build().unwrap().parameters.len(), 20_000);
+    let refused = parameters(20_001).build().unwrap_err();
+    assert_eq!(
+        refused,
+        PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        }
+    );
+    assert_eq!(
+        refused.to_string(),
+        "authority policy has 20001 inputs, over its capacity of 20000"
     );
 }
