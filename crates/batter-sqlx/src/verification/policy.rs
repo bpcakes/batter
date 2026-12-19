@@ -17,6 +17,24 @@ use std::fmt;
 
 pub(crate) const MAX_MIGRATION_CHECKSUM_BYTES: usize = 1_024;
 pub(crate) const MAX_MIGRATION_LEDGER_ROWS: usize = 10_000;
+// One limit for exact-role manifests and the authority policy they compile to,
+// so a manifest that passes its own preflights never fails policy validation.
+// On the measured routine-heavy exact-role workload, compile and verification
+// cost scale linearly here and stay well below the ~55,000 inputs where
+// verification's separate 10,000-row per-query catalog bound refuses that
+// shape (other shapes, such as many relation ACLs, columns, or zero-argument
+// PUBLIC routines, can hit the catalog bound earlier).
+pub(crate) const MAX_AUTHORITY_INPUTS: usize = 20_000;
+
+pub(crate) const fn ensure_authority_inputs(count: usize) -> Result<(), PolicyError> {
+    if count > MAX_AUTHORITY_INPUTS {
+        return Err(PolicyError::AuthorityInputs {
+            limit: MAX_AUTHORITY_INPUTS,
+            count,
+        });
+    }
+    Ok(())
+}
 
 /// A validated PostgreSQL identifier.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -486,8 +504,21 @@ pub enum RequiredSurface {
 /// Invalid policy input, before any network work begins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolicyError {
-    /// Authority input exceeds 10,000 entries (including nested data), or one allowance list exceeds 32 entries.
+    /// One allowance list exceeds 32 entries, or migration rows or inspected schemas exceed 10,000.
     AuthorityCapacity,
+    /// Authority inputs, counting nested columns, arguments and allowance entries, exceed `limit`
+    /// (currently `20_000`).
+    ///
+    /// `count` is the number observed at the rejecting stage: exact for policy validation and
+    /// compiled-manifest policy preflight, `limit + 1` when bounded iterator collection stops
+    /// early, and raw declaration or expansion counts for earlier manifest preflights (which may
+    /// be below or above the normalized policy's count).
+    AuthorityInputs {
+        /// The largest accepted input count.
+        limit: usize,
+        /// The inputs observed at the rejecting stage, at least `limit + 1`.
+        count: usize,
+    },
     /// Duplicate required object/privilege pair.
     DuplicateRequiredPrivilege,
     /// Required privilege is invalid for the object or forbidden by its allowance.
@@ -523,6 +554,12 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::AuthorityInputs { limit, count } => {
+                return write!(
+                    formatter,
+                    "authority policy has {count} inputs, over its capacity of {limit}"
+                );
+            }
             Self::DuplicateRequiredPrivilege => "duplicate required privilege",
             Self::ContradictoryRequiredPrivilege => {
                 "required privilege contradicts authority policy"

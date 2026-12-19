@@ -1,15 +1,13 @@
-use super::{AuthorityPolicyBuilder, DiscoveryScope, PolicyError, PublicObject};
+use super::{
+    AuthorityPolicyBuilder, DiscoveryScope, PolicyError, PublicObject, ensure_authority_inputs,
+};
 
 // Bound validation and default expansion before either walks caller data.
-// The entry budget includes nested columns, arguments and allowance entries.
+// The entry budget includes nested columns, arguments and allowance entries;
+// counting reads only lengths, so the refusal can report the exact total.
 pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), PolicyError> {
-    let mut remaining = 10_000usize;
-    let mut charge = |count: usize| {
-        remaining = remaining
-            .checked_sub(count)
-            .ok_or(PolicyError::AuthorityCapacity)?;
-        Ok::<_, PolicyError>(())
-    };
+    let mut used = 0usize;
+    let mut charge = |count: usize| used = used.saturating_add(count);
     for count in [
         policy.relations.len(),
         policy.sequences.len(),
@@ -24,13 +22,13 @@ pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), Po
         policy.roles.allowed_admin_roles.len(),
         policy.roles.allowed_predefined_roles.len(),
     ] {
-        charge(count)?;
+        charge(count);
     }
     if let DiscoveryScope::Schemas(names) = &policy.discovery {
-        charge(names.len())?;
+        charge(names.len());
     }
     for relation in &policy.relations {
-        charge(relation.columns.len())?;
+        charge(relation.columns.len());
     }
     for routine in policy.routines.iter().map(|entry| &entry.routine).chain(
         policy
@@ -47,7 +45,7 @@ pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), Po
                 }
             }),
     ) {
-        charge(routine.arguments().len())?;
+        charge(routine.arguments().len());
     }
     let defaults = &policy.defaults;
     let default_lists = [
@@ -90,7 +88,7 @@ pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), Po
         if privileges.len() > 32 {
             return Err(PolicyError::AuthorityCapacity);
         }
-        charge(privileges.len())?;
+        charge(privileges.len());
     }
-    Ok(())
+    ensure_authority_inputs(used)
 }

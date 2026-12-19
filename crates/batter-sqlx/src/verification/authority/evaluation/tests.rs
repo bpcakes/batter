@@ -459,9 +459,12 @@ fn policy_limits_bound_nested_input_and_repeated_default_expansion() {
     ));
     let mut repeated_roles = AuthorityPolicyBuilder::default();
     repeated_roles.roles.allowed_admin_roles =
-        vec![crate::verification::Identifier::new("role").unwrap(); 10_001];
-    assert!(matches!(
+        vec![crate::verification::Identifier::new("role").unwrap(); 20_001];
+    assert_eq!(
         repeated_roles.build(),
-        Err(crate::verification::PolicyError::AuthorityCapacity)
-    ));
+        Err(crate::verification::PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        })
+    );
 }

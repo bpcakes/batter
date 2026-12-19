@@ -238,6 +238,7 @@ TARGETS = {
         "verification_checks_mixed_case_builtin_parameter_names",
         "verification_rejects_oversized_parameter_acl_catalog",
         "verification_rejects_oversized_parameter_name",
+        "verification_probes_more_than_ten_thousand_absent_builtin_parameters",
         "verification_required_privileges_follow_current_inheritance",
         "verification_discovery_checks_unlisted_objects_and_exact_overrides",
         "verification_distinguishes_hidden_parameters_from_missing_objects",
