@@ -11,8 +11,9 @@ use super::{
 };
 use batter_core::operation::OperationError;
 use batter_sqlx::verification::{
-    AllowedPrivilege, FindingKind, ObjectPrivilege, ParameterName, ParameterPolicy, RolePolicy,
-    VerificationError,
+    AllowedPrivilege, AuthorityPolicyBuilder, FindingKind, ObjectPrivilege, ParameterName,
+    ParameterPolicy, RolePolicy, UnsupportedSurface, VerificationError, VerificationStatus,
+    verify_authority,
 };
 use std::time::Duration;
 
@@ -146,6 +147,81 @@ async fn verification_rejects_oversized_parameter_name() -> Result {
                         Err(OperationError::Failed(VerificationError::CatalogCapacity))
                     ),
                     "oversized variable-length catalog value was retained or silently omitted",
+                )?;
+                Ok(())
+            })
+        })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn verification_probes_more_than_ten_thousand_absent_builtin_parameters() -> Result {
+    AuthorityFixture::create()
+        .await?
+        .run(|fixture| {
+            Box::pin(async move {
+                const ABSENT_COUNT: usize = 19_999;
+                let names = fixture.names.clone();
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "GRANT pg_read_all_settings TO {} WITH INHERIT TRUE",
+                        quote(&names.login_a),
+                    ),
+                )
+                .await?;
+                let pool = fixture.login(&names.login_a).await?;
+                let mut parameters = Vec::with_capacity(ABSENT_COUNT + 1);
+                parameters.push(ParameterPolicy {
+                    parameter: ParameterName::new("role")?,
+                    privileges: Vec::new(),
+                });
+                for ordinal in 0..ABSENT_COUNT {
+                    parameters.push(ParameterPolicy {
+                        parameter: ParameterName::new(format!("unused_absent_{ordinal}"))?,
+                        privileges: Vec::new(),
+                    });
+                }
+                let policy = AuthorityPolicyBuilder {
+                    parameters,
+                    ..AuthorityPolicyBuilder::default()
+                }
+                .build()?;
+                let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?
+                    .into_context();
+                let report = verify_authority(&pool, &context, &policy).await?;
+                require!(
+                    report.status() == VerificationStatus::Incomplete
+                        && report
+                            .unsupported()
+                            .contains(&UnsupportedSurface::ParameterVisibility),
+                    "20,000-parameter probe did not preserve NO_SHOW_ALL incompleteness",
+                )?;
+                require!(
+                    report.findings().iter().any(|finding| {
+                        finding.kind == FindingKind::ParameterUnobservable
+                            && finding.object.as_deref() == Some("role")
+                    }) && !report.findings().iter().any(|finding| {
+                        finding.kind == FindingKind::MissingObject
+                            && finding.object.as_deref() == Some("role")
+                    }),
+                    "NO_SHOW_ALL built-in parameter was misclassified alongside absent names",
+                )?;
+                let missing_absent = report
+                    .findings()
+                    .iter()
+                    .filter(|finding| {
+                        finding.kind == FindingKind::MissingObject
+                            && finding
+                                .object
+                                .as_deref()
+                                .is_some_and(|name| name.starts_with("unused_absent_"))
+                    })
+                    .count();
+                require!(
+                    missing_absent == ABSENT_COUNT,
+                    "absent built-in-style parameter probe lost or truncated missing findings",
                 )?;
                 Ok(())
             })

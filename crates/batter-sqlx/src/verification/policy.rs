@@ -19,9 +19,11 @@ pub(crate) const MAX_MIGRATION_CHECKSUM_BYTES: usize = 1_024;
 pub(crate) const MAX_MIGRATION_LEDGER_ROWS: usize = 10_000;
 // One limit for exact-role manifests and the authority policy they compile to,
 // so a manifest that passes its own preflights never fails policy validation.
-// Compile and verification cost grow linearly with it. Keep it well below the
-// ~55,000 inputs at which verification's 10,000-row catalog bound refuses a
-// routine-heavy role, so a policy that compiles can still be verified.
+// On the measured routine-heavy exact-role workload, compile and verification
+// cost scale linearly here and stay well below the ~55,000 inputs where
+// verification's separate 10,000-row per-query catalog bound refuses that
+// shape (other shapes, such as many relation ACLs, columns, or zero-argument
+// PUBLIC routines, can hit the catalog bound earlier).
 pub(crate) const MAX_AUTHORITY_INPUTS: usize = 20_000;
 
 pub(crate) const fn ensure_authority_inputs(count: usize) -> Result<(), PolicyError> {
@@ -504,12 +506,17 @@ pub enum RequiredSurface {
 pub enum PolicyError {
     /// One allowance list exceeds 32 entries, or migration rows or inspected schemas exceed 10,000.
     AuthorityCapacity,
-    /// Authority inputs, counting nested columns, arguments and allowance entries, exceed `limit`.
-    /// Manifest preflights stop before full expansion, so their `count` can be below the policy's.
+    /// Authority inputs, counting nested columns, arguments and allowance entries, exceed `limit`
+    /// (currently `20_000`).
+    ///
+    /// `count` is the number observed at the rejecting stage: exact for policy validation and
+    /// compiled-manifest policy preflight, `limit + 1` when bounded iterator collection stops
+    /// early, and raw declaration or expansion counts for earlier manifest preflights (which may
+    /// be below or above the normalized policy's count).
     AuthorityInputs {
         /// The largest accepted input count.
         limit: usize,
-        /// The inputs counted when refused, at least `limit + 1`.
+        /// The inputs observed at the rejecting stage, at least `limit + 1`.
         count: usize,
     },
     /// Duplicate required object/privilege pair.

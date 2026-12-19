@@ -369,3 +369,37 @@ fn schema_and_relation_ownership_choices_propagate_independently() {
         );
     }
 }
+
+#[test]
+fn fragment_object_policy_reports_exact_cumulative_privilege_overflow() {
+    let schema = FragmentObjectPolicy::new(identifier("service"))
+        .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 15_000))
+        .unwrap();
+    assert_eq!(
+        schema.with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 10_000)),
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 25_001,
+        })),
+    );
+    assert_eq!(
+        FragmentObjectPolicy::new(identifier("service"))
+            .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 25_000)),
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        })),
+    );
+
+    let public = FragmentObjectPolicy::new(identifier("service"))
+        .with_public_delivered_privileges(std::iter::repeat_n(ObjectPrivilege::Select, 15_000))
+        .unwrap();
+    assert_eq!(
+        public
+            .with_public_delivered_privileges(std::iter::repeat_n(ObjectPrivilege::Select, 10_000)),
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 25_000,
+        })),
+    );
+}

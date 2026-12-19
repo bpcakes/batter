@@ -164,8 +164,9 @@ impl FragmentObjectPolicy {
         mut self,
         privileges: impl IntoIterator<Item = ObjectPrivilege>,
     ) -> Result<Self, ManifestError> {
-        self.schema_privileges.extend(collect_bounded(privileges)?);
-        self.schema_privileges = collect_bounded(self.schema_privileges)?;
+        let added = collect_bounded(privileges)?;
+        ensure_authority_inputs(self.schema_privileges.len().saturating_add(added.len()))?;
+        self.schema_privileges.extend(added);
         Ok(self)
     }
 
@@ -194,8 +195,9 @@ impl FragmentObjectPolicy {
         mut self,
         privileges: impl IntoIterator<Item = ObjectPrivilege>,
     ) -> Result<Self, ManifestError> {
-        self.public_delivered.extend(collect_bounded(privileges)?);
-        self.public_delivered = collect_bounded(self.public_delivered)?;
+        let added = collect_bounded(privileges)?;
+        ensure_authority_inputs(self.public_delivered.len().saturating_add(added.len()))?;
+        self.public_delivered.extend(added);
         Ok(self)
     }
 

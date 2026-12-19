@@ -628,6 +628,65 @@ fn generated_policy_entries_have_an_exact_capacity_preflight() {
 }
 
 #[test]
+fn generated_policy_preflight_counts_routine_arguments_exactly() {
+    let text = RoutineType::new("pg_catalog", "text").unwrap();
+    let compile_routines = |count, arg_count, purpose, delivery| {
+        let mut manifest = exact_manifest();
+        for index in 0..count {
+            let signature = RoutineSignature::new(
+                "service",
+                format!("f{index}"),
+                std::iter::repeat_n(text.clone(), arg_count),
+            )
+            .unwrap();
+            manifest
+                .add_routine(
+                    RoutineGrantSpec::new(signature, [ObjectPrivilege::Execute], purpose)
+                        .unwrap()
+                        .public_delivery(delivery),
+                )
+                .unwrap();
+        }
+        manifest.compile()
+    };
+
+    // Each shape costs 10 inputs/routine: Required+2 args (4 + 2*3) and Allowed+PUBLIC+3 args (4 + 3*2).
+    for (args, purpose, delivery, expected_grants) in [
+        (
+            2,
+            DeclarationPurpose::RequiredAndProvisioned,
+            PublicDelivery::Deny,
+            2_000,
+        ),
+        (
+            3,
+            DeclarationPurpose::AllowedOnly,
+            PublicDelivery::AllowDeclared,
+            0,
+        ),
+    ] {
+        let compiled = compile_routines(2_000, args, purpose, delivery).unwrap();
+        assert_eq!(compiled.grant_plan().len(), expected_grants);
+        let mut overflow = compiled.authority_policy().to_builder();
+        overflow.roles.allowed_admin_roles.push(identifier("extra"));
+        assert_eq!(
+            overflow.build(),
+            Err(PolicyError::AuthorityInputs {
+                limit: 20_000,
+                count: 20_001,
+            }),
+        );
+        assert_eq!(
+            compile_routines(2_001, args, purpose, delivery),
+            Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+                limit: 20_000,
+                count: 20_010,
+            })),
+        );
+    }
+}
+
+#[test]
 fn empty_group_targets_and_overlong_identifiers_fail_before_compilation() {
     assert_eq!(
         RelationGrantGroup::new(
