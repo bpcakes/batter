@@ -23,7 +23,9 @@ use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use prepared::{Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure};
+use prepared::{
+    CacheProof, Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure,
+};
 use sqlx::postgres::PgQueryResult;
 use std::{fmt, sync::Mutex, time::Duration};
 
@@ -232,7 +234,12 @@ where
                         })
                     },
                     async move |mut lease: PgLease| {
-                        let prepared = Prepared::new(lease.connection_mut())
+                        let proof = if database.statement_cache_proven() {
+                            CacheProof::PoolProven
+                        } else {
+                            CacheProof::CheckConnection
+                        };
+                        let prepared = Prepared::new(lease.connection_mut(), proof)
                             .ok_or(Native::StatementCacheDisabled)?;
                         *progress.lock().expect("private decision stage") =
                             PgDecisionStage::Statement;

@@ -1,30 +1,29 @@
 use crate::encode::{
     BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, error_with_routine,
-    message, parameter_description, row, verification_row,
+    message, parameter_description, row, verification_row, verification_row_text,
 };
 use crate::frontend::{Target, Wire};
 use crate::peer::{Script, StaleBindFailures, StalePlan};
 use std::collections::HashMap;
 
 pub const LOGIN: &str = "decision";
-pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
-const APPLY: &str = include_str!("../../src/profile/apply.sql");
-const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
+pub const APPLY_AND_VERIFY: &str = include_str!("../../src/profile/apply_and_verify.sql");
 const VOID: u32 = 2278;
+
+pub fn is_verification_query(sql: &str) -> bool {
+    sql.contains("session_user::text AS login")
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
-    Profile,
     Verification,
     Decision,
 }
 
 impl Kind {
     fn of(sql: &str) -> Self {
-        if sql == VALIDATION {
+        if sql == APPLY_AND_VERIFY {
             Self::Verification
-        } else if sql == APPLY || sql == REVALIDATE {
-            Self::Profile
         } else {
             Self::Decision
         }
@@ -35,9 +34,7 @@ pub const PARAMETERIZED: &str = "SELECT $1::bigint";
 
 fn described_parameters(sql: &str, declared: &[u32]) -> Vec<u32> {
     let inferred: &[u32] = match sql {
-        VALIDATION => &[TEXT_ARRAY; 3],
-        APPLY => &[TEXT_ARRAY; 2],
-        REVALIDATE => &[TEXT_ARRAY],
+        APPLY_AND_VERIFY => &[TEXT_ARRAY; 5],
         PARAMETERIZED => &[INT8],
         _ => &[],
     };
@@ -215,10 +212,22 @@ impl Conversation {
             }
             Wire::Query(sql) => {
                 self.portal = Portal::Unbound;
-                if sql == "DISCARD ALL" {
+                if sql == "DISCARD ALL" || sql.contains("DEALLOCATE ALL") {
                     self.statements.clear();
                 } else {
                     self.statements.remove("");
+                }
+                if is_verification_query(sql) {
+                    if self.script == Script::SilentVerification {
+                        self.silence(out);
+                        return Flush::Later;
+                    }
+                    row_description(out, columns(Kind::Verification, self.script));
+                    verification_row_text(out);
+                    message(out, b'C', b"SELECT 1\0");
+                    ready(out, Status::Idle);
+                    self.session = Session::Answering(Status::Idle);
+                    return Flush::Now;
                 }
                 let tag = sql
                     .split_whitespace()
@@ -263,7 +272,6 @@ impl Conversation {
 
     fn execute(&mut self, out: &mut Vec<u8>) -> Flush {
         match self.portal {
-            Portal::Bound(Kind::Profile) => message(out, b'C', b"SELECT 0\0"),
             Portal::Bound(Kind::Verification) if self.script == Script::SilentVerification => {
                 self.silence(out);
             }
@@ -376,7 +384,6 @@ fn ready(out: &mut Vec<u8>, status: Status) {
 
 fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
     match kind {
-        Kind::Profile => &[("set_config", TEXT, -1)],
         Kind::Verification => &[
             ("login", TEXT, -1),
             ("role", TEXT, -1),

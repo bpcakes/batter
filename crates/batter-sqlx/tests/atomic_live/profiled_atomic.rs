@@ -20,10 +20,6 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, filter::LevelFilter, layer::Context, prelude::*};
 
-const VALIDATION_SQL: &str = include_str!("../../src/profile/validation.sql");
-const APPLY_SQL: &str = include_str!("../../src/profile/apply.sql");
-const REVALIDATE_SQL: &str = include_str!("../../src/profile/revalidate_settings.sql");
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ProfileKind {
     Plain,
@@ -109,27 +105,27 @@ fn count_matching(queries: &[String], predicate: impl Fn(&str) -> bool) -> usize
 pub(super) fn assert_breakdown(label: &str, queries: &[String], expected: Expected) {
     let actual = Expected {
         total: queries.len(),
-        resets: count_matching(queries, |s| s == "ROLLBACK"),
-        applies: count_matching(queries, |s| s == APPLY_SQL.trim()),
-        revalidates: count_matching(queries, |s| s == REVALIDATE_SQL.trim()),
-        validations: count_matching(queries, |s| s == VALIDATION_SQL.trim()),
-        releases: count_matching(queries, |s| s.starts_with("RELEASE SAVEPOINT batter_")),
+        resets: count_matching(queries, |s| {
+            s.contains("DEALLOCATE ALL") && s.contains("SET ROLE ")
+        }),
+        applies: count_matching(queries, |s| s.contains("applied AS MATERIALIZED")),
+        revalidates: count_matching(queries, |s| s.contains("revalidated AS MATERIALIZED")),
+        validations: count_matching(queries, |s| s.contains("session_user::text AS login")),
+        releases: count_matching(queries, |s| s.contains("RELEASE SAVEPOINT batter_")),
     };
     assert_eq!(actual, expected, "{label}: {queries:#?}");
     assert_eq!(
         (
-            count_matching(queries, |s| s == "DISCARD ALL"),
-            count_matching(queries, |s| s.starts_with("SET ROLE ")),
             count_matching(queries, |s| {
-                s == "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
+                s.starts_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;")
+                    && s.contains("pg_catalog.pg_current_xact_id()::text")
             }),
             count_matching(queries, |s| {
-                s == "SELECT pg_catalog.pg_current_xact_id()::text"
+                s.contains("SAVEPOINT batter_") && !s.contains("RELEASE SAVEPOINT batter_")
             }),
-            count_matching(queries, |s| s.starts_with("SAVEPOINT batter_")),
             count_matching(queries, |s| s == "COMMIT"),
         ),
-        (expected.resets, expected.applies, 1, 1, 1, 1),
+        (1, 1, 1),
         "{label}: {queries:#?}"
     );
 }
@@ -199,6 +195,7 @@ async fn seed_contaminated_idle(
 }
 
 async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationContext) -> Result {
+    let fresh_total = 7;
     let (result, queries) = record_queries(run_atomic_profiled_in(
         database,
         context,
@@ -222,7 +219,7 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
         "fresh run_atomic_profiled_in",
         &queries,
         Expected {
-            total: 13,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -253,7 +250,7 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
         "fresh run_atomic_profiled_with_in",
         &queries,
         Expected {
-            total: 13,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -285,7 +282,7 @@ async fn check_fresh_runners(database: &PgProfiledPool, context: &OperationConte
         "fresh run_atomic_profiled_fail_fast_with_in",
         &queries,
         Expected {
-            total: 12,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -356,7 +353,7 @@ async fn check_idle_runner(
         "idle run_atomic_profiled_in",
         &queries,
         Expected {
-            total: 9 + revalidates,
+            total: 6,
             resets: 0,
             applies: 0,
             revalidates,

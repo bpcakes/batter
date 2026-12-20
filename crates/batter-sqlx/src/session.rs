@@ -47,14 +47,23 @@ impl<'connection> PgSession<'connection> {
     }
 
     pub(crate) async fn prepare_pool_return(&mut self) -> Option<PoolReturnReady> {
-        // BEGIN can fail for an aborted transaction. Only the final acknowledged
-        // ROLLBACK authorizes pool return; failed/cancelled cleanup retires instead.
-        let _ = sqlx::raw_sql("BEGIN").execute(&mut *self.connection).await;
-        sqlx::raw_sql("ROLLBACK")
+        // One round trip settles idle and open-transaction sessions with no
+        // outside-transaction warning; only an aborted transaction (25P02)
+        // rejects BEGIN and needs a standalone ROLLBACK.
+        match sqlx::raw_sql("BEGIN; ROLLBACK")
             .execute(&mut *self.connection)
             .await
-            .ok()?;
-        Some(PoolReturnReady(()))
+        {
+            Ok(_) => Some(PoolReturnReady(())),
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("25P02") => {
+                sqlx::raw_sql("ROLLBACK")
+                    .execute(&mut *self.connection)
+                    .await
+                    .ok()?;
+                Some(PoolReturnReady(()))
+            }
+            Err(_) => None,
+        }
     }
 }
 

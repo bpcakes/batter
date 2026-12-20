@@ -32,7 +32,7 @@ async fn fail_fast_scopes_have_no_per_operation_savepoint() -> Result {
                     assert_eq!(value, 42);
                 }
                 let error = super::validation::counted(
-                    if profiled { 6 } else { 5 },
+                    3,
                     scope.recoverable_sql(async |sql| {
                         sqlx::query("SELECT 1 / 0").execute(sql.executor()).await?;
                         Ok(())

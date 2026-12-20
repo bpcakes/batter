@@ -6,8 +6,9 @@ pub use error::{CommitUnconfirmed, PgScopeError, PgScopeFailure, PgScopeLoss, Pg
 pub use scope::PgScopedSql;
 use scope::{ScopeSavepoint, command, normalize};
 
-use crate::PgLease;
-use sqlx::PgPool;
+use crate::{PgLease, PgSessionProfile};
+use sqlx::{PgPool, Row};
+use std::sync::Arc;
 
 /// Low-level PostgreSQL 18+ `READ COMMITTED`, `READ WRITE` transaction owner.
 /// Each SQL scope consumes the owner. Cancellation, panic and boundary loss retire
@@ -50,7 +51,7 @@ use sqlx::PgPool;
 pub struct PgAtomicTransaction {
     lease: PgLease,
     xid: String,
-    profile: Option<crate::PgSessionProfile>,
+    profile: Option<Arc<PgSessionProfile>>,
     release_pool: Option<PgPool>,
 }
 
@@ -100,6 +101,45 @@ impl PgAtomicTransaction {
         birth.await
     }
 
+    pub(crate) async fn begin_with_profile_and_guard(
+        pool: &PgPool,
+        profile: Option<&PgSessionProfile>,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let birth: crate::SendFuture<'_, _> = Box::pin(async move {
+            let mut lease = PgLease {
+                connection: Some(pool.acquire().await?),
+            };
+            if let Some(profile) = profile {
+                profile.reset_and_apply(lease.connection_mut()).await?;
+            } else {
+                normalize(lease.connection_mut()).await?;
+            }
+            let guard = ScopeSavepoint::fresh();
+            let transaction =
+                Self::begin_on_lease(lease, profile.cloned().map(Arc::new), Some(guard.name()))
+                    .await?;
+            Ok((transaction, guard))
+        });
+        birth.await
+    }
+
+    pub(crate) async fn begin_profiled_pool_with_guard(
+        database: &crate::PgProfiledPool,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let birth: crate::SendFuture<'_, _> = Box::pin(async move {
+            let lease = PgLease {
+                connection: Some(database.pool().acquire().await?),
+            };
+            let guard = ScopeSavepoint::fresh();
+            let mut transaction =
+                Self::begin_on_lease(lease, Some(database.profile_arc()), Some(guard.name()))
+                    .await?;
+            transaction.release_pool = Some(database.pool().clone());
+            Ok((transaction, guard))
+        });
+        birth.await
+    }
+
     async fn birth(
         pool: &PgPool,
         profile: Option<&crate::PgSessionProfile>,
@@ -107,11 +147,12 @@ impl PgAtomicTransaction {
         let mut lease = PgLease {
             connection: Some(pool.acquire().await?),
         };
-        normalize(lease.connection_mut()).await?;
         if let Some(profile) = profile {
-            profile.apply(lease.connection_mut()).await?;
+            profile.reset_and_apply(lease.connection_mut()).await?;
+        } else {
+            normalize(lease.connection_mut()).await?;
         }
-        Self::begin_on_lease(lease, profile).await
+        Self::begin_on_lease(lease, profile.cloned().map(Arc::new), None).await
     }
 
     async fn birth_profiled_pool(
@@ -122,27 +163,35 @@ impl PgAtomicTransaction {
         let lease = PgLease {
             connection: Some(database.pool().acquire().await?),
         };
-        let mut transaction = Self::begin_on_lease(lease, Some(database.profile())).await?;
+        let mut transaction =
+            Self::begin_on_lease(lease, Some(database.profile_arc()), None).await?;
         transaction.release_pool = Some(database.pool().clone());
         Ok(transaction)
     }
 
     async fn begin_on_lease(
         mut lease: PgLease,
-        profile: Option<&crate::PgSessionProfile>,
+        profile: Option<Arc<PgSessionProfile>>,
+        guard: Option<&str>,
     ) -> Result<Self, PgTransactionError> {
-        command(
-            lease.connection_mut(),
-            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
-        )
-        .await?;
-        let xid = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
+        let sql = match guard {
+            Some(name) => format!(
+                "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+                 SELECT pg_catalog.pg_current_xact_id()::text; \
+                 SAVEPOINT {name}"
+            ),
+            None => "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+                     SELECT pg_catalog.pg_current_xact_id()::text"
+                .to_owned(),
+        };
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_one(lease.connection_mut())
             .await?;
+        let xid: String = row.try_get(0)?;
         Ok(Self {
             lease,
             xid,
-            profile: profile.cloned(),
+            profile,
             release_pool: None,
         })
     }
@@ -183,33 +232,52 @@ impl PgAtomicTransaction {
         // No native connection escapes this owner, and every returning operation
         // already validated session/transaction state. A profile also observes
         // external schema existence/USAGE, which another session can change while
-        // this owner is idle; keep its opening check before invoking work.
-        if self.profile.is_some() {
-            self.validate().await?;
-        }
-        let savepoint = ScopeSavepoint::begin(self.lease.connection_mut()).await?;
+        // this owner is idle; combine the opening check with the savepoint.
+        let savepoint = if let Some(profile) = self.profile.as_deref() {
+            let scope = ScopeSavepoint::fresh();
+            let sql = format!("SAVEPOINT {}; {}", scope.name(), profile.verify_sql());
+            scope::validate_and_follow(self.lease.connection_mut(), sql, |row| {
+                scope::check_transaction_row(row, &self.xid, Some(profile))
+            })
+            .await?;
+            scope
+        } else {
+            ScopeSavepoint::begin(self.lease.connection_mut()).await?
+        };
         let result = work(&mut PgScopedSql {
             connection: self.lease.connection_mut(),
         })
         .await;
         match result {
             Ok(value) => {
-                self.validate().await?;
-                // RELEASE merges subtransactions without changing the checked
-                // top-level XID, role or GUCs. Its acknowledgement still matters:
-                // failure or cancellation must not return a reusable owner.
-                savepoint.release(self.lease.connection_mut()).await?;
+                // Validate before RELEASE so boundary loss is not masked by
+                // savepoint errors; draining confirms RELEASE acknowledgement.
+                let profile = self.profile.as_deref();
+                let sql = format!(
+                    "{}; RELEASE SAVEPOINT {}",
+                    scope::transaction_validate_sql(profile),
+                    savepoint.name()
+                );
+                scope::validate_and_follow(self.lease.connection_mut(), sql, |row| {
+                    scope::check_transaction_row(row, &self.xid, profile)
+                })
+                .await?;
                 Ok((self, Ok(value)))
             }
             Err(application) => {
                 // An aborted subtransaction cannot execute the validation SELECT
                 // until rollback. A missing guard cannot yield a reusable owner.
-                let recovery = async {
-                    savepoint.rollback(self.lease.connection_mut()).await?;
-                    self.validate().await
-                }
-                .await;
-                match recovery {
+                let profile = self.profile.as_deref();
+                let sql = format!(
+                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}; {}",
+                    scope::transaction_validate_sql(profile),
+                    sp = savepoint.name()
+                );
+                match scope::validate_and_follow(self.lease.connection_mut(), sql, |row| {
+                    scope::check_transaction_row(row, &self.xid, profile)
+                })
+                .await
+                {
                     Ok(()) => Ok((self, Err(application))),
                     Err(recovery) => Err(PgScopeFailure::Recovery {
                         application,
@@ -253,7 +321,7 @@ impl PgAtomicTransaction {
         scope::validate_transaction(
             self.lease.connection_mut(),
             &self.xid,
-            self.profile.as_ref(),
+            self.profile.as_deref(),
         )
         .await
     }

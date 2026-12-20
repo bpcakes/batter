@@ -30,7 +30,7 @@ use batter_sqlx::{
 };
 use frontend::Frontend;
 use peer::{End, MARKER, OBSERVE, Peer, Script};
-use protocol::VALIDATION;
+use protocol::APPLY_AND_VERIFY;
 use sqlx::{Row, postgres::PgRow};
 use std::{
     error::Error,
@@ -84,7 +84,7 @@ async fn statement_end(peer: &Peer, database: &PgProfiledPool, index: usize) -> 
     let messages = &transcript.messages;
     assert!(sent_statement(messages), "nothing follows: {messages:?}");
     let setup = &messages[..messages.len() - statement().len()];
-    let verification = Frontend::NamedParse(VALIDATION.into());
+    let verification = Frontend::NamedParse(APPLY_AND_VERIFY.into());
     assert!(setup.contains(&verification), "profile verified first");
     assert!(
         !setup.iter().any(|message| message.carries_sql(SQL)),
@@ -179,10 +179,7 @@ async fn pooled_query_control_records_its_pool_return_handshake() {
         PgQueryHandle::within(database.pool(), owner.context(), BUDGET, "control", |e| e).unwrap();
     let native = || sqlx::query_scalar::<_, i64>(SQL);
     assert_eq!(queries.fetch_one(native()).await.unwrap(), 7);
-    let handshake = [
-        Frontend::Query("BEGIN".into()),
-        Frontend::Query("ROLLBACK".into()),
-    ];
+    let handshake = [Frontend::Query("BEGIN; ROLLBACK".into())];
     let after_statement = |messages: &[Frontend]| {
         let start = messages
             .iter()
@@ -227,7 +224,9 @@ async fn a_raw_transaction_returned_to_the_pool_is_rolled_back_before_the_decisi
     let decision = messages.len() - statement().len();
     let reset = &messages[begin.unwrap()..decision];
     assert!(
-        reset.contains(&Frontend::Query("ROLLBACK".into())),
+        reset
+            .iter()
+            .any(|m| matches!(m, Frontend::Query(sql) if sql.starts_with("ROLLBACK;"))),
         "the release hook rolled the raw transaction back before the decision"
     );
 }
@@ -336,7 +335,7 @@ async fn interruption_while_acquiring_reports_the_acquisition_stage() {
     let verifying: fn(&[Frontend]) -> bool = |m| {
         let verification = m
             .iter()
-            .position(|m| *m == Frontend::NamedParse(VALIDATION.into()));
+            .position(|m| *m == Frontend::NamedParse(APPLY_AND_VERIFY.into()));
         verification.is_some_and(|start| m[start..].contains(&Frontend::Execute))
     };
     for (script, reached) in [

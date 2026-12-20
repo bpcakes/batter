@@ -121,10 +121,10 @@ pub(super) async fn run<T, P: PgFailurePolicy<T>>(
 where
     P::Error: From<PgScopeRolledBack>,
 {
-    let owner = PgAtomicTransaction::begin_with_profile(pool, profile)
+    let (owner, guard) = PgAtomicTransaction::begin_with_profile_and_guard(pool, profile)
         .await
         .map_err(|cause| policy.begin_failed(cause))?;
-    run_owner(owner, policy, work, rolled_back).await
+    run_owner(owner, guard, policy, work, rolled_back).await
 }
 
 pub(crate) async fn run_profiled_pool<T, P: PgFailurePolicy<T>>(
@@ -136,14 +136,15 @@ pub(crate) async fn run_profiled_pool<T, P: PgFailurePolicy<T>>(
 where
     P::Error: From<PgScopeRolledBack>,
 {
-    let owner = PgAtomicTransaction::begin_profiled_pool(database)
+    let (owner, guard) = PgAtomicTransaction::begin_profiled_pool_with_guard(database)
         .await
         .map_err(|cause| policy.begin_failed(cause))?;
-    run_owner(owner, policy, work, rolled_back).await
+    run_owner(owner, guard, policy, work, rolled_back).await
 }
 
 async fn run_owner<T, P: PgFailurePolicy<T>>(
-    mut owner: PgAtomicTransaction,
+    owner: PgAtomicTransaction,
+    guard: ScopeSavepoint,
     policy: &P,
     work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
     rolled_back: RollbackSlot,
@@ -151,10 +152,6 @@ async fn run_owner<T, P: PgFailurePolicy<T>>(
 where
     P::Error: From<PgScopeRolledBack>,
 {
-    let guard = owner
-        .begin_fast_guard()
-        .await
-        .map_err(|cause| policy.begin_failed(cause))?;
     let mut scope = FastScope {
         inner: PgAtomicScope::new(owner),
         guard,

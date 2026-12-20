@@ -5,6 +5,8 @@
 mod cancellation;
 #[path = "atomic_live/checked_types.rs"]
 mod checked_types;
+#[path = "atomic_live/checkout_isolation.rs"]
+mod checkout_isolation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
 #[path = "atomic_live/decision_backend.rs"]

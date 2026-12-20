@@ -7,10 +7,13 @@ use crate::{
 };
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
-    ConnectOptions, PgPool,
+    ConnectOptions, Connection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Pool enforcing an immutable `PgSessionProfile` across connect, idle-release, and acquire
 /// hooks. Requires direct connections or session pooling (not transaction/statement pooling).
@@ -19,6 +22,7 @@ use std::sync::Arc;
 pub struct PgProfiledPool {
     pool: PgPool,
     profile: Arc<PgSessionProfile>,
+    saw_disabled_statement_cache: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for PgProfiledPool {
@@ -53,20 +57,43 @@ impl PgProfiledPool {
     ) -> Result<Self, sqlx::Error> {
         validate_capacity(pool_options.get_max_connections())?;
         let profile = Arc::new(profile);
+        let saw_disabled_statement_cache = Arc::new(AtomicBool::new(false));
         let on_connect = Arc::clone(&profile);
+        let connect_cache_flag = Arc::clone(&saw_disabled_statement_cache);
         let on_acquire = Arc::clone(&profile);
+        let acquire_cache_flag = Arc::clone(&saw_disabled_statement_cache);
         let on_release = Arc::clone(&profile);
         let pool = pool_options
+            // before_acquire runs verify_idle on every idle checkout, proving
+            // backend liveness without a separate pre-acquire Sync ping.
+            .test_before_acquire(false)
             .after_connect(move |connection, _| {
                 let profile = Arc::clone(&on_connect);
-                Box::pin(async move { profile.reset_and_apply(connection).await })
+                let cache_flag = Arc::clone(&connect_cache_flag);
+                Box::pin(async move {
+                    profile.reset_and_apply_for_connect(connection).await?;
+                    if connection.cached_statements_size() == 0 {
+                        cache_flag.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                })
             })
             .before_acquire(move |connection, _| {
                 let profile = Arc::clone(&on_acquire);
+                let cache_flag = Arc::clone(&acquire_cache_flag);
                 // Idle sessions were reset and verified at connection or release
                 // but role/schema/parameter grants can change while idle. Check
                 // current authority and session policy before handing it out.
-                Box::pin(async move { profile.verify_idle(connection).await.map(|()| true) })
+                Box::pin(async move {
+                    if cache_flag.load(Ordering::Acquire) {
+                        profile
+                            .verify_idle_checking_cache(connection)
+                            .await
+                            .map(|()| true)
+                    } else {
+                        profile.verify_idle(connection).await.map(|()| true)
+                    }
+                })
             })
             .after_release(move |connection, _| {
                 let profile = Arc::clone(&on_release);
@@ -75,7 +102,11 @@ impl PgProfiledPool {
                 Box::pin(async move { profile.reset_and_apply(connection).await.map(|()| true) })
             })
             .connect_lazy_with(options);
-        Ok(Self { pool, profile })
+        Ok(Self {
+            pool,
+            profile,
+            saw_disabled_statement_cache,
+        })
     }
 
     /// Run an atomic workflow preserving this pool's [`PgSessionProfile`] without repeating
@@ -190,6 +221,14 @@ impl PgProfiledPool {
     /// Immutable declared policy, shared with profiled owned scopes.
     pub fn profile(&self) -> &PgSessionProfile {
         &self.profile
+    }
+
+    pub(crate) fn profile_arc(&self) -> Arc<PgSessionProfile> {
+        Arc::clone(&self.profile)
+    }
+
+    pub(crate) fn statement_cache_proven(&self) -> bool {
+        !self.saw_disabled_statement_cache.load(Ordering::Acquire)
     }
 }
 

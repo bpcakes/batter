@@ -1,6 +1,6 @@
 use super::{
-    End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
-    PgDecisionRead, PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION,
+    APPLY_AND_VERIFY, End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError,
+    PgDecisionQuery, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script,
     drive_until, ended_with_unread_reply, interrupted, query, read, retired_after_statement,
     sent_statement, statement,
 };
@@ -119,7 +119,7 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         Frontend::Sync,
     ];
     assert_eq!(messages[start..], prepared, "one statement, then nothing");
-    let verification = Frontend::NamedParse(VALIDATION.into());
+    let verification = Frontend::NamedParse(APPLY_AND_VERIFY.into());
     assert!(
         messages[..start].contains(&verification),
         "profile verified first"
