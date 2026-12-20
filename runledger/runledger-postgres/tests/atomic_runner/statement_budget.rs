@@ -12,58 +12,56 @@ use std::{fmt, time::Duration};
 struct StatementBreakdown {
     total: usize,
     overhead: usize,
-    rollbacks: usize,
-    discards: usize,
+    reset_roles: usize,
     applies: usize,
-    set_roles: usize,
     revalidates: usize,
     validations: usize,
     begins: usize,
-    xid_reads: usize,
-    savepoints: usize,
+    begin_guards: usize,
+    open_scopes: usize,
     body_queries: usize,
-    releases: usize,
+    close_scopes: usize,
     commits: usize,
 }
 
 const EXPECTED_FRESH_PLAIN: StatementBreakdown = StatementBreakdown {
-    total: 13,
-    overhead: 12,
-    rollbacks: 1,
-    discards: 1,
+    total: 7,
+    overhead: 6,
+    reset_roles: 1,
     applies: 1,
-    set_roles: 1,
     revalidates: 0,
-    validations: 3,
+    validations: 0,
     begins: 1,
-    xid_reads: 1,
-    savepoints: 1,
+    begin_guards: 0,
+    open_scopes: 1,
     body_queries: 1,
-    releases: 1,
+    close_scopes: 1,
     commits: 1,
 };
 
 const EXPECTED_FRESH_FAST: StatementBreakdown = StatementBreakdown {
-    total: 12,
-    overhead: 11,
-    releases: 0,
+    total: 7,
+    overhead: 6,
+    validations: 2,
+    begins: 0,
+    begin_guards: 1,
+    open_scopes: 0,
+    close_scopes: 0,
     ..EXPECTED_FRESH_PLAIN
 };
 
 const EXPECTED_IDLE_PLAIN: StatementBreakdown = StatementBreakdown {
-    total: 9,
-    overhead: 8,
-    rollbacks: 0,
-    discards: 0,
+    total: 6,
+    overhead: 5,
+    reset_roles: 0,
     applies: 0,
-    set_roles: 0,
+    validations: 1,
     ..EXPECTED_FRESH_PLAIN
 };
 
 const EXPECTED_IDLE_SETTING: StatementBreakdown = StatementBreakdown {
-    total: 10,
-    overhead: 9,
     revalidates: 1,
+    validations: 0,
     ..EXPECTED_IDLE_PLAIN
 };
 
@@ -73,38 +71,41 @@ fn checked_breakdown(label: &str, queries: &[String], body_sql: &str) -> Stateme
     let actual = StatementBreakdown {
         total: queries.len(),
         overhead: queries.len().saturating_sub(body_queries),
-        rollbacks: n(&|s| s == "ROLLBACK"),
-        discards: n(&|s| s == "DISCARD ALL"),
-        applies: n(&|s| {
-            s.starts_with("SELECT pg_catalog.set_config(setting.name, setting.value, false)")
-        }),
-        set_roles: n(&|s| s.starts_with("SET ROLE ")),
-        revalidates: n(&|s| {
-            s.starts_with(
-                "SELECT pg_catalog.set_config(setting.name, pg_catalog.current_setting(setting.name), false)",
-            )
-        }),
+        reset_roles: n(&|s| s.starts_with("ROLLBACK; CLOSE ALL;") && s.contains("; SET ROLE ")),
+        applies: n(&|s| s.starts_with("WITH applied AS MATERIALIZED (")),
+        revalidates: n(&|s| s.starts_with("WITH revalidated AS MATERIALIZED (")),
         validations: n(&|s| {
             s.starts_with("SELECT session_user::text AS login, current_user::text AS role,")
+                && !s.contains("; RELEASE SAVEPOINT batter_")
         }),
-        begins: n(&|s| s == "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"),
-        xid_reads: n(&|s| s == "SELECT pg_catalog.pg_current_xact_id()::text"),
-        savepoints: n(&|s| s.starts_with("SAVEPOINT batter_")),
+        begins: n(&|s| {
+            s == "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SELECT pg_catalog.pg_current_xact_id()::text"
+        }),
+        begin_guards: n(&|s| {
+            s.starts_with(
+                "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SELECT pg_catalog.pg_current_xact_id()::text; SAVEPOINT batter_",
+            )
+        }),
+        open_scopes: n(&|s| {
+            s.starts_with("SAVEPOINT batter_")
+                && s.contains("; SELECT session_user::text AS login,")
+        }),
         body_queries,
-        releases: n(&|s| s.starts_with("RELEASE SAVEPOINT batter_")),
+        close_scopes: n(&|s| {
+            s.starts_with("SELECT session_user::text AS login, current_user::text AS role,")
+                && s.contains("; RELEASE SAVEPOINT batter_")
+        }),
         commits: n(&|s| s == "COMMIT"),
     };
-    let accounted = actual.rollbacks
-        + actual.discards
+    let accounted = actual.reset_roles
         + actual.applies
-        + actual.set_roles
         + actual.revalidates
         + actual.validations
         + actual.begins
-        + actual.xid_reads
-        + actual.savepoints
+        + actual.begin_guards
+        + actual.open_scopes
         + actual.body_queries
-        + actual.releases
+        + actual.close_scopes
         + actual.commits;
     assert_eq!(
         accounted, actual.total,
