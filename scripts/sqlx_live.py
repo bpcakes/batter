@@ -135,6 +135,7 @@ TARGETS = {
         "managed_objects_retire_signatures_with_dependent_triggers",
         "managed_objects_refuse_to_forget_objects_that_still_exist",
         "managed_objects_forget_objects_a_migration_dropped_or_released",
+        "managed_objects_promote_partition_trigger_and_survive_fresh_release_migration",
         "managed_objects_retirement_blocked_by_a_declared_trigger_changes_nothing",
         "managed_objects_public_execute_policy_is_applied_and_verified",
         "managed_objects_out_of_band_drift_is_reported_and_repaired",

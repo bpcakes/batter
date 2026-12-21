@@ -461,6 +461,18 @@ async fn managed_objects_missing_ledger_is_a_finding() -> Result {
     .await
 }
 
+fn replace_standard_object(
+    fixture: &Fixture,
+    replacement: &ManagedObject,
+) -> Result<managed_objects_fixture::Objects> {
+    let objects = fixture
+        .standard_objects()
+        .into_iter()
+        .filter(|object| object.identity() != replacement.identity())
+        .chain([replacement.clone()]);
+    fixture.objects_with(PublicExecute::Revoke, objects, [])
+}
+
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> Result {
@@ -551,7 +563,7 @@ async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> R
         let installed = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&migrator, &installed.manifest).await?;
         let catalog = catalog_state(&migrator, &schema).await?;
-        let mismatched = fixture.next_release(&mismatched.manifest)?;
+        let mismatched = replace_standard_object(fixture, &mismatched.manifest.objects()[0])?;
         let error = fixture
             .apply(&migrator, &mismatched.manifest)
             .await

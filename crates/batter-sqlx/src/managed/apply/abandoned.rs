@@ -1,11 +1,12 @@
-use super::ManagedApplyError;
+use super::{ManagedApplyError, ManagedReleaseError};
 use crate::managed::catalog::{self, LedgerRow, Touched};
 use crate::managed::{ManagedObjectKind, ManagedObjectManifest, SET_ROW};
+use crate::verification::{Identifier, QualifiedName, RoutineSignature, RoutineType};
 use sqlx::PgConnection;
 use std::collections::HashSet;
 
-// Runs after retirement and before the ledger forgets undeclared rows: a row is
-// the only record of an object no manifest names, so its object must be gone.
+// Runs after any retirements and before new object DDL / ledger pruning:
+// a row is the only record of an object no manifest names, so it must be gone.
 pub(super) async fn refuse(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -23,7 +24,6 @@ pub(super) async fn refuse(
         .collect::<Vec<_>>();
     let mut routines = Vec::new();
     let mut triggers = Vec::new();
-    let mut identities = Vec::new();
     for row in &undeclared {
         match recorded_name(row) {
             Some(RecordedName::Routine { schema, name }) => routines.push((schema, name)),
@@ -32,7 +32,11 @@ pub(super) async fn refuse(
                 table,
                 name,
             }) => triggers.push((schema, table, name)),
-            None => identities.push(row.identity.clone()),
+            None => {
+                return Err(ManagedApplyError::Release(
+                    ManagedReleaseError::InvalidLedger,
+                ));
+            }
         }
     }
     let routines = routines
@@ -45,16 +49,15 @@ pub(super) async fn refuse(
         .collect::<Vec<_>>();
     let mut live = catalog::resolve_routines(connection, &routines, Touched::Ignore).await?;
     live.extend(catalog::resolve_triggers(connection, &triggers, Touched::Ignore).await?);
-    identities.extend(
-        undeclared
-            .iter()
-            .filter(|row| {
-                live.get(&row.identity)
-                    .and_then(|live| live.kind)
-                    .is_some_and(|kind| kind.as_str() == row.kind)
-            })
-            .map(|row| row.identity.clone()),
-    );
+    let mut identities = undeclared
+        .iter()
+        .filter(|row| {
+            live.get(&row.identity)
+                .and_then(|live| live.kind)
+                .is_some_and(|kind| kind.as_str() == row.kind)
+        })
+        .map(|row| row.identity.clone())
+        .collect::<Vec<_>>();
     if identities.is_empty() {
         return Ok(());
     }
@@ -80,24 +83,58 @@ fn recorded_name(row: &LedgerRow) -> Option<RecordedName> {
     let (first, rest) = quoted_identifier(&row.identity)?;
     if is(ManagedObjectKind::Function) || is(ManagedObjectKind::Procedure) {
         let (name, rest) = quoted_identifier(rest.strip_prefix('.')?)?;
-        return rest.starts_with('(').then_some(RecordedName::Routine {
-            schema: first,
-            name,
+        let args = parse_routine_args(rest)?;
+        let canonical = RoutineSignature::new(first.as_str(), name.as_str(), args).ok()?;
+        return (canonical.as_str() == row.identity).then_some(RecordedName::Routine {
+            schema: first.as_str().to_owned(),
+            name: name.as_str().to_owned(),
         });
     }
     if is(ManagedObjectKind::Trigger) || is(ManagedObjectKind::ConstraintTrigger) {
         let (schema, rest) = quoted_identifier(rest.strip_prefix(" ON ")?)?;
         let (table, rest) = quoted_identifier(rest.strip_prefix('.')?)?;
-        return rest.is_empty().then_some(RecordedName::Trigger {
-            schema,
-            table,
-            name: first,
+        if !rest.is_empty() {
+            return None;
+        }
+        let qualified = QualifiedName::new(schema.as_str(), table.as_str()).ok()?;
+        let canonical = format!("{} ON {}", first.quoted(), qualified.quoted());
+        return (canonical == row.identity).then_some(RecordedName::Trigger {
+            schema: schema.as_str().to_owned(),
+            table: table.as_str().to_owned(),
+            name: first.as_str().to_owned(),
         });
     }
     None
 }
 
-fn quoted_identifier(text: &str) -> Option<(String, &str)> {
+fn parse_routine_args(text: &str) -> Option<Vec<RoutineType>> {
+    let mut rest = text.strip_prefix('(')?;
+    let mut args = Vec::new();
+    if let Some(after) = rest.strip_prefix(')') {
+        return after.is_empty().then_some(args);
+    }
+    loop {
+        let (schema, after_schema) = quoted_identifier(rest)?;
+        let (name, after_name) = quoted_identifier(after_schema.strip_prefix('.')?)?;
+        let (ty, after_type) = match after_name.strip_prefix("[]") {
+            Some(after_array) => (
+                RoutineType::array(schema.as_str(), name.as_str()).ok()?,
+                after_array,
+            ),
+            None => (
+                RoutineType::new(schema.as_str(), name.as_str()).ok()?,
+                after_name,
+            ),
+        };
+        args.push(ty);
+        if let Some(after_close) = after_type.strip_prefix(')') {
+            return after_close.is_empty().then_some(args);
+        }
+        rest = after_type.strip_prefix(", ")?;
+    }
+}
+
+fn quoted_identifier(text: &str) -> Option<(Identifier, &str)> {
     let mut rest = text.strip_prefix('"')?;
     let mut identifier = String::new();
     loop {
@@ -108,7 +145,7 @@ fn quoted_identifier(text: &str) -> Option<(String, &str)> {
                 identifier.push('"');
                 rest = after;
             }
-            None => return Some((identifier, after)),
+            None => return Some((Identifier::new(identifier).ok()?, after)),
         }
     }
 }
@@ -117,7 +154,6 @@ fn quoted_identifier(text: &str) -> Option<(String, &str)> {
 mod tests {
     use super::*;
     use crate::managed::Retirement;
-    use crate::verification::{Identifier, QualifiedName, RoutineSignature, RoutineType};
 
     fn row(kind: &str, identity: &str) -> LedgerRow {
         LedgerRow {
@@ -133,10 +169,26 @@ mod tests {
     fn rendered_identities_round_trip_through_the_ledger_text() {
         for part in ["plain", "MiXed", "a\"b", "a.b", "x ON y", "(\"", "\"\""] {
             let routine = Retirement::procedure(
-                RoutineSignature::new(part, part, [RoutineType::new(part, part).unwrap()]).unwrap(),
+                RoutineSignature::new(
+                    part,
+                    part,
+                    [
+                        RoutineType::new(part, part).unwrap(),
+                        RoutineType::array("pg_catalog", "text").unwrap(),
+                    ],
+                )
+                .unwrap(),
             );
             assert_eq!(
                 recorded_name(&row("procedure", routine.identity())),
+                Some(RecordedName::Routine {
+                    schema: part.to_owned(),
+                    name: part.to_owned(),
+                })
+            );
+            let zero_arg = Retirement::function(RoutineSignature::new(part, part, []).unwrap());
+            assert_eq!(
+                recorded_name(&row("function", zero_arg.identity())),
                 Some(RecordedName::Routine {
                     schema: part.to_owned(),
                     name: part.to_owned(),
@@ -159,16 +211,58 @@ mod tests {
 
     #[test]
     fn unreadable_ledger_text_is_never_taken_for_a_missing_object() {
+        let overlong = format!("\"{}\".\"total\"()", "a".repeat(64));
         for (kind, identity) in [
             ("function", ""),
             ("function", "app.total()"),
             ("function", "\"app\".\"total\""),
             ("function", "\"app\".\"total"),
+            ("function", "\"app\".\"total\"("),
+            ("function", "\"app\".\"total\"(broken"),
+            ("function", "\"app\".\"total\"() trailing"),
+            ("function", "\"app\".\"total\"(bigint)"),
+            (
+                "function",
+                "\"app\".\"total\"(\"pg_catalog\".\"int8\",\"pg_catalog\".\"text\")",
+            ),
+            ("function", "\"\".\"\"()"),
+            ("function", overlong.as_str()),
+            ("trigger", "\"\" ON \"\".\"\""),
             ("trigger", "\"touch\" ON \"app\""),
             ("trigger", "\"touch\" ON \"app\".\"records\" extra"),
             ("view", "\"app\".\"total\"()"),
         ] {
             assert_eq!(recorded_name(&row(kind, identity)), None, "{identity}");
         }
+    }
+
+    #[test]
+    fn abandoned_objects_error_formatting_and_redaction() {
+        let empty = ManagedApplyError::AbandonedObjects {
+            identities: Vec::new(),
+        };
+        assert_eq!(
+            empty.to_string(),
+            "managed objects still exist but are neither declared nor retired"
+        );
+        let one = ManagedApplyError::AbandonedObjects {
+            identities: vec!["\"app\".\"one\"()".to_owned()],
+        };
+        assert_eq!(
+            one.to_string(),
+            "managed objects still exist but are neither declared nor retired: \"app\".\"one\"()"
+        );
+        let many = ManagedApplyError::AbandonedObjects {
+            identities: vec![
+                "\"app\".\"a\"()".to_owned(),
+                "\"app\".\"b\"()".to_owned(),
+                "\"app\".\"c\"()".to_owned(),
+            ],
+        };
+        assert_eq!(
+            many.to_string(),
+            "managed objects still exist but are neither declared nor retired: \"app\".\"a\"() and 2 more"
+        );
+        assert_eq!(format!("{many:?}"), "ManagedApplyError::AbandonedObjects");
     }
 }

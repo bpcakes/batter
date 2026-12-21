@@ -45,7 +45,6 @@ impl ManagedObjectManifest {
     /// Validate a non-empty manifest for `revision`, `ledger`, `policy`, entries, and
     /// retirements (bounded to 10,000 items total and 64 MiB of source). Returns
     /// [`ManagedObjectError`] on empty, invalid, duplicate, reserved-ledger, or over-limit input.
-    /// Every previously applied entry that still exists must stay declared or be retired.
     pub fn new(
         revision: ManagedRevision,
         ledger: QualifiedName,

@@ -89,9 +89,9 @@ pub enum ManagedApplyError {
         /// The canonical identity `PUBLIC` can still execute.
         identity: String,
     },
-    /// Objects the ledger records still exist, but the manifest neither declares nor retires them.
-    /// Add a [`super::Retirement`] to drop one, or delete its ledger row in a
-    /// migration to keep it unmanaged.
+    /// Objects the ledger records still exist, but the manifest neither declares nor retires them
+    /// (matched by exact identity). Add a [`super::Retirement`] to drop one (if no other manifest
+    /// manages it), or delete its ledger row with a `to_regclass`-guarded migration to keep it unmanaged.
     AbandonedObjects {
         /// The canonical ledger identities concerned, sorted and never empty.
         identities: Vec<String>,
@@ -119,16 +119,19 @@ impl fmt::Display for ManagedApplyError {
                 formatter,
                 "PUBLIC still holds EXECUTE on a managed routine: {identity}"
             ),
-            Self::AbandonedObjects { identities } => {
-                formatter.write_str(
-                    "managed objects still exist but are neither declared nor retired: ",
-                )?;
-                formatter.write_str(identities.first().map_or("", String::as_str))?;
-                match identities.len() {
-                    0 | 1 => Ok(()),
-                    count => write!(formatter, " and {} more", count - 1),
-                }
-            }
+            Self::AbandonedObjects { identities } => match identities.as_slice() {
+                [] => formatter
+                    .write_str("managed objects still exist but are neither declared nor retired"),
+                [only] => write!(
+                    formatter,
+                    "managed objects still exist but are neither declared nor retired: {only}"
+                ),
+                [first, rest @ ..] => write!(
+                    formatter,
+                    "managed objects still exist but are neither declared nor retired: {first} and {} more",
+                    rest.len()
+                ),
+            },
             Self::CommitUnconfirmed(_) => {
                 formatter.write_str("managed object commit was not acknowledged")
             }
@@ -284,8 +287,8 @@ async fn apply(
         .iter()
         .map(|row| (row.identity.as_str(), row))
         .collect::<HashMap<_, _>>();
-    let (pending, retired) = execute_changes(connection, &settings, &authorized, &recorded).await?;
-    abandoned::refuse(connection, manifest, &rows).await?;
+    let (pending, retired) =
+        execute_changes(connection, &settings, &authorized, &rows, &recorded).await?;
     let installed = installed_objects(connection, manifest).await?;
     if manifest.public_execute() == PublicExecute::Revoke {
         revoke_public_execute(connection, &installed).await?;
@@ -307,14 +310,24 @@ async fn execute_changes<'m>(
     connection: &mut PgConnection,
     settings: &RenderSettings,
     authorized: &release::AuthorizedRelease<'m>,
+    rows: &[catalog::LedgerRow],
     recorded: &HashMap<&str, &catalog::LedgerRow>,
 ) -> Result<(Vec<&'m ManagedObject>, Retired), ManagedApplyError> {
     let manifest = authorized.manifest();
+    if manifest.retirements().is_empty() {
+        abandoned::refuse(connection, manifest, rows).await?;
+    }
     let live = catalog::resolve_live(connection, manifest).await?;
     let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
     let pending = pending_entries(manifest, recorded, &live, &hashes);
     let locks = lock_trigger_tables(connection, manifest, &live, &pending).await?;
     let retired = retire(connection, manifest, &live).await?;
+    if !manifest.retirements().is_empty() {
+        // Check after retirements drop matching objects/clones and before
+        // create() can install new parent triggers whose partition clones
+        // would collide with a migration-dropped partition ledger entry.
+        abandoned::refuse(connection, manifest, rows).await?;
+    }
     // Dropping a partitioned table's trigger also drops its clones on the
     // partitions, and a clone can hold a declared identity, so the pending
     // set is decided again from a catalog read after any trigger retirement.
