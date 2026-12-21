@@ -19,10 +19,9 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
     extensions.insert(access);
 }
 
-/// Extractor for request `Cookie` headers gated by the route group's
-/// [`BrowserPolicy`](crate::BrowserPolicy) on arrival method. Safe methods always present
-/// cookies; unsafe methods require passing checks or `ApplicationChecksMutations`,
-/// otherwise rejecting with `UncheckedMutation` or `NoBrowserPolicy`.
+/// Extracts cookies under the current group's [`BrowserPolicy`](crate::BrowserPolicy).
+/// Each group clears copied decisions before admission. Unsafe methods require passing
+/// mutation checks or `ApplicationChecksMutations`, based on the method at entry.
 ///
 /// ```
 /// use axum::{

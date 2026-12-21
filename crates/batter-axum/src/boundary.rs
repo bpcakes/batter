@@ -9,6 +9,7 @@ mod assembly;
 mod client;
 mod declared;
 mod fallback;
+pub(crate) mod gate;
 mod group;
 mod guarded;
 mod inventory;
@@ -21,6 +22,7 @@ mod tests;
 pub use assembled::AssembledHttp;
 pub use client::{InProcessClient, InProcessRefusal};
 pub use declared::{RouteInventory, RouteInventoryError};
+pub use gate::{GateView, Gated, GroupGate};
 pub use group::{BrowserPolicy, GroupPolicy, MutationCheckWaiver, RouteGroup, RouteGroupError};
 pub use guarded::GuardedRouter;
 pub use probe::{ProbePath, ProbePathError, ProbeRegistrationError};
@@ -84,9 +86,9 @@ impl fmt::Display for BoundaryAssemblyError {
 
 impl Error for BoundaryAssemblyError {}
 
-/// Library-owned HTTP router boundary enforcing fixed ordering of correlation, observation,
-/// outside-admission probes, and per-group policies/admission around guarded routes.
-/// Use [`ProbeBoundary`] for probes-only servers, or [`crate::low_level`] for custom layouts.
+/// Correlates and observes every HTTP request. Probes run outside group admission.
+/// Groups run admission, an optional [`GroupGate`], browser mutation checks, then application routes.
+/// Use [`ProbeBoundary`] for probes alone or [`crate::low_level`] for custom layouts.
 ///
 /// ```
 /// use axum::routing::get;

@@ -52,6 +52,14 @@ async fn transaction_profiles_distinguish_startup_defaults_session_settings_and_
         assert_eq!(values(&mut connection).await?, (20_000, 30_000));
         discard_all(&mut connection).await?;
         assert_eq!(values(&mut connection).await?, (10_000, 15_000));
+        for (first, second, expected) in [(20, 30, 11_000), (5, 8, 5_000), (20, 3, 3_000)] {
+            let cap = |seconds| Duration::from_secs(seconds);
+            let profile = complete(&login, cap(11), cap(16))
+                .with_timeout_caps(cap(30), cap(30), cap(first))?
+                .with_timeout_caps(cap(30), cap(30), cap(second))?;
+            profile.reset_and_apply(&mut connection).await?;
+            assert_eq!(values(&mut connection).await?, (expected, 16_000));
+        }
         for (idle, total) in [(11_000, 22_000), (0, 22_000), (11_000, 0), (0, 0)] {
             complete(
                 &login,

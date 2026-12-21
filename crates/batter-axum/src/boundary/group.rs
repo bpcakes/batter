@@ -1,4 +1,4 @@
-use super::GuardedRouter;
+use super::{GroupGate, GuardedRouter, gate};
 use crate::{
     RequestPolicy,
     browser::{
@@ -127,13 +127,14 @@ impl BrowserPolicy {
     }
 }
 
-/// Request and optional browser policy for one guarded route group.
-/// A [`RequestPolicy`] converts into a `GroupPolicy` with no browser policy.
+/// Request policy with an optional browser policy and gate for one guarded route group.
+/// Converting a [`RequestPolicy`] leaves both unset.
 #[derive(Clone)]
 #[must_use = "pass the group policy to HttpBoundary::new or RouteGroup::new"]
 pub struct GroupPolicy {
     request: RequestPolicy,
     browser: Option<BrowserPolicy>,
+    gate: Option<GroupGate>,
 }
 
 impl GroupPolicy {
@@ -142,6 +143,7 @@ impl GroupPolicy {
         Self {
             request,
             browser: None,
+            gate: None,
         }
     }
 
@@ -150,18 +152,55 @@ impl GroupPolicy {
         Self {
             request,
             browser: Some(browser),
+            gate: None,
+        }
+    }
+
+    /// Installs one [`GroupGate`] after admission. The gate cannot be replaced once installed.
+    pub fn gated(request: RequestPolicy, gate: GroupGate) -> Self {
+        Self {
+            request,
+            browser: None,
+            gate: Some(gate),
+        }
+    }
+
+    /// Runs the gate after admission and before browser mutation checks. Private response
+    /// headers also cover disabled responses.
+    ///
+    /// ```
+    /// use batter_axum::{BrowserPolicy, GroupGate, GroupPolicy, RequestPolicy};
+    /// fn group(request: RequestPolicy, browser: BrowserPolicy, gate: GroupGate) -> GroupPolicy {
+    ///     GroupPolicy::browser_gated(request, browser, gate)
+    /// }
+    /// ```
+    pub fn browser_gated(request: RequestPolicy, browser: BrowserPolicy, gate: GroupGate) -> Self {
+        Self {
+            request,
+            browser: Some(browser),
+            gate: Some(gate),
         }
     }
 
     pub(super) fn apply(self, mut router: Router) -> Router {
-        let Self { request, browser } = self;
+        let Self {
+            request,
+            browser,
+            gate,
+        } = self;
         if let Some(browser) = &browser {
             router = router.layer(middleware::from_fn_with_state(
                 browser.mutation.clone(),
                 browser_gate,
             ));
         }
-        router = router.layer(middleware::from_fn_with_state(request, request_admission));
+        if let Some(gate) = gate {
+            router = router.layer(middleware::from_fn_with_state(
+                (gate, request.clone()),
+                gate::run,
+            ));
+        }
+        router = router.layer(middleware::from_fn_with_state(request, group_admission));
         match browser {
             Some(browser) => router.layer(browser.response),
             None => router,
@@ -173,6 +212,17 @@ impl From<RequestPolicy> for GroupPolicy {
     fn from(request: RequestPolicy) -> Self {
         Self::new(request)
     }
+}
+
+// Cloned extension maps must not grant access under a different group's policy.
+async fn group_admission(
+    policy: State<RequestPolicy>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.extensions_mut().remove::<gate::GateRecord>();
+    request.extensions_mut().remove::<CredentialAccess>();
+    request_admission(policy, request, next).await
 }
 
 async fn browser_gate(
