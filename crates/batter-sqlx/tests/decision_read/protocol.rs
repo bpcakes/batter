@@ -11,7 +11,7 @@ pub const APPLY_AND_VERIFY: &str = include_str!("../../src/profile/apply_and_ver
 const VOID: u32 = 2278;
 
 pub fn is_verification_query(sql: &str) -> bool {
-    sql.contains("session_user::text AS login")
+    sql.contains("session_user::pg_catalog.text AS login")
 }
 
 #[derive(Clone, Copy)]

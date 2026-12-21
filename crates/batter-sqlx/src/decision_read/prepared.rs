@@ -36,21 +36,12 @@ pub(super) struct ExecuteOutput {
     unexpected_row: Option<sqlx::Error>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum CacheProof {
-    PoolProven,
-    CheckConnection,
-}
-
 impl<'c> Prepared<'c> {
-    pub(super) fn new(connection: &'c mut PgConnection, proof: CacheProof) -> Option<Self> {
-        // Every physical connection in PgProfiledPool executes a persistent
-        // query in after_connect. PoolProven holds only when every opened
-        // connection observed cached_statements_size() > 0; otherwise
-        // before_acquire re-probed the connection so cached_statements_size()
-        // reflects this exact checkout's immutable cache setting.
-        (proof == CacheProof::PoolProven || connection.cached_statements_size() > 0)
-            .then_some(Self { connection })
+    pub(super) fn new(connection: &'c mut PgConnection) -> Option<Self> {
+        // Every physical connection entering Prepared has already executed a
+        // persistent query (in after_connect or during idle decision acquisition),
+        // so cached_statements_size() > 0 proves caching on this exact connection.
+        (connection.cached_statements_size() > 0).then_some(Self { connection })
     }
 
     pub(super) async fn fetch_single(

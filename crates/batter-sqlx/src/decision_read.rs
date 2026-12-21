@@ -23,10 +23,8 @@ use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use prepared::{
-    CacheProof, Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure,
-};
-use sqlx::postgres::PgQueryResult;
+use prepared::{Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure};
+use sqlx::{Connection, postgres::PgQueryResult};
 use std::{fmt, sync::Mutex, time::Duration};
 
 /// Single-command, single-use decision read on a [`PgProfiledPool`] whose connection retires on
@@ -229,17 +227,25 @@ where
                         let connection = crate::acquire(database.pool())
                             .await
                             .map_err(Native::Acquisition)?;
-                        Ok(PgLease {
+                        let mut lease = PgLease {
                             connection: Some(connection),
-                        })
+                        };
+                        // Fresh connections from after_connect already ran a
+                        // persistent statement, so cached_statements_size() > 0
+                        // proves caching directly. Idle connections cleared their
+                        // cache on release and verified via raw_sql; probe this
+                        // exact physical connection before trusting its cache.
+                        if lease.connection_mut().cached_statements_size() == 0 {
+                            database
+                                .profile()
+                                .verify_persistent(lease.connection_mut())
+                                .await
+                                .map_err(Native::Acquisition)?;
+                        }
+                        Ok(lease)
                     },
                     async move |mut lease: PgLease| {
-                        let proof = if database.statement_cache_proven() {
-                            CacheProof::PoolProven
-                        } else {
-                            CacheProof::CheckConnection
-                        };
-                        let prepared = Prepared::new(lease.connection_mut(), proof)
+                        let prepared = Prepared::new(lease.connection_mut())
                             .ok_or(Native::StatementCacheDisabled)?;
                         *progress.lock().expect("private decision stage") =
                             PgDecisionStage::Statement;

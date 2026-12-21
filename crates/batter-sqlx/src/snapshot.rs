@@ -102,7 +102,7 @@ impl PgReadOnlySnapshot {
         };
         let setup = async {
             if let Some(profile) = profile {
-                profile.reset_and_apply(lease.connection_mut()).await?;
+                profile.reset_and_apply_raw(lease.connection_mut()).await?;
             } else {
                 normalize(lease.connection_mut()).await?;
             }

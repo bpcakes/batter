@@ -165,6 +165,57 @@ async fn cache_requirement_follows_the_physical_connection() {
 }
 
 #[tokio::test]
+async fn swapped_zero_cache_connection_fails_closed_and_mixed_pool_reuses_cached_idle() {
+    use sqlx::ConnectOptions;
+
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let pool = database.pool();
+    let mut pooled = pool.acquire().await.unwrap();
+    let mut injected = (*pool.connect_options())
+        .clone()
+        .statement_cache_capacity(0)
+        .connect()
+        .await
+        .unwrap();
+    std::mem::swap(&mut *pooled, &mut injected);
+    drop(injected);
+    drop(pooled);
+    super::idle(&database).await;
+
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let refused = read(&database, owner.context()).fetch_one(query()).await;
+    assert!(
+        matches!(refused, Err(PgDecisionError::StatementCacheDisabled)),
+        "{refused:?}"
+    );
+    assert_eq!(pool.size(), 0);
+    let transcript = peer.ended(1).await;
+    assert!(
+        !transcript
+            .messages
+            .iter()
+            .any(|message| message.carries_sql(SQL))
+    );
+    database.pool().close().await;
+
+    let mixed_peer = Peer::start(Script::Row(42)).await;
+    let mixed = mixed_peer.database_with_max(2);
+    let cached = mixed.pool().acquire().await.unwrap();
+    let original = (*mixed.pool().connect_options()).clone();
+    mixed
+        .pool()
+        .set_connect_options(original.statement_cache_capacity(0));
+    let zero_cache = mixed.pool().acquire().await.unwrap();
+    drop(cached);
+    super::idle(&mixed).await;
+    let decided = read(&mixed, owner.context()).fetch_one(query()).await;
+    assert_eq!(decided.unwrap(), 42);
+    drop(zero_cache);
+    mixed.pool().close().await;
+}
+
+#[tokio::test]
 async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
     for _ in 0..3 {
         let peer = Peer::start(Script::Withheld(42)).await;

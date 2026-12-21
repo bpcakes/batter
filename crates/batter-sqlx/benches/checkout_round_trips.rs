@@ -66,9 +66,17 @@ impl<T> PgFailurePolicy<T> for BenchPolicy {
 }
 
 async fn wait_idle(database: &PgProfiledPool) {
-    while database.pool().num_idle() != 1 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while database.pool().num_idle() != 1 {
+            assert!(
+                database.pool().size() > 0,
+                "benchmark connection retired unexpectedly while waiting for idle return"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for benchmark connection to return to idle");
 }
 
 fn percentile(sorted: &[Duration], numerator: usize, denominator: usize) -> f64 {
@@ -190,9 +198,10 @@ async fn snapshot_one(db: &PgProfiledPool, expected: i64) {
 async fn run_profile_suite(
     profile_label: &str,
     database: &PgProfiledPool,
-    context: &OperationContext,
     counters: &WireCounters,
 ) {
+    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
+    let context = owner.context();
     measure_case(
         &format!("run_atomic_in ({profile_label})"),
         database,
@@ -201,6 +210,8 @@ async fn run_profile_suite(
         || atomic_one(database, context, 42),
     )
     .await;
+    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
+    let context = owner.context();
     measure_case(
         &format!("run_atomic_fail_fast_with_in ({profile_label})"),
         database,
@@ -209,6 +220,8 @@ async fn run_profile_suite(
         || fast_one(database, context, 42),
     )
     .await;
+    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
+    let context = owner.context();
     measure_case(
         &format!("PgQueryHandle::fetch_one ({profile_label})"),
         database,
@@ -227,11 +240,9 @@ async fn run_profile_suite(
     .await;
 }
 
-async fn run_page_mix(
-    database: &PgProfiledPool,
-    context: &OperationContext,
-    counters: &WireCounters,
-) {
+async fn run_page_mix(database: &PgProfiledPool, counters: &WireCounters) {
+    let owner = OperationOwner::new(Duration::from_secs(120)).unwrap();
+    let context = owner.context();
     measure_case(
         "36-checkout page mix (12 atomic + 12 fast + 12 query)",
         database,
@@ -251,11 +262,40 @@ async fn run_page_mix(
     .await;
 }
 
+fn validate_local_benchmark_options(raw: &PgConnectOptions) {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running checkout_round_trips so SQLx does not bypass the local proxy"
+    );
+    assert!(
+        raw.get_socket().is_none(),
+        "checkout_round_trips requires a loopback TCP DATABASE_URL, not a Unix socket"
+    );
+    assert!(
+        matches!(raw.get_host(), "127.0.0.1" | "localhost" | "::1"),
+        "checkout_round_trips plaintext proxy only allows loopback hosts, got {}",
+        raw.get_host()
+    );
+    assert!(
+        matches!(
+            raw.get_ssl_mode(),
+            PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer
+        ),
+        "checkout_round_trips refuses to downgrade an explicitly TLS-enforced DATABASE_URL"
+    );
+}
+
 async fn run_benchmarks() {
     let url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set when running checkout_round_trips --bench");
     let raw = PgConnectOptions::from_str(&url).unwrap();
-    let upstream = format!("{}:{}", raw.get_host(), raw.get_port());
+    validate_local_benchmark_options(&raw);
+    let upstream_host = if raw.get_host() == "::1" {
+        "[::1]"
+    } else {
+        raw.get_host()
+    };
+    let upstream = format!("{upstream_host}:{}", raw.get_port());
     let (proxy_addr, counters) = start_proxy(upstream).await;
     let options = raw
         .host("127.0.0.1")
@@ -268,10 +308,10 @@ async fn run_benchmarks() {
         Duration::from_secs(60),
     )
     .unwrap();
-    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
-    let context = owner.context().clone();
 
-    println!("| case | fg RTs | bg RTs | total RTs | Q | Parse | Bind | Ping | median | p95 |");
+    println!(
+        "| case | fg ReadyForQuery | bg ReadyForQuery | total ReadyForQuery | Q | Parse | Bind | Ping | median | p95 |"
+    );
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
     for (profile_label, with_custom) in [("app_name", false), ("app_name+custom", true)] {
@@ -295,9 +335,13 @@ async fn run_benchmarks() {
         .unwrap();
         drop(database.pool().acquire().await.unwrap());
         wait_idle(&database).await;
-        run_profile_suite(profile_label, &database, &context, &counters).await;
+        assert!(
+            counters.snapshot().ready_for_query > 0,
+            "traffic bypassed the local counting proxy"
+        );
+        run_profile_suite(profile_label, &database, &counters).await;
         if !with_custom {
-            run_page_mix(&database, &context, &counters).await;
+            run_page_mix(&database, &counters).await;
         }
         database.pool().close().await;
     }

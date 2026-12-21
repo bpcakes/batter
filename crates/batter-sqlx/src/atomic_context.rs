@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use std::{convert::Infallible, future::Future, sync::Mutex};
 
 /// Runs [`crate::run_atomic`] under the parent deadline, retaining acknowledged outcomes on cancellation.
-/// Passing `db.pool()` runs `DISCARD ALL` before `BEGIN`. Use [`PgProfiledPool::run_atomic_in`] to keep the profile.
+/// Passing `db.pool()` resets the session before `BEGIN`. Use [`PgProfiledPool::run_atomic_in`] to keep the profile.
 /// Dropping the future loses the result and retires the connection without proving rollback.
 ///
 /// ```no_run

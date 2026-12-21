@@ -155,7 +155,7 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
     .with_application_name(r#"svc 'a'\b"#)
     .expect("valid application_name");
     let inline = app_only
-        .sql
+        .sql()
         .reset_apply_verify_sql
         .as_deref()
         .expect("application_name-only profile uses single-RT inline reset");
@@ -165,10 +165,17 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
     );
     assert!(
         !app_only
-            .sql
+            .sql()
             .verify_idle_sql
             .contains("revalidated AS MATERIALIZED"),
         "USERSET application_name does not need idle set_config revalidation"
+    );
+    assert!(
+        app_only
+            .sql()
+            .verify_idle_sql
+            .contains("pg_catalog.has_function_privilege("),
+        "idle verification without custom settings still checks set_config EXECUTE"
     );
 
     let with_custom = app_only
@@ -176,13 +183,17 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
         .with_setting("app.tenant", "secret-tenant-token")
         .expect("valid custom setting");
     assert!(
-        with_custom.sql.reset_apply_verify_sql.is_none(),
+        with_custom.sql().reset_apply_verify_sql.is_none(),
         "custom settings must keep values in bound parameters"
     );
     for sql in [
-        with_custom.sql.verify_sql.as_str(),
-        with_custom.sql.verify_idle_sql.as_str(),
-        with_custom.sql.reset_role_sql.as_str(),
+        with_custom.sql().verify_sql.as_str(),
+        with_custom.sql().verify_idle_sql.as_str(),
+        with_custom
+            .sql()
+            .reset_role_sql
+            .as_deref()
+            .expect("ASCII profile keeps combined reset_role_sql"),
     ] {
         assert!(
             !sql.contains("secret-tenant-token"),
@@ -191,27 +202,75 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
     }
     assert!(
         with_custom
-            .sql
+            .sql()
             .verify_idle_sql
             .contains("revalidated AS MATERIALIZED"),
         "custom dotted settings must revalidate on idle acquire"
     );
 
     let with_tz = app_only
+        .clone()
         .with_setting("timezone", "Secret/Timezone-Marker")
         .expect("valid timezone");
     assert!(
-        with_tz.sql.reset_apply_verify_sql.is_none(),
+        with_tz.sql().reset_apply_verify_sql.is_none(),
         "timezone must keep values in bound parameters"
     );
     for sql in [
-        with_tz.sql.verify_sql.as_str(),
-        with_tz.sql.verify_idle_sql.as_str(),
-        with_tz.sql.reset_role_sql.as_str(),
+        with_tz.sql().verify_sql.as_str(),
+        with_tz.sql().verify_idle_sql.as_str(),
+        with_tz
+            .sql()
+            .reset_role_sql
+            .as_deref()
+            .expect("ASCII profile keeps combined reset_role_sql"),
     ] {
         assert!(
             !sql.contains("Secret/Timezone-Marker"),
             "timezone value leaked into raw SQL"
+        );
+    }
+}
+
+#[test]
+fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
+    let opts = options("app_login");
+    let non_ascii = PgSessionProfile::for_connect_options(
+        &opts,
+        "rôle_é",
+        vec!["schéma_é".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .expect("valid non-ASCII profile");
+    assert!(
+        non_ascii.sql().reset_role_sql.is_none()
+            && non_ascii.sql().reset_apply_verify_sql.is_none(),
+        "non-ASCII identifiers must split pure-ASCII reset before transmitting UTF-8"
+    );
+
+    let ascii = PgSessionProfile::for_connect_options(
+        &opts,
+        "app_role",
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .expect("valid profile");
+    let inline = ascii
+        .sql()
+        .reset_apply_verify_sql
+        .as_deref()
+        .expect("ASCII profile uses single-RT inline reset");
+    let parameterized_sql = include_str!("apply_and_verify.sql");
+    for fragment in [
+        "session_user::pg_catalog.text AS login",
+        "OPERATOR(pg_catalog.=)",
+        "OPERATOR(pg_catalog.>=)",
+        "OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric)::pg_catalog.int8",
+        "pg_catalog.count(*)",
+    ] {
+        assert!(
+            parameterized_sql.contains(fragment) && inline.contains(fragment),
+            "qualified SQL fragment missing from parameterized or inline SQL: {fragment}"
         );
     }
 }

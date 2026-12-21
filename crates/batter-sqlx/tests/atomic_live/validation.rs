@@ -64,6 +64,27 @@ async fn profiled_schema_lookup_remains_index_eligible() -> Result {
                 .any(|line| line.contains("Index Cond: (n.nspname = declared.name)")),
             "{plan:#?}"
         );
+        let inline_plan: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (VERBOSE, COSTS OFF) \
+             SELECT ARRAY(SELECT COALESCE((SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
+             FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) declared.name), false) \
+             FROM pg_catalog.unnest(ARRAY[E'public']::pg_catalog.text[]) \
+             WITH ORDINALITY AS declared(name, position) ORDER BY declared.position)",
+        )
+        .fetch_all(&mut fixture.observer)
+        .await?;
+        assert!(
+            inline_plan
+                .iter()
+                .any(|line| line.contains("Index Scan using pg_namespace_nspname_index")),
+            "{inline_plan:#?}"
+        );
+        assert!(
+            inline_plan
+                .iter()
+                .any(|line| line.contains("Index Cond: (n.nspname = declared.name)")),
+            "{inline_plan:#?}"
+        );
         Ok(())
     }
     .await;

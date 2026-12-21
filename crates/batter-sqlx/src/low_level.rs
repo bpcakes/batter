@@ -31,6 +31,7 @@ pub async fn connect_profiled_pool(
 
 /// Construct a caller-owned lazy profiled pool without registering cleanup; prefer
 /// [`crate::pool_in`]. Reserve and register closure before yielding; proves no connectivity.
+/// Overrides `test_before_acquire(false)` because `before_acquire` runs live profile verification.
 pub fn connect_profiled_pool_lazy(
     options: PgConnectOptions,
     profile: PgSessionProfile,

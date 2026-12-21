@@ -63,14 +63,23 @@ pub(crate) async fn command(
 // Any failure leaves the owning lease armed for retirement.
 pub(crate) async fn normalize(connection: &mut PgConnection) -> Result<(), PgTransactionError> {
     connection.clear_cached_statements().await?;
-    let sql = format!(
-        "{}; SELECT pg_catalog.pg_advisory_unlock_all()",
-        crate::profile::validation::RESET_STATEMENTS
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-        .execute(connection)
-        .await?;
-    Ok(())
+    let sql = format!("{}; COMMIT", crate::profile::validation::RESET_STATEMENTS);
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *connection)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if crate::profile::validation::is_insufficient_privilege(&error) => {
+            // Hardened databases may revoke EXECUTE on pg_advisory_unlock_all();
+            // native DISCARD ALL releases advisory locks internally without SQL EXECUTE.
+            sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+            sqlx::raw_sql("DISCARD ALL")
+                .execute(&mut *connection)
+                .await?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Identifier comes solely from a locally generated UUID. Never interpolate
@@ -153,9 +162,13 @@ pub(crate) async fn validate_and_follow(
     let mut check = Some(check);
     let mut stream = pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(connection));
     while let Some(item) = stream.try_next().await? {
-        if let Either::Right(row) = item
-            && let Some(verify) = check.take()
-        {
+        if let Either::Right(row) = item {
+            let Some(verify) = check.take() else {
+                return Err(sqlx::Error::Protocol(
+                    "PostgreSQL transaction validation returned multiple rows".into(),
+                )
+                .into());
+            };
             // Check the validation row before reading trailing commands so
             // boundary loss or profile drift is not masked by savepoint errors.
             verify(&row)?;

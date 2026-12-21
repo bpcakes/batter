@@ -110,7 +110,9 @@ pub(super) fn assert_breakdown(label: &str, queries: &[String], expected: Expect
         }),
         applies: count_matching(queries, |s| s.contains("applied AS MATERIALIZED")),
         revalidates: count_matching(queries, |s| s.contains("revalidated AS MATERIALIZED")),
-        validations: count_matching(queries, |s| s.contains("session_user::text AS login")),
+        validations: count_matching(queries, |s| {
+            s.contains("session_user::pg_catalog.text AS login")
+        }),
         releases: count_matching(queries, |s| s.contains("RELEASE SAVEPOINT batter_")),
     };
     assert_eq!(actual, expected, "{label}: {queries:#?}");

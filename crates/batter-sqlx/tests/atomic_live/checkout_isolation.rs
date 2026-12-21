@@ -6,7 +6,7 @@ use super::{
 use batter_core::operation::OperationOwner;
 use batter_sqlx::{PgProfiledPool, PgQueryHandle, PgSessionProfile, PgSessionTimeouts};
 use sqlx::{
-    Connection, PgConnection,
+    Connection, PgConnection, Row,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::time::Duration;
@@ -288,6 +288,18 @@ async fn assert_clean_checkout(
     expected_pid: i32,
     mode: ProfileMode,
 ) -> Result {
+    // Assert client and server statement caches are empty right after release
+    // (PostgreSQL auto-replans on search_path changes).
+    let mut probe = bounded(database.pool().acquire()).await??;
+    require!(probe.cached_statements_size() == 0, "client cache leaked")?;
+    let prepared: i64 = sqlx::raw_sql("SELECT count(*) FROM pg_catalog.pg_prepared_statements")
+        .fetch_one(&mut *probe)
+        .await?
+        .try_get(0)?;
+    require!(prepared == 0, "server prepared statements leaked")?;
+    drop(probe);
+    wait_for_idle(database).await?;
+
     let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
     let (reused_pid, origin) = database
         .run_atomic_in(&context, "iso.verify", async |scope| {

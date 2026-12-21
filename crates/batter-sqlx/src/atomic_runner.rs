@@ -6,7 +6,7 @@ use std::{error::Error, fmt};
 
 /// Run an atomic workflow, releasing output only after `COMMIT` or returning rejections after
 /// `ROLLBACK`. Dropping or panicking retires the connection without proving rollback.
-/// This runs `DISCARD ALL` before `BEGIN`. Use [`crate::PgProfiledPool::run_atomic`] to keep the pool's profile.
+/// This resets the session before `BEGIN`. Use [`crate::PgProfiledPool::run_atomic`] to keep the pool's profile.
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {

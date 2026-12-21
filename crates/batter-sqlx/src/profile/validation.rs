@@ -1,14 +1,27 @@
 use super::{PgSessionProfile, PgSessionTimeouts, mismatch, quote};
-use sqlx::{PgConnection, Row, postgres::PgRow};
-use std::collections::BTreeMap;
+use futures_util::TryStreamExt;
+use sqlx::{Either, PgConnection, Row, postgres::PgRow};
+use std::{collections::BTreeMap, pin::pin};
 
+// Pure-ASCII single-round-trip equivalent of ROLLBACK + DISCARD ALL in exact
+// PostgreSQL DiscardAll() order. Ending the first explicit transaction right
+// after RESET ALL clears inherited dirty default_transaction_* and active
+// transaction_timeout timers before any snapshot-taking statement runs.
 pub(crate) const RESET_STATEMENTS: &str = "\
 ROLLBACK; \
+BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE; \
+SET LOCAL transaction_timeout = 0; \
 CLOSE ALL; \
 SET SESSION AUTHORIZATION DEFAULT; \
 RESET ALL; \
+COMMIT; \
+BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE; \
+SET LOCAL transaction_timeout = 0; \
 DEALLOCATE ALL; \
 UNLISTEN *; \
+WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) \
+SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+WHERE _c.n OPERATOR(pg_catalog.<) 0; \
 DISCARD PLANS; \
 DISCARD TEMP; \
 DISCARD SEQUENCES";
@@ -23,7 +36,8 @@ const POLICY_DEFAULTS: [(&str, &str); 4] = [
 pub(crate) struct ProfileSql {
     pub(crate) verify_sql: String,
     pub(crate) verify_idle_sql: String,
-    pub(crate) reset_role_sql: String,
+    pub(crate) set_role_sql: String,
+    pub(crate) reset_role_sql: Option<String>,
     pub(crate) reset_apply_verify_sql: Option<String>,
 }
 
@@ -49,6 +63,7 @@ impl ProfileSql {
             &timeout_names_array,
             &setting_names_array,
             None,
+            SetConfigCheck::Skip,
         );
         let custom_names: Vec<&str> = settings
             .keys()
@@ -56,31 +71,43 @@ impl ProfileSql {
             .filter(|name| name.contains('.'))
             .collect();
         let verify_idle_sql = if custom_names.is_empty() {
-            verify_sql.clone()
+            select_observation(
+                &schemas_array,
+                &timeout_names_array,
+                &setting_names_array,
+                None,
+                SetConfigCheck::RequireExecute,
+            )
         } else {
             let revalidate_array = text_array_literal(custom_names);
             let select = select_observation(
                 &schemas_array,
                 &timeout_names_array,
                 &setting_names_array,
-                Some("_revalidated.n >= 0"),
+                Some("_revalidated.n OPERATOR(pg_catalog.>=) 0"),
+                SetConfigCheck::Skip,
             );
             format!(
                 "WITH revalidated AS MATERIALIZED (\
                     SELECT pg_catalog.set_config(setting.name, pg_catalog.current_setting(setting.name), false) \
                     FROM pg_catalog.unnest({revalidate_array}) WITH ORDINALITY AS setting(name, position) \
                     ORDER BY setting.position\
-                ) {select} FROM (SELECT count(*) AS n FROM revalidated) AS _revalidated"
+                ) {select} FROM (SELECT pg_catalog.count(*) AS n FROM revalidated) AS _revalidated"
             )
         };
         let role = quote(effective_role);
-        let reset_role_sql = format!(
-            "{RESET_STATEMENTS}; SET ROLE {role}; SELECT pg_catalog.pg_advisory_unlock_all()"
-        );
+        let set_role_sql = format!("SET ROLE {role}; SET search_path = pg_catalog");
+        // Keep the combined reset message pure ASCII so a dirty client_encoding
+        // from a prior checkout cannot garble non-ASCII UTF-8 identifiers before
+        // RESET ALL executes.
+        let ascii_identifiers =
+            effective_role.is_ascii() && schemas.iter().all(|schema| schema.is_ascii());
+        let reset_role_sql =
+            ascii_identifiers.then(|| format!("{RESET_STATEMENTS}; {set_role_sql}; COMMIT"));
         // Only timezone and custom dotted settings can carry sensitive values;
         // keep them out of SQL text via bound parameters in apply_and_verify.sql.
         let has_sensitive = settings.keys().any(|name| name != "application_name");
-        let reset_apply_verify_sql = if has_sensitive {
+        let reset_apply_verify_sql = if has_sensitive || !ascii_identifiers {
             None
         } else {
             let (names, values) = assignment_pairs(search_path, timeouts, settings);
@@ -90,28 +117,35 @@ impl ProfileSql {
                 &schemas_array,
                 &timeout_names_array,
                 &setting_names_array,
-                Some("_unlocked.n >= 0 AND _applied.n >= 0"),
+                Some("_applied.n OPERATOR(pg_catalog.>=) 0"),
+                SetConfigCheck::Skip,
             );
             Some(format!(
-                "{RESET_STATEMENTS}; SET ROLE {role}; \
-                WITH unlocked AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()), \
-                applied AS MATERIALIZED (\
+                "{RESET_STATEMENTS}; {set_role_sql}; \
+                WITH applied AS MATERIALIZED (\
                     SELECT pg_catalog.set_config(setting.name, setting.value, false) \
                     FROM ROWS FROM (pg_catalog.unnest({names_array}), pg_catalog.unnest({values_array})) \
                          WITH ORDINALITY AS setting(name, value, position) \
                     ORDER BY setting.position\
                 ) {select} \
-                FROM (SELECT count(*) AS n FROM unlocked) AS _unlocked, \
-                     (SELECT count(*) AS n FROM applied) AS _applied"
+                FROM (SELECT pg_catalog.count(*) AS n FROM applied) AS _applied; COMMIT"
             ))
         };
         Self {
             verify_sql,
             verify_idle_sql,
+            set_role_sql,
             reset_role_sql,
             reset_apply_verify_sql,
         }
     }
+}
+
+pub(crate) fn is_insufficient_privilege(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("42501")
+    )
 }
 
 pub(crate) fn assignment_pairs<'a>(
@@ -138,11 +172,18 @@ pub(crate) fn assignment_pairs<'a>(
     (names, values)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SetConfigCheck {
+    Skip,
+    RequireExecute,
+}
+
 fn select_observation(
     schemas_array: &str,
     timeout_names_array: &str,
     setting_names_array: &str,
     guard: Option<&str>,
+    set_config_check: SetConfigCheck,
 ) -> String {
     // Correlate array subqueries on the CTE aggregate guard so PostgreSQL keeps
     // them as SubPlans evaluated after CTE side effects instead of InitPlans.
@@ -156,15 +197,24 @@ fn select_observation(
             String::new(),
         ),
     };
+    let can_set_role = match set_config_check {
+        SetConfigCheck::RequireExecute => {
+            "pg_catalog.pg_has_role(session_user, current_user, 'SET') \
+             AND pg_catalog.has_function_privilege(\
+             'pg_catalog.set_config(pg_catalog.text,pg_catalog.text,pg_catalog.bool)'::pg_catalog.regprocedure, \
+             'EXECUTE')"
+        }
+        SetConfigCheck::Skip => "pg_catalog.pg_has_role(session_user, current_user, 'SET')",
+    };
     let schemas = format!(
         "ARRAY(SELECT COALESCE((SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
-         FROM pg_catalog.pg_namespace n WHERE n.nspname = declared.name), false) \
+         FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) declared.name), false) \
          FROM pg_catalog.unnest({schemas_array}) WITH ORDINALITY AS declared(name, position)\
          {where_guard} ORDER BY declared.position)"
     );
     let timeouts = format!(
-        "ARRAY(SELECT (EXTRACT(EPOCH FROM pg_catalog.current_setting(declared.name, true)::interval) \
-         * 1000)::bigint \
+        "ARRAY(SELECT (EXTRACT(EPOCH FROM pg_catalog.current_setting(declared.name, true)::pg_catalog.interval) \
+         OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric)::pg_catalog.int8 \
          FROM pg_catalog.unnest({timeout_names_array}) WITH ORDINALITY AS declared(name, position)\
          {where_guard} ORDER BY declared.position)"
     );
@@ -174,13 +224,13 @@ fn select_observation(
          {where_guard} ORDER BY declared.position)"
     );
     format!(
-        "SELECT session_user::text AS login, current_user::text AS role, \
-         pg_catalog.pg_has_role(session_user, current_user, 'SET') AS can_set_role, \
+        "SELECT session_user::pg_catalog.text AS login, current_user::pg_catalog.text AS role, \
+         {can_set_role} AS can_set_role, \
          {path} AS path, \
          {schemas} AS schemas, \
          {timeouts} AS timeouts, \
          {settings} AS settings, \
-         pg_catalog.pg_current_xact_id_if_assigned()::text AS xid, \
+         pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text AS xid, \
          pg_catalog.current_setting('transaction_isolation') AS isolation, \
          pg_catalog.current_setting('transaction_read_only') AS read_only"
     )
@@ -212,7 +262,7 @@ fn text_array_literal<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
         }
         rendered.push_str(&quote_literal(value));
     }
-    rendered.push_str("]::text[]");
+    rendered.push_str("]::pg_catalog.text[]");
     rendered
 }
 
@@ -254,7 +304,29 @@ pub(crate) enum StatementPersistence {
 
 impl PgSessionProfile {
     pub(crate) fn verify_sql(&self) -> &str {
-        &self.sql.verify_sql
+        &self.sql().verify_sql
+    }
+
+    pub(crate) async fn fetch_single_observation(
+        &self,
+        connection: &mut PgConnection,
+        sql: &str,
+    ) -> Result<(), sqlx::Error> {
+        let mut observed = None;
+        let mut stream =
+            pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch_many(connection));
+        while let Some(item) = stream.try_next().await? {
+            if let Either::Right(row) = item {
+                if observed.is_some() {
+                    return Err(sqlx::Error::Protocol(
+                        "PostgreSQL session profile observation returned multiple rows".into(),
+                    ));
+                }
+                observed = Some(row);
+            }
+        }
+        let row = observed.ok_or(sqlx::Error::RowNotFound)?;
+        self.check_row(&row).map(|_| ())
     }
 
     pub(crate) fn check_row(

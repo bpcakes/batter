@@ -71,12 +71,17 @@ fn checked_breakdown(label: &str, queries: &[String], body_sql: &str) -> Stateme
     let actual = StatementBreakdown {
         total: queries.len(),
         overhead: queries.len().saturating_sub(body_queries),
-        reset_roles: n(&|s| s.starts_with("ROLLBACK; CLOSE ALL;") && s.contains("; SET ROLE ")),
+        reset_roles: n(&|s| {
+            s.starts_with(
+                "ROLLBACK; BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE;",
+            ) && s.contains("; SET ROLE ")
+        }),
         applies: n(&|s| s.starts_with("WITH applied AS MATERIALIZED (")),
         revalidates: n(&|s| s.starts_with("WITH revalidated AS MATERIALIZED (")),
         validations: n(&|s| {
-            s.starts_with("SELECT session_user::text AS login, current_user::text AS role,")
-                && !s.contains("; RELEASE SAVEPOINT batter_")
+            s.starts_with(
+                "SELECT session_user::pg_catalog.text AS login, current_user::pg_catalog.text AS role,",
+            ) && !s.contains("; RELEASE SAVEPOINT batter_")
         }),
         begins: n(&|s| {
             s == "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; SELECT pg_catalog.pg_current_xact_id()::text"
@@ -88,12 +93,13 @@ fn checked_breakdown(label: &str, queries: &[String], body_sql: &str) -> Stateme
         }),
         open_scopes: n(&|s| {
             s.starts_with("SAVEPOINT batter_")
-                && s.contains("; SELECT session_user::text AS login,")
+                && s.contains("; SELECT session_user::pg_catalog.text AS login,")
         }),
         body_queries,
         close_scopes: n(&|s| {
-            s.starts_with("SELECT session_user::text AS login, current_user::text AS role,")
-                && s.contains("; RELEASE SAVEPOINT batter_")
+            s.starts_with(
+                "SELECT session_user::pg_catalog.text AS login, current_user::pg_catalog.text AS role,",
+            ) && s.contains("; RELEASE SAVEPOINT batter_")
         }),
         commits: n(&|s| s == "COMMIT"),
     };
