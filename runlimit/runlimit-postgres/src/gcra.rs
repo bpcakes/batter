@@ -62,7 +62,8 @@ impl PostgresGcraLimiter {
         self.base.migrate(BundledHistory::Gcra).await
     }
 
-    /// Checks and consumes one GCRA quota; denials consume nothing.
+    /// Checks and consumes one GCRA quota. A denial is `Ok` and consumes nothing; enforce the
+    /// [`Decision`].
     ///
     /// # Errors
     /// If the configured [`crate::PostgresAdmissionLimit`] is full, the check returns

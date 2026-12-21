@@ -316,7 +316,19 @@ enum Outcome {
 /// Outcome of evaluating one check: allowed ([`Allowance`]), enforced denial ([`Denial`]),
 /// or shadow quota denial ([`QuotaDenial`], which permits without consuming). Use
 /// [`Decision::permits_request`], [`Decision::admit`], or [`Decision::view`] to inspect.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// async fn guard<L: runlimit_core::Limiter>(
+///     limiter: &L,
+///     check: &runlimit_core::Check<'_, L::Policy>,
+/// ) -> Result<(), L::CheckError> {
+///     limiter.check(check).await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "a denial is `Ok`: enforce it with `admit()` or `permits_request()`"]
 pub struct Decision {
     outcome: Outcome,
 }
@@ -392,6 +404,7 @@ impl From<Admitted> for Decision {
 /// check, or a denial/shadow denial with `index < batch_size` (tagged by `outcome` under
 /// `serde`). Backends must not consume any check on an enforced denial.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use = "a denial is `Ok`: enforce it with `permits_request()` or `view()`"]
 pub struct BatchDecision {
     outcome: BatchOutcome,
 }

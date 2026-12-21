@@ -173,6 +173,7 @@ crate::shell::impl_store!(
 
 impl<C: Clock> MemoryStore<C> {
     /// Evaluates and, when allowed, consumes one check; fails closed if the shard is poisoned.
+    /// A denial is `Ok`; enforce the [`Decision`].
     ///
     /// # Errors
     ///
@@ -345,9 +346,10 @@ mod tests {
     fn debug_output_is_useful_without_exposing_counter_state() {
         let store = with_clock(MemoryStoreConfig::new(8).unwrap(), ManualClock::default());
         let policy = policy("auth.login", "client", 2, Duration::from_mins(1));
-        store
+        let decision = store
             .check(&Check::new(subject(0xab).bind(&policy)))
             .expect("store is available");
+        assert!(decision.permits_request());
 
         let output = format!("{store:?}");
 

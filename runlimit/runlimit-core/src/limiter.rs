@@ -15,7 +15,7 @@ pub trait Limiter: Send + Sync {
     /// batch validation.
     type CheckAllError: Error + Send + Sync + 'static;
 
-    /// Evaluates and, if allowed, consumes one check.
+    /// Evaluates and, if allowed, consumes one check. A denial is `Ok`; enforce the [`Decision`].
     /// Implementations must not evaluate or consume quota before the returned future is polled.
     fn check(
         &self,

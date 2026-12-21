@@ -63,7 +63,7 @@ pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
     completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 /// Stages one fenced completion in a caller-owned transaction. Callers must rollback on
-/// any error without retrying or publishing application output.
+/// `Stale` or any error without retrying or publishing application output.
 ///
 /// # Errors
 ///

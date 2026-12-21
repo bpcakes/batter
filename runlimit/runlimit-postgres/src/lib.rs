@@ -85,7 +85,7 @@ impl PostgresLimiter {
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
-    /// A denied decision leaves the stored counter unchanged.
+    /// A denial is `Ok` and leaves the stored counter unchanged; enforce the [`Decision`].
     ///
     /// # Errors
     ///

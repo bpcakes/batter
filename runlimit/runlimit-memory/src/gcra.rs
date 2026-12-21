@@ -161,7 +161,8 @@ crate::shell::impl_store!(
 );
 
 impl<C: Clock> GcraStore<C> {
-    /// Evaluates and, when allowed, consumes one GCRA check.
+    /// Evaluates and, when allowed, consumes one GCRA check. A denial is `Ok`; enforce the
+    /// [`Decision`].
     ///
     /// # Errors
     ///
