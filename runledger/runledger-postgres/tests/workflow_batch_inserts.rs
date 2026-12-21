@@ -2,6 +2,7 @@ use runledger_core::jobs::{
     JobStage, JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowStepEnqueue,
     WorkflowStepEnqueueBuilder, WorkflowType,
 };
+use runledger_postgres::jobs::WorkflowRunMutationScope;
 use runledger_postgres::{DbPool, jobs::*};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
@@ -205,7 +206,7 @@ async fn multi_chunk_append_preserves_input_order_and_idempotent_outcome() {
         .collect();
     let request = AppendWorkflowStepsInput {
         workflow_run_id: run.id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         mutation_key: "append",
         mutation_metadata: &payload,
         append_window_step_key: StepKey::new("gate"),

@@ -127,7 +127,7 @@
 //!
 //! let input = CompleteExternalWorkflowStepInput {
 //!     workflow_run_id,
-//!     organization_id: None,
+//!     scope: WorkflowRunMutationScope::Global,
 //!     step_key: StepKey::new("approval"),
 //!     outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
 //!     status_reason: Some("approved"),
@@ -230,10 +230,10 @@ pub mod prelude {
         SuccessfulReplayEnqueuedEventPayload, WorkflowRecoveryDisposition, WorkflowRecoveryMode,
         WorkflowRecoveryOutcome, WorkflowRecoveryRequest, WorkflowRunDbRecord, WorkflowRunHandle,
         WorkflowRunHandleError, WorkflowRunHandleScope, WorkflowRunListFilter,
-        WorkflowRunReadCountFilter, WorkflowRunReadListFilter, WorkflowRunReadScope,
-        WorkflowRunResultRecord, WorkflowRunWaitOptions, WorkflowStepDbRecord,
-        WorkflowStepDependencyDbRecord, append_workflow_steps, append_workflow_steps_tx,
-        cancel_job, cancel_job_with_scope, cancel_workflow_run_tx,
+        WorkflowRunMutationScope, WorkflowRunReadCountFilter, WorkflowRunReadListFilter,
+        WorkflowRunReadScope, WorkflowRunResultRecord, WorkflowRunWaitOptions,
+        WorkflowStepDbRecord, WorkflowStepDependencyDbRecord, append_workflow_steps,
+        append_workflow_steps_tx, cancel_job, cancel_job_with_scope, cancel_workflow_run_tx,
         compare_and_replay_succeeded_job, compare_and_replay_succeeded_job_tx,
         compare_and_requeue_job, compare_and_requeue_job_tx, complete_external_workflow_step,
         complete_external_workflow_step_tx, complete_job_continuation,
