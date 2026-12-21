@@ -122,6 +122,7 @@ pub async fn verify_migrations(
 
 /// Verify only serving authority using [`verify`] semantics without reading a ledger.
 /// Rejects temporary namespaces; missing privileges report [`FindingKind::MissingPrivilege`].
+/// Privileges only: [`UnsupportedSurface::RowLevelSecurity`] is reported, never checked.
 ///
 /// ```no_run
 /// # async fn check(pool: &sqlx::PgPool, context: &batter_core::operation::OperationContext,
@@ -178,6 +179,7 @@ pub async fn verify_managed_objects(
 
 /// Verify a compiled exact role with its ownership safeguard enabled.
 /// Matches [`verify`] with [`VerificationPlan::exact_role`] and returns [`verify`] errors.
+/// Privileges only: [`UnsupportedSurface::RowLevelSecurity`] is reported, never checked.
 pub async fn verify_exact_role(
     pool: &PgPool,
     context: &OperationContext,

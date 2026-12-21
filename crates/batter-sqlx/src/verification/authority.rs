@@ -651,6 +651,7 @@ fn build_report(
             UnsupportedSurface::Publications,
             UnsupportedSurface::EventTriggers,
             UnsupportedSurface::Languages,
+            UnsupportedSurface::RowLevelSecurity,
         ],
         snapshot.session_user,
         snapshot.current_user,

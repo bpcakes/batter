@@ -499,6 +499,8 @@ pub enum RequiredSurface {
     EventTriggers,
     /// Procedural-language installation and trust semantics.
     Languages,
+    /// Row-level security enablement, `FORCE` and policy semantics on declared relations.
+    RowLevelSecurity,
 }
 
 /// Invalid policy input, before any network work begins.
