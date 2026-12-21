@@ -234,6 +234,7 @@ TARGETS = {
         "verification_rejects_row_security_on_the_migration_ledger",
         "verification_preserves_separate_caller_raw_transactions",
         "verification_occupied_pool_acquisition_preserves_caller_transaction",
+        "verification_reports_row_level_security_as_unchecked",
         "verification_normalizes_abandoned_pooled_raw_transactions",
         "verification_ledger_ddl_before_lock_is_observed",
         "verification_ledger_ddl_after_lock_waits_for_snapshot",
