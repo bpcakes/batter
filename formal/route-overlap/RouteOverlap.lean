@@ -196,6 +196,16 @@ theorem equivalent (parse : Parse) (finish : Finish) (confirm : Confirm)
       firstConflict confirm (reference parse finish groups) := by
   rw [trace_eq]
 
+/-- A cross-group conflict always wins over any within-group conflict. -/
+theorem across_before_within (parse : Parse) (finish : Finish) (confirm : Confirm)
+    (groups : List (Group String)) (conflict : Conflict)
+    (h : firstConflict confirm ((across groups).map (inspect parse finish)) = some conflict) :
+    firstConflict confirm (fast parse finish groups) = some conflict := by
+  rw [trace_eq]
+  unfold reference plan firstConflict at *
+  rw [List.map_append, List.findSome?_append]
+  simp [h]
+
 /-- The fast representation has one parse slot per input occurrence,
     even when the pair traversal would use it many times. -/
 theorem slots (parse : Parse) (groups : List (Group String)) :
@@ -221,6 +231,10 @@ theorem slots (parse : Parse) (groups : List (Group String)) :
 /-- info: 'RouteOverlap.equivalent' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms equivalent
+
+/-- info: 'RouteOverlap.across_before_within' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms across_before_within
 
 /-- info: 'RouteOverlap.slots' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

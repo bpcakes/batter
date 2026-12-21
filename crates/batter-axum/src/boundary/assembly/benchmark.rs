@@ -29,6 +29,9 @@ fn group(name: &'static str, count: usize) -> Assembling {
 #[tokio::test]
 #[ignore = "release microbenchmark"]
 async fn benchmark_route_validation() {
+    if cfg!(debug_assertions) {
+        panic!("run benchmark_route_validation with --release");
+    }
     let names = [
         "main", "files", "exports", "sync", "events", "updates", "sales", "admin",
     ];

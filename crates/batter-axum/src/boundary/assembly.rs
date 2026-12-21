@@ -163,5 +163,58 @@ async fn validate(
     Ok(())
 }
 
-#[cfg(all(test, not(debug_assertions)))]
+#[cfg(test)]
 mod benchmark;
+
+#[cfg(test)]
+mod tests {
+    use super::{Assembling, BoundaryAssemblyError, GuardedRouter, validate};
+    use crate::{HttpBoundary, RequestPolicy, ResponseConstructionBudget, RouteInventory};
+    use axum::{Router, routing::get};
+    use batter_core::lifecycle::ShutdownHandle;
+    use std::{future::Future, time::Duration};
+
+    fn assert_send<F: Future + Send>(_: &F) {}
+
+    fn policy() -> RequestPolicy {
+        RequestPolicy::new(
+            ShutdownHandle::new_unapproved().operation_admission(),
+            ResponseConstructionBudget::new(Duration::from_secs(1)).expect("positive budget"),
+        )
+    }
+
+    #[test]
+    fn assemble_future_is_send() {
+        let boundary = HttpBoundary::new(policy());
+        let guarded = GuardedRouter::new().route("/items", get(|| async {}));
+        let future = boundary.assemble(guarded);
+        assert_send(&future);
+    }
+
+    #[tokio::test]
+    async fn cross_group_overlap_takes_precedence_over_within_group_overlap() {
+        let router = Router::new().route("/shared", get(|| async {}));
+        let inventory = RouteInventory::new(["/shared"]).expect("valid route inventory");
+        let default = GuardedRouter::new()
+            .route("/shared", get(|| async {}))
+            .merge(GuardedRouter::from_router(router, inventory));
+        let other = GuardedRouter::new().route("/shared", get(|| async {}));
+        let groups = [
+            Assembling::new("default", policy().into(), default),
+            Assembling::new("other", policy().into(), other),
+        ];
+        assert_eq!(
+            validate(&groups[..1], &[]).await,
+            Err(BoundaryAssemblyError::OverlappingRouteInventory { group: "default" }),
+            "default group alone must report its within-group overlap"
+        );
+        assert_eq!(
+            validate(&groups, &[]).await,
+            Err(BoundaryAssemblyError::OverlappingGroupPaths {
+                first: "default",
+                second: "other",
+            }),
+            "cross-group overlaps must take precedence over within-group overlaps"
+        );
+    }
+}

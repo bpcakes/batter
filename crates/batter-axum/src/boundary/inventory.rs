@@ -60,6 +60,7 @@ pub(super) async fn claims_probe(patterns: &[String], probes: &[ProbePath]) -> b
 
 struct Route<'a> {
     path: &'a String,
+    // Shared across `.await` points during validation, so `Sync` keeps `assemble` `Send`.
     segments: OnceLock<Option<Vec<Segment>>>,
 }
 

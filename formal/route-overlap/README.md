@@ -2,7 +2,7 @@
 
 From this directory, run `lean -DwarningAsError=true RouteOverlap.lean`
 with the pinned Lean 4.24.0 toolchain. The proof uses the standard library.
-The guards on the five axiom reports check their exact dependencies.
+The guards on the six axiom reports check their exact dependencies.
 Only `propext` and `Quot.sound` occur across those reports.
 
 ## What must stay the same
@@ -40,6 +40,8 @@ still fail conservatively.
    `trace_eq` proves equality of all observations. Applying the same
    first-conflict selection to both sides gives `equivalent`, including
    the exact group names and priority when several conflicts exist.
+   `across_before_within` independently pins cross-group precedence over
+   within-group conflicts on `plan`.
 4. `slots` proves there is one parse slot per input occurrence. Rust uses
    a local `OnceLock` per borrowed path, including negative results. A slot
    is filled only if a comparison reaches it. The list of observations is
@@ -62,8 +64,8 @@ assemblies or retained for request handling.
 
 ## Release benchmark
 
-Run this from the repository root at the benchmark commit `41b9bc8e`
-and at the optimized revision.
+Run the release benchmark for the current implementation from the
+repository root:
 
 ```sh
 cargo test --release --locked -p batter-axum --lib \
@@ -73,11 +75,14 @@ cargo test --release --locked -p batter-axum --lib \
 [The benchmark](../../crates/batter-axum/src/boundary/assembly/benchmark.rs)
 times `validate` on declared Axum routers with one probe, including native
 inventory validation and all disjointness checks. Routes share a literal
-prefix and include a capture. All groups are disjoint. The table gives
-the median of 20 runs of each release binary, alternating which ran first.
-Each run takes the median of 15 batches. The four batch sizes are 20,
-200, 3 and 1 validations. Machine load and pattern distribution affect
-absolute timings. Measurements used an Apple M5 Ultra and Rust 1.100.0.
+prefix and include a capture. All groups are disjoint.
+
+Historical comparison from the original PR branch (Apple M5 Ultra, Rust
+1.100.0, comparing baseline benchmark commit `41b9bc8e` against the
+optimized revision). The table gives the median of 20 runs of each release
+binary, alternating which ran first. Each run takes the median of 15
+batches. The four batch sizes are 20, 200, 3 and 1 validations. Machine
+load and pattern distribution affect absolute timings.
 
 | Routes per group | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
