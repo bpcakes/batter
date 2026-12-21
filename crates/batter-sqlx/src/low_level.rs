@@ -102,8 +102,9 @@ pub async fn migrate_allowing_no_tx_replay(
         .await
 }
 
-/// Run migrations and apply managed objects while allowing `no_tx` resend (see
-/// [`migrate_allowing_no_tx_replay`]); prefer [`PgLease::migrate_and_apply`].
+/// Commit migrations, then apply managed objects, while allowing `no_tx` resend (see
+/// [`migrate_allowing_no_tx_replay`]); prefer [`PgLease::migrate_and_apply`], whose errors
+/// likewise keep committed migrations.
 pub async fn migrate_and_apply_allowing_no_tx_replay(
     lease: PgLease,
     migrator: &sqlx::migrate::Migrator,

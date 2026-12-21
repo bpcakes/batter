@@ -61,11 +61,12 @@ impl AppliedManagedObjects {
 /// Failure during migrate-then-apply; every variant retires the leased connection and
 /// authorizes no replay. Native causes are redacted in `Display`/`Debug` (inspect via
 /// [`std::error::Error::source`]); except [`Self::CommitUnconfirmed`], managed DDL rolls back.
+/// Migrations that already committed never do.
 pub enum ManagedApplyError {
     /// Release ordering or legacy adoption refused this manifest.
     Release(ManagedReleaseError),
-    /// The session lock or the SQLx migrator failed before any managed-object
-    /// statement ran. A migrator error is retained as `sqlx::Error::Migrate`.
+    /// The session lock or the SQLx migrator failed before any managed-object statement ran;
+    /// earlier migrations may be committed. A migrator error is retained as `sqlx::Error::Migrate`.
     Migration(SqlxFailure),
     /// Statement failure in the managed-object transaction (ledger setup/lock, retirement,
     /// object DDL, `PUBLIC` revoke, or ledger write, including blocking dependencies).

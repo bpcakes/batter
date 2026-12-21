@@ -222,10 +222,16 @@ impl PgLease {
         .await
     }
 
-    /// Run SQLx migrations and apply a [`managed::ManagedObjectManifest`] in one transaction
-    /// under a ledger advisory lock, retiring the connection on error, cancellation, or unlock
-    /// failure. Rejects `no_tx` migrations via [`NonTransactionalMigration`]; among errors, only
-    /// [`managed::ManagedApplyError::CommitUnconfirmed`] (or interruption) leaves state uncertain.
+    /// Commit SQLx migrations, then apply a [`managed::ManagedObjectManifest`] in its own
+    /// transaction, holding one ledger advisory lock across both. Rejects `no_tx` migrations via
+    /// [`NonTransactionalMigration`] before running any.
+    ///
+    /// # Errors
+    ///
+    /// Migrations that already committed stay committed on every error, including
+    /// [`managed::ManagedApplyError::Release`] refusing the manifest. Managed changes roll back,
+    /// except that [`managed::ManagedApplyError::CommitUnconfirmed`] and interruption leave them
+    /// uncertain. Any error, interruption, or unlock failure retires the connection.
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
@@ -276,10 +282,15 @@ impl PgLease {
         operation.await
     }
 
-    /// Migrate, apply the managed manifest, and run [`PgScopedSql`] callbacks in one transaction
-    /// before commit, always retiring the connection afterward. Callback errors abort the apply
-    /// transaction (keeping committed migrations); explicit `COMMIT` reports unconfirmed, and
-    /// `no_tx` migrations are rejected with [`NonTransactionalMigration`].
+    /// Commit SQLx migrations, then apply the managed manifest and run the [`PgScopedSql`]
+    /// callback in one second transaction, always retiring the connection afterward. Rejects
+    /// `no_tx` migrations via [`NonTransactionalMigration`] before running any.
+    ///
+    /// # Errors
+    ///
+    /// Migrations that already committed stay committed on every error, including a refused
+    /// release. Callback errors roll back managed changes; an explicit `COMMIT` in the callback
+    /// reports unconfirmed.
     ///
     /// ```no_run
     /// use batter_sqlx::{PgLease, managed::ManagedObjectManifest};
