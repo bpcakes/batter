@@ -1,8 +1,10 @@
 use super::AuthorityAllowance;
+#[cfg(doc)]
+use super::PolicyError;
 use super::{
-    ColumnGrantGroup, DeclarationPurpose, ExactRoleManifest, Identifier, MAX_MANIFEST_INPUTS,
-    ManifestError, ObjectPrivilege, PolicyError, PublicDelivery, QualifiedName, RelationGrantGroup,
-    RoutineGrantSpec, SchemaGrantSpec, checked_add, collect_bounded,
+    ColumnGrantGroup, DeclarationPurpose, ExactRoleManifest, Identifier, ManifestError,
+    ObjectPrivilege, PublicDelivery, QualifiedName, RelationGrantGroup, RoutineGrantSpec,
+    SchemaGrantSpec, collect_bounded, ensure_authority_inputs,
 };
 
 /// Additive schema, relation, column, and routine declarations for an exact role.
@@ -39,7 +41,7 @@ impl GrantFragment {
     }
 
     /// Declare a schema required by the fragment's objects.
-    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_schema(mut self, spec: SchemaGrantSpec) -> Result<Self, ManifestError> {
         self.ensure_capacity(spec.input_size())?;
         self.schemas.push(spec);
@@ -47,7 +49,7 @@ impl GrantFragment {
     }
 
     /// Declare a grouped relation requirement.
-    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_relations(mut self, group: RelationGrantGroup) -> Result<Self, ManifestError> {
         self.ensure_capacity(group.input_size())?;
         self.relations.push(group);
@@ -56,7 +58,7 @@ impl GrantFragment {
 
     /// Declare a grouped column requirement on an already declared parent relation.
     /// Errors with [`ManifestError::MissingRelationDeclaration`] if the parent is missing, or
-    /// [`ManifestError::Policy`] ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// [`ManifestError::Policy`] ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_columns(mut self, group: ColumnGrantGroup) -> Result<Self, ManifestError> {
         if !self.declares_relation(&group.relation) {
             return Err(ManifestError::MissingRelationDeclaration);
@@ -67,7 +69,7 @@ impl GrantFragment {
     }
 
     /// Declare an exact routine overload invoked by the fragment's statements.
-    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_routine(mut self, spec: RoutineGrantSpec) -> Result<Self, ManifestError> {
         self.ensure_capacity(spec.input_size())?;
         self.routines.push(spec);
@@ -90,30 +92,28 @@ impl GrantFragment {
     }
 
     fn ensure_capacity(&self, additional: usize) -> Result<(), ManifestError> {
-        self.input_size()?
-            .checked_add(additional)
-            .filter(|size| *size <= MAX_MANIFEST_INPUTS)
-            .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))
-            .map(|_| ())
+        Ok(ensure_authority_inputs(
+            self.input_size().saturating_add(additional),
+        )?)
     }
 
-    pub(super) fn input_size(&self) -> Result<usize, ManifestError> {
+    pub(super) fn input_size(&self) -> usize {
         self.schemas
             .iter()
             .map(SchemaGrantSpec::input_size)
             .chain(self.relations.iter().map(RelationGrantGroup::input_size))
             .chain(self.columns.iter().map(ColumnGrantGroup::input_size))
             .chain(self.routines.iter().map(RoutineGrantSpec::input_size))
-            .try_fold(0, checked_add)
+            .fold(0, usize::saturating_add)
     }
 }
 
 impl ExactRoleManifest {
     /// Merge a fragment's object declarations without changing scope, ceilings, or DB guards.
     /// Consumes `self`; rejects conflicting options or overflow with [`ManifestError::Policy`]
-    /// ([`PolicyError::AuthorityCapacity`]).
+    /// ([`PolicyError::AuthorityInputs`]).
     pub fn with_fragment(mut self, fragment: GrantFragment) -> Result<Self, ManifestError> {
-        self.ensure_input_capacity(fragment.input_size()?)?;
+        self.ensure_input_capacity(fragment.input_size())?;
         self.schemas.extend(fragment.schemas);
         self.relations.extend(fragment.relations);
         self.columns.extend(fragment.columns);
@@ -159,13 +159,14 @@ impl FragmentObjectPolicy {
     }
 
     /// Declare additional schema privileges provisioned by the application.
-    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// Errors with [`ManifestError::Policy`] ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_schema_privileges(
         mut self,
         privileges: impl IntoIterator<Item = ObjectPrivilege>,
     ) -> Result<Self, ManifestError> {
-        self.schema_privileges.extend(collect_bounded(privileges)?);
-        self.schema_privileges = collect_bounded(self.schema_privileges)?;
+        let added = collect_bounded(privileges)?;
+        ensure_authority_inputs(self.schema_privileges.len().saturating_add(added.len()))?;
+        self.schema_privileges.extend(added);
         Ok(self)
     }
 
@@ -189,13 +190,14 @@ impl FragmentObjectPolicy {
 
     /// Permit `PUBLIC` delivery of exact privileges (e.g. [`ObjectPrivilege::Usage`]) on objects
     /// declared by this policy. Errors with [`ManifestError::Policy`]
-    /// ([`PolicyError::AuthorityCapacity`]) on overflow.
+    /// ([`PolicyError::AuthorityInputs`]) on overflow.
     pub fn with_public_delivered_privileges(
         mut self,
         privileges: impl IntoIterator<Item = ObjectPrivilege>,
     ) -> Result<Self, ManifestError> {
-        self.public_delivered.extend(collect_bounded(privileges)?);
-        self.public_delivered = collect_bounded(self.public_delivered)?;
+        let added = collect_bounded(privileges)?;
+        ensure_authority_inputs(self.public_delivered.len().saturating_add(added.len()))?;
+        self.public_delivered.extend(added);
         Ok(self)
     }
 

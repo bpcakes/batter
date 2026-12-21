@@ -150,12 +150,18 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
     );
     let members = members(&root);
     for package in [
+        "crates/batter",
         "crates/batter-core",
+        "crates/batter-migrations",
+        "crates/batter-cli",
+        "crates/batter-axum",
+        "crates/batter-sqlx",
         "crates/batter-flags-core",
         "crates/batter-flags",
         "crates/batter-flags-postgres",
         "crates/batter-flags-cli",
         "crates/batter-otlp",
+        "crates/batter-outbound-http",
     ] {
         assert!(
             members.iter().any(|member| member == package),
@@ -163,6 +169,7 @@ fn no_batter_library_reads_the_process_environment_outside_its_seam() {
         );
     }
     let roots = executable_roots(&root);
+    assert!(roots.contains(&root.join("crates/batter/examples/http_service.rs")));
     assert!(roots.contains(&root.join("crates/batter-flags-cli/src/main.rs")));
 }
 

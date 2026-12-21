@@ -17,7 +17,7 @@ use batter::{
 use sqlx::{PgPool, migrate::Migrator};
 use std::fmt;
 
-pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+pub static MIGRATOR: Migrator = include!(concat!(env!("OUT_DIR"), "/lifecycle.rs"));
 
 pub fn managed_objects() -> Result<ManagedObjectManifest, BoxError> {
     Ok(ManagedObjectManifest::new(

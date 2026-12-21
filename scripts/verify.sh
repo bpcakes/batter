@@ -54,6 +54,8 @@ if [[ "$suite" == all || "$suite" == checks ]]; then
   cargo clippy -p runlimit-core -p runlimit-memory -p runlimit-postgres -p runlimit-http -p runlimit-axum --all-targets --locked -- "${lint_flags[@]}"
   # The quota recorder is optional when using native backends without HTTP.
   cargo clippy -p batter-runlimit --all-targets --no-default-features --features memory,postgres --locked -- "${lint_flags[@]}"
+  # The reader build dependency compiles without the optional `pack` feature.
+  cargo clippy -p batter-migrations --all-targets --no-default-features --locked -- "${lint_flags[@]}"
   # The reference package's default build excludes its opt-in metrics exporter.
   cargo clippy -p batter-example-reference-service --all-targets --locked -- "${lint_flags[@]}"
   # Feature-gated flags code the all-features workspace run cannot see: the bare
@@ -82,5 +84,6 @@ fi
 if [[ "$suite" == all || "$suite" == checks ]]; then
   python3 scripts/test_matrix.py scripts
   RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
+  RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc -p batter-outbound-http --no-default-features --no-deps --locked
   python3 scripts/check_http_smokes.py
 fi

@@ -39,6 +39,9 @@ FLAGS_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
 # The workspace run enables at-rest's `test-support`, which the facade never
 # does, so this builds its public API test against the API consumers receive.
 AT_REST_TESTS = ["cargo", "test", "-p", "batter-at-rest", "--no-default-features", "--locked"]
+# The workspace run enables batter-migrations/pack via batter-cli, so this
+# tests the reader-only build-dependency surface consumers receive.
+MIGRATIONS_TESTS = ["cargo", "test", "-p", "batter-migrations", "--no-default-features", "--locked"]
 WORKSPACE_TESTS = ["cargo", "test", "--workspace", "--all-features", "--all-targets", "--locked"]
 # A clean developer shell must not hide ambient-state dependencies in tests.
 HOSTILE_CONFIGURATION = ["env", "PGDATA=/unused-configuration-fixture", "PGUSER=parent-fixture",
@@ -159,7 +162,8 @@ def parts(*, split_release=False):
                                 (["outbound-tests"], [OUTBOUND_TESTS]),
                                 (["outbound-shipped-features"], [OUTBOUND_SHIPPED_EXAMPLE]),
                                 (["flags-declared"], [FLAGS_DECLARED]),
-                                (["at-rest-tests"], [AT_REST_TESTS])],
+                                (["at-rest-tests", "migrations-tests"],
+                                 [AT_REST_TESTS, MIGRATIONS_TESTS])],
         "doctests": [(["doctests"], [DOC_TESTS])],
         # The cache regression must run after the real facade feature checks.
         "features": [(["facade-feature-controls", "runlimit-isolated-features"],

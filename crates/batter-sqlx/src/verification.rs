@@ -36,6 +36,7 @@ pub use request::{
 };
 
 pub(crate) use policy::coverage::temporary_namespace;
+pub(crate) use policy::{MAX_AUTHORITY_INPUTS, ensure_authority_inputs};
 
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{PgPool, Postgres, Transaction};

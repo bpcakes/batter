@@ -1,9 +1,12 @@
 use super::{
     fixture,
     policy::{Failure, Policy},
-    profiled_atomic::{Expected, assert_breakdown, assert_retired, record_queries, wait_for_idle},
+    profiled_atomic::{
+        Expected, assert_breakdown, assert_retired, assert_reused, record_queries, wait_for_idle,
+    },
     support::{Result, bounded, combine},
 };
+use batter_core::operation::OperationOwner;
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgProfileError, PgProfiledPool, PgScopeError,
     PgScopeFailure, PgScopeLoss, PgSessionProfile, PgSessionTimeouts, PgTransactionError,
@@ -11,7 +14,7 @@ use batter_sqlx::{
     run_atomic_profiled_pool_with,
 };
 use sqlx::postgres::PgPoolOptions;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 async fn check_fresh(database: &PgProfiledPool) -> Result {
     let (result, queries) = record_queries(run_atomic_profiled_pool(database, async |scope| {
@@ -40,8 +43,7 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 1,
         },
     );
-    assert_retired(database, pid).await?;
-    let _ = bounded(database.pool().acquire()).await??.detach();
+    assert_reused(database, pid).await?;
 
     let (result, queries) = record_queries(run_atomic_profiled_pool_with(
         database,
@@ -70,7 +72,8 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 1,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
 
     let (result, queries) = record_queries(run_atomic_profiled_pool_fail_fast_with(
         database,
@@ -99,7 +102,111 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
             releases: 0,
         },
     );
-    assert_eq!(database.pool().num_idle(), 0);
+    wait_for_idle(database).await?;
+    drop(database.pool().try_acquire().unwrap().detach());
+    Ok(())
+}
+
+async fn check_methods(database: &PgProfiledPool, kind: ProfileKind) -> Result {
+    let context = OperationOwner::new(Duration::from_secs(5))?.into_context();
+    let (result, queries) = record_queries(database.run_atomic(async |scope| {
+        scope
+            .application(async |sql| {
+                sqlx::query_as::<_, (i32, String, Option<String>)>(
+                    "SELECT pg_backend_pid(), current_setting('application_name'), current_setting('app.tenant', true)",
+                )
+                .fetch_one(sql.executor())
+                .await
+            })
+            .await
+    }))
+    .await;
+    let (pid, app_name, tenant) = result?;
+    if kind == ProfileKind::WithSetting {
+        assert_eq!(app_name, "profiled-pool-runners");
+        assert_eq!(tenant.as_deref(), Some("expected"));
+    }
+    assert_breakdown(
+        "fresh PgProfiledPool::run_atomic",
+        &queries,
+        Expected {
+            total: 13,
+            resets: 1,
+            applies: 1,
+            revalidates: 0,
+            validations: 3,
+            releases: 1,
+        },
+    );
+    wait_for_idle(database).await?;
+
+    let (result, queries) =
+        record_queries(
+            database.run_atomic_in(&context, "count.method.in", async |scope| {
+                scope
+                    .application(async |sql| {
+                        sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                            .fetch_one(sql.executor())
+                            .await
+                    })
+                    .await
+            }),
+        )
+        .await;
+    let reused_pid = result?;
+    assert_eq!(reused_pid, pid);
+    let revalidates = usize::from(kind == ProfileKind::WithSetting);
+    assert_breakdown(
+        "idle PgProfiledPool::run_atomic_in",
+        &queries,
+        Expected {
+            total: 9 + revalidates,
+            resets: 0,
+            applies: 0,
+            revalidates,
+            validations: 3,
+            releases: 1,
+        },
+    );
+    wait_for_idle(database).await?;
+
+    let value = database
+        .run_atomic_with_in(
+            &context,
+            "count.method.with_in",
+            &Policy,
+            async |mut scope| {
+                scope
+                    .sql(async |sql| {
+                        Ok(sqlx::query_scalar::<_, i64>("SELECT 44::bigint")
+                            .fetch_one(sql.executor())
+                            .await?)
+                    })
+                    .await
+            },
+        )
+        .await?;
+    assert_eq!(value, 44);
+    wait_for_idle(database).await?;
+
+    let value = database
+        .run_atomic_fail_fast_with_in(
+            &context,
+            "count.method.fast_in",
+            &Policy,
+            async |mut scope| {
+                scope
+                    .sql(async |sql| {
+                        Ok(sqlx::query_scalar::<_, i64>("SELECT 45::bigint")
+                            .fetch_one(sql.executor())
+                            .await?)
+                    })
+                    .await
+            },
+        )
+        .await?;
+    assert_eq!(value, 45);
+    assert_reused(database, pid).await?;
     Ok(())
 }
 
@@ -155,8 +262,7 @@ async fn check_idle(database: &PgProfiledPool, kind: ProfileKind) -> Result {
             releases: 1,
         },
     );
-    assert_retired(database, used_pid).await?;
-    let _ = bounded(database.pool().acquire()).await??.detach();
+    assert_reused(database, used_pid).await?;
     Ok(())
 }
 
@@ -256,10 +362,16 @@ async fn profiled_pool_direct_runners_trim_fresh_reset_and_keep_guards() -> Resu
                 ProfileKind::Plain => vec!["public".into()],
                 ProfileKind::WithSetting => vec!["public".into(), schema.clone()],
             };
-            let mut profile =
-                PgSessionProfile::new(&login, &login, schemas, PgSessionTimeouts::disabled())?;
+            let mut profile = PgSessionProfile::for_connect_options(
+                &options,
+                &login,
+                schemas,
+                PgSessionTimeouts::disabled(),
+            )?;
             if kind == ProfileKind::WithSetting {
-                profile = profile.with_setting("app.tenant", "expected")?;
+                profile = profile
+                    .with_setting("app.tenant", "expected")?
+                    .with_application_name("profiled-pool-runners")?;
             }
             let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
                 options.clone(),
@@ -268,6 +380,7 @@ async fn profiled_pool_direct_runners_trim_fresh_reset_and_keep_guards() -> Resu
             )?;
             let check = async {
                 check_fresh(&database).await?;
+                check_methods(&database, kind).await?;
                 check_idle(&database, kind).await?;
                 check_guards(&database, &mut fixture.observer, &schema, kind).await
             }

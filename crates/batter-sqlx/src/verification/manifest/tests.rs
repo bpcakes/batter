@@ -525,7 +525,7 @@ fn every_declared_target_kind_rejects_an_invalid_allowed_only_privilege() {
 
 #[test]
 fn grouped_expansion_and_retained_input_have_hard_capacity_bounds() {
-    let relations = (0..5_001)
+    let relations = (0..10_001)
         .map(|index| QualifiedName::new("service", format!("r{index}")).unwrap())
         .collect::<Vec<_>>();
     let group = RelationGrantGroup::new(
@@ -538,21 +538,63 @@ fn grouped_expansion_and_retained_input_have_hard_capacity_bounds() {
     manifest.add_relations(group).unwrap();
     assert_eq!(
         manifest.compile(),
-        Err(ManifestError::Policy(PolicyError::AuthorityCapacity))
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_002,
+        }))
     );
 
     assert_eq!(
         RelationGrantGroup::new(
-            (0..=MAX_MANIFEST_INPUTS).map(|index| QualifiedName::new(
-                "service",
-                format!("r{index}")
-            )
-            .unwrap()),
+            (0..=20_000).map(|index| QualifiedName::new("service", format!("r{index}")).unwrap()),
             [],
             DeclarationPurpose::AllowedOnly,
         ),
-        Err(ManifestError::Policy(PolicyError::AuthorityCapacity))
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        }))
     );
+}
+
+#[test]
+fn manifest_input_preflight_accepts_its_limit_and_reports_one_more() {
+    let manifest_with = |relations: usize| {
+        let mut manifest = exact_manifest();
+        manifest
+            .add_relations(
+                RelationGrantGroup::new(
+                    (0..relations)
+                        .map(|index| QualifiedName::new("service", format!("r{index}")).unwrap()),
+                    [],
+                    DeclarationPurpose::AllowedOnly,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        manifest
+    };
+    let one_relation = || {
+        RelationGrantGroup::new(
+            [QualifiedName::new("service", "last").unwrap()],
+            [],
+            DeclarationPurpose::AllowedOnly,
+        )
+        .unwrap()
+    };
+
+    // The manifest itself and each group count one input besides their entries.
+    let mut at_limit = manifest_with(19_996);
+    assert_eq!(at_limit.add_relations(one_relation()), Ok(()));
+    let mut over_limit = manifest_with(19_997);
+    assert_eq!(
+        over_limit.add_relations(one_relation()),
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        }))
+    );
+    assert_eq!(over_limit, manifest_with(19_997));
 }
 
 #[test]
@@ -575,11 +617,73 @@ fn generated_policy_entries_have_an_exact_capacity_preflight() {
         manifest.compile()
     };
 
-    assert!(compile_relations(2_000).is_ok());
+    assert_eq!(compile_relations(4_000).unwrap().grant_plan().len(), 4_000);
     assert_eq!(
-        compile_relations(2_001),
-        Err(ManifestError::Policy(PolicyError::AuthorityCapacity))
+        compile_relations(4_001),
+        Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_005,
+        }))
     );
+}
+
+#[test]
+fn generated_policy_preflight_counts_routine_arguments_exactly() {
+    let text = RoutineType::new("pg_catalog", "text").unwrap();
+    let compile_routines = |count, arg_count, purpose, delivery| {
+        let mut manifest = exact_manifest();
+        for index in 0..count {
+            let signature = RoutineSignature::new(
+                "service",
+                format!("f{index}"),
+                std::iter::repeat_n(text.clone(), arg_count),
+            )
+            .unwrap();
+            manifest
+                .add_routine(
+                    RoutineGrantSpec::new(signature, [ObjectPrivilege::Execute], purpose)
+                        .unwrap()
+                        .public_delivery(delivery),
+                )
+                .unwrap();
+        }
+        manifest.compile()
+    };
+
+    // Each shape costs 10 inputs/routine: Required+2 args (4 + 2*3) and Allowed+PUBLIC+3 args (4 + 3*2).
+    for (args, purpose, delivery, expected_grants) in [
+        (
+            2,
+            DeclarationPurpose::RequiredAndProvisioned,
+            PublicDelivery::Deny,
+            2_000,
+        ),
+        (
+            3,
+            DeclarationPurpose::AllowedOnly,
+            PublicDelivery::AllowDeclared,
+            0,
+        ),
+    ] {
+        let compiled = compile_routines(2_000, args, purpose, delivery).unwrap();
+        assert_eq!(compiled.grant_plan().len(), expected_grants);
+        let mut overflow = compiled.authority_policy().to_builder();
+        overflow.roles.allowed_admin_roles.push(identifier("extra"));
+        assert_eq!(
+            overflow.build(),
+            Err(PolicyError::AuthorityInputs {
+                limit: 20_000,
+                count: 20_001,
+            }),
+        );
+        assert_eq!(
+            compile_routines(2_001, args, purpose, delivery),
+            Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+                limit: 20_000,
+                count: 20_010,
+            })),
+        );
+    }
 }
 
 #[test]

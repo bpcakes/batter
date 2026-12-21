@@ -9,6 +9,7 @@ import unittest
 import zipfile
 
 from check_package import files, rust_delimiters
+from runledger_source import copy_source
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,6 +76,8 @@ class ArchiveTests(unittest.TestCase):
                         "crates/batter/examples/http_service.rs",
                         "crates/batter-test-support/Cargo.toml", "crates/batter-test-support/src/lib.rs",
                         "examples/postgres-lifecycle/Cargo.toml", "examples/postgres-lifecycle/src/main.rs",
+                        "examples/postgres-lifecycle/migrations/history.json",
+                        "examples/postgres-lifecycle/migrations/history/" + "a" * 64 + ".tar.zst",
                         "runlimit/LICENSE-MIT", "runlimit/LICENSE-APACHE",
                         "runlimit/runlimit-postgres/attempts-migrations/initial.sql",
                         "runlimit/runlimit-postgres/gcra-migrations/initial.sql",
@@ -87,14 +90,28 @@ class ArchiveTests(unittest.TestCase):
                         "runledger/runledger-test-support/migrations/202603280001_runledger_baseline.up.sql",
                         "runledger/.sqlx/query-example.json",
                         "runledger/runledger-postgres/.sqlx/query-example.json",
-                        "runledger/runledger-runtime/.sqlx/query-example.json"]
+                        "runledger/runledger-runtime/.sqlx/query-example.json",
+                        "formal/envelope-encoding/EnvelopeEncoding.lean",
+                        "formal/envelope-encoding/lean-toolchain",
+                        "formal/envelope-encoding/check.py",
+                        "formal/flags-revision-guard/RevisionGuard.tla",
+                        "formal/flags-revision-guard/RevisionGuard.cfg"]
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",
                         ".env", "target/cache.rs", "validation/local/check.json",
                         "crates/batter/target/cache.rs", "examples/postgres-lifecycle/target/cache.rs",
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
-                        "runledger/runledger-postgres/target/cache.rs"]
+                        "runledger/runledger-postgres/target/cache.rs",
+                        "scratch.tar.zst",
+                        "examples/postgres-lifecycle/history/stray.tar.zst",
+                        "examples/postgres-lifecycle/.batter-recovery-abc/1_saved.sql",
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history.json",
+                        "examples/postgres-lifecycle/.batter-stage-xyz/history/" + "b" * 64 + ".tar.zst",
+                        "local.cfg",
+                        "crates/batter/local.cfg",
+                        "nested/formal/RevisionGuard.cfg",
+                        "unrelated/lean-toolchain"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,6 +149,14 @@ class ArchiveTests(unittest.TestCase):
                 for name in excluded:
                     self.assertNotIn("batter/" + name, names)
                 self.assertTrue(archive.getinfo("batter/scripts/jig").external_attr >> 16 & 0o111)
+
+            copied = copy_source(repo, Path(directory) / "copy")
+            self.assertTrue((copied / "examples/postgres-lifecycle/migrations/history.json").is_file())
+            self.assertTrue(
+                (copied / ("examples/postgres-lifecycle/migrations/history/" + "a" * 64 + ".tar.zst")).is_file()
+            )
+            self.assertFalse((copied / "examples/postgres-lifecycle/.batter-recovery-abc").exists())
+            self.assertFalse((copied / "examples/postgres-lifecycle/.batter-stage-xyz").exists())
 
 
 if __name__ == "__main__":

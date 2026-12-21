@@ -1,5 +1,6 @@
+#[cfg(test)]
+mod tests;
 mod validation;
-
 use sqlx::{Connection, PgConnection};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
@@ -170,8 +171,9 @@ impl fmt::Debug for PgSessionProfile {
 }
 
 impl PgSessionProfile {
-    /// Declare roles, a trusted `search_path`, and validated [`PgSessionTimeouts`] for
-    /// PostgreSQL 18+. Use [`crate::run_atomic_profiled_in`] for cooperative Rust budgets.
+    /// Declare `login_role` (`session_user`), `effective_role` (`current_user`), trusted schemas,
+    /// and [`PgSessionTimeouts`] for PostgreSQL 18+. Use [`Self::for_connect_options`] to derive
+    /// `login_role` from finalized options (or pass it here to pin it) and [`crate::PgProfiledPool::run_atomic_in`] for budgets.
     ///
     /// ```compile_fail,E0061
     /// use batter_sqlx::PgSessionProfile;
@@ -239,9 +241,27 @@ impl PgSessionProfile {
         })
     }
 
-    /// Declare a custom dotted GUC, `application_name`, or `timezone` (ASCII-lowercased;
-    /// case-variant duplicates and policy-managed settings are rejected). Values must
-    /// round-trip verbatim through `current_setting` (see [`Self::reset_and_apply`]).
+    /// Construct a session profile by snapshotting `options.get_username()` as `login_role`.
+    /// Finalize `options` with an explicit username first (`PgConnectOptions` otherwise falls back
+    /// to `PGUSER` or the OS user); use [`Self::new`] to pin `session_user` independently.
+    pub fn for_connect_options(
+        options: &sqlx::postgres::PgConnectOptions,
+        effective_role: impl Into<String>,
+        schemas: Vec<String>,
+        timeouts: PgSessionTimeouts,
+    ) -> Result<Self, PgProfileError> {
+        Self::new(options.get_username(), effective_role, schemas, timeouts)
+    }
+
+    /// Declare PostgreSQL `application_name` (printable ASCII, up to 63 bytes; shorthand for
+    /// [`Self::with_setting`] with `"application_name"`, rejecting duplicates).
+    pub fn with_application_name(self, name: impl Into<String>) -> Result<Self, PgProfileError> {
+        self.with_setting("application_name", name)
+    }
+
+    /// Declare a custom dotted GUC, `application_name` (printable ASCII, up to 63 bytes), or
+    /// `timezone` (ASCII-lowercased; duplicates and policy-managed settings are rejected). Values
+    /// must round-trip verbatim through `current_setting` (see [`Self::reset_and_apply`]).
     pub fn with_setting(
         mut self,
         name: impl Into<String>,
@@ -253,9 +273,17 @@ impl PgSessionProfile {
             && name.split('.').all(|part| {
                 !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             });
-        if !(custom || matches!(name.as_str(), "application_name" | "timezone"))
-            || value.contains('\0')
+        if !(custom || matches!(name.as_str(), "application_name" | "timezone")) {
+            return Err(PgProfileError("unsupported PostgreSQL profile setting"));
+        }
+        if name == "application_name"
+            && (value.len() > 63 || !value.bytes().all(|b| matches!(b, 0x20..=0x7E)))
         {
+            return Err(PgProfileError(
+                "PostgreSQL application_name must be printable ASCII up to 63 bytes",
+            ));
+        }
+        if value.contains('\0') {
             return Err(PgProfileError("unsupported PostgreSQL profile setting"));
         }
         if self.settings.insert(name, value).is_some() {

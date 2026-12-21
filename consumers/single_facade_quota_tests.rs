@@ -110,6 +110,30 @@ fn a_shadow_denied_admission_has_no_allowance_to_encode() {
     assert!(failure.downcast_ref::<UnexpectedQuotaOutcome>().is_some());
 }
 
+#[test]
+fn both_expectations_retain_storage_capacity_without_source() {
+    for expect in expectations() {
+        for retry_after in [None, Some(Duration::from_secs(3).into())] {
+            let failure = expect(RunResult::StorageCapacity {
+                index: 0,
+                batch_size: 1.try_into().unwrap(),
+                retry_after,
+            })
+            .unwrap_err();
+            let retained = failure.downcast_ref::<UnexpectedQuotaOutcome>().unwrap();
+            assert!(matches!(
+                retained.result,
+                RunResult::StorageCapacity {
+                    index: 0,
+                    batch_size,
+                    retry_after: actual,
+                } if batch_size.get() == 1 && actual == retry_after
+            ));
+            assert!(retained.source().is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn closed_pool_failure_survives_checked_shutdown_with_and_without_cleanup_failure() {
     for cleanup_fails in [false, true] {

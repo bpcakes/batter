@@ -91,7 +91,7 @@ async fn lifecycle_only_probes_require_approval_driver_acknowledgement_and_condi
         }
     }
     check(&app, unready(ReadinessUnreadyReason::Starting)).await;
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     check(&app, unready(ReadinessUnreadyReason::Starting)).await;
     let running = pending.approve_readiness();
     check(&app, unready(ReadinessUnreadyReason::Starting)).await;

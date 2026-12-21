@@ -213,7 +213,7 @@ async fn unapproved_checked_completion_never_approves_readiness() {
             Ok(startup.abandon())
         })
         .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     let observer = pending.observer();
     let mut owner_wait = Box::pin(pending.wait_checked());

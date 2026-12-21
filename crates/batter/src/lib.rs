@@ -33,6 +33,37 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ```no_run
+//! use batter::operation::OperationContext;
+//! use batter::retry::{
+//!     ReplaySafety, RetryDecision, RetryExecutionError, RetryOptions, RetryPolicy,
+//!     execute_with_options,
+//! };
+//! use std::time::Duration;
+//!
+//! # async fn example(context: &OperationContext) -> Result<u32, Box<dyn std::error::Error>> {
+//! let policy = RetryPolicy::new(3, Duration::from_millis(10), Duration::from_millis(40))?;
+//! let options = RetryOptions::new().with_attempt_maximum(Duration::from_millis(200))?;
+//! match execute_with_options(
+//!     context,
+//!     "upstream.read",
+//!     ReplaySafety::Idempotent,
+//!     &policy,
+//!     options,
+//!     |_attempt| async { Ok::<u32, std::io::Error>(7) },
+//!     |_| RetryDecision::Retry,
+//! )
+//! .await
+//! {
+//!     Ok(v) => Ok(v),
+//!     Err(RetryExecutionError::AttemptDeadlineExceeded { .. }) => Err("attempt timed out".into()),
+//!     Err(RetryExecutionError::Interrupted { .. }) => Err("interrupted".into()),
+//!     Err(RetryExecutionError::Stopped { error, .. }) => Err(error.into()),
+//!     Err(_) => Err("retry failed".into()),
+//! }
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -42,8 +73,25 @@ pub use batter_core::*;
 /// The `at-rest` feature re-exports [`batter_at_rest`] with identical type identity.
 ///
 /// ```
-/// let _: Option<batter::at_rest::Keyring> = None;
-/// assert!(batter::at_rest::constant_time_eq(&[7_u8; 32], &[7_u8; 32]));
+/// use batter::at_rest::{
+///     Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey, constant_time_eq,
+/// };
+///
+/// # fn example() -> Result<(), batter::at_rest::Error> {
+/// let old_id = KeyId::new("k1")?;
+/// let new_id = KeyId::new("k2")?;
+/// let keyring = Keyring::new(new_id.clone(), [
+///     (old_id, SecretKey::from_bytes([7_u8; 32])),
+///     (new_id, SecretKey::from_bytes([9_u8; 32])),
+/// ])?;
+/// let ctx = Context::for_row("svc", "record", b"tenant-1", b"rec-1", "v1")?;
+/// let sealed = keyring.seal(&ctx, b"secret")?;
+/// let rotated = Envelope::decode(&keyring.rewrap_envelope(&ctx, sealed.envelope())?.encode())?;
+/// let opened = keyring.open(&ctx, SealedPayloadRef::new(&rotated, sealed.ciphertext())?)?;
+/// assert!(constant_time_eq(opened.as_slice(), b"secret"));
+/// # Ok(())
+/// # }
+/// # example().unwrap();
 /// ```
 #[cfg(feature = "at-rest")]
 pub mod at_rest {
@@ -51,10 +99,13 @@ pub mod at_rest {
 }
 
 /// Send-once outbound provider HTTP exchange with exhaustive transport evidence.
-/// Enabled by `outbound-http`, re-exporting [`batter_outbound_http`] with `operation` support.
+/// Enabled by `outbound-http`, re-exporting [`batter_outbound_http`] with `operation` support;
+/// use `send_in` / `send_decided_in` (`low_level` holds uncancelled bare-`Instant` sends).
 ///
 /// ```no_run
-/// use batter::outbound_http::{Client, ConnectTimeout, Origin, ResponseLimit, http::Method};
+/// use batter::outbound_http::{
+///     Client, ConnectTimeout, Exchange, Origin, ResponseLimit, http::Method,
+/// };
 /// use std::time::Duration;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -65,17 +116,21 @@ pub mod at_rest {
 /// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
 /// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
 /// let phases = context.reserve_finalization(Duration::from_millis(500))?;
-/// let exchange = request.send_in(phases.work(), ResponseLimit::new(64 * 1024)?).await;
-/// // Settle or hold the application's dispatch fence from `exchange` in
-/// // `phases.finalization()`; a cancelled parent runs no recording step.
-/// # let _ = exchange;
+/// match request.send_in(phases.work(), ResponseLimit::new(64 * 1024)?).await {
+///     Exchange::NotStarted(_) | Exchange::NotDispatched(_) => {}
+///     Exchange::Unknown(_) | Exchange::PartialResponse(_) => {}
+///     Exchange::Responded(response) => {
+///         let _body = response.body().as_slice();
+///     }
+/// }
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// ```no_run
 /// use batter::outbound_http::{
-///     Client, ConnectTimeout, DecidedExchange, Origin, ResponseLimit, Verdict, http::Method,
+///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
+///     http::Method,
 /// };
 /// use std::time::Duration;
 ///
@@ -88,18 +143,28 @@ pub mod at_rest {
 /// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
 /// let phases = context.reserve_finalization(Duration::from_millis(500))?;
 /// let limit = ResponseLimit::new(64 * 1024)?;
-/// let outcome = request
+/// match request
 ///     .send_decided_in(phases.work(), limit, async |decision| {
-///         // The application's last check runs under `decision`, a child
-///         // context that ends at the exchange deadline.
 ///         let _ = decision;
 ///         Verdict::<(), &str>::Allow(())
 ///     })
-///     .await;
-/// // Only an outcome whose `proves_unsent()` holds may release the fence.
-/// let _: &DecidedExchange<(), &str> = &outcome;
+///     .await
+/// {
+///     DecidedExchange::NotAsked(_)
+///     | DecidedExchange::Undecided(_)
+///     | DecidedExchange::Refused(_, _)
+///     | DecidedExchange::AllowedUnsent(_, _) => {}
+///     DecidedExchange::Handed(_, Handed::Unknown(_) | Handed::PartialResponse(_)) => {}
+///     DecidedExchange::Handed(_, Handed::Responded(response)) => {
+///         let _body = response.body().as_slice();
+///     }
+/// }
 /// # Ok(())
 /// # }
+/// ```
+///
+/// ```compile_fail,E0432
+/// use batter::outbound_http::send;
 /// ```
 #[cfg(feature = "outbound-http")]
 pub mod outbound_http {
@@ -162,9 +227,37 @@ pub mod axum {
 
 /// Native SQLx PostgreSQL transaction, snapshot, verification, and pool disposition APIs.
 /// Enabled by `sqlx`; nested `test_support` additionally requires `sqlx-test-support`.
+/// [`db.run_atomic_in`](sqlx::PgProfiledPool::run_atomic_in) keeps the profile. `run_atomic_in(db.pool(), …)` resets it.
 ///
-/// ```
-/// let _: Option<batter::sqlx::PgLease> = None;
+/// ```no_run
+/// use batter::cleanup::CleanupStack;
+/// use batter::operation::OperationContext;
+/// use batter::sqlx::{PgLease, PgSessionProfile, PgSessionTimeouts, pool_in};
+/// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+/// use std::time::Duration;
+///
+/// # async fn example(ctx: &OperationContext) -> Result<(), batter::BoxError> {
+/// let _: Option<PgLease> = None;
+/// let mut cleanup = CleanupStack::new();
+/// // service_login needs permission to SET ROLE app.
+/// let opts = PgConnectOptions::new().username("service_login");
+/// let timeouts = PgSessionTimeouts::new(
+///     Duration::from_secs(30),
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Duration::from_secs(60),
+/// )?;
+/// let profile =
+///     PgSessionProfile::for_connect_options(&opts, "app", vec!["public".into()], timeouts)?
+///         .with_application_name("records-service")?;
+/// let db = pool_in(cleanup.reserve("postgres.pool")?, PgPoolOptions::new(), opts, profile)?;
+/// let _ = db.run_atomic_in(ctx, "records.write", async |scope| {
+///     scope.application(async |sql| {
+///         sqlx::query("SELECT 1").execute(sql.executor()).await
+///     }).await
+/// }).await?;
+/// # Ok(())
+/// # }
 /// ```
 #[cfg(feature = "sqlx")]
 pub mod sqlx {
@@ -288,10 +381,38 @@ pub mod runledger {
 
 /// Runlimit quota admission, backends, and HTTP/error bridges (enabled by `runlimit`).
 /// Select storage (`runlimit-memory`, `runlimit-postgres`) and HTTP bridge features as needed.
+/// Distinguish `RunResult::Rejected` (429) from `RunResult::StorageCapacity` (503).
 ///
 /// ```
 /// let _: Option<batter::runlimit::EmptyChecks> = None;
 /// let _: Option<batter::runlimit::native::PolicyId> = None;
+/// ```
+///
+/// ```no_run
+/// # #[cfg(feature = "runlimit-memory")]
+/// # async fn example(ctx: &batter::operation::OperationContext) -> Result<(), batter::BoxError> {
+/// use batter::runlimit::memory::{MemoryStore, MemoryStoreConfig};
+/// use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
+/// use batter::runlimit::{Checks, Quota, RunResult};
+/// use std::{convert::Infallible, time::Duration};
+///
+/// let policy = FixedWindowPolicy::new(
+///     PolicyId::new("api.read")?,
+///     ScopeId::new("tenant")?,
+///     5,
+///     Duration::from_secs(60),
+/// )?;
+/// let hasher = KeyHasher::new([7_u8; 32])?;
+/// let quota = Quota::new(MemoryStore::new(MemoryStoreConfig::new(1024)?));
+/// let checks = [Check::new(hasher.hash_for(&policy, "tenant-a"))];
+/// match quota.run(ctx, Checks::new(&checks)?, |_| async { Ok::<_, Infallible>(()) }).await {
+///     RunResult::Admitted { work: Ok(()), .. } => {}
+///     RunResult::Rejected { .. } => {}
+///     RunResult::StorageCapacity { .. } | RunResult::Backend { .. } => {}
+///     RunResult::Interrupted { .. } | RunResult::Admitted { work: Err(_), .. } => {}
+/// }
+/// # Ok(())
+/// # }
 /// ```
 #[cfg(feature = "runlimit")]
 pub mod runlimit {

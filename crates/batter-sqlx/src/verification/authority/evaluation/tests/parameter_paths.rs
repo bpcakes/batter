@@ -5,7 +5,7 @@ use crate::verification::authority::database::ParameterCatalog;
 use crate::verification::authority::parameter_index::ParameterWork;
 use crate::verification::authority::{AclEntry, ParameterObject, evaluate_snapshot};
 use crate::verification::{
-    AllowedPrivilege, AuthorityPolicy, AuthorityPolicyBuilder, Finding, FindingKind,
+    AllowedPrivilege, AuthorityPolicy, AuthorityPolicyBuilder, Finding, FindingKind, Identifier,
     ObjectPrivilege, ParameterName, ParameterPolicy, PolicyError, PublicAllowance, PublicGrant,
     PublicObject, RequiredPrivilege, VerificationReport, VerificationStatus,
 };
@@ -25,6 +25,15 @@ fn captured_parameters() -> Vec<ParameterObject> {
             acl: Vec::new(),
         })
         .collect()
+}
+
+// Each fixture declares 10,000 inputs over the captured catalog. Parameter
+// evaluation never reads role allowances, so they fill the policy to capacity
+// without changing the findings or the counted parameter work.
+fn fill_to_capacity(policy: &mut AuthorityPolicyBuilder) {
+    policy.roles.allowed_admin_roles.extend(
+        (0..10_000).map(|ordinal| Identifier::new(format!("unused_role_{ordinal}")).unwrap()),
+    );
 }
 
 fn parameter_target(name: &str) -> PublicObject {
@@ -50,7 +59,13 @@ fn evaluate(
         object: parameter_target("overflow"),
         privileges: Vec::new(),
     });
-    assert_eq!(overflow.build(), Err(PolicyError::AuthorityCapacity));
+    assert_eq!(
+        overflow.build(),
+        Err(PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        })
+    );
 
     let mut snapshot = crate::verification::authority::required::tests::snapshot();
     snapshot.relations.clear();
@@ -113,6 +128,7 @@ fn required_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
     objects[9_997].name = "unselected_replacement".to_owned();
     objects[9_997].acl.clear();
     objects[9_999].acl.clear();
+    fill_to_capacity(&mut policy);
     (objects, policy.build().unwrap())
 }
 
@@ -193,6 +209,7 @@ fn public_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
     for ordinal in [3_999, 6_999] {
         objects[ordinal].acl[0].grant_option = true;
     }
+    fill_to_capacity(&mut policy);
     (objects, policy.build().unwrap())
 }
 

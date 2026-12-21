@@ -185,6 +185,9 @@ jobs:
       - name: Compile all workspace targets, including Unix signal examples
         if: steps.reuse.outcome == 'skipped'
         run: cargo check --workspace --all-features --all-targets --locked
+      - name: Exercise SQLx catalog and CLI filesystem contracts
+        if: steps.reuse.outcome == 'skipped'
+        run: python3 scripts/test.py -p batter-migrations -p batter-migrations-consumer -p batter-cli --all-features
       - name: Exercise Unix subprocess and scheduling contracts
         if: steps.reuse.outcome == 'skipped'
         run: python3 scripts/test.py -p batter-core --test non_yielding --test scheduling --test process_ownership --test component_ownership --test panic_hook
@@ -259,6 +262,12 @@ jobs:
         if: steps.reuse.outcome == 'skipped'
         shell: bash
         run: bash scripts/verify.sh --suite "${{ matrix.suite }}"
+      - name: Capture the schema index from native PostgreSQL 18
+        if: steps.reuse.outcome == 'skipped' && matrix.suite == 'workspace'
+        run: |
+          # The fixture starts containers with --pull=never.
+          docker pull --quiet postgres:18
+          cargo test --locked -p batter-cli --test schema -- --ignored
 
   # Preserve the single verify status and require every matrix entry to pass.
   verify:

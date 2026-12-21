@@ -7,7 +7,7 @@ use sqlx::{
 };
 
 use crate::{
-    BatchCheckError, CheckError, CheckPhase, MaintenanceError, MigrateError, PostgresConfig,
+    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
     maintenance::Maintenance,
@@ -16,7 +16,7 @@ use crate::{
         CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD, capacity_shard, shard_admits_new_row,
     },
     statements::gcra as sql,
-    transaction::{self, BoundedConnection, CheckTransaction, ConnectionOutcome},
+    transaction::{self, BoundedConnection, ConnectionOutcome},
 };
 
 /// Opt-in GCRA migration SQL for strict host migrators. Set `search_path` to the target
@@ -28,6 +28,11 @@ pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
 /// [`CREATE_RUNLIMIT_GCRA_SQL`] under the same `search_path`.
 pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
     include_str!("../gcra-migrations/20260922000001_index_runlimit_gcra_shard_expiry.sql");
+
+/// GCRA admission routine for strict host migrators. Apply after the shard expiry
+/// index and grant execution to admission roles in the limiter schema.
+pub const ADMIT_RUNLIMIT_GCRA_SQL: &str =
+    include_str!("../gcra-migrations/20261215035145_runlimit_gcra_admit.sql");
 
 /// Raw GCRA migrator with `SQLx` defaults. Set `search_path` to the target
 /// [`crate::PostgresSchema`] followed by `pg_temp`. Prefer [`PostgresGcraLimiter::migrate`].
@@ -136,37 +141,47 @@ async fn run_transaction<D>(
     build: impl FnOnce(Admission) -> Result<D, CheckError>,
 ) -> Result<ConnectionOutcome<D>, Failure> {
     let mut transaction = connection.begin().await?;
-    let mut lock_order = checks
-        .iter()
-        .map(|check| capacity_shard(check.counter_key()))
-        .collect::<Vec<_>>();
-    lock_order.sort_unstable();
-    lock_order.dedup();
-    let shards = lock_order
-        .iter()
-        .copied()
-        .map(i16::from)
-        .collect::<Vec<_>>();
-    let locked = transaction
-        .fetch_all(
-            CheckPhase::AcquiringCapacityShardLocks,
-            sql::LOCK_SHARDS.query().bind(&shards),
+    let mut fingerprints = Vec::with_capacity(checks.len());
+    let mut subjects = Vec::with_capacity(checks.len());
+    let mut quotas = Vec::with_capacity(checks.len());
+    let mut periods = Vec::with_capacity(checks.len());
+    let mut costs = Vec::with_capacity(checks.len());
+    let mut capacities = Vec::with_capacity(checks.len());
+    for check in checks {
+        fingerprints.push(check.counter_key().fingerprint().as_bytes().to_vec());
+        subjects.push(check.subject().as_bytes().to_vec());
+        quotas.push(check.policy().quota().get_i64());
+        periods.push(check.policy().period().millis_i64());
+        costs.push(check.cost_i64());
+        capacities.push(check.policy().burst_capacity().get_i64());
+    }
+    let maximum = config.maximum_rows_per_shard();
+    let rows = transaction
+        .gcra_admission(
+            sql::ADMIT
+                .query()
+                .bind(fingerprints)
+                .bind(subjects)
+                .bind(quotas)
+                .bind(periods)
+                .bind(costs)
+                .bind(capacities)
+                .bind(i64::from(maximum)),
         )
         .await?;
-    if locked.len() != shards.len() {
-        return Err(invariant("GCRA capacity ledger is missing a shard"));
-    }
-    let mut stored_rows = [0_u64; CAPACITY_SHARD_COUNT];
-    let sample = transaction
-        .fetch_one(CheckPhase::PreflightingCounters, sql::SAMPLE_TIME.query())
-        .await?;
-    let mut now: i64 = field(&sample, "now_ms")?;
+    let first = rows
+        .first()
+        .ok_or_else(|| invariant("GCRA capacity ledger is missing a shard"))?;
     // The watermark clamps evaluation only; elapsed time uses the real sample.
-    let database_now: DateTime<Utc> = field(&sample, "database_now")?;
-    for (row, &expected) in locked.iter().zip(&lock_order) {
-        let shard: i16 = field(row, "capacity_shard")?;
-        let count: i64 = field(row, "row_count")?;
-        let observed: i64 = field(row, "observed_at_ms")?;
+    let database_now: DateTime<Utc> = field(first, "database_now")?;
+    let response_now: DateTime<Utc> = field(first, "response_now")?;
+    let mut now = database_now.timestamp_millis();
+    let mut stored_rows = [0_u64; CAPACITY_SHARD_COUNT];
+    for (row, check) in rows.iter().zip(checks) {
+        let expected = capacity_shard(check.counter_key());
+        let shard: i16 = field(row, "shard")?;
+        let count: i64 = field(row, "shard_row_count")?;
+        let observed: i64 = field(row, "shard_observed_at_ms")?;
         let count = u64::try_from(count)
             .ok()
             .filter(|count| *count <= u64::from(HARD_MAX_ROWS_PER_SHARD));
@@ -178,49 +193,17 @@ async fn run_transaction<D>(
         }
         now = now.max(observed);
     }
-    let now_u128 = u128::try_from(now).map_err(|_| invariant("negative GCRA database time"))?;
-    let fingerprints = checks
-        .iter()
-        .map(|check| check.counter_key().fingerprint().as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    let subjects = checks
-        .iter()
-        .map(|check| check.subject().as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    let rows = transaction
-        .fetch_all(
-            CheckPhase::PreflightingCounters,
-            sql::READ_COUNTERS
-                .query()
-                .bind(&fingerprints)
-                .bind(&subjects),
-        )
-        .await?;
-    let pending = evaluate(
-        checks,
-        &rows,
-        &stored_rows,
-        config.maximum_rows_per_shard(),
-        now_u128,
-    )?;
-    let response_now = match &pending {
-        Pending::Denied { .. } => field(
-            rows.last()
-                .ok_or_else(|| invariant("missing GCRA response time"))?,
-            "response_now",
-        )?,
-        Pending::Allowed(allowances) => {
-            persist_allowances(
-                &mut transaction,
-                &fingerprints,
-                &subjects,
-                allowances,
-                &shards,
-                now,
-            )
-            .await?
+    let now = u128::try_from(now).map_err(|_| invariant("negative GCRA database time"))?;
+    let pending = evaluate(checks, &rows, &stored_rows, maximum, now)?;
+    if matches!(pending, Pending::Allowed(_)) {
+        if !field::<bool>(first, "counters_complete")? {
+            return Err(invariant("GCRA upsert count disagrees with the batch"));
         }
-    };
+        if !field::<bool>(first, "watermarks_complete")? {
+            return Err(invariant("GCRA watermark count disagrees with the shards"));
+        }
+    }
+    verify_transition(&pending, &rows)?;
     finalize(
         transaction,
         pending,
@@ -230,50 +213,23 @@ async fn run_transaction<D>(
     .await
 }
 
-async fn persist_allowances(
-    transaction: &mut CheckTransaction<'_>,
-    fingerprints: &[Vec<u8>],
-    subjects: &[Vec<u8>],
-    allowances: &[gcra::PendingAllowance],
-    shards: &[i16],
-    now: i64,
-) -> Result<DateTime<Utc>, Failure> {
-    let tats = allowances
-        .iter()
-        .map(|allowance| allowance.tat_scaled.to_string())
-        .collect::<Vec<_>>();
-    let expiries = allowances
-        .iter()
-        .map(|allowance| {
-            i64::try_from(allowance.expires_at_millis)
-                .map_err(|_| invariant("GCRA expiry exceeds database range"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let updated = transaction
-        .execute(
-            CheckPhase::UpdatingCounters,
-            sql::UPSERT
-                .query()
-                .bind(fingerprints)
-                .bind(subjects)
-                .bind(tats)
-                .bind(expiries),
-        )
-        .await?;
-    if updated.rows_affected() != allowances.len() as u64 {
-        return Err(invariant("GCRA upsert count disagrees with the batch"));
+fn verify_transition(
+    pending: &Pending<gcra::PendingAllowance>,
+    rows: &[PgRow],
+) -> Result<(), Failure> {
+    for (index, row) in rows.iter().enumerate() {
+        let tat: Option<&str> = field(row, "written_tat")?;
+        let expiry: Option<i64> = field(row, "written_expiry")?;
+        match (pending, tat, expiry) {
+            (Pending::Denied { .. }, None, None) => {}
+            (Pending::Allowed(allowances), Some(tat), Some(expiry))
+                if tat.parse::<u128>().ok() == Some(allowances[index].tat_scaled)
+                    && u128::try_from(expiry).ok() == Some(allowances[index].expires_at_millis) => {
+            }
+            _ => return Err(invariant("GCRA admission disagrees with its evaluation")),
+        }
     }
-    let response = transaction
-        .fetch_one(
-            CheckPhase::UpdatingCounters,
-            sql::UPDATE_WATERMARKS.query().bind(shards).bind(now),
-        )
-        .await?;
-    let updated_count: i64 = field(&response, "updated_count")?;
-    if usize::try_from(updated_count).ok() != Some(shards.len()) {
-        return Err(invariant("GCRA watermark count disagrees with the shards"));
-    }
-    field(&response, "response_now")
+    Ok(())
 }
 
 fn evaluate(

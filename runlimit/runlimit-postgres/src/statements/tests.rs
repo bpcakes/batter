@@ -52,14 +52,18 @@ const fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-const CATALOG_NAMES: [&str; 16] = [
+const CATALOG_NAMES: [&str; 20] = [
+    "array_agg",
+    "array_fill",
     "bytea",
     "cardinality",
     "clock_timestamp",
     "count",
+    "div",
     "floor",
     "gen_random_uuid",
     "generate_series",
+    "get_byte",
     "has_schema_privilege",
     "min",
     "pg_advisory_xact_lock",
@@ -110,9 +114,11 @@ fn unqualified_uses(statements: &[(String, String)], names: &[&str]) -> Vec<(Str
 }
 
 fn statement_code() -> Vec<(String, String)> {
+    let body = crate::ADMIT_RUNLIMIT_GCRA_SQL.split("$$").nth(1).unwrap();
     all()
         .into_iter()
         .map(|(name, statement)| (name, code(statement.sql())))
+        .chain([("runlimit_gcra_admit".to_owned(), code(body))])
         .collect()
 }
 

@@ -12,7 +12,7 @@ use runlimit_core::{
     Denial, GcraPolicy, Limiter, MAX_LIMIT, PolicyId, QuotaMode, ScopeId, SubjectKey,
 };
 use runlimit_postgres::{
-    BatchCheckError, CREATE_RUNLIMIT_GCRA_SQL, CheckError, GCRA_MIGRATOR,
+    ADMIT_RUNLIMIT_GCRA_SQL, BatchCheckError, CREATE_RUNLIMIT_GCRA_SQL, CheckError, GCRA_MIGRATOR,
     INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL, MIGRATOR, PostgresConfig, PostgresGcraLimiter,
 };
 use sqlx::postgres::PgPoolOptions;
@@ -22,6 +22,8 @@ use support::{
 };
 use tokio::sync::Barrier;
 
+#[path = "gcra/admission.rs"]
+mod admission;
 #[path = "gcra/clock.rs"]
 mod clock;
 #[path = "gcra/lock_timeout.rs"]
@@ -113,13 +115,15 @@ fn subject(id: u8, shard: u8, policy: &GcraPolicy) -> SubjectKey {
 fn migration_streams_are_independent_and_trait_remains_generic() {
     fn accepts<L: Limiter<Policy = GcraPolicy>>() {}
     let migrations: Vec<_> = GCRA_MIGRATOR.iter().collect();
-    assert_eq!(migrations.len(), 2);
+    assert_eq!(migrations.len(), 3);
     assert_eq!(migrations[0].sql.as_ref(), CREATE_RUNLIMIT_GCRA_SQL);
     assert_eq!(
         migrations[1].sql.as_ref(),
         INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL
     );
     assert!(migrations[0].version < migrations[1].version);
+    assert!(migrations[1].version < migrations[2].version);
+    assert_eq!(migrations[2].sql.as_ref(), ADMIT_RUNLIMIT_GCRA_SQL);
     assert!(
         MIGRATOR
             .iter()
@@ -197,7 +201,7 @@ async fn canonical_migration_upgrades_original_gcra_storage_without_rewriting_it
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(applied, 2);
+    assert_eq!(applied, 3);
     assert_eq!(db.row_count().await, 1);
     assert_eq!(db.watermark().await, 1000);
     assert_eq!(db.limiter().cleanup_expired(1).await.unwrap(), 1);
@@ -692,25 +696,36 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
 async fn cancellation_before_admission_cannot_late_commit() {
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
-    let blocker = db.lock_first_shard().await;
+    let mut blocker = db.lock_first_shard().await;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
     let limiter = db.limiter();
     let pending = tokio::spawn(async move {
         limiter
             .check(&Check::new(subject(1, 0, &policy).bind(&policy)))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let waiters: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'SELECT capacity_shard, row_count, observed_at_ms FROM runlimit_gcra_shards%'")
-                .fetch_one(&db.admin_pool).await.unwrap();
-            if waiters > 0 { break; }
-            tokio::task::yield_now().await;
-        }
-    }).await.unwrap();
+    let waiter = admission::blocked_by(&db, holder).await;
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
     blocker.rollback().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A row-count check while the cancelled backend is still running could miss a late commit.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)",
+        )
+        .bind(waiter)
+        .fetch_one(&db.admin_pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(db.row_count().await, 0);
     db.teardown().await;
 }

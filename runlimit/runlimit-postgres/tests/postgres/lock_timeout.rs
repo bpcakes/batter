@@ -3,47 +3,44 @@ use std::time::Duration;
 use runlimit_core::{Check, FixedWindowPolicy, PolicyId, ScopeId, SubjectKey};
 use runlimit_postgres::{CheckPhase, CleanupPhase, MaintenanceError, PostgresLimiter};
 
+use super::{lock_counter, stored_counter_usage};
 use crate::support::{IsolatedSchema, timeout::TimeoutProbe};
 
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
-    let mut db = IsolatedSchema::create("fixed_lock", 4).await;
+fn fixed_policy(id: &str, limit: u64) -> FixedWindowPolicy {
+    FixedWindowPolicy::new(
+        PolicyId::new(id).expect("valid policy id"),
+        ScopeId::new("client").expect("valid scope id"),
+        limit,
+        Duration::from_secs(60),
+    )
+    .expect("valid fixed-window policy")
+}
+
+async fn seeded_counter(
+    label: &str,
+    check: &Check<'_>,
+) -> (IsolatedSchema, TimeoutProbe, PostgresLimiter) {
+    let mut db = IsolatedSchema::create(label, 4).await;
     db.fixed_window_limiter()
         .migrate()
         .await
         .expect("migrate fixed-window schema");
     let probe = TimeoutProbe::new(&mut db).await;
-
-    let fixed_policy = FixedWindowPolicy::new(
-        PolicyId::new("callback").expect("valid policy id"),
-        ScopeId::new("client").expect("valid scope id"),
-        2,
-        Duration::from_secs(60),
-    )
-    .expect("valid fixed-window policy");
-    let subject = SubjectKey::from_digest([0x44; 32]);
-    let check = Check::new(subject.bind(&fixed_policy));
-
-    let seeded = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
-        .check(&check)
-        .await
-        .expect("seed counter row");
+    let limiter = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema());
+    let seeded = limiter.check(check).await.expect("seed counter row");
     assert!(seeded.permits_request());
+    (db, probe, limiter.with_config(TimeoutProbe::config()))
+}
 
-    let limiter = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
-        .with_config(TimeoutProbe::config());
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
+    let policy = fixed_policy("callback", 2);
+    let subject = SubjectKey::from_digest([0x44; 32]);
+    let check = Check::new(subject.bind(&policy));
+    let (db, probe, limiter) = seeded_counter("fixed_lock", &check).await;
 
-    let mut blocker = db.pool.begin().await.expect("begin row lock blocker");
-    sqlx::query(
-        "SELECT 1 FROM runlimit_fixed_windows \
-         WHERE config_fingerprint = $1 AND subject_key = $2 FOR UPDATE",
-    )
-    .bind(fixed_policy.fingerprint().as_bytes().as_slice())
-    .bind(subject.as_bytes().as_slice())
-    .fetch_one(&mut *blocker)
-    .await
-    .expect("hold counter row lock");
+    let blocker = lock_counter(&db.pool, &policy, subject).await;
 
     probe.assert_quota_locks(&limiter, &check).await;
 
@@ -66,16 +63,7 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
         .assert_check_statement(&stmt_error, CheckPhase::UpdatingCounters)
         .await;
 
-    let used: i64 = sqlx::query_scalar(
-        "SELECT used FROM runlimit_fixed_windows \
-         WHERE config_fingerprint = $1 AND subject_key = $2",
-    )
-    .bind(fixed_policy.fingerprint().as_bytes().as_slice())
-    .bind(subject.as_bytes().as_slice())
-    .fetch_one(&db.pool)
-    .await
-    .expect("read counter usage");
-    assert_eq!(used, 1);
+    assert_eq!(stored_counter_usage(&db.pool, &policy, subject).await, 1);
 
     db.teardown().await;
 }
@@ -83,25 +71,9 @@ async fn fixed_window_row_lock_timeout_55p03_is_distinguished_from_57014() {
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
-    let mut db = IsolatedSchema::create("maint_lock", 4).await;
-    db.fixed_window_limiter()
-        .migrate()
-        .await
-        .expect("migrate fixed-window schema");
-    let probe = TimeoutProbe::new(&mut db).await;
-
-    let fixed_policy = FixedWindowPolicy::new(
-        PolicyId::new("cleanup").expect("valid policy id"),
-        ScopeId::new("client").expect("valid scope id"),
-        1,
-        Duration::from_secs(60),
-    )
-    .expect("valid fixed-window policy");
-    let check = Check::new(SubjectKey::from_digest([0x55; 32]).bind(&fixed_policy));
-    PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
-        .check(&check)
-        .await
-        .expect("seed counter row");
+    let policy = fixed_policy("cleanup", 1);
+    let check = Check::new(SubjectKey::from_digest([0x55; 32]).bind(&policy));
+    let (db, probe, limiter) = seeded_counter("maint_lock", &check).await;
     sqlx::query(
         "UPDATE runlimit_fixed_windows \
          SET window_started_at = clock_timestamp() - interval '2 hours', \
@@ -110,9 +82,6 @@ async fn maintenance_lock_timeout_55p03_is_distinguished_from_57014() {
     .execute(&db.pool)
     .await
     .expect("expire counter row");
-
-    let limiter = PostgresLimiter::new(probe.pool.clone(), db.limiter_schema())
-        .with_config(TimeoutProbe::config());
 
     let mut blocker = db.pool.begin().await.expect("begin table lock blocker");
     sqlx::query("LOCK TABLE runlimit_fixed_windows IN ACCESS EXCLUSIVE MODE")

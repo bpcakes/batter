@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::ResponseBody;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use std::collections::HashSet;
@@ -7,7 +8,7 @@ const GRANT: &str = "grant-marker-c7";
 const REFUSAL: &str = "refusal-marker-d8";
 const RECEIVED: &str = "received-marker-e9";
 
-fn responded(body: Body) -> Handed {
+fn responded(body: Bytes) -> Handed {
     let mut headers = HeaderMap::new();
     let mut value = HeaderValue::from_static(RECEIVED);
     value.set_sensitive(true);
@@ -15,7 +16,19 @@ fn responded(body: Body) -> Handed {
     Handed::Responded(Response {
         status: StatusCode::OK,
         headers,
-        body,
+        body: ResponseBody::new(body),
+    })
+}
+
+fn partial(failure: IncompleteBody) -> Handed {
+    let mut headers = HeaderMap::new();
+    let mut value = HeaderValue::from_static(RECEIVED);
+    value.set_sensitive(true);
+    headers.insert("x-echo", value);
+    Handed::PartialResponse(PartialResponse {
+        status: StatusCode::OK,
+        headers,
+        failure,
     })
 }
 
@@ -43,11 +56,11 @@ fn every_outcome() -> Vec<DecidedExchange<String, String>> {
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Deadline)),
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Cancelled)),
         DecidedExchange::Handed(grant(), Handed::Unknown(UnknownReason::Transport)),
-        DecidedExchange::Handed(grant(), responded(Body::Complete(Bytes::from(RECEIVED)))),
-        DecidedExchange::Handed(grant(), responded(Body::TooLarge)),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Deadline))),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Cancelled))),
-        DecidedExchange::Handed(grant(), responded(Body::Failed(BodyFailure::Transport))),
+        DecidedExchange::Handed(grant(), responded(Bytes::from(RECEIVED))),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::TooLarge)),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Deadline)),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Cancelled)),
+        DecidedExchange::Handed(grant(), partial(IncompleteBody::Transport)),
     ]
 }
 
@@ -71,10 +84,10 @@ fn eighteen_stable_labels_name_where_the_exchange_stopped() {
             "handed.unknown.cancelled",
             "handed.unknown.transport",
             "handed.responded",
-            "handed.responded.body_too_large",
-            "handed.responded.body_deadline",
-            "handed.responded.body_cancelled",
-            "handed.responded.body_transport",
+            "handed.partial_response.too_large",
+            "handed.partial_response.deadline",
+            "handed.partial_response.cancelled",
+            "handed.partial_response.transport",
         ],
         "label table changed"
     );

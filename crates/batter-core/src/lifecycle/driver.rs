@@ -1,6 +1,6 @@
 use super::{
-    LifecycleStatus, OperationAdmission, ReadinessApproval, ShutdownHandle, ShutdownReport,
-    Supervisor,
+    EmptySupervisorError, LifecycleStatus, OperationAdmission, ReadinessApproval, ShutdownHandle,
+    ShutdownReport, Supervisor,
 };
 use crate::{completion::wait_published, scoped_dispatch};
 use std::{
@@ -220,10 +220,15 @@ impl SupervisorObserver {
 /// # async fn example() -> Result<(), batter_core::BoxError> {
 /// let second = Duration::from_secs(1);
 /// let cleanup = CleanupBudget::new(second, second, second)?;
-/// let pending: UnapprovedSupervisor = Supervisor::new(ShutdownBudget::new(
+/// let mut supervisor = Supervisor::new(ShutdownBudget::new(
 ///     second, second, second, cleanup,
-/// )?)
-/// .start_unapproved();
+/// )?);
+/// supervisor.register("worker", |startup| async move {
+///     let running = startup.acknowledge_started();
+///     running.draining().await;
+///     Ok(running.stopped())
+/// })?;
+/// let pending: UnapprovedSupervisor = supervisor.start_unapproved()?;
 /// let running = pending.approve_readiness();
 /// running.shutdown_checked().await?;
 /// # Ok(()) }
@@ -411,7 +416,8 @@ impl RunningSupervisor {
 }
 
 impl Supervisor {
-    /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved.
+    /// Spawn and start the supervisor driver on the current Tokio runtime with readiness approved
+    /// (an empty supervisor stops with `ShutdownCause::EmptySupervisor` after running cleanup).
     /// Use [`Self::start_unapproved`] when readiness approval is deferred to a later check.
     pub fn start(self) -> RunningSupervisor {
         let handle = self.handle();
@@ -425,7 +431,19 @@ impl Supervisor {
 
     /// Start the supervisor driver on the current Tokio runtime with readiness still pending.
     /// Call [`UnapprovedSupervisor::approve_readiness`] once ready; dropping requests shutdown.
-    pub fn start_unapproved(self) -> UnapprovedSupervisor {
+    ///
+    /// # Errors
+    /// Returns [`EmptySupervisorError`] (retaining the unstarted [`Supervisor`] for
+    /// [`EmptySupervisorError::into_supervisor`] or [`EmptySupervisorError::into_cleanup`]) when no
+    /// components or process capacity are registered; dropping the error abandons unrun cleanup.
+    pub fn start_unapproved(self) -> Result<UnapprovedSupervisor, EmptySupervisorError> {
+        if self.is_empty() {
+            return Err(EmptySupervisorError::new(self));
+        }
+        Ok(self.start_unapproved_unchecked())
+    }
+
+    pub(crate) fn start_unapproved_unchecked(self) -> UnapprovedSupervisor {
         let handle = self.handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         UnapprovedSupervisor {

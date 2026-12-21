@@ -49,7 +49,7 @@ async fn unapproved_owner_cannot_revive_a_stopped_process() {
     supervisor
         .register("short-lived", |startup| async { Ok(startup.abandon()) })
         .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     let status = pending.status();
     let report = pending.wait().await.unwrap();
     assert_eq!(report.cause, ShutdownCause::ComponentExit("short-lived"));
@@ -417,7 +417,7 @@ async fn dropping_unapproved_started_owner_requests_drain_before_driver_poll() {
         })
         .unwrap();
     let status = supervisor.status();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     let observer = pending.observer();
     assert_eq!(status.readiness(), Readiness::Starting);
 

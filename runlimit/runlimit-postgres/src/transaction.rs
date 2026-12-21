@@ -240,6 +240,7 @@ impl<F: Family> BoundedConnection<F> {
             SchemaCheck::Pinned => Ok(BoundedTransaction {
                 inner,
                 deadline,
+                refresh_commit: true,
                 family: PhantomData,
             }),
             SchemaCheck::Refused(error) => {
@@ -260,11 +261,12 @@ impl<F: Family> BoundedConnection<F> {
     }
 }
 
-// PostgreSQL timeouts are per statement/lock, so refresh before every phase
-// and hide the inner txn (`batter-pp9j`).
+// Multi-statement operations refresh per-statement and per-lock timeouts
+// before each phase. The client deadline always covers the entire transaction.
 pub(crate) struct BoundedTransaction<'c, F> {
     inner: Transaction<'c, Postgres>,
     deadline: Instant,
+    refresh_commit: bool,
     family: PhantomData<fn() -> F>,
 }
 
@@ -317,7 +319,9 @@ impl<F: Family> BoundedTransaction<'_, F> {
     }
 
     pub(crate) async fn commit(mut self) -> Result<(), ConnectionOutcome<F::Error>> {
-        self.refresh_timeouts(F::PREPARING_COMMIT).await?;
+        if self.refresh_commit {
+            self.refresh_timeouts(F::PREPARING_COMMIT).await?;
+        }
         // `Transaction::commit` does nothing until polled, and dropping it
         // unpolled rolls the transaction back like dropping the transaction.
         attempt_commit::<F>(self.deadline, self.inner.commit()).await
@@ -345,6 +349,21 @@ where
 }
 
 impl BoundedTransaction<'_, Check> {
+    // The opening check bounds both the single admission call and COMMIT.
+    // attempt_commit still refuses to submit after the absolute deadline.
+    pub(crate) async fn gcra_admission(
+        &mut self,
+        query: Bound<'_>,
+    ) -> Result<Vec<PgRow>, ConnectionOutcome<CheckError>> {
+        self.refresh_commit = false;
+        before_commit::<Check, _>(
+            self.deadline,
+            CheckPhase::PreflightingCounters,
+            query.0.fetch_all(&mut *self.inner),
+        )
+        .await
+    }
+
     pub(crate) async fn deny<D>(self, decision: D) -> ConnectionOutcome<D> {
         finish_denied_transaction(self.deadline, decision, self.inner.rollback()).await
     }
@@ -374,6 +393,13 @@ async fn before_commit<F, T>(
 where
     F: Family,
 {
+    // Tokio polls a ready future before checking its timer. Do not send
+    // a cached statement if the task resumed with an expired budget.
+    if Instant::now() >= deadline {
+        return Err(ConnectionOutcome::MustClose(F::timed_out_before_commit(
+            phase,
+        )));
+    }
     timeout_at(deadline, step)
         .await
         .map_err(|_| ConnectionOutcome::MustClose(F::timed_out_before_commit(phase)))?

@@ -7,7 +7,7 @@
 mod peer;
 
 use batter_outbound_http::{
-    Body, Client, Exchange, RequestDraft,
+    Client, Exchange, RequestDraft,
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
 };
 use peer::{Peer, Recorded, Step, after, limit, write};
@@ -18,9 +18,9 @@ const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\norigin";
 async fn sent(draft: impl FnOnce(&Client) -> RequestDraft) -> (Peer, Recorded) {
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let prepared = draft(&peer.client()).prepare().expect("a valid request");
-    let outcome = prepared
-        .send(after(Duration::from_secs(2)), limit(1024))
-        .await;
+    let outcome =
+        batter_outbound_http::low_level::send(prepared, after(Duration::from_secs(2)), limit(1024))
+            .await;
     assert!(
         matches!(&outcome, Exchange::Responded(response) if response.status() == StatusCode::OK),
         "{outcome:?}"
@@ -173,9 +173,9 @@ async fn redirect_is_returned_and_never_followed() {
         .json(&serde_json::json!({ "effect": "example" }))
         .prepare()
         .unwrap();
-    let outcome = prepared
-        .send(after(Duration::from_secs(2)), limit(1024))
-        .await;
+    let outcome =
+        batter_outbound_http::low_level::send(prepared, after(Duration::from_secs(2)), limit(1024))
+            .await;
     let Exchange::Responded(response) = outcome else {
         panic!("{outcome:?}");
     };
@@ -183,7 +183,7 @@ async fn redirect_is_returned_and_never_followed() {
     let location = &response.headers()[header::LOCATION];
     assert_eq!(location, "/second");
     assert!(location.is_sensitive());
-    assert!(matches!(response.body(), Body::Complete(bytes) if bytes.is_empty()));
+    assert!(response.body().is_empty());
     let request = peer.single_request().await;
     assert_eq!(request.request_line(), "POST /first HTTP/1.1");
 }
@@ -195,9 +195,12 @@ async fn clones_open_independent_connections() {
     let second = first.clone();
     for client in [first, second] {
         let prepared = client.request(Method::GET, ["v1"]).prepare().unwrap();
-        let outcome = prepared
-            .send(after(Duration::from_secs(2)), limit(1024))
-            .await;
+        let outcome = batter_outbound_http::low_level::send(
+            prepared,
+            after(Duration::from_secs(2)),
+            limit(1024),
+        )
+        .await;
         assert_eq!(outcome.label(), "responded");
     }
     assert_eq!(peer.requests().len(), 2);
@@ -210,9 +213,12 @@ async fn a_closed_previous_connection_is_never_reused() {
     let client = peer.client();
     for _ in 0..2 {
         let prepared = client.request(Method::GET, ["v1"]).prepare().unwrap();
-        let outcome = prepared
-            .send(after(Duration::from_secs(2)), limit(1024))
-            .await;
+        let outcome = batter_outbound_http::low_level::send(
+            prepared,
+            after(Duration::from_secs(2)),
+            limit(1024),
+        )
+        .await;
         assert_eq!(outcome.label(), "responded");
     }
     assert_eq!(peer.requests().len(), 2);
@@ -284,13 +290,13 @@ async fn proxy_child() {
         .request(Method::GET, ["subject"])
         .prepare()
         .unwrap();
-    let outcome = prepared
-        .send(after(Duration::from_secs(2)), limit(1024))
-        .await;
+    let outcome =
+        batter_outbound_http::low_level::send(prepared, after(Duration::from_secs(2)), limit(1024))
+            .await;
     let Exchange::Responded(response) = outcome else {
         panic!("{outcome:?}");
     };
-    assert_eq!(response.body().complete().unwrap(), "origin");
+    assert_eq!(response.body(), "origin");
     assert_eq!(
         origin.single_request().await.request_line(),
         "GET /subject HTTP/1.1"

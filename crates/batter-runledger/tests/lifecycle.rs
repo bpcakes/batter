@@ -73,7 +73,7 @@ async fn native_local_initialization_requires_no_database_or_durable_witness() {
         .prepare()
         .unwrap();
     register(&mut process, "native", context(), prepared).unwrap();
-    let pending = process.start_unapproved();
+    let pending = process.start_unapproved().unwrap();
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     let running = pending.approve_readiness();
     running.status().wait_ready().await.unwrap();

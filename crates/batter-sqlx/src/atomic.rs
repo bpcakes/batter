@@ -55,6 +55,7 @@ pub struct PgAtomicTransaction {
     lease: PgLease,
     xid: String,
     profile: Option<crate::PgSessionProfile>,
+    release_pool: Option<PgPool>,
 }
 
 /// Acknowledgement of this owner's COMMIT, not an authorization to replay.
@@ -125,7 +126,9 @@ impl PgAtomicTransaction {
         let lease = PgLease {
             connection: Some(database.pool().acquire().await?),
         };
-        Self::begin_on_lease(lease, Some(database.profile())).await
+        let mut transaction = Self::begin_on_lease(lease, Some(database.profile())).await?;
+        transaction.release_pool = Some(database.pool().clone());
+        Ok(transaction)
     }
 
     async fn begin_on_lease(
@@ -144,6 +147,7 @@ impl PgAtomicTransaction {
             lease,
             xid,
             profile: profile.cloned(),
+            release_pool: None,
         })
     }
 
@@ -229,8 +233,17 @@ impl PgAtomicTransaction {
         command(self.lease.connection_mut(), "COMMIT")
             .await
             .map_err(CommitUnconfirmed)?;
-        // The lease retires even after acknowledgement: arbitrary SQL may have
-        // changed session settings or acquired session advisory locks.
+        // A caller-supplied pool can have a profile without the release hook.
+        // Only PgProfiledPool guarantees reset and verification before idle reuse.
+        if let Some(pool) = &self.release_pool
+            && let Some(mut connection) = self.lease.connection.take()
+        {
+            // SQLx's default drop task can hold a permit forever on a stalled
+            // reset or ping. Dropping its return future also drops the socket
+            // and permit. Never await cleanup after commit acknowledgement.
+            let budget = pool.options().get_acquire_timeout();
+            tokio::spawn(tokio::time::timeout(budget, connection.return_to_pool()));
+        }
         Ok(PgCommitConfirmed(()))
     }
 

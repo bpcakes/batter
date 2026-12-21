@@ -62,6 +62,9 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
             ["cargo", "clippy", "-p", "batter-runlimit", "--all-targets",
              "--no-default-features", "--features", "memory,postgres", "--locked",
              "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
+            ["cargo", "clippy", "-p", "batter-migrations", "--all-targets",
+             "--no-default-features", "--locked",
+             "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["cargo", "clippy", "-p", "batter-example-reference-service", "--all-targets",
              "--locked", "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             *[["cargo", "clippy", "-p", package, "--all-targets", "--no-default-features",
@@ -75,6 +78,7 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
             ["python3", "scripts/test_matrix.py", "flags"],
             ["python3", "scripts/test_matrix.py", "scripts"],
             ["cargo", "doc", "--workspace", "--all-features", "--no-deps", "--locked"],
+            ["cargo", "doc", "-p", "batter-outbound-http", "--no-default-features", "--no-deps", "--locked"],
             ["python3", "scripts/check_http_smokes.py"],
         ])
         self.assertFalse((self.repo / ".agent").exists())
@@ -119,7 +123,8 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
     def test_check_failure_is_not_reported_as_success(self):
         for command in ["budget", "check_workspace_contracts.py", "clippy", "clippy -p batter-runlimit", "test_matrix.py workspace",
                         "test_matrix.py doctests features sources runlimit", "test_matrix.py flags",
-                        "test_matrix.py scripts", "cargo doc", "check_http_smokes.py"]:
+                        "test_matrix.py scripts", "cargo doc --workspace",
+                        "cargo doc -p batter-outbound-http", "check_http_smokes.py"]:
             with self.subTest(command=command):
                 result, calls = self.run_verify(FAIL_COMMAND=command)
                 self.assertEqual(result.returncode, 9, result.stdout + result.stderr)

@@ -15,6 +15,7 @@ pub mod low_level {
     pub use super::continuation::{OperationContinuation, admit_root_with_continuation};
 }
 mod driver;
+mod empty_error;
 mod managed;
 mod names;
 mod process;
@@ -38,6 +39,7 @@ pub use driver::{
     DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
     SupervisorObserver, UnapprovedSupervisor, check_shutdown,
 };
+pub use empty_error::EmptySupervisorError;
 pub use process::{
     Fatal, ProcessAdmissionError, ProcessCapacity, ProcessHandle, ProcessReceipt, ProcessScope,
     ProcessTaskError,
@@ -492,9 +494,14 @@ impl Supervisor {
     /// # async fn example() -> Result<(), batter_core::BoxError> {
     /// # let second = Duration::from_secs(1);
     /// # let cleanup = CleanupBudget::new(second, second, second)?;
-    /// let supervisor = Supervisor::new(ShutdownBudget::new(
+    /// let mut supervisor = Supervisor::new(ShutdownBudget::new(
     ///     second, second, second, cleanup,
     /// )?);
+    /// supervisor.register("worker", |startup| async move {
+    ///     let shutdown = startup.acknowledge_started();
+    ///     shutdown.draining().await;
+    ///     Ok(shutdown.stopped())
+    /// })?;
     /// let status = supervisor.status();
     /// let driver = supervisor.run_until_unapproved(pending());
     /// assert_eq!(status.readiness(), Readiness::Starting);
@@ -630,8 +637,13 @@ impl Supervisor {
         (report, self.coordinator)
     }
 
+    /// `true` when no components or process capacity are registered.
+    pub fn is_empty(&self) -> bool {
+        self.managed.is_empty() && self.components.is_empty() && self.process.is_none()
+    }
+
     fn start_driver(&self) -> Option<ShutdownCause> {
-        let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
+        let empty = self.is_empty();
         if empty {
             self.coordinator.shared.request();
         }

@@ -237,10 +237,11 @@ def facade_source(selected: tuple[str, ...]) -> str:
     if "at-rest" in chosen:
         lines.insert(1, "use batter::at_rest::{BorrowedSealedPayload, Context, Keyring, MacKey};")
     if "outbound-http" in chosen:
-        lines.insert(1, "use batter::outbound_http::{Client, DecidedExchange, Exchange, Origin, PreparedRequest, Verdict};")
+        lines.insert(1, "use batter::outbound_http::{Client, DecidedExchange, Exchange, Handed, IncompleteBody, Origin, PartialResponse, PreparedRequest, ResponseBody, Verdict, low_level};")
         # The feature alone must select the operation bridge on the facade's context.
         lines.append("#[allow(dead_code)]\nasync fn send_once(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> Exchange { request.send_in(context, limit).await }")
         lines.append("#[allow(dead_code)]\nasync fn send_decided(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |_: OperationContext| Verdict::Allow(())).await }")
+        lines.append("#[allow(dead_code)]\nfn partial_and_body(_: PartialResponse, _: IncompleteBody, _: ResponseBody, _: Handed) {}")
     if chosen & {"axum", "runlimit-axum", "flags-axum"}:
         # Supported paths only: assembly is sealed into protected serving or
         # an opaque request client, and the raw helpers live in low_level.
@@ -258,7 +259,9 @@ def facade_source(selected: tuple[str, ...]) -> str:
     if "flags-runledger" in chosen:
         lines.insert(1, "use batter::flags::jobs::{FlagAwareHandler, GatePolicy, JobFlags};")
     if chosen & ({"sqlx", "sqlx-test-support", "flags-postgres", "flags-runledger"} | RUNLEDGER_SELECTORS):
-        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgReadOnlySnapshot, run_atomic, pool_in};")
+        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgProfiledPool, PgProfileError, PgReadOnlySnapshot, PgSessionProfile, PgSessionTimeouts, run_atomic, pool_in};")
+        lines.append("#[allow(dead_code)]\nasync fn profiled_atomic_method(database: &PgProfiledPool, context: &OperationContext) { let _ = database.run_atomic_in(context, \"facade.atomic\", async |scope: &mut PgAtomicScope| { let _ = scope; Ok::<(), ()>(()) }).await; }")
+        lines.append("#[allow(dead_code)]\nfn profiled_application_name(profile: PgSessionProfile) -> Result<PgSessionProfile, PgProfileError> { profile.with_application_name(\"facade\") }")
     if chosen & (RUNLEDGER_SELECTORS | {"flags-runledger"}):
         lines.insert(1, "use batter::runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization, JobPhasesRejection, NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
@@ -269,15 +272,18 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
         lines.insert(1, "use batter::runledger::test_support::{HandlerExit, HandlerInvocation, HandlerRun, PersistedProgress};")
     if "runlimit" in chosen or chosen & set(RUNLIMIT_BRIDGES):
-        lines.insert(1, "use batter::runlimit::{ConsumptionError, EmptyChecks, Quota};")
-        lines.insert(1, "use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};")
+        lines.insert(1, "use batter::runlimit::{ConsumptionError, EmptyChecks, Quota, RunResult};")
+        lines.insert(1, "use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, QuotaDenial, ScopeId};")
+        lines.append("#[allow(dead_code)]\nfn runlimit_storage_split<T, E, B>(result: RunResult<T, E, B>) { match result { RunResult::Rejected { denial, .. } => { let _: QuotaDenial = denial; } RunResult::StorageCapacity { .. } | RunResult::Backend { .. } | RunResult::Interrupted { .. } | RunResult::Admitted { .. } => {} } }")
     if "runlimit-axum" in chosen:
         lines.insert(1, "use batter::runlimit::http::{PreparedHttp, TestClient};")
     if "runlimit-memory" in chosen:
         lines.insert(1, "use batter::runlimit::memory::{GcraStore, MemoryStore, MemoryStoreConfig};")
     if "runlimit-postgres" in chosen:
-        lines.insert(1, "use batter::runlimit::attempts::{AttemptRunner, Authentication};")
+        lines.insert(1, "use batter::runlimit::attempts::{AttemptError, AttemptRunner, Authentication};")
+        lines.insert(1, "use batter::runlimit::native::attempts::LeaseDenial;")
         lines.insert(1, "use batter::runlimit::postgres::{MIGRATOR as RUNLIMIT_MIGRATOR, PostgresLimiter};")
+        lines.append("#[allow(dead_code)]\nfn attempt_storage_split<T, R, V, E>(error: AttemptError<T, R, V, E>) { match error { AttemptError::Denied(denial) => { let _: LeaseDenial = denial; } AttemptError::StorageCapacity | AttemptError::Admission(_) | AttemptError::Verification(_) | AttemptError::Interrupted { .. } | AttemptError::Atomic(_) => {} } }")
     if "runlimit-native-http" in chosen:
         lines.insert(1, "use batter::runlimit::native_transport::http::{EncodingError, HeaderField, draft_11, draft_11::QuotaState, draft_12};")
     if "runlimit-native-axum" in chosen:
@@ -526,6 +532,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
     if "outbound-http" in chosen:
         lines += [
             "const _: fn(batter::outbound_http::Exchange) = |_: batter_outbound_http::Exchange| {};",
+            "const _: fn(batter::outbound_http::PartialResponse) = |_: batter_outbound_http::PartialResponse| {};",
+            "const _: fn(batter::outbound_http::ResponseBody) = |_: batter_outbound_http::ResponseBody| {};",
+            "const _: fn(batter::outbound_http::IncompleteBody) = |_: batter_outbound_http::IncompleteBody| {};",
             "const _: fn(batter::outbound_http::PreparedRequest) = |_: batter_outbound_http::PreparedRequest| {};",
             "const _: fn(batter::outbound_http::http::StatusCode) = |_: batter_outbound_http::http::StatusCode| {};",
             # The bridge takes the facade's context and returns the direct package's outcome.
@@ -533,6 +542,7 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(batter::outbound_http::DecidedExchange<(), ()>) = |_: batter_outbound_http::DecidedExchange<(), ()>| {};",
             # The decided bridge hands the decision a context of the facade's type.
             "async fn outbound_send_decided_in(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |decision: OperationContext| batter_outbound_http::Verdict::Allow(drop(decision))).await }",
+            "async fn outbound_low_level(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::Exchange { batter::outbound_http::low_level::send(request, context.deadline(), limit).await }",
         ]
     if "axum" in chosen or "runlimit-axum" in chosen:
         lines += [
@@ -555,6 +565,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "fn direct_to_facade_bindable<D: batter_sqlx::PgDecisionBindable>(q: batter::sqlx::PgDecisionQuery<D>) -> batter::sqlx::PgDecisionQuery<D> { q.bind(1_i64) }",
             "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
             "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
+            "fn profiled_pool_identity(_: &batter_sqlx::PgProfiledPool) {}",
+            "const _: for<'a> fn(&'a batter::sqlx::PgProfiledPool) = profiled_pool_identity;",
+            "async fn profiled_method_in(database: &batter::sqlx::PgProfiledPool, context: &OperationContext) -> Result<(), batter::operation::OperationError<batter_sqlx::PgAtomicError<(), ()>>> { database.run_atomic_in(context, \"facade.profiled\", async |_| Ok(())).await }",
         ]
     if "sqlx-test-support" in chosen:
         lines += [
@@ -652,6 +665,92 @@ def run_identity_case(cargo: list[str], host: str, root_lock: bytes, parent: Pat
         if len(packages) != 1:
             raise RuntimeError(f"identity consumer resolved multiple {name} foundations")
     execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
+
+
+def run_outbound_http_boundary_case(
+    cargo: list[str], host: str, root_lock: bytes, parent: Path, target: Path,
+) -> None:
+    case = Path(tempfile.mkdtemp(prefix="outbound-http-boundary-", dir=parent))
+    (case / "src/bin").mkdir(parents=True)
+    selected = ("outbound-http",)
+    (case / "Cargo.toml").write_text(
+        manifest("outbound-http-boundary", [facade_dependency(selected)], selected)
+    )
+    (case / "Cargo.lock").write_bytes(root_lock)
+    # Each binary checks a distinct removed/misused API and asserts the exact compiler code.
+    checks: dict[str, tuple[str, str, str]] = {
+        "no-bare-send": (
+            "use batter::{operation::OperationContext, outbound_http::{PreparedRequest, ResponseLimit}};\n"
+            "async fn f(r: PreparedRequest, c: &OperationContext, l: ResponseLimit) { let _ = r.send(c.deadline(), l).await; }\n"
+            "fn main() {}\n",
+            "E0599",
+            "no method named `send`",
+        ),
+        "no-bare-send-decided": (
+            "use batter::{operation::OperationContext, outbound_http::{PreparedRequest, ResponseLimit, Verdict}};\n"
+            "async fn f(r: PreparedRequest, c: &OperationContext, l: ResponseLimit) {\n"
+            "    let _ = r.send_decided(c.deadline(), l, async |_| Verdict::<(), ()>::Allow(())).await;\n"
+            "}\n"
+            "fn main() {}\n",
+            "E0599",
+            "no method named `send_decided`",
+        ),
+        "no-partial-body": (
+            "use batter::outbound_http::PartialResponse;\n"
+            "fn f(p: &PartialResponse) { let _ = p.body(); }\n"
+            "fn main() {}\n",
+            "E0599",
+            "no method named `body`",
+        ),
+        "no-partial-as-handed-responded": (
+            "use batter::outbound_http::{Handed, PartialResponse};\n"
+            "fn f(p: PartialResponse) -> Handed { Handed::Responded(p) }\n"
+            "fn main() {}\n",
+            "E0308",
+            "PartialResponse",
+        ),
+        "no-root-send": (
+            "use batter::outbound_http::send;\nfn main() {}\n",
+            "E0432",
+            "`batter::outbound_http::send`",
+        ),
+        "no-root-body": (
+            "use batter::outbound_http::Body;\nfn main() {}\n",
+            "E0432",
+            "`batter::outbound_http::Body`",
+        ),
+        "no-root-body-failure": (
+            "use batter::outbound_http::BodyFailure;\nfn main() {}\n",
+            "E0432",
+            "`batter::outbound_http::BodyFailure`",
+        ),
+    }
+    for name, (source, _, _) in checks.items():
+        (case / f"src/bin/{name}.rs").write_text(source)
+    run_metadata(cargo, host, case)
+    outcome = execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target),
+                 "--bins", "--keep-going", "--message-format=json"],
+        case, timeout=600, output_limit=2 * 1024 * 1024,
+    )
+    missing = set(checks)
+    if (outcome.status == 101 and not outcome.watchdog and not outcome.overflow and not outcome.errors
+            and outcome.reaped and outcome.output_eof):
+        for record in map(json.loads, outcome.stdout.splitlines()):
+            if record.get("reason") != "compiler-message":
+                continue
+            name, diagnostic = record["target"]["name"], record["message"]
+            if name not in checks:
+                continue
+            _, expected_code, expected_text = checks[name]
+            rendered = diagnostic.get("rendered") or diagnostic.get("message") or ""
+            if ((diagnostic.get("code") or {}).get("code") == expected_code
+                    and (expected_text in diagnostic.get("message", "") or expected_text in rendered)):
+                missing.discard(name)
+    if missing:
+        render_outcomes(["outbound-http-boundary"], [outcome])
+        raise RuntimeError(f"outbound-http boundary negative controls failed: {sorted(missing)}")
+    print(f"facade outbound-http boundary: {len(checks)} negative controls rejected at the intended API", flush=True)
 
 
 def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
@@ -1134,6 +1233,7 @@ def main() -> int:
         selected = tuple(sorted(EXPECTED_FEATURES))
         run_identity_case(cargo, host, root_lock, parent, target, selected)
         print("facade identity all-features: compatibility passed", flush=True)
+        run_outbound_http_boundary_case(cargo, host, root_lock, parent, target)
         run_checked_completion_case(cargo, host, root_lock, known, parent, target)
         run_composed_handler_case(cargo, host, root_lock, known, parent, target)
         run_sqlx_serde_json_isolation_case(cargo, host, root_lock, known, parent, target)
