@@ -1,6 +1,8 @@
 use runledger_core::jobs::{WorkflowRunEnqueue, validate_workflow_run_enqueue};
 
-use super::super::workflow_types::{EnqueueActiveWorkflowOutcome, WorkflowRunDbRecord};
+use super::super::workflow_types::{
+    EnqueueActiveWorkflowOutcome, WorkflowRunDbRecord, WorkflowRunMutationScope,
+};
 use super::active_claims::{
     insert_workflow_active_claim_tx, load_existing_active_workflow_run_tx,
     lock_workflow_active_key_tx,
@@ -191,7 +193,7 @@ async fn enqueue_workflow_run_classified_tx_inner(
     )
     .await?;
 
-    let run_lock = lock_workflow_run_row_tx(tx, workflow_run.id, None)
+    let run_lock = lock_workflow_run_row_tx(tx, workflow_run.id, WorkflowRunMutationScope::Admin)
         .await?
         .ok_or_else(|| workflow_internal_state_error("enqueued workflow run disappeared"))?;
     enqueue_root_steps_tx(tx, &run_lock).await?;

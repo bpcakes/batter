@@ -10,10 +10,11 @@ use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, DEFAULT_WORKFLOW_RUN_WAIT_TIMEOUT,
     ExternalWorkflowStepTerminalOutcome, JobCompletionUpdate, JobFailureUpdate,
     JobFailureUpdateKind, JobLeaseIdentity, JobQueueRecord, WorkflowRunHandle,
-    WorkflowRunHandleError, WorkflowRunHandleScope, WorkflowRunReadScope, WorkflowRunWaitOptions,
-    cancel_workflow_run_tx, claim_jobs_for_types, complete_external_workflow_step,
-    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_workflow_run_handle,
-    list_workflow_steps, retrieve_workflow_run_handle, workflow_run_handle,
+    WorkflowRunHandleError, WorkflowRunHandleScope, WorkflowRunMutationScope, WorkflowRunReadScope,
+    WorkflowRunWaitOptions, cancel_workflow_run_tx, claim_jobs_for_types,
+    complete_external_workflow_step, complete_job_failure_with_outcome_for_lease,
+    complete_job_success, enqueue_workflow_run_handle, list_workflow_steps,
+    retrieve_workflow_run_handle, workflow_run_handle,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
@@ -447,7 +448,7 @@ async fn cancel_after_success_preserves_workflow_result() {
     let cancel_result = cancel_workflow_run_tx(
         &mut tx,
         handle.workflow_run_id,
-        None,
+        WorkflowRunMutationScope::Global,
         Some("test.cancel_after_success"),
         None,
         None,
@@ -476,7 +477,7 @@ async fn external_result_output_is_idempotent_and_conflicts_on_change() {
     let changed_output = json!({"approved_by": "other"});
     let input = CompleteExternalWorkflowStepInput {
         workflow_run_id: handle.workflow_run_id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         step_key: StepKey::new("approval"),
         outcome: ExternalWorkflowStepTerminalOutcome::Succeeded {
             output: Some(&output),
@@ -533,7 +534,7 @@ async fn external_result_output_idempotency_uses_jsonb_semantics() {
         serde_json::from_str(r#"{"score":1.0}"#).expect("parse equivalent json number");
     let input = CompleteExternalWorkflowStepInput {
         workflow_run_id: handle.workflow_run_id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         step_key: StepKey::new("approval"),
         outcome: ExternalWorkflowStepTerminalOutcome::Succeeded {
             output: Some(&output),
@@ -573,7 +574,7 @@ async fn external_failed_completion_metadata_is_idempotent_and_conflicts_on_chan
 
     let input = CompleteExternalWorkflowStepInput {
         workflow_run_id: handle.workflow_run_id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         step_key: StepKey::new("approval"),
         outcome: ExternalWorkflowStepTerminalOutcome::Failed,
         status_reason: Some("approval.rejected"),
@@ -600,7 +601,7 @@ async fn external_canceled_completion_metadata_is_idempotent_and_conflicts_on_ch
 
     let input = CompleteExternalWorkflowStepInput {
         workflow_run_id: handle.workflow_run_id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         step_key: StepKey::new("approval"),
         outcome: ExternalWorkflowStepTerminalOutcome::Canceled,
         status_reason: Some("approval.canceled"),

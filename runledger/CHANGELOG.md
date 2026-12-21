@@ -3,6 +3,18 @@
 Native `runledger-*` packages in this workspace track `0.13.0` alongside the
 Batter workspace ([IMPORT.md](IMPORT.md)).
 
+**Breaking:** Workflow mutations take an explicit `WorkflowRunMutationScope`
+instead of `organization_id: Option<Uuid>`, where `None` matched runs of every
+organization. This changes `cancel_workflow_run_tx`,
+`list_workflow_step_keys_for_update_tx`,
+`update_workflow_step_and_pending_job_payload_tx`,
+`CompleteExternalWorkflowStepInput` and `AppendWorkflowStepsInput` (field
+`organization_id` is now `scope`). Pass `Organization(id)` for a tenant or
+`Global` for unowned runs. `WorkflowRunMutationScope::exact(organization_id)`
+converts a stored owner or `JobContext::organization_id`, with `None` selecting
+only unowned runs. Select `Admin` only for an authorized cross-tenant operation.
+A run outside the scope reports the same not-found error as a missing run.
+
 **Breaking:** Removed ten deprecated APIs. Update callers as follows.
 
 | Removed | Replacement |

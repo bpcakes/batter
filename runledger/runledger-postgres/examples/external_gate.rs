@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &pool,
         &CompleteExternalWorkflowStepInput {
             workflow_run_id: workflow_run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             step_key: StepKey::new("approval"),
             outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
             status_reason: Some("approved by trusted service"),

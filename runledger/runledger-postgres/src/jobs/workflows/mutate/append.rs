@@ -92,9 +92,8 @@ async fn append_workflow_steps_read_committed_tx(
     let tx = tx.as_tx();
 
     let (run_lock, workflow_run) =
-        lock_workflow_run_for_update_tx(tx, input.workflow_run_id, input.organization_id).await?;
-    let locked_steps =
-        lock_workflow_steps_for_update_tx(tx, &run_lock, input.organization_id).await?;
+        lock_workflow_run_for_update_tx(tx, input.workflow_run_id, input.scope).await?;
+    let locked_steps = lock_workflow_steps_for_update_tx(tx, &run_lock, input.scope).await?;
     let canonical_request = canonical_append_request(
         input.append_window_step_key,
         workflow_run.organization_id,
@@ -536,6 +535,7 @@ async fn load_append_result_tx(
 
 #[cfg(test)]
 mod tests {
+    use crate::jobs::WorkflowRunMutationScope;
     use std::collections::BTreeMap;
 
     use runledger_test_support::{
@@ -715,7 +715,9 @@ mod tests {
             born_unsatisfied,
             ready_first,
         ];
-        let run_lock = lock_workflow_run_row_tx(&mut tx, workflow_run_id, None).await;
+        let run_lock =
+            lock_workflow_run_row_tx(&mut tx, workflow_run_id, WorkflowRunMutationScope::Admin)
+                .await;
         let run_lock = run_lock.expect("lock run").expect("run exists");
 
         let ready_candidates = load_immediately_ready_appended_step_candidates_tx(

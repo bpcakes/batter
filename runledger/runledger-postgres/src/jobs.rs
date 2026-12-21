@@ -97,9 +97,9 @@ pub use workflow_types::{
     EnqueueActiveWorkflowOutcome, ExternalWorkflowStepTerminalOutcome, WorkflowRecoveryDisposition,
     WorkflowRecoveryMode, WorkflowRecoveryOutcome, WorkflowRecoveryRequest, WorkflowRunCountFilter,
     WorkflowRunDbRecord, WorkflowRunHandle, WorkflowRunHandleError, WorkflowRunHandleScope,
-    WorkflowRunListFilter, WorkflowRunReadCountFilter, WorkflowRunReadListFilter,
-    WorkflowRunReadScope, WorkflowRunResultRecord, WorkflowRunWaitOptions, WorkflowStepDbRecord,
-    WorkflowStepDependencyDbRecord,
+    WorkflowRunListFilter, WorkflowRunMutationScope, WorkflowRunReadCountFilter,
+    WorkflowRunReadListFilter, WorkflowRunReadScope, WorkflowRunResultRecord,
+    WorkflowRunWaitOptions, WorkflowStepDbRecord, WorkflowStepDependencyDbRecord,
 };
 pub use workflows::{
     append_workflow_steps, append_workflow_steps_tx, cancel_workflow_run_tx,

@@ -9,7 +9,7 @@ use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_
 use crate::jobs::transaction_settings::{
     PostgresTimeout, cap_local_lock_timeout_tx, set_local_lock_timeout_tx,
 };
-use crate::jobs::workflow_types::WorkflowRunDbRecord;
+use crate::jobs::workflow_types::{WorkflowRunDbRecord, WorkflowRunMutationScope};
 use crate::{DbTx, Error, Result};
 
 use super::errors::{
@@ -79,17 +79,19 @@ impl WorkflowRunRowLock {
 pub(in crate::jobs::workflows) async fn lock_workflow_run_row_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<Option<WorkflowRunRowLock>> {
+    let (admin, organization_id) = scope.visibility_predicate();
     // Keep the marker in the SQL text; lock-order regression tests observe it.
     let locked = sqlx::query_scalar::<_, Uuid>(
         "SELECT id /* runledger:lock_workflow_run_row */
          FROM workflow_runs
          WHERE id = $1
-           AND ($2::uuid IS NULL OR organization_id = $2)
+           AND ($2::bool OR organization_id IS NOT DISTINCT FROM $3::uuid)
          FOR UPDATE",
     )
     .bind(workflow_run_id)
+    .bind(admin)
     .bind(organization_id)
     .fetch_optional(&mut **tx)
     .await
@@ -257,8 +259,9 @@ pub(in crate::jobs::workflows) async fn try_lock_workflow_run_release_shared_tx(
 pub(in crate::jobs::workflows) async fn lock_workflow_step_jobs_for_update_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<()> {
+    let (admin, organization_id) = scope.visibility_predicate();
     sqlx::query!(
         // Keep the marker in the SQL text; the lock-order regression test
         // uses it to observe this exact wait in pg_stat_activity.
@@ -272,10 +275,11 @@ pub(in crate::jobs::workflows) async fn lock_workflow_step_jobs_for_update_tx(
          JOIN workflow_steps ws ON ws.job_id = jq.id
          JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
          WHERE ws.workflow_run_id = $1
-           AND ($2::uuid IS NULL OR wr.organization_id = $2)
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
          ORDER BY jq.id ASC
          FOR UPDATE OF jq",
         workflow_run_id,
+        admin,
         organization_id,
     )
     .fetch_all(&mut **tx)
@@ -290,7 +294,7 @@ pub(in crate::jobs::workflows) async fn lock_workflow_step_jobs_for_update_tx(
 pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'tx, 'db>(
     tx: &'tx mut DbTx<'db>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<CancelWorkflowLockPhase<'tx, 'db>> {
     let mut read_committed_tx = ensure_read_committed_executor(
         tx,
@@ -309,30 +313,17 @@ pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'t
     // nonterminal-step reload below. This relies on PostgreSQL's default READ
     // COMMITTED isolation so the second job-lock query observes rows committed
     // while this transaction waited on the advisory lock.
-    lock_workflow_step_jobs_for_update_tx(
-        read_committed_tx.as_tx(),
-        workflow_run_id,
-        organization_id,
-    )
-    .await?;
+    lock_workflow_step_jobs_for_update_tx(read_committed_tx.as_tx(), workflow_run_id, scope)
+        .await?;
     lock_workflow_run_release_exclusive_after_jobs_tx(read_committed_tx.as_tx(), workflow_run_id)
         .await?;
-    lock_workflow_step_jobs_for_update_tx(
-        read_committed_tx.as_tx(),
-        workflow_run_id,
-        organization_id,
-    )
-    .await?;
+    lock_workflow_step_jobs_for_update_tx(read_committed_tx.as_tx(), workflow_run_id, scope)
+        .await?;
     // Run row before step rows, matching completion and whole-run step lockers.
-    let (run_lock, workflow_run) = lock_workflow_run_for_update_tx(
-        read_committed_tx.as_tx(),
-        workflow_run_id,
-        organization_id,
-    )
-    .await?;
+    let (run_lock, workflow_run) =
+        lock_workflow_run_for_update_tx(read_committed_tx.as_tx(), workflow_run_id, scope).await?;
     let locked_steps =
-        lock_workflow_steps_for_update_tx(read_committed_tx.as_tx(), &run_lock, organization_id)
-            .await?;
+        lock_workflow_steps_for_update_tx(read_committed_tx.as_tx(), &run_lock, scope).await?;
 
     Ok(CancelWorkflowLockPhase {
         read_committed_tx,
@@ -345,8 +336,9 @@ pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'t
 pub(in crate::jobs::workflows) async fn lock_workflow_step_rows_for_update_tx(
     tx: &mut DbTx<'_>,
     run_lock: &WorkflowRunRowLock,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<()> {
+    let (admin, organization_id) = scope.visibility_predicate();
     let workflow_run_id = run_lock.workflow_run_id();
     // Keep the inline marker below in sync with lock-order regression tests
     // that identify this wait in pg_stat_activity.
@@ -355,11 +347,12 @@ pub(in crate::jobs::workflows) async fn lock_workflow_step_rows_for_update_tx(
          FROM workflow_steps ws
          JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
          WHERE ws.workflow_run_id = $1
-           AND ($2::uuid IS NULL OR wr.organization_id = $2)
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
          ORDER BY ws.id ASC
          FOR UPDATE OF ws",
     )
     .bind(workflow_run_id)
+    .bind(admin)
     .bind(organization_id)
     .fetch_all(&mut **tx)
     .await
@@ -373,8 +366,9 @@ pub(in crate::jobs::workflows) async fn lock_workflow_step_rows_for_update_tx(
 pub(in crate::jobs::workflows) async fn lock_workflow_steps_for_update_tx(
     tx: &mut DbTx<'_>,
     run_lock: &WorkflowRunRowLock,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<Vec<LockedWorkflowStepState>> {
+    let (admin, organization_id) = scope.visibility_predicate();
     let workflow_run_id = run_lock.workflow_run_id();
     let rows = sqlx::query!(
         "SELECT
@@ -388,10 +382,11 @@ pub(in crate::jobs::workflows) async fn lock_workflow_steps_for_update_tx(
          FROM workflow_steps ws
          JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
          WHERE ws.workflow_run_id = $1
-           AND ($2::uuid IS NULL OR wr.organization_id = $2)
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
          ORDER BY ws.id ASC
          FOR UPDATE OF ws",
         workflow_run_id,
+        admin,
         organization_id,
     )
     .fetch_all(&mut **tx)
@@ -417,20 +412,22 @@ pub(in crate::jobs::workflows) async fn lock_workflow_steps_for_update_tx(
 pub(in crate::jobs::workflows) async fn lock_workflow_run_for_update_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<(WorkflowRunRowLock, WorkflowRunDbRecord)> {
+    let (admin, organization_id) = scope.visibility_predicate();
     // Lock through the marked statement so lock-order tests can observe the
     // wait; the status read below re-locks the held row without waiting.
-    let run_lock = lock_workflow_run_row_tx(tx, workflow_run_id, organization_id)
+    let run_lock = lock_workflow_run_row_tx(tx, workflow_run_id, scope)
         .await?
         .ok_or_else(workflow_run_not_found_error)?;
     let row = sqlx::query!(
         "SELECT id, status::text AS \"status!\"
          FROM workflow_runs
          WHERE id = $1
-           AND ($2::uuid IS NULL OR organization_id = $2)
+           AND ($2::bool OR organization_id IS NOT DISTINCT FROM $3::uuid)
          FOR UPDATE",
         run_lock.workflow_run_id(),
+        admin,
         organization_id,
     )
     .fetch_optional(&mut **tx)
