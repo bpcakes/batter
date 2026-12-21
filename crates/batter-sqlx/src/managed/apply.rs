@@ -289,7 +289,8 @@ async fn apply(
         .collect::<HashMap<_, _>>();
     let (pending, retired) =
         execute_changes(connection, &settings, &authorized, &rows, &recorded).await?;
-    let installed = installed_objects(connection, manifest).await?;
+    let (installed, live) = installed_objects_with_live(connection, manifest).await?;
+    abandoned::refuse_reappeared_retirements(manifest, &recorded, &live)?;
     if manifest.public_execute() == PublicExecute::Revoke {
         revoke_public_execute(connection, &installed).await?;
     }
@@ -368,9 +369,24 @@ pub(super) async fn installed_objects<'m>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
 ) -> Result<Vec<(&'m ManagedObject, i64, [u8; 32])>, ManagedApplyError> {
+    installed_objects_with_live(connection, manifest)
+        .await
+        .map(|(installed, _)| installed)
+}
+
+async fn installed_objects_with_live<'m>(
+    connection: &mut PgConnection,
+    manifest: &'m ManagedObjectManifest,
+) -> Result<
+    (
+        Vec<(&'m ManagedObject, i64, [u8; 32])>,
+        HashMap<String, LiveObject>,
+    ),
+    ManagedApplyError,
+> {
     let live = catalog::resolve_live(connection, manifest).await?;
     let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
-    manifest
+    let installed = manifest
         .objects()
         .iter()
         .map(|object| {
@@ -381,7 +397,8 @@ pub(super) async fn installed_objects<'m>(
                     identity: object.identity().to_owned(),
                 })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((installed, live))
 }
 
 fn pending_entries<'m>(

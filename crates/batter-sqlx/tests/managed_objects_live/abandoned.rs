@@ -70,7 +70,6 @@ async fn managed_objects_refuse_to_forget_objects_that_still_exist() -> Result {
         );
 
         let failing_pid = pid(&pool).await?;
-        // Include a real body edit to `kept` so rollback of pending DDL is exercised.
         let forgotten =
             fixture.objects_with(PublicExecute::Revoke, [total(&schema, "kept", 2)?], [])?;
         let error = fixture
@@ -116,13 +115,12 @@ async fn managed_objects_refuse_to_forget_objects_that_still_exist() -> Result {
             "retiring the abandoned objects did not drop them",
         )?;
 
-        // A corrupted undeclared ledger row must fail closed as InvalidLedger
-        // instead of being silently forgotten or echoed verbatim in AbandonedObjects.
+        // release_revision = 0 passes release::authorize so abandoned::refuse parses the row.
         fixture
             .admin(&format!(
                 "INSERT INTO {schema}.managed_objects
                  (identity, kind, source_checksum, rendered_checksum, applied_at, release_revision)
-                 VALUES ('\"{schema}\".\"kept\"(broken', 'function', '\\x00', '\\x00', now(), 1)"
+                 VALUES ('\"{schema}\".\"kept\"(broken', 'function', '\\x00', '\\x00', now(), 0)"
             ))
             .await?;
         let corrupt =
@@ -220,17 +218,11 @@ async fn managed_objects_promote_partition_trigger_and_survive_fresh_release_mig
         )?;
         let initial = fixture.objects_with(
             PublicExecute::Revoke,
-            [routine.clone(), child_trigger],
+            [routine.clone(), child_trigger.clone()],
             [],
         )?;
         let _ = fixture.apply(&pool, &initial.manifest).await?;
 
-        // Promote from partition trigger to parent trigger: migration drops the
-        // old standalone partition trigger, and the new manifest installs the
-        // parent trigger (which PostgreSQL clones onto parted_east).
-        fixture.add_migration(format!(
-            "DROP TRIGGER parted_audit ON {schema}.parted_east;"
-        ));
         let parent_trigger = ManagedObject::trigger(
             QualifiedName::new(&schema, "parted")?,
             Identifier::new("parted_audit")?,
@@ -239,6 +231,22 @@ async fn managed_objects_promote_partition_trigger_and_survive_fresh_release_mig
                  FOR EACH ROW EXECUTE FUNCTION {schema}.audit_record();"
             ),
         )?;
+        assert_retirement_promotion_rolls_back(
+            fixture,
+            &pool,
+            &schema,
+            &routine,
+            &child_trigger,
+            &parent_trigger,
+            &initial.manifest,
+        )
+        .await?;
+
+        // Promote via migration drop rather than Retirement so PostgreSQL's
+        // inherited partition clone is not declared retired.
+        fixture.add_migration(format!(
+            "DROP TRIGGER parted_audit ON {schema}.parted_east;"
+        ));
         let promoted = fixture.objects_with(
             PublicExecute::Revoke,
             [routine, parent_trigger],
@@ -258,4 +266,51 @@ async fn managed_objects_promote_partition_trigger_and_survive_fresh_release_mig
         )
     })
     .await
+}
+
+async fn assert_retirement_promotion_rolls_back(
+    fixture: &Fixture,
+    pool: &PgPool,
+    schema: &str,
+    routine: &ManagedObject,
+    child_trigger: &ManagedObject,
+    parent_trigger: &ManagedObject,
+    initial_manifest: &batter_sqlx::managed::ManagedObjectManifest,
+) -> Result {
+    let before = (
+        catalog_state(pool, schema).await?,
+        ledger(pool, schema).await?,
+    );
+    let retired_promote = fixture.objects_with(
+        PublicExecute::Revoke,
+        [routine.clone(), parent_trigger.clone()],
+        [Retirement::trigger(
+            QualifiedName::new(schema, "parted_east")?,
+            Identifier::new("parted_audit")?,
+        )],
+    )?;
+    let error = fixture
+        .apply(pool, &retired_promote.manifest)
+        .await
+        .expect_err("recreating a retired partition trigger via parent clone must be refused");
+    require!(
+        matches!(&error, ManagedApplyError::AbandonedObjects { identities }
+            if identities == &[child_trigger.identity().to_owned()]),
+        "retirement-based partition trigger promotion did not report AbandonedObjects",
+    )?;
+    require!(
+        before
+            == (
+                catalog_state(pool, schema).await?,
+                ledger(pool, schema).await?
+            ),
+        "refused retirement-based promotion did not roll back retire and create DDL",
+    )?;
+    let report = fixture
+        .verify(pool, VerificationPlan::managed_objects(initial_manifest))
+        .await?;
+    require!(
+        report.status() == VerificationStatus::WithinDeclaredPolicy,
+        "initial partition trigger manifest no longer verified after rollback",
+    )
 }

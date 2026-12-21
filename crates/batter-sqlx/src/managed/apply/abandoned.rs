@@ -1,9 +1,9 @@
 use super::{ManagedApplyError, ManagedReleaseError};
-use crate::managed::catalog::{self, LedgerRow, Touched};
+use crate::managed::catalog::{self, LedgerRow, LiveObject, Touched};
 use crate::managed::{ManagedObjectKind, ManagedObjectManifest, SET_ROW};
 use crate::verification::{Identifier, QualifiedName, RoutineSignature, RoutineType};
 use sqlx::PgConnection;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // Runs after any retirements and before new object DDL / ledger pruning:
 // a row is the only record of an object no manifest names, so it must be gone.
@@ -62,6 +62,33 @@ pub(super) async fn refuse(
         return Ok(());
     }
     identities.sort_unstable();
+    Err(ManagedApplyError::AbandonedObjects { identities })
+}
+
+// Catch ledger-recorded retirements recreated as side effects of create()
+// (for example, a parent trigger cloning a trigger onto a partition whose
+// standalone trigger was retired in the same manifest).
+pub(super) fn refuse_reappeared_retirements(
+    manifest: &ManagedObjectManifest,
+    recorded: &HashMap<&str, &LedgerRow>,
+    live: &HashMap<String, LiveObject>,
+) -> Result<(), ManagedApplyError> {
+    let mut identities = manifest
+        .retirements()
+        .iter()
+        .filter_map(|retirement| recorded.get(retirement.identity()))
+        .filter(|row| {
+            live.get(&row.identity)
+                .and_then(|live| live.kind)
+                .is_some_and(|kind| kind.as_str() == row.kind)
+        })
+        .map(|row| row.identity.clone())
+        .collect::<Vec<_>>();
+    if identities.is_empty() {
+        return Ok(());
+    }
+    identities.sort_unstable();
+    identities.dedup();
     Err(ManagedApplyError::AbandonedObjects { identities })
 }
 
@@ -264,5 +291,42 @@ mod tests {
             "managed objects still exist but are neither declared nor retired: \"app\".\"a\"() and 2 more"
         );
         assert_eq!(format!("{many:?}"), "ManagedApplyError::AbandonedObjects");
+    }
+
+    #[test]
+    fn reappeared_retired_ledger_rows_are_refused() {
+        let ledger = QualifiedName::new("app", "managed_objects").unwrap();
+        let trigger = Retirement::trigger(
+            QualifiedName::new("app", "parted_east").unwrap(),
+            Identifier::new("parted_audit").unwrap(),
+        );
+        let identity = trigger.identity().to_owned();
+        let manifest = ManagedObjectManifest::new(
+            crate::managed::ManagedRevision::new(1).unwrap(),
+            ledger,
+            crate::managed::PublicExecute::Revoke,
+            [],
+            [trigger],
+        )
+        .unwrap();
+        let ledger_row = row("trigger", &identity);
+        let recorded = HashMap::from([(ledger_row.identity.as_str(), &ledger_row)]);
+        let live = HashMap::from([(
+            identity.clone(),
+            LiveObject {
+                oid: 42,
+                kind: Some(ManagedObjectKind::Trigger),
+                touched: false,
+            },
+        )]);
+
+        let error = refuse_reappeared_retirements(&manifest, &recorded, &live)
+            .expect_err("reappeared retired ledger identity must be refused");
+        assert!(matches!(
+            error,
+            ManagedApplyError::AbandonedObjects { identities } if identities == vec![identity]
+        ));
+        assert!(refuse_reappeared_retirements(&manifest, &recorded, &HashMap::new()).is_ok());
+        assert!(refuse_reappeared_retirements(&manifest, &HashMap::new(), &live).is_ok());
     }
 }
