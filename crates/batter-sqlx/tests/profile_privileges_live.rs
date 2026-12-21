@@ -244,6 +244,9 @@ async fn check_revoked_privileges(
         // Both profiled reset and unprofiled normalize must fall back cleanly
         // to native DISCARD ALL when pg_advisory_unlock_all() EXECUTE is revoked.
         let mut conn = bounded(database.pool().acquire()).await??;
+        let initial_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await?;
         let key = 918_273_i64;
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(key)
@@ -267,6 +270,24 @@ async fn check_revoked_privileges(
             lock_free,
             "DISCARD ALL fallback did not release advisory lock"
         )?;
+
+        // Revoking EXECUTE on has_function_privilege must not prevent idle
+        // connection reuse when set_config remains executable.
+        let mut reused = bounded(database.pool().acquire()).await??;
+        let reused_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *reused)
+            .await?;
+        require!(
+            reused_pid == initial_pid,
+            "idle connection reuse failed when has_function_privilege EXECUTE was revoked"
+        )?;
+        drop(reused);
+        bounded(async {
+            while database.pool().num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
 
         let plain_pool = PgPoolOptions::new()
             .max_connections(1)
@@ -310,12 +331,15 @@ async fn profiles_handle_revoked_advisory_unlock_and_idle_set_config_revocation(
         public_execute_grant(&mut admin, "pg_catalog.pg_advisory_unlock_all()").await?;
     let set_cfg_pub =
         public_execute_grant(&mut admin, "pg_catalog.set_config(text,text,boolean)").await?;
+    let has_fn_pub =
+        public_execute_grant(&mut admin, "pg_catalog.has_function_privilege(oid,text)").await?;
     let setup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN PASSWORD 'priv-regression-password'; \
          CREATE ROLE {role}; CREATE SCHEMA {schema}; \
          GRANT USAGE ON SCHEMA {schema} TO {role}; \
          GRANT {role} TO {login} WITH INHERIT FALSE, SET TRUE; \
-         REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_unlock_all() FROM PUBLIC"
+         REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_unlock_all() FROM PUBLIC; \
+         REVOKE EXECUTE ON FUNCTION pg_catalog.has_function_privilege(oid,text) FROM PUBLIC"
     )))
     .execute(&mut admin)
     .await;
@@ -328,9 +352,10 @@ async fn profiles_handle_revoked_advisory_unlock_and_idle_set_config_revocation(
     }
     .await;
     let restore = format!(
-        "{} {}",
+        "{} {} {}",
         restore_public_execute("pg_catalog.pg_advisory_unlock_all()", unlock_pub),
         restore_public_execute("pg_catalog.set_config(text,text,boolean)", set_cfg_pub),
+        restore_public_execute("pg_catalog.has_function_privilege(oid,text)", has_fn_pub),
     );
     let cleanup = restore_then_cleanup(
         &mut admin,

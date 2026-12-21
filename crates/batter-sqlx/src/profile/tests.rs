@@ -164,18 +164,18 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
         "inline literal must escape quotes and backslashes for E'...' safety"
     );
     assert!(
-        !app_only
-            .sql()
-            .verify_idle_sql
-            .contains("revalidated AS MATERIALIZED"),
-        "USERSET application_name does not need idle set_config revalidation"
-    );
-    assert!(
         app_only
             .sql()
             .verify_idle_sql
-            .contains("pg_catalog.has_function_privilege("),
-        "idle verification without custom settings still checks set_config EXECUTE"
+            .contains("revalidated AS MATERIALIZED"),
+        "declared built-in settings revalidate via set_config without extra function grants"
+    );
+    assert!(
+        !app_only
+            .sql()
+            .verify_idle_sql
+            .contains("has_function_privilege"),
+        "idle verification must not require EXECUTE on has_function_privilege"
     );
 
     let with_custom = app_only
@@ -260,6 +260,15 @@ fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
         .reset_apply_verify_sql
         .as_deref()
         .expect("ASCII profile uses single-RT inline reset");
+    assert_eq!(
+        ascii.sql().verify_idle_sql,
+        ascii.sql().verify_sql,
+        "profiles without extra settings reuse verify_sql on idle acquire"
+    );
+    assert!(
+        !validation::RESET_STATEMENTS.contains("READ WRITE"),
+        "reset transactions must stay standby-compatible without explicit READ WRITE"
+    );
     let parameterized_sql = include_str!("apply_and_verify.sql");
     for fragment in [
         "session_user::pg_catalog.text AS login",

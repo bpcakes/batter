@@ -9,13 +9,13 @@ use std::{collections::BTreeMap, pin::pin};
 // transaction_timeout timers before any snapshot-taking statement runs.
 pub(crate) const RESET_STATEMENTS: &str = "\
 ROLLBACK; \
-BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE; \
+BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; \
 SET LOCAL transaction_timeout = 0; \
 CLOSE ALL; \
 SET SESSION AUTHORIZATION DEFAULT; \
 RESET ALL; \
 COMMIT; \
-BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE; \
+BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; \
 SET LOCAL transaction_timeout = 0; \
 DEALLOCATE ALL; \
 UNLISTEN *; \
@@ -63,29 +63,16 @@ impl ProfileSql {
             &timeout_names_array,
             &setting_names_array,
             None,
-            SetConfigCheck::Skip,
         );
-        let custom_names: Vec<&str> = settings
-            .keys()
-            .map(String::as_str)
-            .filter(|name| name.contains('.'))
-            .collect();
-        let verify_idle_sql = if custom_names.is_empty() {
-            select_observation(
-                &schemas_array,
-                &timeout_names_array,
-                &setting_names_array,
-                None,
-                SetConfigCheck::RequireExecute,
-            )
+        let verify_idle_sql = if settings.is_empty() {
+            verify_sql.clone()
         } else {
-            let revalidate_array = text_array_literal(custom_names);
+            let revalidate_array = text_array_literal(settings.keys().map(String::as_str));
             let select = select_observation(
                 &schemas_array,
                 &timeout_names_array,
                 &setting_names_array,
                 Some("_revalidated.n OPERATOR(pg_catalog.>=) 0"),
-                SetConfigCheck::Skip,
             );
             format!(
                 "WITH revalidated AS MATERIALIZED (\
@@ -118,7 +105,6 @@ impl ProfileSql {
                 &timeout_names_array,
                 &setting_names_array,
                 Some("_applied.n OPERATOR(pg_catalog.>=) 0"),
-                SetConfigCheck::Skip,
             );
             Some(format!(
                 "{RESET_STATEMENTS}; {set_role_sql}; \
@@ -172,18 +158,11 @@ pub(crate) fn assignment_pairs<'a>(
     (names, values)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum SetConfigCheck {
-    Skip,
-    RequireExecute,
-}
-
 fn select_observation(
     schemas_array: &str,
     timeout_names_array: &str,
     setting_names_array: &str,
     guard: Option<&str>,
-    set_config_check: SetConfigCheck,
 ) -> String {
     // Correlate array subqueries on the CTE aggregate guard so PostgreSQL keeps
     // them as SubPlans evaluated after CTE side effects instead of InitPlans.
@@ -196,15 +175,6 @@ fn select_observation(
             "pg_catalog.current_setting('search_path')".to_owned(),
             String::new(),
         ),
-    };
-    let can_set_role = match set_config_check {
-        SetConfigCheck::RequireExecute => {
-            "pg_catalog.pg_has_role(session_user, current_user, 'SET') \
-             AND pg_catalog.has_function_privilege(\
-             'pg_catalog.set_config(pg_catalog.text,pg_catalog.text,pg_catalog.bool)'::pg_catalog.regprocedure, \
-             'EXECUTE')"
-        }
-        SetConfigCheck::Skip => "pg_catalog.pg_has_role(session_user, current_user, 'SET')",
     };
     let schemas = format!(
         "ARRAY(SELECT COALESCE((SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
@@ -225,7 +195,7 @@ fn select_observation(
     );
     format!(
         "SELECT session_user::pg_catalog.text AS login, current_user::pg_catalog.text AS role, \
-         {can_set_role} AS can_set_role, \
+         pg_catalog.pg_has_role(session_user, current_user, 'SET') AS can_set_role, \
          {path} AS path, \
          {schemas} AS schemas, \
          {timeouts} AS timeouts, \

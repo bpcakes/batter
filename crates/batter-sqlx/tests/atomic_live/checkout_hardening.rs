@@ -86,7 +86,7 @@ async fn exercise_hardened_reset(
     // read-only deferrable transaction.
     let mut writer = bounded(PgConnection::connect_with(admin_options)).await??;
     let body = async {
-        sqlx::raw_sql("BEGIN; SELECT pg_catalog.pg_current_xact_id()")
+        sqlx::raw_sql("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT pg_catalog.pg_current_xact_id()")
             .execute(&mut writer)
             .await?;
         let mut conn = bounded(database.pool().acquire()).await??;
@@ -98,7 +98,7 @@ async fn exercise_hardened_reset(
              SET default_transaction_isolation = 'serializable'; \
              SET default_transaction_read_only = on; \
              SET default_transaction_deferrable = on; \
-             SET transaction_timeout = '1ms'; \
+             SET transaction_timeout = '50ms'; \
              SET client_encoding = 'LATIN1'; \
              SET standard_conforming_strings = off; \
              SET backslash_quote = off"

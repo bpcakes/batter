@@ -72,9 +72,8 @@ fn checked_breakdown(label: &str, queries: &[String], body_sql: &str) -> Stateme
         total: queries.len(),
         overhead: queries.len().saturating_sub(body_queries),
         reset_roles: n(&|s| {
-            s.starts_with(
-                "ROLLBACK; BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE;",
-            ) && s.contains("; SET ROLE ")
+            s.starts_with("ROLLBACK; BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE;")
+                && s.contains("; SET ROLE ")
         }),
         applies: n(&|s| s.starts_with("WITH applied AS MATERIALIZED (")),
         revalidates: n(&|s| s.starts_with("WITH revalidated AS MATERIALIZED (")),
