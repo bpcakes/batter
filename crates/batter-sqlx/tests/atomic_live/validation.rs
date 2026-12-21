@@ -45,8 +45,10 @@ async fn profiled_schema_lookup_remains_index_eligible() -> Result {
             .await?;
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (VERBOSE, COSTS OFF) {}",
-            include_str!("../../src/profile/validation.sql")
+            include_str!("../../src/profile/apply_and_verify.sql")
         )))
+        .bind(Vec::<String>::new())
+        .bind(Vec::<String>::new())
         .bind(vec!["public"])
         .bind(Vec::<String>::new())
         .bind(Vec::<String>::new())
@@ -61,6 +63,27 @@ async fn profiled_schema_lookup_remains_index_eligible() -> Result {
             plan.iter()
                 .any(|line| line.contains("Index Cond: (n.nspname = declared.name)")),
             "{plan:#?}"
+        );
+        let inline_plan: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (VERBOSE, COSTS OFF) \
+             SELECT ARRAY(SELECT COALESCE((SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
+             FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) declared.name), false) \
+             FROM pg_catalog.unnest(ARRAY[E'public']::pg_catalog.text[]) \
+             WITH ORDINALITY AS declared(name, position) ORDER BY declared.position)",
+        )
+        .fetch_all(&mut fixture.observer)
+        .await?;
+        assert!(
+            inline_plan
+                .iter()
+                .any(|line| line.contains("Index Scan using pg_namespace_nspname_index")),
+            "{inline_plan:#?}"
+        );
+        assert!(
+            inline_plan
+                .iter()
+                .any(|line| line.contains("Index Cond: (n.nspname = declared.name)")),
+            "{inline_plan:#?}"
         );
         Ok(())
     }
@@ -94,7 +117,7 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
             } else {
                 PgAtomicTransaction::begin(&fixture.pool).await?
             };
-            let count = if profile.is_some() { 5 } else { 4 };
+            let count = 3;
             for _ in 0..2 {
                 let (owner, value) = counted(
                     count,
@@ -109,7 +132,7 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
                 tx = owner;
             }
             let (owner, rejection) = counted(
-                count + 1,
+                count,
                 tx.operation(async |sql| sqlx::query("SELECT 1 / 0").execute(sql.executor()).await),
             )
             .await?;

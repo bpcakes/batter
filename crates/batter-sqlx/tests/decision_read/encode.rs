@@ -47,6 +47,23 @@ pub fn verification_row(out: &mut Vec<u8>) {
     data_row(out, &columns);
 }
 
+pub fn verification_row_text(out: &mut Vec<u8>) {
+    let text = |value: &str| Some(value.as_bytes().to_vec());
+    let columns = [
+        text(LOGIN),
+        text(LOGIN),
+        text("t"),
+        text(SEARCH_PATH),
+        text("{t}"),
+        text("{0,0,0,0}"),
+        text("{\"read committed\",off,off,on}"),
+        None,
+        text("read committed"),
+        text("off"),
+    ];
+    data_row(out, &columns);
+}
+
 pub fn row(out: &mut Vec<u8>, value: i64) {
     data_row(out, &[Some(value.to_be_bytes().to_vec())]);
     message(out, b'C', b"SELECT 1\0");

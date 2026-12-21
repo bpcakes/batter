@@ -1,8 +1,14 @@
 #[cfg(test)]
 mod tests;
-mod validation;
+pub(crate) mod validation;
 use sqlx::{Connection, PgConnection};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use validation::{ProfileSql, RESET_STATEMENTS, StatementPersistence, is_insufficient_privilege};
 
 /// Validated PostgreSQL session timeouts (`0..=i32::MAX` whole milliseconds; `0` explicitly
 /// disables). Construct via [`Self::new`] or [`Self::disabled`] (no `Default`;
@@ -145,6 +151,7 @@ pub struct PgSessionProfile {
     search_path: String,
     timeouts: PgSessionTimeouts,
     settings: BTreeMap<String, String>,
+    sql: Arc<OnceLock<ProfileSql>>,
 }
 
 /// Redacted invalid declaration or effective-session mismatch.
@@ -231,13 +238,15 @@ impl PgSessionProfile {
             .chain(std::iter::once("pg_temp".into()))
             .collect::<Vec<_>>()
             .join(", ");
+        let settings = BTreeMap::new();
         Ok(Self {
             login_role,
             effective_role,
             schemas,
             search_path,
             timeouts,
-            settings: BTreeMap::new(),
+            settings,
+            sql: Arc::new(OnceLock::new()),
         })
     }
 
@@ -254,7 +263,8 @@ impl PgSessionProfile {
     }
 
     /// Declare PostgreSQL `application_name` (printable ASCII, up to 63 bytes; shorthand for
-    /// [`Self::with_setting`] with `"application_name"`, rejecting duplicates).
+    /// [`Self::with_setting`] with `"application_name"`, rejecting duplicates). Treated as
+    /// non-sensitive metadata (may appear in SQL text/logs; use custom settings for sensitive data).
     pub fn with_application_name(self, name: impl Into<String>) -> Result<Self, PgProfileError> {
         self.with_setting("application_name", name)
     }
@@ -289,7 +299,20 @@ impl PgSessionProfile {
         if self.settings.insert(name, value).is_some() {
             return Err(PgProfileError("duplicate PostgreSQL profile setting"));
         }
+        self.sql = Arc::new(OnceLock::new());
         Ok(self)
+    }
+
+    pub(crate) fn sql(&self) -> &ProfileSql {
+        self.sql.get_or_init(|| {
+            ProfileSql::build(
+                &self.effective_role,
+                &self.schemas,
+                &self.search_path,
+                self.timeouts,
+                &self.settings,
+            )
+        })
     }
 
     /// First trusted schema, used for unqualified DDL placement.
@@ -311,72 +334,108 @@ impl PgSessionProfile {
     /// cancellation. Failures return [`sqlx::Error::Configuration`] wrapping a redacted
     /// [`crate::SqlxFailure`] (`SqlxFailure::native()` exposes the underlying cause).
     pub async fn reset_and_apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        async {
-            sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
-            connection.clear_cached_statements().await?;
-            sqlx::raw_sql("DISCARD ALL")
-                .execute(&mut *connection)
-                .await?;
-            self.apply(connection).await
+        self.reset_and_apply_raw(connection)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    pub(crate) async fn reset_and_apply_raw(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        self.reset_and_apply_inner(connection, StatementPersistence::Ephemeral)
+            .await
+    }
+
+    pub(crate) async fn reset_and_apply_for_connect(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        // Use a persistent statement once at physical connection establishment so
+        // cached_statements_size() proves whether this connection has an enabled
+        // statement cache for PgDecisionRead without penalizing warm checkouts.
+        self.reset_and_apply_inner(connection, StatementPersistence::Persistent)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    async fn reset_and_apply_inner(
+        &self,
+        connection: &mut PgConnection,
+        persistence: StatementPersistence,
+    ) -> Result<(), sqlx::Error> {
+        let sql = self.sql();
+        // Clear the driver's statement cache before server-side DEALLOCATE ALL.
+        connection.clear_cached_statements().await?;
+        if persistence == StatementPersistence::Ephemeral
+            && let Some(batch) = &sql.reset_apply_verify_sql
+        {
+            match self.fetch_single_observation(connection, batch).await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_insufficient_privilege(&error) => {
+                    return self
+                        .reset_with_discard_all_and_apply(connection, persistence)
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        .await
-        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+        let reset = async {
+            if let Some(reset_role) = &sql.reset_role_sql {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(reset_role.clone()))
+                    .execute(&mut *connection)
+                    .await?;
+            } else {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{RESET_STATEMENTS}; COMMIT")))
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+                    .execute(&mut *connection)
+                    .await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        }
+        .await;
+        match reset {
+            Ok(()) => {
+                self.apply_and_verify_parameterized(connection, persistence)
+                    .await
+            }
+            Err(error) if is_insufficient_privilege(&error) => {
+                self.reset_with_discard_all_and_apply(connection, persistence)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn reset_with_discard_all_and_apply(
+        &self,
+        connection: &mut PgConnection,
+        persistence: StatementPersistence,
+    ) -> Result<(), sqlx::Error> {
+        // Hardened databases may revoke EXECUTE on pg_advisory_unlock_all();
+        // native DISCARD ALL releases advisory locks internally without SQL EXECUTE.
+        let sql = self.sql();
+        connection.clear_cached_statements().await?;
+        sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+        sqlx::raw_sql("DISCARD ALL")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+            .execute(&mut *connection)
+            .await?;
+        self.apply_and_verify_parameterized(connection, persistence)
+            .await
     }
 
     pub(crate) async fn verify_idle(
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), sqlx::Error> {
-        async {
-            if !self.settings.is_empty() {
-                // Reads alone cannot prove assignment authority for privileged
-                // extension settings. Reassign current values using native
-                // permission/check hooks; using declared values could hide drift.
-                // Complete the batch before verifying every policy value, since
-                // extension assignment hooks can affect other session settings.
-                sqlx::query(include_str!("profile/revalidate_settings.sql"))
-                    .bind(self.settings.keys().collect::<Vec<_>>())
-                    .execute(&mut *connection)
-                    .await?;
-            }
-            self.verify(connection).await
-        }
-        .await
-        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
-    }
-
-    pub(crate) async fn apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        // Function EXECUTE permissions are checked before a SELECT evaluates
-        // any rows. Switch natively first so both set_config execution and GUC
-        // assignment permissions belong to the effective role, even when the
-        // login can SET that role without inheriting its privileges.
-        let role = format!("SET ROLE {}", quote(&self.effective_role));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(role))
-            .execute(&mut *connection)
-            .await?;
-        let mut assignments: Vec<(&str, String)> = Vec::with_capacity(9 + self.settings.len());
-        assignments.push(("search_path", self.search_path.clone()));
-        for (key, value) in self.timeouts.as_pairs() {
-            assignments.push((key, format!("{value}ms")));
-        }
-        for (key, value) in [
-            ("default_transaction_isolation", "read committed"),
-            ("default_transaction_read_only", "off"),
-            ("default_transaction_deferrable", "off"),
-            ("row_security", "on"),
-        ] {
-            assignments.push((key, value.to_owned()));
-        }
-        for (key, value) in &self.settings {
-            assignments.push((key.as_str(), value.clone()));
-        }
-        let (names, values): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
-        sqlx::query(include_str!("profile/apply.sql"))
-            .bind(names)
-            .bind(values)
-            .execute(&mut *connection)
-            .await?;
-        self.verify(connection).await
+        self.fetch_single_observation(connection, &self.sql().verify_idle_sql)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 }
 

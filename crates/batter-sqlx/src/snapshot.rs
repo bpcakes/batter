@@ -1,9 +1,13 @@
 use crate::{
-    PgLease, PgTransactionError,
-    atomic::scope::{ScopeSavepoint, command, normalize},
+    PgLease, PgSessionProfile, PgTransactionError,
+    atomic::scope::{ScopeSavepoint, normalize, validate_and_follow},
 };
-use sqlx::{Executor, PgConnection, PgPool, Postgres};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, Row, postgres::PgRow};
 use std::{error::Error, fmt};
+
+const SNAPSHOT_VALIDATE_SQL: &str = "\
+SELECT pg_catalog.current_setting('transaction_isolation'), \
+pg_catalog.current_setting('transaction_read_only')";
 
 /// Owned read-only inspection on a single `REPEATABLE READ` snapshot, returning only after
 /// rollback is acknowledged. Use direct qualified catalog reads rather than cache helpers.
@@ -97,25 +101,31 @@ impl PgReadOnlySnapshot {
             ),
         };
         let setup = async {
-            normalize(lease.connection_mut()).await?;
             if let Some(profile) = profile {
-                profile.apply(lease.connection_mut()).await?;
+                profile.reset_and_apply_raw(lease.connection_mut()).await?;
+            } else {
+                normalize(lease.connection_mut()).await?;
             }
-            command(
-                lease.connection_mut(),
-                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            )
-            .await?;
-            if profile.is_none() {
-                command(
-                    lease.connection_mut(),
-                    "SET LOCAL search_path = pg_catalog, pg_temp",
-                )
-                .await?;
-            }
+            let guard = ScopeSavepoint::fresh();
             // No SELECT before the inspector: it may lock authoritative objects
             // before its first query establishes the snapshot.
-            ScopeSavepoint::begin(lease.connection_mut()).await
+            let begin_sql = if profile.is_none() {
+                format!(
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+                     SET LOCAL search_path = pg_catalog, pg_temp; \
+                     SAVEPOINT {}",
+                    guard.name()
+                )
+            } else {
+                format!(
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SAVEPOINT {}",
+                    guard.name()
+                )
+            };
+            sqlx::raw_sql(sqlx::AssertSqlSafe(begin_sql))
+                .execute(lease.connection_mut())
+                .await?;
+            Ok::<_, PgTransactionError>(guard)
         }
         .await;
         let guard = setup.map_err(PgSnapshotError::Transaction)?;
@@ -123,39 +133,31 @@ impl PgReadOnlySnapshot {
             connection: lease.connection_mut(),
         })
         .await;
+        let validate_sql = profile.map_or(SNAPSHOT_VALIDATE_SQL, PgSessionProfile::verify_sql);
         match result {
             Ok(value) => {
-                if let Some(profile) = profile {
-                    profile
-                        .verify(lease.connection_mut())
-                        .await
-                        .map_err(PgTransactionError::from)
-                        .map_err(PgSnapshotError::Transaction)?;
-                }
-                guard
-                    .release(lease.connection_mut())
-                    .await
-                    .map_err(PgSnapshotError::Transaction)?;
-                validate(lease.connection_mut())
-                    .await
-                    .map_err(PgSnapshotError::Transaction)?;
-                command(lease.connection_mut(), "ROLLBACK")
-                    .await
-                    .map_err(PgSnapshotError::Transaction)?;
+                let sql = format!(
+                    "{validate_sql}; RELEASE SAVEPOINT {}; ROLLBACK",
+                    guard.name()
+                );
+                validate_and_follow(lease.connection_mut(), sql, |row| {
+                    check_snapshot_row(row, profile)
+                })
+                .await
+                .map_err(PgSnapshotError::Transaction)?;
                 Ok(value)
             }
             Err(inspection) => {
                 // The private guard proves this is still the original boundary,
                 // including after an aborted statement. Bare ROLLBACK outside a
                 // transaction only emits a warning and cannot prove this.
-                let cleanup = async {
-                    guard.rollback(lease.connection_mut()).await?;
-                    if let Some(profile) = profile {
-                        profile.verify(lease.connection_mut()).await?;
-                    }
-                    validate(lease.connection_mut()).await?;
-                    command(lease.connection_mut(), "ROLLBACK").await
-                }
+                let sql = format!(
+                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}; {validate_sql}; ROLLBACK",
+                    sp = guard.name()
+                );
+                let cleanup = validate_and_follow(lease.connection_mut(), sql, |row| {
+                    check_snapshot_row(row, profile)
+                })
                 .await;
                 match cleanup {
                     Ok(()) => Err(PgSnapshotError::Inspection(inspection)),
@@ -169,13 +171,16 @@ impl PgReadOnlySnapshot {
     }
 }
 
-async fn validate(connection: &mut PgConnection) -> Result<(), PgTransactionError> {
-    let (isolation, read_only): (String, String) = sqlx::query_as(
-        "SELECT pg_catalog.current_setting('transaction_isolation'), \
-         pg_catalog.current_setting('transaction_read_only')",
-    )
-    .fetch_one(connection)
-    .await?;
+fn check_snapshot_row(
+    row: &PgRow,
+    profile: Option<&PgSessionProfile>,
+) -> Result<(), PgTransactionError> {
+    let (isolation, read_only) = if let Some(profile) = profile {
+        let (_, isolation, read_only) = profile.check_row(row)?;
+        (isolation, read_only)
+    } else {
+        (row.try_get(0)?, row.try_get(1)?)
+    };
     if isolation != "repeatable read" {
         return Err(PgTransactionError::TransactionIsolationChanged);
     }

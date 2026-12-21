@@ -80,3 +80,7 @@ name = "future_size"
 
 [[test]]
 name = "decision_read"
+
+[[bench]]
+name = "checkout_round_trips"
+harness = false

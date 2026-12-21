@@ -42,9 +42,7 @@ async fn idle_acquisition_statement_count_is_bounded_with_custom_settings() -> R
                         }
                     })
                     .await?;
-                    let expected = if setting_count == 0 { 1 } else { 2 };
-                    let mut connection =
-                        counted(expected, bounded(database.pool().acquire())).await??;
+                    let mut connection = counted(1, bounded(database.pool().acquire())).await??;
                     let reused: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                         .fetch_one(&mut *connection)
                         .await?;
@@ -86,7 +84,7 @@ async fn batched_profiles_preserve_large_declarations_and_statement_count() -> R
         for (name, value) in names.iter().zip(&values) {
             profile = profile.with_setting(name, value)?;
         }
-        counted(5, profile.reset_and_apply(&mut connection)).await?;
+        counted(2, profile.reset_and_apply(&mut connection)).await?;
         let actual: Vec<String> = sqlx::query_scalar(
             "SELECT current_setting(name) FROM unnest($1::text[]) \
              WITH ORDINALITY AS settings(name, position) ORDER BY position",
@@ -131,7 +129,9 @@ async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
                     .bind(style)
                     .execute(&mut *connection)
                     .await?;
-                let observed = sqlx::query(include_str!("../../src/profile/validation.sql"))
+                let observed = sqlx::query(include_str!("../../src/profile/apply_and_verify.sql"))
+                    .bind(Vec::<String>::new())
+                    .bind(Vec::<String>::new())
                     .bind(vec!["public"])
                     .bind(vec![
                         "statement_timeout",

@@ -42,17 +42,17 @@ fn bind_must_match_the_prepared_parameters_and_served_columns() {
     for (sql, oids, count, formats, refusal) in [
         (PARAMETERIZED, &[][..], 0, &[1][..], Some("08P01")),
         (PARAMETERIZED, &[INT8], 1, &[1], None),
-        (VALIDATION, &[], 2, &[1], Some("08P01")),
-        (VALIDATION, &[], 4, &[1], Some("08P01")),
-        (VALIDATION, &[], 3, &[1], None),
-        (VALIDATION, &[], 3, &[1; 10], None),
-        (VALIDATION, &[], 3, &[1; 2], Some("08P01")),
-        (VALIDATION, &[], 3, &[], Some("0A000")),
-        (VALIDATION, &[], 3, &[0], Some("0A000")),
+        (APPLY_AND_VERIFY, &[], 4, &[1], Some("08P01")),
+        (APPLY_AND_VERIFY, &[], 6, &[1], Some("08P01")),
+        (APPLY_AND_VERIFY, &[], 5, &[1], None),
+        (APPLY_AND_VERIFY, &[], 5, &[1; 10], None),
+        (APPLY_AND_VERIFY, &[], 5, &[1; 2], Some("08P01")),
+        (APPLY_AND_VERIFY, &[], 5, &[], Some("0A000")),
+        (APPLY_AND_VERIFY, &[], 5, &[0], Some("0A000")),
         (
-            VALIDATION,
+            APPLY_AND_VERIFY,
             &[],
-            3,
+            5,
             &[1, 1, 1, 1, 1, 0, 1, 1, 1, 1],
             Some("0A000"),
         ),
@@ -73,7 +73,7 @@ fn named_parse_preserves_an_occupied_statement_and_unnamed_parse_replaces_it() {
         let (mut peer, _) = Conversation::start(Script::Row(1));
         let describe = format!("S{name}\0");
         assert_eq!(
-            send(&mut peer, b'P', &parse(name, VALIDATION, &[])),
+            send(&mut peer, b'P', &parse(name, APPLY_AND_VERIFY, &[])),
             b"1\0\0\0\x04"
         );
         let original = send(&mut peer, b'D', describe.as_bytes());

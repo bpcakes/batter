@@ -17,6 +17,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::{sync::Arc, time::Duration};
 
 async fn check_fresh(database: &PgProfiledPool) -> Result {
+    let fresh_total = 7;
     let (result, queries) = record_queries(run_atomic_profiled_pool(database, async |scope| {
         scope
             .application(async |sql| {
@@ -35,7 +36,7 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
         "fresh run_atomic_profiled_pool",
         &queries,
         Expected {
-            total: 13,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -64,7 +65,7 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
         "fresh run_atomic_profiled_pool_with",
         &queries,
         Expected {
-            total: 13,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -94,7 +95,7 @@ async fn check_fresh(database: &PgProfiledPool) -> Result {
         "fresh run_atomic_profiled_pool_fail_fast_with",
         &queries,
         Expected {
-            total: 12,
+            total: fresh_total,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -130,7 +131,7 @@ async fn check_methods(database: &PgProfiledPool, kind: ProfileKind) -> Result {
         "fresh PgProfiledPool::run_atomic",
         &queries,
         Expected {
-            total: 13,
+            total: 7,
             resets: 1,
             applies: 1,
             revalidates: 0,
@@ -160,7 +161,7 @@ async fn check_methods(database: &PgProfiledPool, kind: ProfileKind) -> Result {
         "idle PgProfiledPool::run_atomic_in",
         &queries,
         Expected {
-            total: 9 + revalidates,
+            total: 6,
             resets: 0,
             applies: 0,
             revalidates,
@@ -254,7 +255,7 @@ async fn check_idle(database: &PgProfiledPool, kind: ProfileKind) -> Result {
         "idle run_atomic_profiled_pool",
         &queries,
         Expected {
-            total: 9 + revalidates,
+            total: 6,
             resets: 0,
             applies: 0,
             revalidates,

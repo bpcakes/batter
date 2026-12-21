@@ -57,9 +57,12 @@ impl PgProfiledPool {
         let on_acquire = Arc::clone(&profile);
         let on_release = Arc::clone(&profile);
         let pool = pool_options
+            // before_acquire runs verify_idle on every idle checkout, proving
+            // backend liveness without a separate pre-acquire Sync ping.
+            .test_before_acquire(false)
             .after_connect(move |connection, _| {
                 let profile = Arc::clone(&on_connect);
-                Box::pin(async move { profile.reset_and_apply(connection).await })
+                Box::pin(async move { profile.reset_and_apply_for_connect(connection).await })
             })
             .before_acquire(move |connection, _| {
                 let profile = Arc::clone(&on_acquire);
@@ -182,7 +185,7 @@ impl PgProfiledPool {
 
     /// Native access under the declared profile; raw SQL can mutate the current session until
     /// acquisition/idle normalization. Unprofiled `&PgPool` runners (`run_atomic*`, [`crate::PgReadOnlySnapshot::inspect`],
-    /// [`crate::low_level::PgAtomicTransaction::begin`]) run `DISCARD ALL` and strip the profile; prefer this type's `run_atomic*` methods or `inspect_profiled`.
+    /// [`crate::low_level::PgAtomicTransaction::begin`]) reset the session and strip the profile; prefer this type's `run_atomic*` methods or `inspect_profiled`.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
@@ -190,6 +193,10 @@ impl PgProfiledPool {
     /// Immutable declared policy, shared with profiled owned scopes.
     pub fn profile(&self) -> &PgSessionProfile {
         &self.profile
+    }
+
+    pub(crate) fn profile_arc(&self) -> Arc<PgSessionProfile> {
+        Arc::clone(&self.profile)
     }
 }
 
