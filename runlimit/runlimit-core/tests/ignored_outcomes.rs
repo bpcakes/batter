@@ -28,3 +28,31 @@ question_mark_alone_warns! {
     attempt_completion: AttemptCompletionResult,
     staged_attempt_completion: StagedAttemptCompletion,
 }
+
+#[test]
+fn discarded_decision_accessors_warn() {
+    #[expect(unused_must_use, reason = "losing the attribute breaks this build")]
+    fn ignored_decision_permits(outcome: Result<Decision, Infallible>) -> Result<(), Infallible> {
+        outcome?.permits_request();
+        Ok(())
+    }
+    #[expect(unused_must_use, reason = "losing the attribute breaks this build")]
+    fn ignored_decision_view(outcome: Result<Decision, Infallible>) -> Result<(), Infallible> {
+        outcome?.view();
+        Ok(())
+    }
+    #[expect(unused_must_use, reason = "losing the attribute breaks this build")]
+    fn ignored_batch_permits(outcome: Result<BatchDecision, Infallible>) -> Result<(), Infallible> {
+        outcome?.permits_request();
+        Ok(())
+    }
+    #[expect(unused_must_use, reason = "losing the attribute breaks this build")]
+    fn ignored_batch_view(outcome: Result<BatchDecision, Infallible>) -> Result<(), Infallible> {
+        outcome?.view();
+        Ok(())
+    }
+    let _: fn(Result<Decision, Infallible>) -> Result<(), Infallible> = ignored_decision_permits;
+    let _: fn(Result<Decision, Infallible>) -> Result<(), Infallible> = ignored_decision_view;
+    let _: fn(Result<BatchDecision, Infallible>) -> Result<(), Infallible> = ignored_batch_permits;
+    let _: fn(Result<BatchDecision, Infallible>) -> Result<(), Infallible> = ignored_batch_view;
+}

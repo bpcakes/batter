@@ -172,6 +172,7 @@ impl<C: Clock> GcraStore<C> {
     }
 
     /// Evaluates a nonempty atomic batch of GCRA checks, consuming quota only if all pass.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     ///

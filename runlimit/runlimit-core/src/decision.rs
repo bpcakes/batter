@@ -315,7 +315,8 @@ enum Outcome {
 
 /// Outcome of evaluating one check: allowed ([`Allowance`]), enforced denial ([`Denial`]),
 /// or shadow quota denial ([`QuotaDenial`], which permits without consuming). Use
-/// [`Decision::permits_request`], [`Decision::admit`], or [`Decision::view`] to inspect.
+/// [`Decision::permits_request`], [`Decision::admit`], or [`Decision::view`] to inspect;
+/// discarding the result with `?` alone emits `unused_must_use`:
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -356,6 +357,7 @@ impl Decision {
     }
 
     /// Returns a read-only view that discriminates every valid outcome.
+    #[must_use = "inspect the decision view before allowing the request to proceed"]
     pub const fn view(&self) -> DecisionView {
         match self.outcome {
             Outcome::Admitted(admitted) => match admitted.view() {
@@ -368,6 +370,7 @@ impl Decision {
 
     /// Returns `true` if the request may proceed (allowed or shadow-denied), and `false` for
     /// enforced denials; see [`Decision::admit`] and [`Decision::view`] for details.
+    #[must_use = "branch on the result before allowing the request to proceed"]
     pub const fn permits_request(&self) -> bool {
         matches!(self.outcome, Outcome::Admitted(_))
     }
@@ -522,6 +525,7 @@ impl BatchDecision {
     }
 
     /// Returns a read-only view that discriminates every valid outcome.
+    #[must_use = "inspect the batch decision view before allowing the request to proceed"]
     pub fn view(&self) -> BatchDecisionView<'_> {
         match &self.outcome {
             BatchOutcome::Allowed(allowances) => BatchDecisionView::Allowed { allowances },
@@ -548,6 +552,7 @@ impl BatchDecision {
 
     /// Returns `true` for allowed and shadow-denied batches, and `false` for enforced denials.
     /// Match [`BatchDecision::view`] to distinguish allowed from shadow-denied batches.
+    #[must_use = "branch on the result before allowing the request to proceed"]
     pub const fn permits_request(&self) -> bool {
         !matches!(self.outcome, BatchOutcome::Denied { .. })
     }

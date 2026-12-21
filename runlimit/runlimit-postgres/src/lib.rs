@@ -101,6 +101,7 @@ impl PostgresLimiter {
     }
 
     /// Atomically checks and consumes every quota in nonempty `checks`, preserving input order.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     ///

@@ -183,6 +183,7 @@ impl<C: Clock> MemoryStore<C> {
     }
 
     /// Evaluates a nonempty atomic batch, consuming quota only if all checks are allowed.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     ///

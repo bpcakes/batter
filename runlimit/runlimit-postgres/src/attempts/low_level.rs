@@ -9,7 +9,7 @@ use crate::transaction::{fetch_all_on_caller_pinned, fetch_optional_on_caller_pi
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
 /// Locks and fences a live reservation before application writes; hold the same
-/// transaction through [`finish_in`] and commit, rolling back on any error.
+/// transaction through [`finish_in`] and commit, rolling back on `Stale` or any error.
 ///
 /// # Errors
 ///

@@ -24,6 +24,7 @@ pub trait Limiter: Send + Sync {
 
     /// Atomically evaluates a nonempty batch (rejects empty with [`crate::BatchError::EmptyBatch`]);
     /// consumes quota only if all pass and only once the returned future is polled.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     fn check_all(
         &self,
         checks: &[Check<'_, Self::Policy>],

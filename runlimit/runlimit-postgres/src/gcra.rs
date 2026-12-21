@@ -79,6 +79,7 @@ impl PostgresGcraLimiter {
 
     /// Atomically consumes a validated nonempty batch in input order; shadow-denied batches
     /// consume nothing. Rejects mixed modes and duplicate keys before acquiring a connection.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
