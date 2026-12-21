@@ -1,0 +1,36 @@
+name: Set up Lean 4.24.0
+description: Restore or download the pinned Linux toolchain for a Lean proof
+inputs:
+  toolchain:
+    description: Path to the proof's lean-toolchain file
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache Lean 4.24.0 toolchain
+      id: lean-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/lean-4.24.0-linux
+        key: ${{ runner.os }}-${{ runner.arch }}-lean-${{ hashFiles(inputs.toolchain) }}
+
+    - name: Download checksum-verified Lean 4.24.0 toolchain
+      if: steps.lean-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl --fail --silent --show-error --location --retry 3 \
+          -o lean-4.24.0-linux.tar.zst \
+          https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst
+        echo 'b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  lean-4.24.0-linux.tar.zst' | sha256sum --check
+        tar --zstd -xf lean-4.24.0-linux.tar.zst
+        rm -f lean-4.24.0-linux.tar.zst
+
+    - name: Check the toolchain pin
+      shell: bash
+      env:
+        PIN: ${{ inputs.toolchain }}
+      run: |
+        version=$("$RUNNER_TEMP/lean-4.24.0-linux/bin/lean" --short-version)
+        test "$(cat "$PIN")" = "leanprover/lean4:v$version"
+        echo "$RUNNER_TEMP/lean-4.24.0-linux/bin" >> "$GITHUB_PATH"

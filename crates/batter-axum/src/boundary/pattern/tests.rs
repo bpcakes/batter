@@ -1,4 +1,4 @@
-use super::{Index, Segment, SharedPath, parse, shared_path};
+use super::{Index, Segment, SharedPath, parse};
 use axum::{
     Router,
     body::Body,
@@ -6,6 +6,10 @@ use axum::{
     routing::any,
 };
 use tower::ServiceExt;
+
+fn shared_path(first: &str, second: &str) -> SharedPath {
+    super::shared_path(parse(first).as_deref(), parse(second).as_deref())
+}
 
 fn literal(bytes: &str) -> Segment {
     Segment::Literal(bytes.as_bytes().to_vec())
@@ -298,4 +302,32 @@ fn deep_static_patterns_match_and_drop_on_a_small_stack() {
         drop(index);
     });
     probe.unwrap().join().unwrap();
+}
+
+#[test]
+fn literal_screen_preserves_exact_witnesses_and_unknowns() {
+    let extra = [
+        "/api/v1/a/details",
+        "/api/v1/b/details",
+        "/api/v1/{id}/details",
+        "/api/v1/{*tail}",
+        "/api/v1/東京/details",
+        "/api/v1/{{braces}}",
+        "/api/v1/{id}.json",
+        "invalid",
+    ];
+    let patterns = PATTERNS.iter().chain(&extra);
+    for first in patterns.clone() {
+        for second in patterns.clone() {
+            let expected = match (parse(first), parse(second)) {
+                (Some(a), Some(b)) => match super::witness(&a, &b).map(String::from_utf8) {
+                    None => SharedPath::Disjoint,
+                    Some(Ok(path)) => SharedPath::Witness(path),
+                    Some(Err(_)) => SharedPath::Unanalyzed,
+                },
+                _ => SharedPath::Unanalyzed,
+            };
+            assert_eq!(shared_path(first, second), expected, "{first} {second}");
+        }
+    }
 }

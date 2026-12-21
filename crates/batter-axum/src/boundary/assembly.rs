@@ -46,13 +46,14 @@ impl Assembling {
         }
     }
 
-    fn all_patterns(&self) -> Vec<String> {
-        self.declared
-            .iter()
-            .flat_map(|declared| &declared.patterns)
-            .chain(&self.patterns)
-            .cloned()
-            .collect()
+    fn inventory(&self) -> inventory::Group<'_> {
+        inventory::Group::new(
+            self.name,
+            &self.patterns,
+            self.declared
+                .iter()
+                .map(|router| router.patterns.as_slice()),
+        )
     }
 
     fn install(self, admitted: &mut Vec<Admitted>) -> Router {
@@ -150,35 +151,16 @@ async fn validate(
             }
         }
     }
-    let patterns: Vec<Vec<String>> = groups.iter().map(Assembling::all_patterns).collect();
-    let inventories: Vec<(&'static str, &[String])> = groups
-        .iter()
-        .zip(&patterns)
-        .map(|(group, patterns)| (group.name, patterns.as_slice()))
-        .collect();
+    let inventories: Vec<_> = groups.iter().map(Assembling::inventory).collect();
     if let Some((first, second)) = inventory::overlapping_groups(&inventories).await {
         return Err(BoundaryAssemblyError::OverlappingGroupPaths { first, second });
     }
-    for group in groups {
-        if declared_overlap(group).await {
+    for group in &inventories {
+        if group.declared_overlap().await {
             return Err(BoundaryAssemblyError::OverlappingRouteInventory { group: group.name });
         }
     }
     Ok(())
-}
-
-async fn declared_overlap(group: &Assembling) -> bool {
-    for (index, declared) in group.declared.iter().enumerate() {
-        if inventory::share_path(&declared.patterns, &group.patterns).await {
-            return true;
-        }
-        for other in &group.declared[index + 1..] {
-            if inventory::share_path(&declared.patterns, &other.patterns).await {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[cfg(all(test, not(debug_assertions)))]
