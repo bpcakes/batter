@@ -180,3 +180,6 @@ async fn declared_overlap(group: &Assembling) -> bool {
     }
     false
 }
+
+#[cfg(all(test, not(debug_assertions)))]
+mod benchmark;
