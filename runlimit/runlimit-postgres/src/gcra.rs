@@ -62,7 +62,8 @@ impl PostgresGcraLimiter {
         self.base.migrate(BundledHistory::Gcra).await
     }
 
-    /// Checks and consumes one GCRA quota; denials consume nothing.
+    /// Checks and consumes one GCRA quota. A denial is `Ok` and consumes nothing; enforce the
+    /// [`Decision`].
     ///
     /// # Errors
     /// If the configured [`crate::PostgresAdmissionLimit`] is full, the check returns
@@ -78,6 +79,7 @@ impl PostgresGcraLimiter {
 
     /// Atomically consumes a validated nonempty batch in input order; shadow-denied batches
     /// consume nothing. Rejects mixed modes and duplicate keys before acquiring a connection.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
