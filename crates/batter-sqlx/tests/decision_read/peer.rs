@@ -153,6 +153,10 @@ impl Peer {
     }
 
     pub fn database(&self) -> PgProfiledPool {
+        self.database_with_max(1)
+    }
+
+    pub fn database_with_max(&self, max_connections: u32) -> PgProfiledPool {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .hostaddr(self.address.ip())
@@ -168,7 +172,7 @@ impl Peer {
         )
         .unwrap();
         let pool = PgPoolOptions::new()
-            .max_connections(1)
+            .max_connections(max_connections)
             .min_connections(0)
             .acquire_timeout(OBSERVE);
         batter_sqlx::low_level::connect_profiled_pool_lazy(options, profile, pool).unwrap()

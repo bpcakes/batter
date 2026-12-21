@@ -5,33 +5,13 @@ use sqlx::types::Uuid;
 
 pub const JOB_LIST_PAGE_LIMIT_MAX: i64 = 1_000;
 
-/// Explicit visibility for job, event, log, enqueue-intent, and metrics reads.
-///
-/// This selects rows, not authorization. Applications must authorize the chosen
-/// scope, especially `Admin`, before calling a read API. It grants no mutation
-/// or cancellation permission.
+/// Explicit visibility scope for job, event, log, enqueue-intent, and metrics reads.
+/// Selects rows only and grants no authorization; callers must authorize `Admin` access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobReadScope {
     Global,
     Organization(Uuid),
     Admin,
-}
-
-impl JobReadScope {
-    pub(in crate::jobs) const fn from_legacy(organization_id: Option<Uuid>) -> Self {
-        match organization_id {
-            Some(organization_id) => Self::Organization(organization_id),
-            None => Self::Admin,
-        }
-    }
-
-    pub(in crate::jobs) const fn visibility_predicate(self) -> (bool, Option<Uuid>) {
-        match self {
-            Self::Global => (false, None),
-            Self::Organization(organization_id) => (false, Some(organization_id)),
-            Self::Admin => (true, None),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

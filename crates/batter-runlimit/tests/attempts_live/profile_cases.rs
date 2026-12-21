@@ -1,4 +1,56 @@
 use super::*;
+use runlimit_postgres::{CheckError, PostgresAdmissionLimit, PostgresConfig};
+use std::{
+    future::{Future, ready},
+    task::{Context, Waker},
+};
+
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn shared_limit_caps_reservations_but_leaves_verification_and_completion_free() {
+    let f = ProfileFixture::new().await;
+    let limit = PostgresAdmissionLimit::new(1).unwrap();
+    let runner = AttemptRunner::new(f.base.database.clone())
+        .unwrap()
+        .with_admission_limit(limit.clone())
+        .with_config(PostgresConfig::new());
+    let competitor = PostgresAttemptLimiter::new(
+        f.database.pool().clone(),
+        PostgresSchema::new(f.database.profile().schema()).unwrap(),
+    )
+    .with_admission_limit(limit);
+
+    // Hold the competitor's only connection so its first poll pins the permit across completion.
+    let held = f.database.pool().acquire().await.unwrap();
+    let mut waiting = Box::pin(competitor.admit(f.subject("waiting")));
+    let output = runner
+        .run(
+            &context(3000),
+            f.base.subject(),
+            |_| {
+                assert!(
+                    waiting
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                ready(Ok::<_, Infallible>(()))
+            },
+            async |_, ()| Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.completion().outcome(), AttemptOutcome::Success);
+
+    let error = failure_before_verification(&runner, &context(3000), f.base.subject()).await;
+    assert!(matches!(
+        error,
+        AttemptError::Admission(CheckError::Overloaded)
+    ));
+    drop(waiting);
+    drop(held);
+    f.close().await;
+}
 
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
@@ -77,24 +129,9 @@ async fn missing_authoritative_attempts_never_falls_back_to_public() {
         .execute(f.migration.pool())
         .await
         .unwrap();
-    let calls = AtomicUsize::new(0);
-    let result = f
-        .runner()
-        .run(
-            &context(3000),
-            f.subject("missing"),
-            |_| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(())
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
-    assert!(matches!(result, Err(AttemptError::Admission(_))));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let error =
+        failure_before_verification(&f.runner(), &context(3000), f.subject("missing")).await;
+    assert!(matches!(error, AttemptError::Admission(_)));
     assert!(f.events().await.is_empty());
     f.close().await;
 }
@@ -152,24 +189,10 @@ async fn wrong_login_profile_prevents_both_factories() {
             .acquire_timeout(Duration::from_millis(100)),
     )
     .unwrap();
-    let calls = AtomicUsize::new(0);
-    let result = AttemptRunner::new(database.clone())
-        .unwrap()
-        .run(
-            &context(1000),
-            f.subject("wrong-login"),
-            |_| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(())
-            },
-            async |_, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
-            },
-        )
-        .await;
-    assert!(matches!(result, Err(AttemptError::Admission(_))));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let runner = AttemptRunner::new(database.clone()).unwrap();
+    let error =
+        failure_before_verification(&runner, &context(1000), f.subject("wrong-login")).await;
+    assert!(matches!(error, AttemptError::Admission(_)));
     assert!(f.events().await.is_empty());
     database.pool().close().await;
     f.close().await;

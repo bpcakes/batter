@@ -1,32 +1,20 @@
-use crate::PgSessionProfile;
+use crate::{
+    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeRolledBack,
+    PgSessionProfile,
+    atomic_context::{retain, retain_with_fallback},
+    atomic_policy::{RollbackSlot, fail_fast_profiled_pool, with_profiled_pool},
+    atomic_runner::atomic_profiled_pool,
+};
+use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
     ConnectOptions, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::sync::Arc;
 
-/// A pool with one immutable declared session profile and mandatory reset hooks.
-/// No arbitrary-pool constructor or replaceable setup callback is supported.
-///
-/// The endpoint must keep each SQLx connection on one PostgreSQL backend
-/// session for its lifetime. Use a direct connection or session pooling.
-/// With transaction or statement pooling, setup, verification and subsequent
-/// work can run on different backends. Pool hooks cannot establish affinity.
-///
-/// All three hooks are owned here. A session is reset and verified when it
-/// connects and again before idle admission, which also covers native
-/// `try_acquire`/`try_begin` paths that skip acquisition hooks; acquisition
-/// verifies that idle evidence and current permission to assume the effective
-/// role instead of repeating the reset. Declared custom settings also undergo a
-/// native assignment check with their current values before policy verification.
-/// A failed check discards the session.
-///
-/// Profiles describe session policy, not endpoint identity or permanent grants.
-/// Native SQL remains an escape hatch, not a sandbox or atomic outcome guarantee.
-/// Use the same owner's [`Self::profile`] for profiled owned transactions.
-///
-/// Construct with [`crate::pool_in`] to publish pool closure before access.
-/// Standalone native ownership is explicit in [`crate::low_level`].
+/// Pool enforcing an immutable `PgSessionProfile` across connect, idle-release, and acquire
+/// hooks. Requires direct connections or session pooling (not transaction/statement pooling).
+/// Atomic runners return only confirmed commits to these hooks. Failed cleanup closes the session.
 #[derive(Clone)]
 pub struct PgProfiledPool {
     pool: PgPool,
@@ -69,9 +57,12 @@ impl PgProfiledPool {
         let on_acquire = Arc::clone(&profile);
         let on_release = Arc::clone(&profile);
         let pool = pool_options
+            // before_acquire runs verify_idle on every idle checkout, proving
+            // backend liveness without a separate pre-acquire Sync ping.
+            .test_before_acquire(false)
             .after_connect(move |connection, _| {
                 let profile = Arc::clone(&on_connect);
-                Box::pin(async move { profile.reset_and_apply(connection).await })
+                Box::pin(async move { profile.reset_and_apply_for_connect(connection).await })
             })
             .before_acquire(move |connection, _| {
                 let profile = Arc::clone(&on_acquire);
@@ -90,8 +81,111 @@ impl PgProfiledPool {
         Ok(Self { pool, profile })
     }
 
-    /// Native access under the declared profile. Raw SQL can change its current
-    /// session; normalization occurs before subsequent acquisition/idle reuse.
+    /// Run an atomic workflow preserving this pool's [`PgSessionProfile`] without repeating
+    /// fresh-connection resets; prefer [`Self::run_atomic_in`] for cooperative budgets.
+    /// Outputs release only after `COMMIT`; dropping or panicking retires the connection.
+    pub async fn run_atomic<T, E>(
+        &self,
+        work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+    ) -> Result<T, PgAtomicError<T, E>> {
+        Box::pin(atomic_profiled_pool(self, work)).await
+    }
+
+    /// Run an atomic workflow under `context` preserving this pool's [`PgSessionProfile`]
+    /// without repeating fresh-connection resets; retains acknowledged outcomes on interruption.
+    ///
+    /// ```no_run
+    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
+    /// # context: &batter_core::operation::OperationContext) {
+    /// let _ = database.run_atomic_in(context, "audit.append", async |scope| {
+    ///     scope.application(async |sql| {
+    ///         sqlx::query("SELECT 1").execute(sql.executor()).await
+    ///     }).await
+    /// }).await;
+    /// # }
+    /// ```
+    pub async fn run_atomic_in<T, E>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+    ) -> Result<T, OperationError<PgAtomicError<T, E>>> {
+        Box::pin(retain(context, operation, || {
+            atomic_profiled_pool(self, work)
+        }))
+        .await
+    }
+
+    /// Policy-bound counterpart of [`Self::run_atomic`] mapping outcomes through
+    /// [`PgFailurePolicy`]; prefer [`Self::run_atomic_with_in`] for cooperative budgets.
+    pub async fn run_atomic_with<T, P: PgFailurePolicy<T>>(
+        &self,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, P::Error> {
+        Box::pin(with_profiled_pool(self, policy, work)).await
+    }
+
+    /// Policy-bound counterpart of [`Self::run_atomic_in`] within `context`'s budget,
+    /// preserving this pool's [`PgSessionProfile`] and mapping outcomes via [`PgFailurePolicy`].
+    pub async fn run_atomic_with_in<T, P: PgFailurePolicy<T>>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, OperationError<P::Error>> {
+        Box::pin(retain(context, operation, || {
+            with_profiled_pool(self, policy, work)
+        }))
+        .await
+    }
+
+    /// Fail-fast counterpart of [`Self::run_atomic_with`], rolling back the transaction on
+    /// scope rejection; prefer [`Self::run_atomic_fail_fast_with_in`] for cooperative budgets.
+    pub async fn run_atomic_fail_fast_with<T, P: PgFailurePolicy<T>>(
+        &self,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, P::Error>
+    where
+        P::Error: From<PgScopeRolledBack>,
+    {
+        Box::pin(fail_fast_profiled_pool(
+            self,
+            policy,
+            work,
+            RollbackSlot::default(),
+        ))
+        .await
+    }
+
+    /// Fail-fast counterpart of [`Self::run_atomic_with_in`] within `context`'s budget;
+    /// preserves acknowledged rollback on rejection, while interruption never proves rollback.
+    pub async fn run_atomic_fail_fast_with_in<T, P: PgFailurePolicy<T>>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        policy: &P,
+        work: impl AsyncFnOnce(PgPolicyScope<'_, T, P>) -> Result<T, P::Error>,
+    ) -> Result<T, OperationError<P::Error>>
+    where
+        P::Error: From<PgScopeRolledBack>,
+    {
+        let rollback = RollbackSlot::default();
+        let retained = rollback.clone();
+        Box::pin(retain_with_fallback(
+            context,
+            operation,
+            || fail_fast_profiled_pool(self, policy, work, retained),
+            || rollback.get().map(|confirmed| Err(confirmed.into())),
+        ))
+        .await
+    }
+
+    /// Native access under the declared profile; raw SQL can mutate the current session until
+    /// acquisition/idle normalization. Unprofiled `&PgPool` runners (`run_atomic*`, [`crate::PgReadOnlySnapshot::inspect`],
+    /// [`crate::low_level::PgAtomicTransaction::begin`]) reset the session and strip the profile; prefer this type's `run_atomic*` methods or `inspect_profiled`.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
@@ -99,6 +193,10 @@ impl PgProfiledPool {
     /// Immutable declared policy, shared with profiled owned scopes.
     pub fn profile(&self) -> &PgSessionProfile {
         &self.profile
+    }
+
+    pub(crate) fn profile_arc(&self) -> Arc<PgSessionProfile> {
+        Arc::clone(&self.profile)
     }
 }
 

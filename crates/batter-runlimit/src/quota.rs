@@ -6,10 +6,10 @@ use observation::CheckObservation;
 
 use batter_core::operation::{Interruption, OperationContext, OperationError};
 use runlimit_core::{
-    Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Denial, Limiter,
+    Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Delay, Denial, Limiter,
     QuotaDenial, RateLimitPolicy,
 };
-use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 
 type NativeCheck<'a, E> = Pin<Box<dyn Future<Output = Result<BatchDecision, E>> + Send + 'a>>;
 type AdmittedWork<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -70,10 +70,7 @@ impl<'a, P: RateLimitPolicy> Checks<'a, P> {
     }
 }
 
-/// Progress known when quota admission was interrupted.
-///
-/// In-flight does not prove that local or remote work still runs after the
-/// check future was dropped; consumption remains unknown.
+/// Progress observed when quota admission was interrupted; consumption remains unknown.
 ///
 /// ```
 /// use batter_runlimit::{InterruptedCheck, RunResult};
@@ -92,10 +89,7 @@ pub enum InterruptedCheck {
     InFlight,
 }
 
-/// A native batch already restricted to consumed allowances.
-///
-/// Runlimit's `Allowance` type makes denied members unrepresentable. The
-/// values remain in caller-supplied check order.
+/// Native batch of consumed `Allowance` values in caller-supplied check order.
 #[derive(Debug)]
 pub struct AllowedBatch(Vec<Allowance>);
 
@@ -136,17 +130,54 @@ pub enum Admission {
 }
 
 /// A quota grant is kept separate from the outcome of the admitted application work.
+/// Storage-capacity exhaustion is a separate variant from quota rejection so callers cannot
+/// silently treat backend capacity limits as tenant rate limits.
+///
+/// ```compile_fail,E0004
+/// use batter_runlimit::RunResult;
+///
+/// fn must_handle_storage_capacity<T, E, B>(result: RunResult<T, E, B>) {
+///     match result {
+///         RunResult::Admitted { .. }
+///         | RunResult::Rejected { .. }
+///         | RunResult::Backend { .. }
+///         | RunResult::Interrupted { .. } => {}
+///     }
+/// }
+/// ```
+///
+/// ```
+/// use batter_runlimit::RunResult;
+///
+/// fn handles_storage_capacity<T, E, B>(result: RunResult<T, E, B>) {
+///     match result {
+///         RunResult::Admitted { .. }
+///         | RunResult::Rejected { .. }
+///         | RunResult::StorageCapacity { .. }
+///         | RunResult::Backend { .. }
+///         | RunResult::Interrupted { .. } => {}
+///     }
+/// }
+/// ```
 #[must_use]
-#[derive(Debug)]
 pub enum RunResult<T, E, B> {
-    /// An enforced native decision prevented factory invocation.
+    /// An enforced quota denial prevented factory invocation.
     Rejected {
         /// Index of the denied check in the original batch.
         index: usize,
         /// Validated number of checks in the evaluated batch.
         batch_size: NonZeroUsize,
-        /// Native denial details, including any retry lower bound.
-        denial: Denial,
+        /// Native quota denial details, including any retry lower bound.
+        denial: QuotaDenial,
+    },
+    /// Bounded storage could not allocate state; prevents factory invocation even under `QuotaMode::Shadow`.
+    StorageCapacity {
+        /// Index of the check that hit storage capacity in the original batch.
+        index: usize,
+        /// Validated number of checks in the evaluated batch.
+        batch_size: NonZeroUsize,
+        /// Delay until the backend's earliest known expiry, when known.
+        retry_after: Option<Delay>,
     },
     /// Native failure prevented work; no automatic retry follows.
     Backend {
@@ -169,6 +200,58 @@ pub enum RunResult<T, E, B> {
         /// Work result under the same parent budget, preserving concrete errors.
         work: Result<T, OperationError<E>>,
     },
+}
+
+impl<T, E, B> fmt::Debug for RunResult<T, E, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected {
+                index,
+                batch_size,
+                denial,
+            } => f
+                .debug_struct("RunResult::Rejected")
+                .field("index", index)
+                .field("batch_size", batch_size)
+                .field("denial", denial)
+                .finish(),
+            Self::StorageCapacity {
+                index,
+                batch_size,
+                retry_after,
+            } => f
+                .debug_struct("RunResult::StorageCapacity")
+                .field("index", index)
+                .field("batch_size", batch_size)
+                .field("retry_after", retry_after)
+                .finish(),
+            Self::Backend { consumption, .. } => f
+                .debug_struct("RunResult::Backend")
+                .field("consumption", consumption)
+                .finish_non_exhaustive(),
+            Self::Interrupted { reason, check } => f
+                .debug_struct("RunResult::Interrupted")
+                .field("reason", reason)
+                .field("check", check)
+                .finish(),
+            Self::Admitted { admission, work } => {
+                let outcome = match work {
+                    Ok(_) => "Ok(..)",
+                    Err(OperationError::Failed(_)) => "Err(Failed(..))",
+                    Err(OperationError::Interrupted(Interruption::Cancelled)) => {
+                        "Err(Interrupted(Cancelled))"
+                    }
+                    Err(OperationError::Interrupted(Interruption::DeadlineExceeded)) => {
+                        "Err(Interrupted(DeadlineExceeded))"
+                    }
+                };
+                f.debug_struct("RunResult::Admitted")
+                    .field("admission", admission)
+                    .field("work", &outcome)
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Shared native limiter whose execution path owns admission before work.
@@ -196,24 +279,8 @@ where
         }
     }
 
-    /// One native atomic admission; the same parent budget then bounds work.
-    ///
-    /// Constructing the returned future does not call the native limiter. Once
-    /// polled, the native check may take effect before yielding. No automatic
-    /// retries, spawned work, refundable grant, or streaming lifetime.
-    ///
-    /// The native check and the admitted work future are each heap-allocated
-    /// once, when they start, so this future stays small and its type shallow
-    /// inside handlers and tasks that compose further adapters. The work future
-    /// must therefore be `Send`, as handler and spawned-task futures already are.
-    ///
-    /// Migration: `Quota::run` accepted non-`Send` work futures in 0.0.1.
-    /// Generic wrappers now need `Fut: Future<Output = Result<T, E>> + Send`.
-    /// Replace thread-local captures held by the future with owned `Send` data
-    /// or, for shared `Send + Sync` data, `Arc`. The factory itself need not be
-    /// `Send`; it may extract owned data before returning its future.
-    ///
-    /// A future retaining `Rc` is rejected:
+    /// Perform one atomic quota admission and run the returned `Send` work future under the
+    /// parent budget. Lazy until polled; never retries, refunds quota, or spawns detached work.
     ///
     /// ```compile_fail
     /// # use batter_core::operation::OperationContext;
@@ -227,8 +294,6 @@ where
     /// }).await;
     /// # }
     /// ```
-    ///
-    /// Use `Arc` when shared ownership is needed:
     ///
     /// ```no_run
     /// # use batter_core::operation::OperationContext;
@@ -290,12 +355,23 @@ where
                     BatchDecisionView::Denied {
                         index,
                         batch_size,
-                        denial,
+                        denial: Denial::QuotaExceeded(denial),
                     } => {
                         return RunResult::Rejected {
                             index,
                             batch_size,
                             denial,
+                        };
+                    }
+                    BatchDecisionView::Denied {
+                        index,
+                        batch_size,
+                        denial: Denial::StorageCapacity { retry_after },
+                    } => {
+                        return RunResult::StorageCapacity {
+                            index,
+                            batch_size,
+                            retry_after,
                         };
                     }
                     BatchDecisionView::Allowed { allowances } => Admission::Allowed {

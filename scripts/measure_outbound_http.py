@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = r'''
-use batter_outbound_http::{Body, Client, ConnectTimeout, Exchange, Origin, ResponseLimit};
+use batter_outbound_http::{Client, ConnectTimeout, Exchange, Origin, ResponseLimit, low_level};
 use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, time::Instant};
 #[path = "@BUFFER@"]
@@ -65,10 +65,13 @@ async fn connections() {
         ConnectTimeout::new(Duration::from_secs(2)).unwrap()).unwrap();
     let start = Instant::now();
     for _ in 0..500 {
-        let result = client.request(http::Method::GET, []).prepare().unwrap()
-            .send(Instant::now() + Duration::from_secs(3), ResponseLimit::new(4).unwrap()).await;
+        let result = low_level::send(
+            client.request(http::Method::GET, []).prepare().unwrap(),
+            Instant::now() + Duration::from_secs(3),
+            ResponseLimit::new(4).unwrap(),
+        ).await;
         match result {
-            Exchange::Responded(response) => assert!(matches!(response.body(), Body::Complete(body) if body.as_ref() == b"four")),
+            Exchange::Responded(response) => assert_eq!(response.body().as_ref(), b"four"),
             other => panic!("unexpected outcome: {}", other.label()),
         }
     }
@@ -103,8 +106,11 @@ async fn dns_queue() {
     });
     ready.await.unwrap();
     let start = Instant::now();
-    let result = client.request(http::Method::GET, []).prepare().unwrap()
-        .send(Instant::now()+Duration::from_secs(1), ResponseLimit::new(4).unwrap()).await;
+    let result = low_level::send(
+        client.request(http::Method::GET, []).prepare().unwrap(),
+        Instant::now() + Duration::from_secs(1),
+        ResponseLimit::new(4).unwrap(),
+    ).await;
     let elapsed = start.elapsed();
     release.send(()).unwrap();
     blocker.await.unwrap();

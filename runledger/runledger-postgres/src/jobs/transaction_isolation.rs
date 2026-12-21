@@ -89,15 +89,6 @@ pub(crate) async fn finish_owned_transaction<T>(
     }
 }
 
-pub(crate) async fn ensure_read_committed_tx<'tx, 'db>(
-    tx: &'tx mut DbTx<'db>,
-    operation: &'static str,
-    code: &'static str,
-    client_message: &'static str,
-) -> Result<ReadCommittedTx<'tx, 'db>> {
-    ensure_read_committed_executor(tx, operation, code, client_message).await
-}
-
 pub(crate) async fn ensure_read_committed_executor<'tx, T: PgTransactionalExecutor + ?Sized>(
     tx: &'tx mut T,
     operation: &'static str,

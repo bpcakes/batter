@@ -7,22 +7,21 @@ pub trait PgExecutor: Send {
     fn executor(&mut self) -> impl Executor<'_, Database = Postgres>;
 }
 
-/// Low-level borrow-scoped SQL on the exact connection owned by a [`crate::PgLease`].
-/// This is not a transaction API. Use [`crate::run_atomic`] for atomic work or
-/// [`crate::PgReadOnlySnapshot`] for coherent inspection. Raw transaction-control
-/// SQL is an escape hatch without typed completion or result-retention guarantees.
+/// Borrow-scoped raw SQL access on the connection owned by a [`crate::PgLease`].
+/// Not a transaction API: prefer [`crate::run_atomic`] or [`crate::PgReadOnlySnapshot`].
 ///
 /// ```compile_fail,E0614
 /// fn cannot_extract_connection(session: &mut batter_sqlx::PgSession<'_>) -> &mut sqlx::PgConnection {
 ///     &mut **session
 /// }
 /// ```
-/// No second manual transaction protocol is available from a session:
+///
 /// ```compile_fail,E0599
 /// async fn cannot_begin(session: &mut batter_sqlx::PgSession<'_>) {
 ///     session.begin().await;
 /// }
 /// ```
+///
 /// ```compile_fail,E0432
 /// use batter_sqlx::PgTransaction;
 /// ```
@@ -48,14 +47,23 @@ impl<'connection> PgSession<'connection> {
     }
 
     pub(crate) async fn prepare_pool_return(&mut self) -> Option<PoolReturnReady> {
-        // BEGIN can fail for an aborted transaction. Only the final acknowledged
-        // ROLLBACK authorizes pool return; failed/cancelled cleanup retires instead.
-        let _ = sqlx::raw_sql("BEGIN").execute(&mut *self.connection).await;
-        sqlx::raw_sql("ROLLBACK")
+        // One round trip settles idle and open-transaction sessions with no
+        // outside-transaction warning; only an aborted transaction (25P02)
+        // rejects BEGIN and needs a standalone ROLLBACK.
+        match sqlx::raw_sql("BEGIN; ROLLBACK")
             .execute(&mut *self.connection)
             .await
-            .ok()?;
-        Some(PoolReturnReady(()))
+        {
+            Ok(_) => Some(PoolReturnReady(())),
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("25P02") => {
+                sqlx::raw_sql("ROLLBACK")
+                    .execute(&mut *self.connection)
+                    .await
+                    .ok()?;
+                Some(PoolReturnReady(()))
+            }
+            Err(_) => None,
+        }
     }
 }
 

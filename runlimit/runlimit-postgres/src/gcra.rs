@@ -1,146 +1,73 @@
-use std::{fmt, future::Future, sync::Arc};
-
-use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Limiter, Observer, gcra};
+use runlimit_core::{BatchDecision, Check, Decision, GcraPolicy, Observer, gcra};
 use sqlx::{
-    PgPool, Row,
+    Row,
     migrate::Migrator,
     postgres::PgRow,
     types::chrono::{DateTime, Utc},
 };
 
 use crate::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
-    PostgresConfig, PostgresSchema,
+    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
+    maintenance::Maintenance,
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
     protocol::{
         CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD, capacity_shard, shard_admits_new_row,
     },
     statements::gcra as sql,
-    transaction::{self, BoundedConnection, CheckTransaction, ConnectionOutcome},
+    transaction::{self, BoundedConnection, ConnectionOutcome},
 };
 
-/// Independent, opt-in GCRA storage migration. Strict host migrators may vendor
-/// this SQL into their own migration stream; no fixed-window tables are needed.
-///
-/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Opt-in GCRA migration SQL for strict host migrators. Set `search_path` to the target
+/// [`crate::PostgresSchema`] followed by `pg_temp` before executing it.
 pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
     include_str!("../gcra-migrations/20260922000000_create_runlimit_gcra.sql");
 
-/// Additive shard/expiry index for bounded cleanup under regressing clocks.
-/// Strict host migrators apply this after [`CREATE_RUNLIMIT_GCRA_SQL`], under
-/// the same `search_path`.
+/// Additive shard/expiry index SQL for bounded cleanup; apply after
+/// [`CREATE_RUNLIMIT_GCRA_SQL`] under the same `search_path`.
 pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
     include_str!("../gcra-migrations/20260922000001_index_runlimit_gcra_shard_expiry.sql");
 
-/// Raw GCRA migrator with `SQLx`'s strict defaults. Prefer
-/// [`PostgresGcraLimiter::migrate`] for cancellation-safe pooled migration.
-///
-/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// GCRA admission routine for strict host migrators. Apply after the shard expiry
+/// index and grant execution to admission roles in the limiter schema.
+pub const ADMIT_RUNLIMIT_GCRA_SQL: &str =
+    include_str!("../gcra-migrations/20261215035145_runlimit_gcra_admit.sql");
+
+/// Raw GCRA migrator with `SQLx` defaults. Set `search_path` to the target
+/// [`crate::PostgresSchema`] followed by `pg_temp`. Prefer [`PostgresGcraLimiter::migrate`].
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static GCRA_MIGRATOR: Migrator = sqlx::migrate!("./gcra-migrations");
 
-/// Replica-safe GCRA quotas using the same exact arithmetic as the memory store.
-///
-/// Each opaque policy/subject key stores a scaled theoretical arrival time.
-/// Time comes from PostgreSQL and is clamped to the latest committed observation
-/// in each affected shard. Full replenishment releases quota continuously; a
-/// scheduled [`Self::cleanup_expired`] releases storage slots.
-///
-/// The independent GCRA v1 protocol locks its 256 persistent capacity shards in
-/// ascending order before observing logical keys. The fingerprint/subject XOR
-/// shard derivation, row-lock order, and 65,536-row hard ceiling must not change
-/// during rolling deployment. Shards deliberately serialize their admission
-/// transactions, including different keys in the same shard.
-///
-/// Commit errors have the existing [`CheckError::consumption`] semantics and
-/// are never replayed. Cancellation may race with commit; dropping a future
-/// returns no evidence of consumption and closes its connection. Prefer the
-/// configured deadlines over a shorter outer timeout. Observer callbacks run
-/// after releasing database connections.
+/// Replica-safe `PostgreSQL` GCRA limiter using 256 persistent shards; expired slots
+/// are freed via [`Self::cleanup_expired`]. Inspect [`CheckError::consumption`] on errors.
 #[derive(Clone)]
 pub struct PostgresGcraLimiter {
     base: PgLimiterBase<dyn Observer>,
 }
 
-impl fmt::Debug for PostgresGcraLimiter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.base.fmt_debug("PostgresGcraLimiter", formatter)
-    }
-}
+crate::base::impl_limiter!(PostgresGcraLimiter, Observer, GcraPolicy);
 
 impl PostgresGcraLimiter {
-    /// Creates a limiter over the tables in `schema` with default
-    /// operational bounds. Migrate before use. Every operation runs under a
-    /// `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresGcraLimiter::new(pool)` became `PostgresGcraLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
-    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
-        Self {
-            base: PgLimiterBase::new(pool, schema),
-        }
-    }
-
-    /// Uses explicit operational bounds without changing policy semantics.
-    #[must_use]
-    pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.base.set_config(config);
-        self
-    }
-
-    /// Installs a low-cardinality observer; callback panics are isolated.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.base.set_observer(observer);
-        self
-    }
-
-    /// Returns the underlying pool.
-    pub const fn pool(&self) -> &PgPool {
-        self.base.pool()
-    }
-
-    /// Returns the runtime configuration.
-    pub const fn config(&self) -> PostgresConfig {
-        self.base.config()
-    }
-
-    /// Applies only the independent GCRA migrations.
-    ///
+    /// Applies only GCRA migrations on a connection pinned to [`crate::PostgresSchema`] and closes it.
     /// Every migrator sharing `SQLx` history must ignore unrelated versions.
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
-    /// connection pinned to it, which is always closed afterwards.
     ///
     /// # Errors
-    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, and [`MigrateError::Migration`] for `SQLx` migration or
-    /// acquisition failures.
     ///
-    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
-    /// that error is now [`MigrateError::Migration`].
+    /// Returns [`MigrateError::InvalidSchema`] or [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Gcra).await
     }
 
-    /// Checks and consumes one GCRA quota. Denials consume nothing.
+    /// Checks and consumes one GCRA quota; denials consume nothing.
     ///
     /// # Errors
-    /// Returns classified pre-commit or uncertain-commit failures.
+    /// If the configured [`crate::PostgresAdmissionLimit`] is full, the check returns
+    /// [`CheckError::Overloaded`] before requesting a pool connection and consumes no quota.
+    /// For database errors, [`CheckError::consumption`] reports whether quota may have been consumed.
     pub async fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -149,12 +76,13 @@ impl PostgresGcraLimiter {
             .await
     }
 
-    /// Consumes a validated nonempty batch atomically, preserving input order.
-    /// Shadow-denied batches consume no member. Mixed modes and duplicate keys
-    /// are rejected before acquiring a connection.
+    /// Atomically consumes a validated nonempty batch in input order; shadow-denied batches
+    /// consume nothing. Rejects mixed modes and duplicate keys before acquiring a connection.
     ///
     /// # Errors
-    /// Returns structural batch failures or classified database failures.
+    /// Invalid batches return [`BatchCheckError::InvalidBatch`] without consuming quota.
+    /// [`BatchCheckError::Check`] wraps database errors or [`CheckError::Overloaded`].
+    /// Overload occurs locally before pool acquisition and consumes no quota.
     pub async fn check_all(
         &self,
         checks: &[Check<'_, GcraPolicy>],
@@ -176,35 +104,15 @@ impl PostgresGcraLimiter {
         connection.finish(result)
     }
 
-    /// Removes at most `maximum_rows` expired counters and releases their slots.
-    /// Busy shards are skipped. A zero limit performs no database work.
+    /// Removes up to `maximum_rows` expired counters, skipping busy shards (no-op if zero).
     ///
     /// # Errors
-    /// Returns bounded maintenance failures; an uncertain commit may have deleted rows.
+    ///
+    /// An uncertain commit error may still have deleted rows.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
         self.base
-            .observed_cleanup(maximum_rows, cleanup_transaction)
+            .observed_cleanup(maximum_rows, Maintenance::Gcra)
             .await
-    }
-}
-
-impl Limiter for PostgresGcraLimiter {
-    type Policy = GcraPolicy;
-    type CheckError = CheckError;
-    type CheckAllError = BatchCheckError;
-
-    fn check(
-        &self,
-        check: &Check<'_, GcraPolicy>,
-    ) -> impl Future<Output = Result<Decision, CheckError>> + Send {
-        Self::check(self, check)
-    }
-
-    fn check_all(
-        &self,
-        checks: &[Check<'_, GcraPolicy>],
-    ) -> impl Future<Output = Result<BatchDecision, BatchCheckError>> + Send {
-        Self::check_all(self, checks)
     }
 }
 
@@ -233,37 +141,47 @@ async fn run_transaction<D>(
     build: impl FnOnce(Admission) -> Result<D, CheckError>,
 ) -> Result<ConnectionOutcome<D>, Failure> {
     let mut transaction = connection.begin().await?;
-    let mut lock_order = checks
-        .iter()
-        .map(|check| capacity_shard(check.counter_key()))
-        .collect::<Vec<_>>();
-    lock_order.sort_unstable();
-    lock_order.dedup();
-    let shards = lock_order
-        .iter()
-        .copied()
-        .map(i16::from)
-        .collect::<Vec<_>>();
-    let locked = transaction
-        .fetch_all(
-            CheckPhase::AcquiringCapacityShardLocks,
-            sql::LOCK_SHARDS.query().bind(&shards),
+    let mut fingerprints = Vec::with_capacity(checks.len());
+    let mut subjects = Vec::with_capacity(checks.len());
+    let mut quotas = Vec::with_capacity(checks.len());
+    let mut periods = Vec::with_capacity(checks.len());
+    let mut costs = Vec::with_capacity(checks.len());
+    let mut capacities = Vec::with_capacity(checks.len());
+    for check in checks {
+        fingerprints.push(check.counter_key().fingerprint().as_bytes().to_vec());
+        subjects.push(check.subject().as_bytes().to_vec());
+        quotas.push(check.policy().quota().get_i64());
+        periods.push(check.policy().period().millis_i64());
+        costs.push(check.cost_i64());
+        capacities.push(check.policy().burst_capacity().get_i64());
+    }
+    let maximum = config.maximum_rows_per_shard();
+    let rows = transaction
+        .gcra_admission(
+            sql::ADMIT
+                .query()
+                .bind(fingerprints)
+                .bind(subjects)
+                .bind(quotas)
+                .bind(periods)
+                .bind(costs)
+                .bind(capacities)
+                .bind(i64::from(maximum)),
         )
         .await?;
-    if locked.len() != shards.len() {
-        return Err(invariant("GCRA capacity ledger is missing a shard"));
-    }
-    let mut stored_rows = [0_u64; CAPACITY_SHARD_COUNT];
-    let sample = transaction
-        .fetch_one(CheckPhase::PreflightingCounters, sql::SAMPLE_TIME.query())
-        .await?;
-    let mut now: i64 = field(&sample, "now_ms")?;
+    let first = rows
+        .first()
+        .ok_or_else(|| invariant("GCRA capacity ledger is missing a shard"))?;
     // The watermark clamps evaluation only; elapsed time uses the real sample.
-    let database_now: DateTime<Utc> = field(&sample, "database_now")?;
-    for (row, &expected) in locked.iter().zip(&lock_order) {
-        let shard: i16 = field(row, "capacity_shard")?;
-        let count: i64 = field(row, "row_count")?;
-        let observed: i64 = field(row, "observed_at_ms")?;
+    let database_now: DateTime<Utc> = field(first, "database_now")?;
+    let response_now: DateTime<Utc> = field(first, "response_now")?;
+    let mut now = database_now.timestamp_millis();
+    let mut stored_rows = [0_u64; CAPACITY_SHARD_COUNT];
+    for (row, check) in rows.iter().zip(checks) {
+        let expected = capacity_shard(check.counter_key());
+        let shard: i16 = field(row, "shard")?;
+        let count: i64 = field(row, "shard_row_count")?;
+        let observed: i64 = field(row, "shard_observed_at_ms")?;
         let count = u64::try_from(count)
             .ok()
             .filter(|count| *count <= u64::from(HARD_MAX_ROWS_PER_SHARD));
@@ -275,49 +193,17 @@ async fn run_transaction<D>(
         }
         now = now.max(observed);
     }
-    let now_u128 = u128::try_from(now).map_err(|_| invariant("negative GCRA database time"))?;
-    let fingerprints = checks
-        .iter()
-        .map(|check| check.counter_key().fingerprint().as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    let subjects = checks
-        .iter()
-        .map(|check| check.subject().as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    let rows = transaction
-        .fetch_all(
-            CheckPhase::PreflightingCounters,
-            sql::READ_COUNTERS
-                .query()
-                .bind(&fingerprints)
-                .bind(&subjects),
-        )
-        .await?;
-    let pending = evaluate(
-        checks,
-        &rows,
-        &stored_rows,
-        config.maximum_rows_per_shard(),
-        now_u128,
-    )?;
-    let response_now = match &pending {
-        Pending::Denied { .. } => field(
-            rows.last()
-                .ok_or_else(|| invariant("missing GCRA response time"))?,
-            "response_now",
-        )?,
-        Pending::Allowed(allowances) => {
-            persist_allowances(
-                &mut transaction,
-                &fingerprints,
-                &subjects,
-                allowances,
-                &shards,
-                now,
-            )
-            .await?
+    let now = u128::try_from(now).map_err(|_| invariant("negative GCRA database time"))?;
+    let pending = evaluate(checks, &rows, &stored_rows, maximum, now)?;
+    if matches!(pending, Pending::Allowed(_)) {
+        if !field::<bool>(first, "counters_complete")? {
+            return Err(invariant("GCRA upsert count disagrees with the batch"));
         }
-    };
+        if !field::<bool>(first, "watermarks_complete")? {
+            return Err(invariant("GCRA watermark count disagrees with the shards"));
+        }
+    }
+    verify_transition(&pending, &rows)?;
     finalize(
         transaction,
         pending,
@@ -327,50 +213,23 @@ async fn run_transaction<D>(
     .await
 }
 
-async fn persist_allowances(
-    transaction: &mut CheckTransaction<'_>,
-    fingerprints: &[Vec<u8>],
-    subjects: &[Vec<u8>],
-    allowances: &[gcra::PendingAllowance],
-    shards: &[i16],
-    now: i64,
-) -> Result<DateTime<Utc>, Failure> {
-    let tats = allowances
-        .iter()
-        .map(|allowance| allowance.tat_scaled.to_string())
-        .collect::<Vec<_>>();
-    let expiries = allowances
-        .iter()
-        .map(|allowance| {
-            i64::try_from(allowance.expires_at_millis)
-                .map_err(|_| invariant("GCRA expiry exceeds database range"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let updated = transaction
-        .execute(
-            CheckPhase::UpdatingCounters,
-            sql::UPSERT
-                .query()
-                .bind(fingerprints)
-                .bind(subjects)
-                .bind(tats)
-                .bind(expiries),
-        )
-        .await?;
-    if updated.rows_affected() != allowances.len() as u64 {
-        return Err(invariant("GCRA upsert count disagrees with the batch"));
+fn verify_transition(
+    pending: &Pending<gcra::PendingAllowance>,
+    rows: &[PgRow],
+) -> Result<(), Failure> {
+    for (index, row) in rows.iter().enumerate() {
+        let tat: Option<&str> = field(row, "written_tat")?;
+        let expiry: Option<i64> = field(row, "written_expiry")?;
+        match (pending, tat, expiry) {
+            (Pending::Denied { .. }, None, None) => {}
+            (Pending::Allowed(allowances), Some(tat), Some(expiry))
+                if tat.parse::<u128>().ok() == Some(allowances[index].tat_scaled)
+                    && u128::try_from(expiry).ok() == Some(allowances[index].expires_at_millis) => {
+            }
+            _ => return Err(invariant("GCRA admission disagrees with its evaluation")),
+        }
     }
-    let response = transaction
-        .fetch_one(
-            CheckPhase::UpdatingCounters,
-            sql::UPDATE_WATERMARKS.query().bind(shards).bind(now),
-        )
-        .await?;
-    let updated_count: i64 = field(&response, "updated_count")?;
-    if usize::try_from(updated_count).ok() != Some(shards.len()) {
-        return Err(invariant("GCRA watermark count disagrees with the shards"));
-    }
-    field(&response, "response_now")
+    Ok(())
 }
 
 fn evaluate(
@@ -444,44 +303,4 @@ fn evaluate(
         },
         None => Pending::Allowed(pending),
     })
-}
-
-async fn cleanup_transaction(
-    connection: &mut BoundedConnection<transaction::Maintenance>,
-    maximum: u32,
-) -> Result<u64, ConnectionOutcome<MaintenanceError>> {
-    let mut transaction = connection.begin().await?;
-    let rows = transaction
-        .fetch_all(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_LOCKS.query(),
-        )
-        .await?;
-    let shards = rows
-        .iter()
-        .map(|row| row.try_get::<i16, _>("capacity_shard"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ConnectionOutcome::Reusable(MaintenanceError::Database(error)))?;
-    // Cleanup forgets theoretical arrival times, so its clock observation must
-    // survive the deleted rows. Keep that observation monotonic under the same
-    // shard locks as admission, and persist it in the deletion transaction.
-    // Use a separate statement: the deletion triggers also update ledger rows,
-    // and PostgreSQL does not support updating a row twice in one command.
-    transaction
-        .execute(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_ADVANCE_TIME.query().bind(&shards),
-        )
-        .await?;
-    let deleted = transaction
-        .execute(
-            CleanupPhase::DeletingExpiredWindows,
-            sql::CLEANUP_DELETE
-                .query()
-                .bind(&shards)
-                .bind(i64::from(maximum)),
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(deleted.rows_affected())
 }

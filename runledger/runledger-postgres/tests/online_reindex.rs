@@ -6,8 +6,8 @@ use runledger_postgres::{
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use tokio::task::JoinHandle;
 
-mod online_support;
-mod support;
+use crate::online_support;
+use crate::support;
 use online_support::{
     Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, raw_apply_through, sqlx_history,
     wait_for,

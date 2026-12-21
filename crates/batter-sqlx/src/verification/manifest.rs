@@ -4,18 +4,14 @@ mod render;
 
 use super::{
     AuthorityPolicy, AuthorityPolicyBuilder, DiscoveryDefaults, DiscoveryScope, Identifier,
-    ObjectPrivilege, PolicyError, QualifiedName, RolePolicy, RoutineSignature,
+    MAX_AUTHORITY_INPUTS, ObjectPrivilege, PolicyError, QualifiedName, RolePolicy,
+    RoutineSignature, ensure_authority_inputs,
 };
 pub use fragment::{FragmentObjectPolicy, GrantFragment};
 pub use render::GrantRenderError;
 use std::fmt;
 
-const MAX_MANIFEST_INPUTS: usize = 10_000;
-
-/// Invalid exact-role manifest input.
-///
-/// This error is separate from [`PolicyError`] so adding high-level manifest
-/// validation does not change the established low-level policy error contract.
+/// Invalid exact-role manifest input, kept separate from [`PolicyError`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManifestError {
     /// The normalized low-level authority policy is invalid.
@@ -76,10 +72,8 @@ pub enum DeclarationPurpose {
 /// Whether PUBLIC may deliver one declared privilege.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PublicDelivery {
-    /// Reject PUBLIC delivery of the privilege, including when discovery
-    /// defaults would otherwise permit it. A column deny conflicts with a
-    /// PUBLIC allowance for the same privilege on its parent relation because
-    /// PostgreSQL relation privileges also apply to columns.
+    /// Reject `PUBLIC` delivery of the privilege, overriding discovery defaults.
+    /// Conflicts with a `PUBLIC` allowance for the same privilege on the parent relation.
     #[default]
     Deny,
     /// Permit PUBLIC to deliver this exact declared privilege.
@@ -131,10 +125,8 @@ impl DatabaseGrantSpec {
         self
     }
 
-    /// Permit the authenticated login to hold grant options for these
-    /// privileges. The renderer still never provisions grant options.
-    /// Migration: replaces `allow_grant_option(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
+    /// Permit the authenticated login to hold grant options for these privileges.
+    /// The renderer still never provisions grant options.
     pub const fn grant_option(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.options.allow_grant_option = allow;
@@ -142,8 +134,6 @@ impl DatabaseGrantSpec {
     }
 
     /// Permit current-database ownership in the compiled authority policy.
-    /// Migration: replaces `allow_owner(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn ownership(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_owner = allow;
@@ -182,8 +172,6 @@ impl SchemaGrantSpec {
     }
 
     /// Permit grant options for these privileges during verification only.
-    /// Migration: replaces `allow_grant_option(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn grant_option(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.options.allow_grant_option = allow;
@@ -191,8 +179,6 @@ impl SchemaGrantSpec {
     }
 
     /// Permit ownership of this schema.
-    /// Migration: replaces `allow_owner(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn ownership(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_owner = allow;
@@ -211,12 +197,8 @@ pub struct RelationGrantGroup {
 }
 
 impl RelationGrantGroup {
-    /// Construct a relation group. At least one relation is required; an empty
-    /// privilege list still declares the relation and contributes no allowed
-    /// privilege. Later compatible groups may add privileges to that relation.
-    /// PostgreSQL ordinarily gives PUBLIC USAGE on table row types, so callers
-    /// that retain that default must opt in with
-    /// [`Self::row_type_public_usage`].
+    /// Construct a relation group from one or more relations; empty privileges declare only.
+    /// Opt in via [`Self::row_type_public_usage`] if retaining PostgreSQL's `PUBLIC` default.
     pub fn new(
         relations: impl IntoIterator<Item = QualifiedName>,
         privileges: impl IntoIterator<Item = ObjectPrivilege>,
@@ -242,8 +224,6 @@ impl RelationGrantGroup {
     }
 
     /// Permit grant options for these privileges during verification only.
-    /// Migration: replaces `allow_grant_option(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn grant_option(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.options.allow_grant_option = allow;
@@ -251,17 +231,13 @@ impl RelationGrantGroup {
     }
 
     /// Permit ownership of every relation in the group.
-    /// Migration: replaces `allow_owner(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn ownership(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_owner = allow;
         self
     }
 
-    /// Permit default PUBLIC USAGE on every relation's composite row type.
-    /// Migration: replaces `allow_row_type_public_usage(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
+    /// Permit default `PUBLIC USAGE` on every relation's composite row type.
     pub const fn row_type_public_usage(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_row_type_public_usage = allow;
@@ -279,10 +255,8 @@ pub struct ColumnGrantGroup {
 }
 
 impl ColumnGrantGroup {
-    /// Construct a column group. At least one column is required; an empty
-    /// privilege list contributes no allowed column privilege. Compilation
-    /// requires the parent relation to be declared by a relation group so its
-    /// ownership, row-type and PUBLIC behavior are never implicit.
+    /// Construct a column group from one or more columns; empty privileges allow none.
+    /// Compilation requires the parent relation to be declared in a relation group.
     pub fn new(
         relation: QualifiedName,
         columns: impl IntoIterator<Item = Identifier>,
@@ -308,8 +282,6 @@ impl ColumnGrantGroup {
     }
 
     /// Permit grant options for these privileges during verification only.
-    /// Migration: replaces `allow_grant_option(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn grant_option(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.options.allow_grant_option = allow;
@@ -351,8 +323,6 @@ impl RoutineGrantSpec {
     }
 
     /// Permit grant options for these privileges during verification only.
-    /// Migration: replaces `allow_grant_option(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn grant_option(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.options.allow_grant_option = allow;
@@ -360,17 +330,13 @@ impl RoutineGrantSpec {
     }
 
     /// Permit ownership of this routine.
-    /// Migration: replaces `allow_owner(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
     pub const fn ownership(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_owner = allow;
         self
     }
 
-    /// Permit this exact routine to be SECURITY DEFINER.
-    /// Migration: replaces `allow_security_definer(allow)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
+    /// Permit this exact routine to be `SECURITY DEFINER`.
     pub const fn security_definer(mut self, allow: AuthorityAllowance) -> Self {
         let allow = matches!(allow, AuthorityAllowance::Allow);
         self.allow_security_definer = allow;
@@ -394,9 +360,8 @@ pub struct ExactRoleManifest {
 }
 
 impl ExactRoleManifest {
-    /// Begin an exact-role manifest with an application schema and discovery
-    /// boundary. The schema is retained for later protected schema requests; it
-    /// does not implicitly grant authority.
+    /// Begin an exact-role manifest with a primary schema and discovery boundary.
+    /// Retains the schema for protected requests without implicitly granting authority.
     pub fn new(
         primary_schema: Identifier,
         discovery: DiscoveryScope,
@@ -476,10 +441,7 @@ impl ExactRoleManifest {
         Ok(())
     }
 
-    /// Reject ownership of the current database or any current-database object
-    /// by a role reachable from the authenticated login.
-    /// Migration: replaces `deny_current_database_ownership(deny)` with an explicit allowance.
-    /// See [`AuthorityAllowance`] for a construction example.
+    /// Reject ownership of the current database or its objects by reachable login roles.
     pub const fn database_ownership(&mut self, deny: AuthorityAllowance) {
         let deny = matches!(deny, AuthorityAllowance::Deny);
         self.deny_current_database_ownership = deny;
@@ -492,25 +454,16 @@ impl ExactRoleManifest {
     }
 
     fn ensure_input_capacity(&self, additional: usize) -> Result<(), ManifestError> {
-        self.input_size()?
-            .checked_add(additional)
-            .filter(|size| *size <= MAX_MANIFEST_INPUTS)
-            .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))
-            .map(|_| ())
+        Ok(ensure_authority_inputs(
+            self.input_size().saturating_add(additional),
+        )?)
     }
 
-    fn input_size(&self) -> Result<usize, ManifestError> {
+    fn input_size(&self) -> usize {
         let discovery = match &self.discovery {
             DiscoveryScope::Schemas(schemas) => schemas.len(),
             DiscoveryScope::Declared | DiscoveryScope::UserSchemas => 0,
         };
-        let defaults = defaults_input_size(&self.defaults)?;
-        let roles = self
-            .roles
-            .allowed_admin_roles
-            .len()
-            .checked_add(self.roles.allowed_predefined_roles.len())
-            .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))?;
         self.databases
             .iter()
             .map(DatabaseGrantSpec::input_size)
@@ -518,13 +471,18 @@ impl ExactRoleManifest {
             .chain(self.relations.iter().map(RelationGrantGroup::input_size))
             .chain(self.columns.iter().map(ColumnGrantGroup::input_size))
             .chain(self.routines.iter().map(RoutineGrantSpec::input_size))
-            .try_fold(discovery + defaults + roles + 1, checked_add)
+            .chain([
+                discovery,
+                defaults_input_size(&self.defaults),
+                self.roles.allowed_admin_roles.len(),
+                self.roles.allowed_predefined_roles.len(),
+                1,
+            ])
+            .fold(0, usize::saturating_add)
     }
 }
 
-/// Normalized exact-role output. Verification consumes this value so its policy
-/// and ownership safeguard stay coupled. The grant plan remains inert data until
-/// a caller explicitly renders it.
+/// Normalized exact-role policy and inert grant plan ready for verification or rendering.
 ///
 /// ```compile_fail
 /// use batter_sqlx::verification::{DiscoveryScope, ExactRoleManifest, Identifier};
@@ -591,10 +549,9 @@ impl GrantPlan {
             .any(|atom| matches!(atom.target, GrantTarget::Database))
     }
 
-    /// Render deterministic PostgreSQL statements without performing I/O.
-    ///
-    /// `database` is required exactly when [`Self::requires_database_context`]
-    /// is true. The returned string ends each statement with a newline.
+    /// Render deterministic PostgreSQL statements ending each with a newline, without I/O.
+    /// Requires `database` iff [`Self::requires_database_context`] is true; returns
+    /// [`GrantRenderError`] on reserved roles or mismatched `database` context.
     ///
     /// ```
     /// use batter_sqlx::verification::{
@@ -618,11 +575,6 @@ impl GrantPlan {
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    ///
-    /// # Errors
-    /// Returns [`GrantRenderError`] before constructing output when the role is
-    /// a PostgreSQL special/reserved target, database context is missing, or
-    /// database context is supplied for a plan that has no database grant.
     pub fn render(
         &self,
         role: &Identifier,
@@ -650,22 +602,18 @@ struct GrantAtom {
 fn collect_bounded<T>(items: impl IntoIterator<Item = T>) -> Result<Vec<T>, ManifestError> {
     let mut collected = Vec::new();
     for item in items {
-        if collected.len() == MAX_MANIFEST_INPUTS {
-            return Err(ManifestError::Policy(PolicyError::AuthorityCapacity));
+        if collected.len() == MAX_AUTHORITY_INPUTS {
+            return Err(ManifestError::Policy(PolicyError::AuthorityInputs {
+                limit: MAX_AUTHORITY_INPUTS,
+                count: MAX_AUTHORITY_INPUTS + 1,
+            }));
         }
         collected.push(item);
     }
     Ok(collected)
 }
 
-fn checked_add(total: usize, next: usize) -> Result<usize, ManifestError> {
-    total
-        .checked_add(next)
-        .filter(|size| *size <= MAX_MANIFEST_INPUTS)
-        .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))
-}
-
-fn defaults_input_size(defaults: &DiscoveryDefaults) -> Result<usize, ManifestError> {
+fn defaults_input_size(defaults: &DiscoveryDefaults) -> usize {
     [
         &defaults.schemas,
         &defaults.relations,
@@ -678,7 +626,7 @@ fn defaults_input_size(defaults: &DiscoveryDefaults) -> Result<usize, ManifestEr
     .into_iter()
     .flat_map(|entry| [&entry.privileges, &entry.public_privileges])
     .map(Vec::len)
-    .try_fold(0, checked_add)
+    .fold(0, usize::saturating_add)
 }
 
 impl DatabaseGrantSpec {
@@ -718,10 +666,7 @@ mod render_tests;
 #[cfg(test)]
 mod tests;
 
-/// Whether a declaration permits an explicitly selected authority.
-///
-/// This is application policy, not proof that a remote role holds or lacks it.
-/// The verifier still checks the database snapshot.
+/// Application policy controlling whether a declaration permits an explicit authority.
 ///
 /// ```
 /// use batter_sqlx::verification::{AuthorityAllowance, DatabaseGrantSpec, DeclarationPurpose, ObjectPrivilege};

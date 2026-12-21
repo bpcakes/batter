@@ -134,7 +134,7 @@ async fn native_query_macros_preserve_scope_modes_and_statement_counts() -> Resu
         )?;
         for profiled in [false, true] {
             for fast in [false, true] {
-                let statements = if fast { 2 } else { 4 } + usize::from(profiled);
+                let statements = if fast { 2 + usize::from(profiled) } else { 3 };
                 let work = async |mut scope: PgPolicyScope<'_, i64, Policy>| {
                     macro_queries(&mut scope, statements).await
                 };

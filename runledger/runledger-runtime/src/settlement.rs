@@ -9,7 +9,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -34,19 +34,14 @@ pub struct RuntimeTaskRecord {
     pub id: Id,
     /// A request was issued; a successful join means completion won the race.
     pub abort_requested: bool,
-    /// A cleanup-denying join failure, if one occurred. A runtime-authored
-    /// signal listener whose owner cancelled it after shutdown began is
-    /// accounted separately once its cancellation join completes.
+    /// Unexpected join failure, if any; owner-cancelled runtime signals clear this once joined.
     pub error: Option<Arc<JoinError>>,
     disposition: RuntimeTaskDisposition,
 }
 
 impl RuntimeTaskRecord {
-    /// Whether this descendant ended through cancellation requested by the
-    /// supervisor. An owner-accounted signal has no retained [`Self::error`]
-    /// after guarded destruction completes; other observed cancellation remains
-    /// a join failure. In either case cancellation is a consequence of stopping,
-    /// not a reason for it.
+    /// Returns `true` if the supervisor aborted this task. Owner-accounted signals clear
+    /// [`Self::error`] after guarded destruction completes.
     #[must_use]
     pub fn cancelled_by_abort(&self) -> bool {
         self.cancelled_by_owner()
@@ -57,17 +52,15 @@ impl RuntimeTaskRecord {
                     .is_some_and(|source| source.is_cancelled()))
     }
 
-    /// Whether this task's owner requested cancellation and observed the
-    /// resulting cancellation join. Guarded destruction is therefore complete
-    /// and the cancellation is accounted rather than a descendant failure.
+    /// Returns `true` if the task owner requested cancellation and observed its join,
+    /// accounting for guarded destruction without recording a failure.
     #[must_use]
     pub fn cancelled_by_owner(&self) -> bool {
         self.disposition == RuntimeTaskDisposition::OwnerCancelled
     }
 
-    /// This descendant's join as a classified failure, or `None` when it joined
-    /// successfully. An abort that lost the race to normal completion joins
-    /// successfully and is not a failure.
+    /// Returns this descendant's join as a classified failure, or `None` on normal completion
+    /// (including an abort that lost the race to finish).
     #[must_use]
     pub fn failure(&self) -> Option<report::RuntimeShutdownFailure> {
         self.error
@@ -222,6 +215,12 @@ struct RegistryInner {
     signal: Arc<RegistrySignal>,
 }
 
+impl RegistryInner {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("task registry is not poisoned")
+    }
+}
+
 // A Shared join invokes registered wakers under its notifier lock. Its waker
 // must not own the registry: dropping the last registry there would drop that
 // same Shared join and try to acquire its notifier lock recursively.
@@ -275,7 +274,7 @@ impl TaskRegistry {
         }
     }
     pub(crate) fn record_callback(&self, failure: RuntimeCallbackFailure) {
-        let mut state = self.0.state.lock().expect("task registry is not poisoned");
+        let mut state = self.0.lock_state();
         let Some(shutdown) = &state.shutdown else {
             return;
         };
@@ -288,7 +287,7 @@ impl TaskRegistry {
     }
 
     pub(crate) fn callback_snapshot(&self) -> (Vec<RuntimeCallbackFailure>, u64) {
-        let state = self.0.state.lock().expect("task registry is not poisoned");
+        let state = self.0.lock_state();
         (
             state.callback_failures.clone(),
             state.prior_callback_interruptions,
@@ -304,6 +303,7 @@ impl TaskRegistry {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn track<T>(&self, task: &'static str, handle: JoinHandle<T>) -> SharedJoin<T>
     where
         T: Clone + Send + Sync + 'static,
@@ -331,22 +331,17 @@ impl TaskRegistry {
             .boxed()
             .shared();
         let observed = result.clone();
-        self.0
-            .state
-            .lock()
-            .expect("task registry is not poisoned")
-            .entries
-            .insert(
-                id,
-                Entry {
-                    task,
-                    wake: wake.clone(),
-                    abort: abort.clone(),
-                    aborted: false,
-                    kind,
-                    result: async move { observed.await.map(|_| ()) }.boxed(),
-                },
-            );
+        self.0.lock_state().entries.insert(
+            id,
+            Entry {
+                task,
+                wake: wake.clone(),
+                abort: abort.clone(),
+                aborted: false,
+                kind,
+                result: async move { observed.await.map(|_| ()) }.boxed(),
+            },
+        );
         EntryWake::wake_by_ref(&wake);
         SharedJoin {
             result,
@@ -436,7 +431,7 @@ impl TaskRegistry {
             }),
             kind,
         );
-        let mut state = self.0.state.lock().expect("task registry is not poisoned");
+        let mut state = self.0.lock_state();
         let abort_mode = state.abort_mode;
         if let Some(entry) = state.entries.get_mut(&join.abort.id())
             && entry.kind.should_abort(abort_mode)
@@ -500,7 +495,7 @@ impl TaskRegistry {
         // Serialize collectors before taking notifications. Shared polling only
         // locks the separate ready queue, never registry state. Boundary checks
         // inspect each finished handle once; ordinary observation stays event-driven.
-        let mut state = self.0.state.lock().expect("task registry is not poisoned");
+        let mut state = self.0.lock_state();
         let ready = self.ready_batch(&state, include_finished);
         let mut completed = Vec::new();
         for wake in ready.into_iter().filter_map(|wake| wake.upgrade()) {
@@ -563,60 +558,42 @@ impl TaskRegistry {
         }
     }
 
-    pub(crate) async fn wait(&self) {
+    async fn wait_until(&self, done: impl Fn(&State) -> bool) {
         loop {
+            // Register before collecting so a concurrent completion cannot be missed.
             let notified = self.0.signal.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             self.collect_ready();
-            if self
-                .0
-                .state
-                .lock()
-                .expect("task registry is not poisoned")
-                .entries
-                .is_empty()
-            {
+            if done(&self.0.lock_state()) {
                 return;
             }
             notified.await;
         }
+    }
+
+    pub(crate) async fn wait(&self) {
+        self.wait_until(|state| state.entries.is_empty()).await;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.collect(true);
-        self.0
-            .state
-            .lock()
-            .expect("task registry is not poisoned")
-            .entries
-            .is_empty()
+        self.0.lock_state().entries.is_empty()
     }
 
     pub(crate) async fn observe_until_stop(&self) {
-        loop {
-            let notified = self.0.signal.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            self.collect_ready();
-            if self
-                .0
-                .state
-                .lock()
-                .expect("task registry is not poisoned")
+        self.wait_until(|state| {
+            state
                 .shutdown
                 .as_ref()
                 .is_some_and(ShutdownSignal::is_requested)
-            {
-                return;
-            }
-            notified.await;
-        }
+        })
+        .await;
     }
 
     fn abort(&self, mode: AbortMode) {
         self.collect(true);
-        let mut state = self.0.state.lock().expect("task registry is not poisoned");
+        let mut state = self.0.lock_state();
         state.abort_mode = state.abort_mode.max(mode);
         let abort_mode = state.abort_mode;
         for entry in state.entries.values_mut() {
@@ -637,17 +614,12 @@ impl TaskRegistry {
 
     #[cfg(test)]
     pub(crate) fn graceful_abort_started_for_tests(&self) -> bool {
-        self.0
-            .state
-            .lock()
-            .expect("task registry is not poisoned")
-            .abort_mode
-            >= AbortMode::AfterGracefulTimeout
+        self.0.lock_state().abort_mode >= AbortMode::AfterGracefulTimeout
     }
 
     pub(crate) fn snapshot(&self) -> (Vec<RuntimeTaskRecord>, Vec<UnsettledRuntimeTask>) {
         self.collect(true);
-        let state = self.0.state.lock().expect("task registry is not poisoned");
+        let state = self.0.lock_state();
         let pending = state
             .entries
             .iter()
@@ -658,12 +630,6 @@ impl TaskRegistry {
             })
             .collect();
         (state.records.clone(), pending)
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> From<JoinHandle<T>> for SharedJoin<T> {
-    fn from(handle: JoinHandle<T>) -> Self {
-        TaskRegistry::default().track("native_task", handle)
     }
 }
 
@@ -682,10 +648,7 @@ impl<T: Clone> SharedJoin<T> {
             return;
         }
         if let Some(registry) = self.registry.upgrade() {
-            let mut state = registry
-                .state
-                .lock()
-                .expect("task registry is not poisoned");
+            let mut state = registry.lock_state();
             if let Some(entry) = state.entries.get_mut(&self.abort.id()) {
                 entry.aborted = true;
             }
@@ -761,12 +724,7 @@ impl<T: Clone + Send + Sync + 'static> TaskSet<T> {
         self.aborts.is_empty()
     }
     pub(crate) fn abort_all(&self) {
-        let mut state = self
-            .registry
-            .0
-            .state
-            .lock()
-            .expect("task registry is not poisoned");
+        let mut state = self.registry.0.lock_state();
         for (id, abort) in &self.aborts {
             if !abort.is_finished() {
                 if let Some(entry) = state.entries.get_mut(id) {

@@ -19,14 +19,9 @@ pub use reconciliation::{
     RetainedIntent,
 };
 
-/// Run application writes and Runledger operations in one owned transaction.
-/// Outputs leave this runner only after acknowledged commit; rejections only
-/// after acknowledged rollback. Uncertainty retains the provisional result.
-/// Cancellation retires the connection and returns no result, not rollback proof.
-///
-/// Record intents in the initial phase, then consume it with [`PgIntentScope::queue`]
-/// before enqueueing. Direct SQL against Runledger tables is a low-level escape
-/// hatch: named operations enforce lock ordering, arbitrary SQL text cannot.
+/// Runs application writes and Runledger operations in one owned transaction.
+/// Outputs return after commit; cancellation retires the connection without rollback proof.
+/// Record intents first, then call [`PgIntentScope::queue`] before enqueueing.
 ///
 /// ```no_run
 /// # async fn example(pool: &runledger_postgres::RunledgerDatabase, intent: &runledger_postgres::jobs::JobEnqueueIntent<'_>) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,14 +36,35 @@ pub async fn run_atomic<T, E>(
     database: &RunledgerDatabase,
     work: impl AsyncFnOnce(PgIntentScope<'_>) -> Result<T, E>,
 ) -> Result<T, PgAtomicError<T, E>> {
-    batter_sqlx::run_atomic_profiled(database.pool(), database.profile(), async |inner| {
+    batter_sqlx::run_atomic_profiled_pool(database.profiled(), async |inner| {
         work(PgIntentScope { inner }).await
     })
     .await
 }
 
-/// Initial phase: intent recording is available, queue-row operations are not.
-/// There is no public constructor or conversion back from the queue phase.
+/// Records intents before the one-way transition to [`PgQueueScope`].
+/// Use [`Self::reconcile_job_enqueue_intent`] inside [`run_atomic`] in place of the removed pool readers.
+///
+/// ```no_run
+/// # async fn example(db: &runledger_postgres::RunledgerDatabase, id: sqlx::types::Uuid) -> Result<(), Box<dyn std::error::Error>> {
+/// use runledger_postgres::{run_atomic, IntentReconciliation};
+/// use runledger_postgres::jobs::JobScope;
+/// let evidence = run_atomic(db, async |mut scope| {
+///     scope.reconcile_job_enqueue_intent(JobScope::Global, id).await
+/// }).await?;
+/// match evidence {
+///     IntentReconciliation::NotFound => { /* retain uncertainty */ }
+///     IntentReconciliation::Retained(intent) => { let _ = intent.state(); }
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail,E0432
+/// use runledger_postgres::jobs::get_job_enqueue_intent_by_id;
+/// ```
+/// ```compile_fail,E0432
+/// use runledger_postgres::jobs::get_job_enqueue_intent_by_id_with_scope;
+/// ```
 ///
 /// ```compile_fail,E0451
 /// fn forge(inner: &mut batter_sqlx::PgAtomicScope) {
@@ -67,58 +83,38 @@ pub struct PgIntentScope<'a> {
     inner: &'a mut PgAtomicScope,
 }
 
-impl<'a> PgIntentScope<'a> {
-    /// Read retained intent lineage in this transaction, without payload access.
-    ///
-    /// Migration: replace `get_job_enqueue_intent_by_id` and
-    /// `get_job_enqueue_intent_by_id_with_scope` with this method inside
-    /// `run_atomic`. Select an exact `JobScope`; there is no admin wildcard.
-    /// The result observes one SQL snapshot and is provisional inside the body.
-    /// `NotFound` never proves rollback or authorizes replay. The caller must
-    /// authorize the requested scope; column grants alone are not tenant isolation.
-    ///
-    /// ```no_run
-    /// # async fn example(db: &runledger_postgres::RunledgerDatabase, id: sqlx::types::Uuid) -> Result<(), Box<dyn std::error::Error>> {
-    /// use runledger_postgres::{run_atomic, IntentReconciliation};
-    /// use runledger_postgres::jobs::JobScope;
-    /// let evidence = run_atomic(db, async |mut scope| {
-    ///     scope.reconcile_job_enqueue_intent(JobScope::Global, id).await
-    /// }).await?;
-    /// match evidence {
-    ///     IntentReconciliation::NotFound => { /* retain uncertainty */ }
-    ///     IntentReconciliation::Retained(intent) => { let _ = intent.state(); }
-    /// }
-    /// # Ok(()) }
-    /// ```
-    /// The removed pool readers are not compatibility aliases:
-    /// ```compile_fail,E0432
-    /// use runledger_postgres::jobs::get_job_enqueue_intent_by_id;
-    /// ```
-    /// ```compile_fail,E0432
-    /// use runledger_postgres::jobs::get_job_enqueue_intent_by_id_with_scope;
-    /// ```
-    #[allow(
-        clippy::result_large_err,
-        reason = "retain concrete query and cleanup errors like the other scoped operations"
-    )]
-    pub async fn reconcile_job_enqueue_intent(
-        &mut self,
-        scope: crate::jobs::JobScope,
-        intent_id: sqlx::types::Uuid,
-    ) -> Result<IntentReconciliation, PgScopeError<Error>> {
-        self.inner
-            .application(async |sql| reconciliation::read(sql, scope, intent_id).await)
-            .await
-    }
+macro_rules! atomic_scope_methods {
+    () => {
+        /// Reads a provisional, payload-free snapshot in an exact, caller-authorized job scope.
+        /// Column grants alone do not isolate tenants. A missing row never proves rollback or authorizes replay.
+        /// See [`PgIntentScope`] for migration from the pool readers.
+        #[allow(
+            clippy::result_large_err,
+            reason = "retain concrete query and cleanup errors like the other scoped operations"
+        )]
+        pub async fn reconcile_job_enqueue_intent(
+            &mut self,
+            scope: crate::jobs::JobScope,
+            intent_id: sqlx::types::Uuid,
+        ) -> Result<IntentReconciliation, PgScopeError<Error>> {
+            self.inner
+                .application(async |sql| reconciliation::read(sql, scope, intent_id).await)
+                .await
+        }
 
-    /// Run application SQL inside a protected savepoint. Returned values remain
-    /// provisional inside the runner. Raw SQL must not bypass queue ordering.
-    pub async fn application<T, E>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
-    ) -> Result<T, PgScopeError<E>> {
-        self.inner.application(work).await
-    }
+        /// Run application SQL inside a protected savepoint. Returned values remain
+        /// provisional inside the runner. Raw SQL must not bypass queue ordering.
+        pub async fn application<T, E>(
+            &mut self,
+            work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+        ) -> Result<T, PgScopeError<E>> {
+            self.inner.application(work).await
+        }
+    };
+}
+
+impl<'a> PgIntentScope<'a> {
+    atomic_scope_methods!();
 
     #[allow(
         clippy::result_large_err,
@@ -129,12 +125,7 @@ impl<'a> PgIntentScope<'a> {
         intent: &JobEnqueueIntent<'_>,
     ) -> Result<AcceptedIntentOutcome, PgScopeError<RequiredIntentError>> {
         self.inner
-            .application(async |sql| {
-                let outcome = crate::jobs::record_job_enqueue_intent_in_transaction(sql, intent)
-                    .await
-                    .map_err(RequiredIntentError::Storage)?;
-                AcceptedIntentOutcome::require(outcome)
-            })
+            .application(async |sql| AcceptedIntentOutcome::record(sql, intent).await)
             .await
     }
 
@@ -182,27 +173,7 @@ pub struct PgQueueScope<'a> {
 }
 
 impl PgQueueScope<'_> {
-    #[allow(
-        clippy::result_large_err,
-        reason = "retain concrete query and cleanup errors like the other scoped operations"
-    )]
-    pub async fn reconcile_job_enqueue_intent(
-        &mut self,
-        scope: crate::jobs::JobScope,
-        intent_id: sqlx::types::Uuid,
-    ) -> Result<IntentReconciliation, PgScopeError<Error>> {
-        self.inner
-            .application(async |sql| reconciliation::read(sql, scope, intent_id).await)
-            .await
-    }
-
-    /// Run application SQL inside its own protected savepoint.
-    pub async fn application<T, E>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
-    ) -> Result<T, PgScopeError<E>> {
-        self.inner.application(work).await
-    }
+    atomic_scope_methods!();
 
     #[allow(
         clippy::result_large_err,

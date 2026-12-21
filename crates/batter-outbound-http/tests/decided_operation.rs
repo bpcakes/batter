@@ -1,6 +1,4 @@
-//! `send_decided_in`: the decision's context ends at the exchange deadline
-//! under the caller's cancellation, which is read before the deadline and
-//! after the verdict. `decided_scope` covers when the decision's scope ends.
+//! Checks deadline and cancellation precedence in `send_decided_in`.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -13,8 +11,8 @@ use batter_core::operation::{
     Interruption, OperationContext, OperationError, OperationOwner, RootDeadline,
 };
 use batter_outbound_http::{
-    DecidedExchange, Handed, NotAsked, PreparedRequest, RESERVE, StartRefusal, UnknownReason,
-    UnsentReason, Verdict,
+    DecidedExchange, Handed, IncompleteBody, NotAsked, PreparedRequest, RESERVE, StartRefusal,
+    UnknownReason, UnsentReason, Verdict,
     http::{Method, StatusCode},
 };
 use peer::{Peer, Step, assert_client_hello_only, assert_no_request_markers, limit, millis, write};
@@ -67,7 +65,7 @@ async fn the_decision_context_ends_at_the_exchange_deadline_under_the_callers_ca
     };
     assert_eq!(deadline, operation.context().deadline() - RESERVE);
     assert_eq!(check, Ok(()));
-    assert_eq!(response.body().complete().unwrap(), "ok");
+    assert_eq!(response.body(), "ok");
     peer.single_request().await;
 }
 
@@ -107,13 +105,15 @@ async fn the_context_form_keeps_the_callers_response_limit() {
         .await;
     assert_eq!(
         outcome.label(),
-        "handed.responded.body_too_large",
+        "handed.partial_response.too_large",
         "{outcome:?}"
     );
-    let DecidedExchange::Handed("grant", Handed::Responded(response)) = &outcome else {
+    assert!(!outcome.proves_unsent());
+    let DecidedExchange::Handed("grant", Handed::PartialResponse(response)) = &outcome else {
         unreachable!("checked by the label");
     };
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.failure(), IncompleteBody::TooLarge);
     peer.single_request().await;
 }
 

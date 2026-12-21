@@ -76,6 +76,7 @@ def main():
     metadata_args = ["metadata", "--format-version", "1", "--filter-platform", host]
     baseline = json.loads(execute(cargo + metadata_args + ["--all-features", "--locked"], ROOT))
     features = declared_features(baseline)
+    target = Path(baseline["target_directory"]) / "runlimit-features"
     known = {(p["name"], p["version"], p["source"]) for p in baseline["packages"] if p["source"]}
     with tempfile.TemporaryDirectory(prefix="batter-runlimit-features-") as directory:
         fixture = Path(directory)
@@ -120,7 +121,7 @@ def main():
                 for package, selectors in SHARED_PACKAGES.items():
                     if (package in names) != bool(set(selectors) & set(selected)):
                         raise RuntimeError(f"{selected}: unexpected graph membership for {package}")
-                check = cargo + ["check", "--locked", "--offline", "--target-dir", str(ROOT / "target/runlimit-features")]
+                check = cargo + ["check", "--locked", "--offline", "--target-dir", str(target)]
                 execute(check, fixture)
                 # A module must be unresolved unless one of its features is selected.
                 for module, selectors in (("http", ("axum",)),

@@ -46,7 +46,7 @@ async fn owned_tls_verifies_certificates_and_keeps_readable_replies_after_expiry
             });
             let mut client = Client::new(origin, ConnectTimeout::new(Duration::from_secs(2)).unwrap()).unwrap();
             let request = client.request(http::Method::GET, ["effect"]).prepare().unwrap();
-            let outcome = request.send(Instant::now() + Duration::from_secs(2), ResponseLimit::new(1024).unwrap()).await;
+            let outcome = crate::low_level::send(request, Instant::now() + Duration::from_secs(2), ResponseLimit::new(1024).unwrap()).await;
             assert!(matches!(&outcome, Exchange::NotDispatched(failure) if failure.failure() == ConnectFailure::Failed), "{outcome:?}");
             assert!(outcome.proves_unsent(), "untrusted TLS cannot dispatch HTTP");
 
@@ -57,12 +57,12 @@ async fn owned_tls_verifies_certificates_and_keeps_readable_replies_after_expiry
             config.dangerous().set_certificate_verifier(verifier);
             client.tls = Arc::new(config);
             let request = client.request(http::Method::GET, ["effect"]).prepare().unwrap();
-            let outcome = request.send(Instant::now() + Duration::from_secs(2), ResponseLimit::new(1024).unwrap()).await;
+            let outcome = crate::low_level::send(request, Instant::now() + Duration::from_secs(2), ResponseLimit::new(1024).unwrap()).await;
             assert_eq!(outcome.label(), "responded", "{outcome:?}");
 
             let request = client.request(http::Method::GET, ["effect"]).prepare().unwrap();
             let deadline = Instant::now() + Duration::from_millis(800);
-            let exchange = request.send(deadline, ResponseLimit::new(1024).unwrap());
+            let exchange = crate::low_level::send(request, deadline, ResponseLimit::new(1024).unwrap());
             tokio::pin!(exchange);
             tokio::select! {
                 biased;
@@ -72,7 +72,7 @@ async fn owned_tls_verifies_certificates_and_keeps_readable_replies_after_expiry
             tokio::time::sleep_until(deadline).await;
             let outcome = exchange.await;
             let Exchange::Responded(response) = outcome else { panic!("{outcome:?}") };
-            assert_eq!(response.body().complete().unwrap(), "hello", "readable TLS body was discarded");
+            assert_eq!(response.body(), "hello", "readable TLS body was discarded");
             peer.await.unwrap();
         }
     }).await.expect("bounded TLS regression");

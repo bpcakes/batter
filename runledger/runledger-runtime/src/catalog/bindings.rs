@@ -67,9 +67,8 @@ impl JobCatalog {
             )
     }
 
-    /// Binds exactly one handler per shared spec. Disabled specs still require
-    /// handlers to service already queued work and terminal cleanup.
-    /// No partially bound catalog is returned on missing or duplicate handlers.
+    /// Binds one handler per spec, including disabled specs (for queued work and cleanup).
+    /// Fails atomically without returning a partial catalog on missing or duplicate handlers.
     pub fn from_specs(
         specs: &JobSpecs,
         handlers: impl IntoIterator<Item = Arc<dyn JobHandler>>,

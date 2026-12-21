@@ -523,9 +523,9 @@ fn ensure_expansion_capacity(manifest: &ExactRoleManifest) -> Result<(), Manifes
                 .map(|spec| spec.privileges.len().max(1)),
         )
     {
-        expanded = checked_add(expanded, count)?;
+        expanded = expanded.saturating_add(count);
     }
-    Ok(())
+    Ok(ensure_authority_inputs(expanded)?)
 }
 
 fn ensure_generated_policy_capacity(
@@ -536,13 +536,13 @@ fn ensure_generated_policy_capacity(
         DiscoveryScope::Schemas(schemas) => schemas.len(),
         DiscoveryScope::Declared | DiscoveryScope::UserSchemas => 0,
     };
-    let mut total = defaults_input_size(&manifest.defaults)?;
+    let mut total = defaults_input_size(&manifest.defaults);
     for count in [
         discovery,
         manifest.roles.allowed_admin_roles.len(),
         manifest.roles.allowed_predefined_roles.len(),
     ] {
-        total = checked_add(total, count)?;
+        total = total.saturating_add(count);
     }
     for (target, declaration) in entries {
         let privileges = declaration.privileges.len();
@@ -576,21 +576,15 @@ fn ensure_generated_policy_capacity(
             row_type_override,
             row_type_public,
         ] {
-            total = checked_add(total, count)?;
+            total = total.saturating_add(count);
         }
         if let GrantTarget::Routine(routine) = target {
-            let copies = required
-                .checked_add(2)
-                .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))?;
-            let arguments = routine
-                .arguments()
-                .len()
-                .checked_mul(copies)
-                .ok_or(ManifestError::Policy(PolicyError::AuthorityCapacity))?;
-            total = checked_add(total, arguments)?;
+            let copies = required.saturating_add(2);
+            let arguments = routine.arguments().len().saturating_mul(copies);
+            total = total.saturating_add(arguments);
         }
     }
-    Ok(())
+    Ok(ensure_authority_inputs(total)?)
 }
 
 pub(super) fn compare_targets(left: &GrantTarget, right: &GrantTarget) -> Ordering {

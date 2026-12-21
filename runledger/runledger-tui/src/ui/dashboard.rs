@@ -63,10 +63,8 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &Dashbo
                 .collect();
             TableRow::new(cells).style(if i == app.current_frame.state.list_selection && warn {
                 style.add_modifier(Modifier::REVERSED)
-            } else if warn {
-                style
             } else {
-                Style::default()
+                style
             })
         })
         .collect();
@@ -95,18 +93,6 @@ fn draw_kpis(f: &mut Frame, area: ratatui::layout::Rect, data: &DashboardData) {
         .map(|m| m.active_continued_count)
         .sum();
     let dlq_24h: i64 = data.metrics.iter().map(|m| m.dead_lettered_24h).sum();
-    let cells = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-            Constraint::Ratio(1, 7),
-        ])
-        .split(area);
     let kpis = [
         ("Pending", pending.to_string(), Color::Gray),
         ("Leased", leased.to_string(), Color::Cyan),
@@ -120,6 +106,10 @@ fn draw_kpis(f: &mut Frame, area: ratatui::layout::Rect, data: &DashboardData) {
             Color::Magenta,
         ),
     ];
+    let widths = kpis
+        .each_ref()
+        .map(|_| Constraint::Ratio(1, kpis.len() as u32));
+    let cells = Layout::horizontal(widths).split(area);
     for (area, (label, value, color)) in cells.iter().zip(kpis) {
         f.render_widget(
             Paragraph::new(format!("{label}\n{value}"))

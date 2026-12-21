@@ -4,13 +4,16 @@ from collections import Counter, defaultdict
 import json
 
 
-# Approximate seconds from the local all-target run. These are scheduling
-# hints only. New and renamed targets are always discovered by Cargo.
+# Approximate wall times. Cargo still discovers new and renamed targets.
 LONG_TESTS = {
-    "container_lifecycle": 21, "online_repair": 13, "scheduling": 12,
-    "worker_loop": 11, "non_yielding": 10, "http_lifetime": 8,
-    "http_lifetime_observations": 8, "job_enqueue_intents": 8, "startup_signals": 6,
+    "container_lifecycle": 17, "online_migrations": 14, "online_recovery": 12,
+    "intents": 11, "scheduling": 9, "queue": 8, "non_yielding": 8, "workflow_runtime": 8,
+    "migrations": 8, "supervision": 7, "workflows": 6, "transactions": 6, "workers": 6,
+    "scheduling_jobs": 6, "jobs": 5, "phased_worker": 4, "shared_pool": 4, "decision_read": 4,
+    "workflow_results": 3, "streaming": 2, "operational": 2, "startup_signals": 1,
+    "http_lifetime": 1, "http_lifetime_observations": 1, "periodic": 1,
 }
+LONG_LIBS = {"runledger_test_support": 16, "runledger_runtime": 14, "runledger_postgres": 3}
 
 
 def test_shards(command, build_output, jobs):
@@ -32,11 +35,11 @@ def test_shards(command, build_output, jobs):
                 binaries.add(record["package_id"])
             continue
         if kind in (["lib"], ["proc-macro"]):
-            weights[("--lib",)] += 1
+            weights[("--lib",)] += LONG_LIBS.get(target["name"], 1)
         elif kind in (["test"], ["bin"], ["example"], ["bench"]):
             selector = ("--" + kind[0], target["name"])
             package_selectors[record["package_id"]].add(selector)
-            weights[selector] += LONG_TESTS.get(target["name"], 1) if kind == ["test"] else 1
+            weights[selector] += LONG_TESTS.get(target["name"], 0.2) if kind == ["test"] else 0.2
         else:
             # Let Cargo run the canonical selection for an unfamiliar target.
             return [command]
@@ -45,7 +48,19 @@ def test_shards(command, build_output, jobs):
 
     # A selector such as --test support can name targets in multiple packages.
     # Assign it once across the entire original package and feature selection.
-    base = [arg for arg in command if arg not in ("--all-targets", "--lib", "--tests")]
+    selectors = {"--all-targets", "--lib", "--tests", "--test"}
+    base = []
+    args = iter(command)
+    for arg in args:
+        if arg == "--test":
+            next(args)
+        elif arg not in selectors:
+            base.append(arg)
+    # A plain cargo test includes doctests, which have no --no-run artifacts.
+    # Keep Cargo in charge of doctest eligibility, including bin-only packages.
+    docs = not selectors.intersection(command)
+    if docs and (jobs == 1 or ("--lib",) not in weights):
+        return [command]
     groups = [{selector} for selector in weights]
     for package in binaries:
         # Concurrent Cargo invocations can replace the same CARGO_BIN_EXE path
@@ -54,7 +69,7 @@ def test_shards(command, build_output, jobs):
         shared = [group for group in groups if owned & group]
         if len(shared) > 1:
             groups = [group for group in groups if not (owned & group)] + [set.union(*shared)]
-    shards = [list(base) for _ in range(min(jobs, len(groups)))]
+    shards = [list(base) for _ in range(min(jobs - int(docs), len(groups)))]
     loads = [0] * len(shards)
     weighted = [(sum(weights[s] for s in group), sorted(group)) for group in groups]
     for weight, group in sorted(weighted, key=lambda item: (-item[0], item[1])):
@@ -64,4 +79,6 @@ def test_shards(command, build_output, jobs):
         for selector in group:
             shards[index].extend(selector)
         loads[index] += weight
+    if docs:
+        shards.append([*base, "--doc"])
     return shards

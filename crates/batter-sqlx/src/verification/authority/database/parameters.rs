@@ -162,6 +162,8 @@ pub(super) async fn load_parameters(
     .collect::<HashMap<_, _>>();
     // NO_SHOW_ALL settings remain absent even with full settings visibility.
     // Probe only existence, never transfer values or infer parameter context.
+    // Filter to existing names in SQL so LIMIT 10001 bounds catalog rows rather
+    // than the number of absent parameter names declared by the policy.
     let mut presence = HashMap::new();
     if settings_visible {
         let absent = selected_names
@@ -170,12 +172,25 @@ pub(super) async fn load_parameters(
             .cloned()
             .collect::<Vec<_>>();
         if !absent.is_empty() {
-            presence = sqlx::query_as::<_, (String, bool)>(
-                "SELECT requested.name, pg_catalog.current_setting(requested.name, true) IS NOT NULL
-                 FROM pg_catalog.unnest($1::text[]) AS requested(name) LIMIT 10001"
-            ).bind(&absent).fetch_all(&mut **transaction).await
-                .map_err(|error| VerificationError::Native(error.into())).and_then(bounded_rows)?
-                .into_iter().collect();
+            let existing = sqlx::query_scalar::<_, String>(
+                "SELECT requested.name
+                 FROM pg_catalog.unnest($1::text[]) AS requested(name)
+                 WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL LIMIT 10001",
+            )
+            .bind(&absent)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| VerificationError::Native(error.into()))
+            .and_then(bounded_rows)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+            presence = absent
+                .into_iter()
+                .map(|name| {
+                    let exists = existing.contains(&name);
+                    (name, exists)
+                })
+                .collect();
         }
     }
     Ok(build_parameter_objects(

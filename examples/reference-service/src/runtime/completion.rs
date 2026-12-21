@@ -5,13 +5,9 @@ use batter::{
 };
 use std::{error::Error, fmt, process::ExitCode, sync::Arc};
 
-/// The original service failure, retained unchanged beside diagnostics.
-///
-/// Display and Debug are fixed. [`Self::error`] exposes the original boxed
-/// error for explicit downcasting, for example to
-/// [`super::ProtectedRuntimeStartupFailure`],
-/// [`batter::lifecycle::ShutdownFailure`] or
-/// [`super::RuntimePoolCleanupFailure`].
+/// Original service failure retained beside diagnostics with fixed `Display` and `Debug`.
+/// Use [`Self::error`] to downcast to [`super::ProtectedRuntimeStartupFailure`],
+/// [`batter::lifecycle::ShutdownFailure`], or [`super::RuntimePoolCleanupFailure`].
 pub struct ServiceFailure(BoxError);
 
 impl ServiceFailure {
@@ -67,12 +63,8 @@ struct Completed {
     native: NativeCompletion,
 }
 
-/// The retained result of one serving run: the original service result and
-/// the separate metrics diagnostics.
-///
-/// Diagnostics never replace the service result, its report or
-/// [`Self::exit_code`]. Clones share one retained value. Display is fixed and
-/// Debug shows only closed diagnostic categories.
+/// Shared result of one serving run pairing the service outcome with metrics diagnostics;
+/// fixed `Display`/closed `Debug`, and diagnostics never override [`Self::exit_code`].
 ///
 /// ```
 /// use batter_example_reference_service::runtime::ServiceCompletion;
@@ -84,8 +76,6 @@ struct Completed {
 ///     completion.exit_code()
 /// }
 /// ```
-///
-/// Completions are produced only by the owned orchestration:
 ///
 /// ```compile_fail,E0423
 /// use batter_example_reference_service::runtime::ServiceCompletion;

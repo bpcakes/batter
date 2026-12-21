@@ -11,8 +11,8 @@ use runledger_postgres::jobs::{enqueue_workflow_run, list_workflow_steps};
 use runledger_postgres::{MIGRATOR, SchemaCompatibilityError, WorkflowJobLinkTriggerProblem};
 mod support;
 use runledger_test_support::{
-    EphemeralDatabase, acquire_test_db_connection_budget, setup_unmigrated_ephemeral_pool,
-    teardown_ephemeral_pool,
+    EphemeralDatabase, acquire_test_db_connection_budget, assert_postgres_18,
+    record_postgres_server_version, setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool,
 };
 use serde_json::{Value, json};
 use sqlx::migrate::{Migrate, MigrateError, Migrator};
@@ -89,7 +89,7 @@ async fn schema_snapshot_is_independent_of_uncommitted_caller_state() {
 #[tokio::test]
 async fn schema_snapshot_ignores_shadows_and_rejects_uncommitted_repairs() {
     let harness = TestHarness::fresh("schema_authority").await;
-    record_postgres_18_server_version(&harness.pool, "owned schema authority").await;
+    assert_postgres_18(&harness.pool, "owned schema authority").await;
     migrate_after_idempotency_cutover(&harness.pool)
         .await
         .expect("schema authority fixture operation");
@@ -209,7 +209,7 @@ async fn schema_snapshot_starts_after_authoritative_locks_settle() {
 #[tokio::test]
 async fn summary_indexes_are_required_by_startup_but_not_the_custom_compatibility_fence() {
     let harness = TestHarness::fresh("summary_index_startup").await;
-    record_postgres_18_server_version(&harness.pool, "summary index startup guard").await;
+    assert_postgres_18(&harness.pool, "summary index startup guard").await;
     apply_runledger_migrations_through(
         &harness.pool,
         WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION,
@@ -261,11 +261,7 @@ impl TestHarness {
 }
 
 async fn assert_bundled_migration_history(pool: &PgPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read exact PostgreSQL version for bundled schema regression");
-    eprintln!("bundled schema regression PostgreSQL server_version={server_version}");
+    record_postgres_server_version(pool, "bundled schema regression").await;
 
     migrate_after_idempotency_cutover(pool)
         .await
@@ -1097,7 +1093,7 @@ async fn assert_workflow_job_link_plans_and_contract(
 #[tokio::test]
 async fn workflow_step_job_link_rollout_backfills_and_supports_mixed_writers() {
     let harness = TestHarness::fresh("runledger_pg_workflow_job_link_rollout").await;
-    record_postgres_18_server_version(&harness.pool, "workflow job-link rollout").await;
+    assert_postgres_18(&harness.pool, "workflow job-link rollout").await;
     apply_runledger_migrations_through(&harness.pool, CONTINUATION_METRICS_CTE_MIGRATION_VERSION)
         .await;
 
@@ -1114,7 +1110,7 @@ async fn workflow_step_job_link_rollout_backfills_and_supports_mixed_writers() {
 #[tokio::test]
 async fn contracted_workflow_step_job_link_is_one_to_one_and_delete_safe() {
     let harness = TestHarness::fresh("runledger_pg_workflow_job_link_contract").await;
-    record_postgres_18_server_version(&harness.pool, "workflow job-link contract").await;
+    assert_postgres_18(&harness.pool, "workflow job-link contract").await;
     migrate_after_idempotency_cutover(&harness.pool)
         .await
         .expect("apply contracted workflow job-link schema");
@@ -1197,11 +1193,7 @@ async fn contracted_workflow_step_job_link_is_one_to_one_and_delete_safe() {
 }
 
 async fn seed_preexisting_continuation_before_replay_metrics(pool: &PgPool) -> Uuid {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read exact PostgreSQL version for migration compatibility regression");
-    eprintln!("migration compatibility regression PostgreSQL server_version={server_version}");
+    record_postgres_server_version(pool, "migration compatibility regression").await;
     apply_runledger_migrations_through(pool, V0_6_LATEST_MIGRATION_VERSION).await;
 
     sqlx::query(
@@ -1448,11 +1440,7 @@ async fn replay_metrics_upgrade_preserves_data_and_exposes_raw_v0_6_rollback_bou
 #[tokio::test]
 async fn raw_version_missing_strands_session_lock_until_pool_close_but_safe_path_unlocks() {
     let harness = TestHarness::fresh("runledger_pg_raw_migration_lock").await;
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(&harness.pool)
-        .await
-        .expect("read exact PostgreSQL version for migration lock regression");
-    eprintln!("migration lock regression PostgreSQL server_version={server_version}");
+    record_postgres_server_version(&harness.pool, "migration lock regression").await;
 
     migrate_after_idempotency_cutover(&harness.pool)
         .await
@@ -1552,18 +1540,7 @@ async fn raw_version_missing_strands_session_lock_until_pool_close_but_safe_path
 const CONTINUATION_PAYLOAD_JOB_TYPE: &str = "jobs.test.continuation_payload_validation";
 
 async fn setup_continuation_payload_schema(pool: &PgPool) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read exact PostgreSQL version for continuation metrics regression");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL numeric version for continuation metrics regression");
-    eprintln!(
-        "continuation metrics regression PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
+    record_postgres_server_version(pool, "continuation metrics regression").await;
 
     migrate_after_idempotency_cutover(pool)
         .await
@@ -2601,27 +2578,6 @@ async fn apply_runledger_migration(pool: &PgPool, version: i64) {
         .apply("_sqlx_migrations", migration)
         .await
         .unwrap_or_else(|error| panic!("apply Runledger migration {version}: {error}"));
-}
-
-async fn record_postgres_18_server_version(pool: &PgPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, \
-         server_version_num={server_version_num}"
-    );
-    assert_eq!(
-        server_version_num / 10_000,
-        18,
-        "database-backed workflow job-link evidence requires PostgreSQL 18"
-    );
 }
 
 async fn insert_job_workflow_step(pool: &PgPool, workflow_run_id: Uuid, step_key: &str) -> Uuid {

@@ -1,20 +1,17 @@
-use runledger_core::jobs::JobTypeName;
-
 use crate::{DbTx, Error, QueryError, QueryErrorCategory, Result};
 
 use super::row_decode::parse_job_type_name;
 use super::transaction_settings::{
-    cap_local_lock_timeout_tx, cap_local_statement_timeout_tx, set_local_lock_timeout_tx,
+    PostgresTimeout, cap_local_lock_timeout_tx, cap_local_statement_timeout_tx,
+    set_local_lock_timeout_tx,
 };
 use super::types::JobScheduleJobTypeReference;
 
 // All cross-table guards acquire job_schedules before job_definitions. Keep new
 // callers in that order so active-schedule writes and definition disables cannot
 // wait on the same tables in opposite directions.
-const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT: &str = "5s";
-const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS: i64 = 5_000;
-const DEFINITION_DISABLE_STATEMENT_TIMEOUT: &str = "30s";
-const DEFINITION_DISABLE_STATEMENT_TIMEOUT_MS: i64 = 30_000;
+const SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(5);
+const DEFINITION_DISABLE_STATEMENT_TIMEOUT: PostgresTimeout = PostgresTimeout::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(in crate::jobs) enum GuardLockContext {
@@ -35,51 +32,36 @@ impl ScheduleDefinitionLockError {
     }
 }
 
-impl GuardLockContext {
-    fn set_schedule_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "set active schedule guard schedule lock timeout",
-            Self::DefinitionDisable => "set job definition disable schedule lock timeout",
-        }
-    }
+pub(in crate::jobs) enum CatalogLock {
+    SchedulesForWrite,
+    DefinitionsForWrite,
+    SchedulesForClaim,
+}
 
-    fn restore_schedule_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "restore active schedule guard schedule lock timeout",
-            Self::DefinitionDisable => "restore job definition disable schedule lock timeout",
-        }
-    }
+pub(in crate::jobs) struct LockContext {
+    pub(in crate::jobs) cap: &'static str,
+    pub(in crate::jobs) acquire: &'static str,
+    pub(in crate::jobs) restore: &'static str,
+}
 
-    fn schedule_lock_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => {
-                "lock job schedules before active schedule definition check"
-            }
-            Self::DefinitionDisable => "lock job schedules before disabling job definitions",
-        }
-    }
-
-    fn set_definition_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "set active schedule guard definition lock timeout",
-            Self::DefinitionDisable => "set job definition disable definition lock timeout",
-        }
-    }
-
-    fn restore_definition_lock_timeout_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => "restore active schedule guard definition lock timeout",
-            Self::DefinitionDisable => "restore job definition disable definition lock timeout",
-        }
-    }
-
-    fn definition_lock_context(self) -> &'static str {
-        match self {
-            Self::ActiveScheduleWrite => {
-                "lock job definitions before active schedule definition check"
-            }
-            Self::DefinitionDisable => "lock job definitions before disabling job definitions",
-        }
+impl CatalogLock {
+    pub(in crate::jobs) async fn acquire_tx(
+        self,
+        tx: &mut DbTx<'_>,
+        timeout: PostgresTimeout,
+        context: LockContext,
+    ) -> Result<()> {
+        let statement = match self {
+            Self::SchedulesForWrite => "LOCK TABLE job_schedules IN SHARE ROW EXCLUSIVE MODE",
+            Self::DefinitionsForWrite => "LOCK TABLE job_definitions IN SHARE ROW EXCLUSIVE MODE",
+            Self::SchedulesForClaim => "LOCK TABLE job_schedules IN ROW EXCLUSIVE MODE",
+        };
+        let previous = cap_local_lock_timeout_tx(tx, timeout, context.cap).await?;
+        sqlx::query(statement)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| Error::from_query_sqlx_with_context(context.acquire, error))?;
+        set_local_lock_timeout_tx(tx, &previous, context.restore).await
     }
 }
 
@@ -89,7 +71,6 @@ pub(in crate::jobs) async fn cap_definition_disable_statement_timeout_tx(
     cap_local_statement_timeout_tx(
         tx,
         DEFINITION_DISABLE_STATEMENT_TIMEOUT,
-        DEFINITION_DISABLE_STATEMENT_TIMEOUT_MS,
         "set job definition disable statement timeout",
     )
     .await?;
@@ -112,64 +93,42 @@ pub(in crate::jobs) async fn lock_job_schedules_for_guard_tx(
     tx: &mut DbTx<'_>,
     context: GuardLockContext,
 ) -> Result<()> {
-    let previous_lock_timeout = cap_local_lock_timeout_tx(
-        tx,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS,
-        context.set_schedule_lock_timeout_context(),
-    )
-    .await?;
-
-    let lock_result = sqlx::query("LOCK TABLE job_schedules IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **tx)
-        .await;
-
-    match lock_result {
-        Ok(_) => {
-            set_local_lock_timeout_tx(
-                tx,
-                &previous_lock_timeout,
-                context.restore_schedule_lock_timeout_context(),
-            )
-            .await
-        }
-        Err(error) => Err(Error::from_query_sqlx_with_context(
-            context.schedule_lock_context(),
-            error,
-        )),
-    }
+    let context = match context {
+        GuardLockContext::ActiveScheduleWrite => LockContext {
+            cap: "set active schedule guard schedule lock timeout",
+            acquire: "lock job schedules before active schedule definition check",
+            restore: "restore active schedule guard schedule lock timeout",
+        },
+        GuardLockContext::DefinitionDisable => LockContext {
+            cap: "set job definition disable schedule lock timeout",
+            acquire: "lock job schedules before disabling job definitions",
+            restore: "restore job definition disable schedule lock timeout",
+        },
+    };
+    CatalogLock::SchedulesForWrite
+        .acquire_tx(tx, SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT, context)
+        .await
 }
 
 pub(in crate::jobs) async fn lock_job_definitions_for_guard_tx(
     tx: &mut DbTx<'_>,
     context: GuardLockContext,
 ) -> Result<()> {
-    let previous_lock_timeout = cap_local_lock_timeout_tx(
-        tx,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT,
-        SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT_MS,
-        context.set_definition_lock_timeout_context(),
-    )
-    .await?;
-
-    let lock_result = sqlx::query("LOCK TABLE job_definitions IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **tx)
-        .await;
-
-    match lock_result {
-        Ok(_) => {
-            set_local_lock_timeout_tx(
-                tx,
-                &previous_lock_timeout,
-                context.restore_definition_lock_timeout_context(),
-            )
-            .await
-        }
-        Err(error) => Err(Error::from_query_sqlx_with_context(
-            context.definition_lock_context(),
-            error,
-        )),
-    }
+    let context = match context {
+        GuardLockContext::ActiveScheduleWrite => LockContext {
+            cap: "set active schedule guard definition lock timeout",
+            acquire: "lock job definitions before active schedule definition check",
+            restore: "restore active schedule guard definition lock timeout",
+        },
+        GuardLockContext::DefinitionDisable => LockContext {
+            cap: "set job definition disable definition lock timeout",
+            acquire: "lock job definitions before disabling job definitions",
+            restore: "restore job definition disable definition lock timeout",
+        },
+    };
+    CatalogLock::DefinitionsForWrite
+        .acquire_tx(tx, SCHEDULE_DEFINITION_GUARD_LOCK_TIMEOUT, context)
+        .await
 }
 
 pub(in crate::jobs) async fn reject_unavailable_definition_for_active_schedule_tx(
@@ -225,45 +184,30 @@ pub(in crate::jobs) async fn find_active_schedule_for_job_type_tx(
         .transpose()
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::jobs) enum ScheduleJobTypes<'a> {
+    Disabled(&'a [String]),
+    Absent(&'a [String]),
+}
+
 pub(in crate::jobs) async fn find_active_schedule_for_job_types_tx(
     tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
+    job_types: ScheduleJobTypes<'_>,
 ) -> Result<Option<JobScheduleJobTypeReference>> {
-    if job_types.is_empty() {
-        return Ok(None);
-    }
-
-    let job_types = job_type_strings(job_types);
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT name, job_type
+    let (job_types, sql, context) = match job_types {
+        ScheduleJobTypes::Disabled(types) => (
+            types,
+            "SELECT name, job_type
          FROM job_schedules
          WHERE is_active = true
            AND job_type = ANY($1::text[])
          ORDER BY name ASC
          LIMIT 1",
-    )
-    .bind(job_types.as_slice())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("find active schedule for job definitions", error)
-    })?;
-
-    row.map(|(name, job_type)| parse_schedule_job_type_reference(name, job_type))
-        .transpose()
-}
-
-pub(in crate::jobs) async fn find_active_schedule_for_enabled_job_types_tx(
-    tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
-) -> Result<Option<JobScheduleJobTypeReference>> {
-    if job_types.is_empty() {
-        return Ok(None);
-    }
-
-    let job_types = job_type_strings(job_types);
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT job_schedules.name, job_schedules.job_type
+            "find active schedule for job definitions",
+        ),
+        ScheduleJobTypes::Absent(types) => (
+            types,
+            "SELECT job_schedules.name, job_schedules.job_type
          FROM job_schedules
          INNER JOIN job_definitions
             ON job_definitions.job_type = job_schedules.job_type
@@ -272,16 +216,18 @@ pub(in crate::jobs) async fn find_active_schedule_for_enabled_job_types_tx(
            AND job_definitions.is_enabled = true
          ORDER BY job_schedules.name ASC
          LIMIT 1",
-    )
-    .bind(job_types.as_slice())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context(
             "find active schedule for enabled absent job definitions",
-            error,
-        )
-    })?;
+        ),
+    };
+    if job_types.is_empty() {
+        return Ok(None);
+    }
+
+    let row = sqlx::query_as::<_, (String, String)>(sql)
+        .bind(job_types)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| Error::from_query_sqlx_with_context(context, error))?;
 
     row.map(|(name, job_type)| parse_schedule_job_type_reference(name, job_type))
         .transpose()
@@ -308,13 +254,6 @@ pub(in crate::jobs) fn active_schedule_for_disabled_definition_error(
             reference.schedule_name, reference.job_type
         ),
     ))
-}
-
-fn job_type_strings(job_types: &[JobTypeName]) -> Vec<String> {
-    job_types
-        .iter()
-        .map(|job_type| job_type.as_str().to_owned())
-        .collect()
 }
 
 fn parse_schedule_job_type_reference(

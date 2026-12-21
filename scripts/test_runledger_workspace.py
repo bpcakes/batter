@@ -10,8 +10,29 @@ from check_runledger_workspace import (
     NATIVE,
     validate_assets,
     validate_graph,
+    validate_test_suites,
 )
 from package import eligible
+
+
+class SuiteTests(unittest.TestCase):
+    def test_integration_modules_cannot_disappear_or_run_twice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tests = root / "tests"
+            tests.mkdir()
+            suites = [tests / "jobs.rs", tests / "queue.rs"]
+            package = dict(manifest_path=root / "Cargo.toml", targets=[
+                dict(kind=["test"], test=True, src_path=path) for path in suites])
+            for path in [*suites, tests / "claim.rs"]:
+                path.touch()
+            with self.assertRaisesRegex(ValueError, "claim.rs.*found 0"):
+                validate_test_suites(package)
+            suites[0].write_text("mod claim;\n")
+            validate_test_suites(package)
+            suites[1].write_text("mod claim;\n")
+            with self.assertRaisesRegex(ValueError, "claim.rs.*found 2"):
+                validate_test_suites(package)
 
 
 class GraphTests(unittest.TestCase):

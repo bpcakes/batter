@@ -71,7 +71,10 @@ fn subject(byte: u8) -> SubjectKey {
     SubjectKey::from_digest([byte; 32])
 }
 
-struct HashedExtractor(KeyHasher);
+struct HashedExtractor {
+    hasher: KeyHasher,
+    alternate_policy: Option<FixedWindowPolicy>,
+}
 
 impl<B> ExtractSubjectKey<FixedWindowPolicy, B> for HashedExtractor {
     type Error = Infallible;
@@ -81,31 +84,22 @@ impl<B> ExtractSubjectKey<FixedWindowPolicy, B> for HashedExtractor {
         _request: &Request<B>,
         policy: &FixedWindowPolicy,
     ) -> Result<SubjectKey, Self::Error> {
+        let policy = self.alternate_policy.as_ref().unwrap_or(policy);
         Ok(self
-            .0
+            .hasher
             .hash_for(policy, b"normalized-client")
             .into_unbound_subject_key())
     }
 }
 
-struct AlternatePolicyExtractor {
-    hasher: KeyHasher,
-    alternate_policy: FixedWindowPolicy,
+async fn send_empty(
+    service: impl Service<Request<Body>, Response = Response, Error = Infallible>,
+) -> Response {
+    service.oneshot(Request::new(Body::empty())).await.unwrap()
 }
 
-impl<B> ExtractSubjectKey<FixedWindowPolicy, B> for AlternatePolicyExtractor {
-    type Error = Infallible;
-
-    fn extract_subject_key(
-        &self,
-        _request: &Request<B>,
-        _configured_policy: &FixedWindowPolicy,
-    ) -> Result<SubjectKey, Self::Error> {
-        Ok(self
-            .hasher
-            .hash_for(&self.alternate_policy, b"normalized-client")
-            .into_unbound_subject_key())
-    }
+fn no_content(_request: Request<Body>) -> Ready<Result<Response, Infallible>> {
+    ready(Ok(response(StatusCode::NO_CONTENT)))
 }
 
 fn response(status: StatusCode) -> Response {
@@ -199,20 +193,17 @@ async fn named_extractor_forwards_the_exact_derived_subject() {
     let layer = RateLimitLayer::new(
         limiter,
         configured_policy,
-        HashedExtractor(hasher),
+        HashedExtractor {
+            hasher,
+            alternate_policy: None,
+        },
         |_rejection: RateLimitRejection<Infallible, StubError>| {
             panic!("the derived subject must be accepted")
         },
     );
-    let inner = service_fn(|_request: Request<Body>| {
-        ready(Ok::<_, Infallible>(response(StatusCode::NO_CONTENT)))
-    });
+    let inner = service_fn(no_content);
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
 
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -241,9 +232,9 @@ async fn named_extractor_cannot_replace_the_layer_policy() {
     let layer = RateLimitLayer::new(
         limiter,
         configured_policy,
-        AlternatePolicyExtractor {
+        HashedExtractor {
             hasher,
-            alternate_policy,
+            alternate_policy: Some(alternate_policy),
         },
         |rejection: RateLimitRejection<Infallible, StubError>| match rejection {
             RateLimitRejection::Key(never) => match never {},
@@ -255,11 +246,7 @@ async fn named_extractor_cannot_replace_the_layer_policy() {
         },
     );
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
 
     assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(inner_calls.load(Ordering::Relaxed), 0);
@@ -301,11 +288,7 @@ async fn allowed_request_proceeds_with_an_admission_extension() {
         |_rejection| panic!("an allowed request must not be mapped"),
     );
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
 
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert_eq!(inner_calls.load(Ordering::Relaxed), 1);
@@ -340,11 +323,7 @@ async fn enforced_denial_is_mapped_and_short_circuits_inner_service() {
         },
     );
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
 
     assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(inner_calls.load(Ordering::Relaxed), 0);
@@ -372,11 +351,7 @@ async fn shadow_denial_proceeds_with_an_admission_extension() {
         |_rejection| panic!("shadow quota exhaustion must not be rejected"),
     );
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
 
     assert_eq!(result.status(), StatusCode::ACCEPTED);
 }
@@ -436,11 +411,7 @@ async fn stacked_layers_record_every_admission_in_evaluation_order() {
         }
     });
 
-    let result = client_layer
-        .layer(identity_layer.layer(inner))
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(client_layer.layer(identity_layer.layer(inner))).await;
 
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
 }
@@ -485,11 +456,7 @@ async fn identical_policy_layers_keep_both_admissions_and_lookup_the_outermost()
         }
     });
 
-    let result = outer
-        .layer(inner_layer.layer(inner))
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(outer.layer(inner_layer.layer(inner))).await;
 
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
 }
@@ -510,24 +477,16 @@ async fn inner_layer_denial_rejects_a_request_the_outer_layer_admitted() {
         |_request: &Request<Body>, _policy: &FixedWindowPolicy| Ok::<_, &'static str>(subject(14)),
         |rejection| map_rejection(&rejection),
     );
-    let inner = service_fn(|_request: Request<Body>| {
-        ready(Ok::<_, Infallible>(response(StatusCode::NO_CONTENT)))
-    });
+    let inner = service_fn(no_content);
 
-    let result = outer
-        .layer(inner_layer.layer(inner))
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(outer.layer(inner_layer.layer(inner))).await;
 
     assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn key_and_backend_failures_are_owned_by_the_mapper() {
-    let unused_inner = service_fn(|_request: Request<Body>| {
-        ready(Ok::<_, Infallible>(response(StatusCode::NO_CONTENT)))
-    });
+    let unused_inner = service_fn(no_content);
     let limiter = StubLimiter::returning(allowed(8, 7));
     let calls = Arc::clone(&limiter.calls);
     let key_layer = RateLimitLayer::new(
@@ -547,11 +506,7 @@ async fn key_and_backend_failures_are_owned_by_the_mapper() {
         },
     );
 
-    let key_response = key_layer
-        .layer(unused_inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let key_response = send_empty(key_layer.layer(unused_inner)).await;
     assert_eq!(key_response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
@@ -565,11 +520,7 @@ async fn key_and_backend_failures_are_owned_by_the_mapper() {
             RateLimitRejection::Backend(StubError) => response(StatusCode::SERVICE_UNAVAILABLE),
         },
     );
-    let backend_response = backend_layer
-        .layer(unused_inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let backend_response = send_empty(backend_layer.layer(unused_inner)).await;
     assert_eq!(backend_response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -586,9 +537,7 @@ async fn forwarding_headers_have_no_effect_unless_the_extractor_uses_them() {
         },
         |_rejection| panic!("unexpected rejection"),
     );
-    let inner = service_fn(|_request: Request<Body>| {
-        ready(Ok::<_, Infallible>(response(StatusCode::NO_CONTENT)))
-    });
+    let inner = service_fn(no_content);
 
     for forwarded in ["198.51.100.1", "203.0.113.9"] {
         let mut request = Request::new(Body::empty());
@@ -756,15 +705,9 @@ async fn caller_can_choose_rejection_response_body() {
                 .unwrap()
         },
     );
-    let inner = service_fn(|_request: Request<Body>| {
-        ready(Ok::<_, Infallible>(response(StatusCode::NO_CONTENT)))
-    });
+    let inner = service_fn(no_content);
 
-    let result = layer
-        .layer(inner)
-        .oneshot(Request::new(Body::empty()))
-        .await
-        .unwrap();
+    let result = send_empty(layer.layer(inner)).await;
     let status = result.status();
     let body = to_bytes(result.into_body(), usize::MAX).await.unwrap();
 
@@ -774,9 +717,10 @@ async fn caller_can_choose_rejection_response_body() {
 
 #[test]
 fn debug_output_is_useful_without_formatting_callback_state() {
-    let secret = String::from("raw-identity-secret");
-    let layer = RateLimitLayer::new(
-        StubLimiter::returning(allowed(8, 7)),
+    let secret = std::sync::Mutex::new("raw-identity-secret");
+    let limiter = Arc::new(StubLimiter::returning(allowed(8, 7)));
+    let layer = RateLimitLayer::from_shared(
+        Arc::clone(&limiter),
         policy(),
         move |_request: &Request<Body>, _policy: &FixedWindowPolicy| {
             let _ = &secret;
@@ -787,12 +731,19 @@ fn debug_output_is_useful_without_formatting_callback_state() {
         },
     );
 
-    let debug = format!("{layer:?}");
-
-    assert!(debug.contains("StubLimiter"));
-    assert!(debug.contains("auth.login"));
-    assert!(debug.contains("<redacted>"));
-    assert!(!debug.contains("raw-identity-secret"));
+    let clone = layer.clone();
+    assert!(Arc::ptr_eq(clone.limiter(), &limiter));
+    assert!(std::ptr::eq(clone.policy(), layer.policy()));
+    let service = clone.layer("private-inner-service").clone();
+    for debug in [format!("{layer:?}"), format!("{service:?}")] {
+        assert!(debug.contains("StubLimiter"));
+        assert!(debug.contains("auth.login"));
+        assert!(debug.contains("limiter: <redacted>"));
+        assert!(debug.contains("key_extractor: <redacted>"));
+        assert!(debug.contains("rejection_mapper: <redacted>"));
+        assert!(!debug.contains("raw-identity-secret"));
+        assert!(!debug.contains("private-inner-service"));
+    }
 }
 
 #[test]

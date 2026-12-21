@@ -103,7 +103,7 @@ async fn native_ack_requires_approval_and_cleanup_follows_actual_descendant_join
             ))
         })
         .unwrap();
-    let pending = supervisor.start_unapproved();
+    let pending = supervisor.start_unapproved().unwrap();
     entering.await.unwrap();
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     initialize.send(()).unwrap();

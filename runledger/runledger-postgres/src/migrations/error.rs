@@ -38,12 +38,8 @@ pub enum SchemaCompatibilityError {
     MigrationCleanup(MigrationCleanupError),
     MigrationLockTimeout(MigrationLockTimeout),
     OnlineIndexExecution(OnlineIndexExecutionError),
-    /// Guarded INVALID-index removal and its rollback both failed.
-    ///
-    /// Removal runs inside an online build, so this is never returned at top
-    /// level: it is only the [`OnlineIndexExecutionError::cause`] of
-    /// [`Self::OnlineIndexExecution`], which itself can be the
-    /// [`MigrationCleanupError::operation_error`] of [`Self::MigrationCleanup`].
+    /// Guarded `INVALID`-index removal and its rollback both failed.
+    /// Reachable only via [`OnlineIndexExecutionError::cause`] of [`Self::OnlineIndexExecution`].
     ///
     /// ```rust,no_run
     /// use runledger_postgres::SchemaCompatibilityError;
@@ -56,11 +52,8 @@ pub enum SchemaCompatibilityError {
     /// # }
     /// ```
     OnlineIndexRollback(OnlineIndexRollbackError),
-    /// Commit of guarded INVALID-index removal was not acknowledged. The
-    /// removal may have committed; inspect the retained native cause explicitly.
-    ///
-    /// Like [`Self::OnlineIndexRollback`], this is only reachable through
-    /// [`OnlineIndexExecutionError::cause`], never as the top-level error.
+    /// Commit of guarded `INVALID`-index removal was unconfirmed and may have committed.
+    /// Reachable only via [`OnlineIndexExecutionError::cause`]; inspect the native cause.
     ///
     /// ```rust,no_run
     /// use runledger_postgres::SchemaCompatibilityError;

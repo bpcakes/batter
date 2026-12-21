@@ -80,6 +80,7 @@ async fn record(
         RunResult::Admitted { work: Ok(_), .. } => StatusCode::OK,
         RunResult::Admitted { work: Err(_), .. } => StatusCode::SERVICE_UNAVAILABLE,
         RunResult::Rejected { .. } => StatusCode::TOO_MANY_REQUESTS,
+        RunResult::StorageCapacity { .. } => StatusCode::SERVICE_UNAVAILABLE,
         RunResult::Backend { .. } | RunResult::Interrupted { .. } => {
             StatusCode::INTERNAL_SERVER_ERROR
         }

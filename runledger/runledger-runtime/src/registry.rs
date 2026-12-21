@@ -28,9 +28,7 @@ impl JobRegistry {
     where
         H: JobHandler + 'static,
     {
-        let handler: Arc<dyn JobHandler> = Arc::new(handler);
-        let job_type = handler.job_type();
-        self.register_boxed_for_type(job_type, handler);
+        self.register_boxed(Arc::new(handler));
     }
 
     pub fn try_register<H>(&mut self, handler: H) -> Result<(), JobRegistryError>
@@ -61,15 +59,9 @@ impl JobRegistry {
         self.handlers.insert(job_type, handler);
     }
 
-    /// Registers the policy retry delay for one job type and failure code.
-    ///
-    /// A lower bound attached directly to [`runledger_core::jobs::JobFailure`]
-    /// may extend this delay but can never shorten it. The worker uses its
-    /// exponential backoff when no matching override exists.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `retry_delay_ms` is not positive.
+    /// Registers a policy retry delay (ms) for one job type and failure code;
+    /// [`runledger_core::jobs::JobFailure`] lower bounds may extend but never shorten it.
+    /// Panics if `retry_delay_ms <= 0`.
     pub fn register_retry_delay_override(
         &mut self,
         job_type: JobType<'static>,
@@ -89,11 +81,8 @@ impl JobRegistry {
         self.handlers.get(job_type.as_str()).cloned()
     }
 
-    /// Returns the configured policy retry delay for an exact job type and
-    /// failure code.
-    ///
-    /// Handler retry timing is a lower bound that may extend this policy delay
-    /// but cannot shorten it.
+    /// Returns the configured policy retry delay for an exact job type and failure code.
+    /// Handler retry timing acts only as a lower bound that may extend, not shorten, this delay.
     #[must_use]
     pub fn retry_delay_override(&self, job_type: JobType<'_>, failure_code: &str) -> Option<i32> {
         self.retry_delay_overrides

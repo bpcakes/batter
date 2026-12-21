@@ -46,13 +46,14 @@ impl Assembling {
         }
     }
 
-    fn all_patterns(&self) -> Vec<String> {
-        self.declared
-            .iter()
-            .flat_map(|declared| &declared.patterns)
-            .chain(&self.patterns)
-            .cloned()
-            .collect()
+    fn inventory(&self) -> inventory::Group<'_> {
+        inventory::Group::new(
+            self.name,
+            &self.patterns,
+            self.declared
+                .iter()
+                .map(|router| router.patterns.as_slice()),
+        )
     }
 
     fn install(self, admitted: &mut Vec<Admitted>) -> Router {
@@ -150,33 +151,70 @@ async fn validate(
             }
         }
     }
-    let patterns: Vec<Vec<String>> = groups.iter().map(Assembling::all_patterns).collect();
-    let inventories: Vec<(&'static str, &[String])> = groups
-        .iter()
-        .zip(&patterns)
-        .map(|(group, patterns)| (group.name, patterns.as_slice()))
-        .collect();
+    let inventories: Vec<_> = groups.iter().map(Assembling::inventory).collect();
     if let Some((first, second)) = inventory::overlapping_groups(&inventories).await {
         return Err(BoundaryAssemblyError::OverlappingGroupPaths { first, second });
     }
-    for group in groups {
-        if declared_overlap(group).await {
+    for group in &inventories {
+        if group.declared_overlap().await {
             return Err(BoundaryAssemblyError::OverlappingRouteInventory { group: group.name });
         }
     }
     Ok(())
 }
 
-async fn declared_overlap(group: &Assembling) -> bool {
-    for (index, declared) in group.declared.iter().enumerate() {
-        if inventory::share_path(&declared.patterns, &group.patterns).await {
-            return true;
-        }
-        for other in &group.declared[index + 1..] {
-            if inventory::share_path(&declared.patterns, &other.patterns).await {
-                return true;
-            }
-        }
+#[cfg(test)]
+mod benchmark;
+
+#[cfg(test)]
+mod tests {
+    use super::{Assembling, BoundaryAssemblyError, GuardedRouter, validate};
+    use crate::{HttpBoundary, RequestPolicy, ResponseConstructionBudget, RouteInventory};
+    use axum::{Router, routing::get};
+    use batter_core::lifecycle::ShutdownHandle;
+    use std::{future::Future, time::Duration};
+
+    fn assert_send<F: Future + Send>(_: &F) {}
+
+    fn policy() -> RequestPolicy {
+        RequestPolicy::new(
+            ShutdownHandle::new_unapproved().operation_admission(),
+            ResponseConstructionBudget::new(Duration::from_secs(1)).expect("positive budget"),
+        )
     }
-    false
+
+    #[test]
+    fn assemble_future_is_send() {
+        let boundary = HttpBoundary::new(policy());
+        let guarded = GuardedRouter::new().route("/items", get(|| async {}));
+        let future = boundary.assemble(guarded);
+        assert_send(&future);
+    }
+
+    #[tokio::test]
+    async fn cross_group_overlap_takes_precedence_over_within_group_overlap() {
+        let router = Router::new().route("/shared", get(|| async {}));
+        let inventory = RouteInventory::new(["/shared"]).expect("valid route inventory");
+        let default = GuardedRouter::new()
+            .route("/shared", get(|| async {}))
+            .merge(GuardedRouter::from_router(router, inventory));
+        let other = GuardedRouter::new().route("/shared", get(|| async {}));
+        let groups = [
+            Assembling::new("default", policy().into(), default),
+            Assembling::new("other", policy().into(), other),
+        ];
+        assert_eq!(
+            validate(&groups[..1], &[]).await,
+            Err(BoundaryAssemblyError::OverlappingRouteInventory { group: "default" }),
+            "default group alone must report its within-group overlap"
+        );
+        assert_eq!(
+            validate(&groups, &[]).await,
+            Err(BoundaryAssemblyError::OverlappingGroupPaths {
+                first: "default",
+                second: "other",
+            }),
+            "cross-group overlaps must take precedence over within-group overlaps"
+        );
+    }
 }

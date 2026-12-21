@@ -1,0 +1,42 @@
+name: Lean route overlap proof
+
+on:
+  pull_request:
+    paths: &inputs
+      - formal/route-overlap/**
+      - crates/batter-axum/src/boundary/assembly.rs
+      - crates/batter-axum/src/boundary/inventory.rs
+      - crates/batter-axum/src/boundary/pattern.rs
+      - .github/actions/setup-lean/action.yml
+      - .github/workflows/lean-route-overlap.yml
+  push:
+    branches: [master]
+    paths: *inputs
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-route-overlap-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  route-overlap:
+    name: Lean route overlap equivalence proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-lean
+        with:
+          toolchain: formal/route-overlap/lean-toolchain
+
+      - name: Check comparison order, first conflict and axiom dependencies
+        working-directory: formal/route-overlap
+        run: lean -DwarningAsError=true RouteOverlap.lean

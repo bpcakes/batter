@@ -1,32 +1,5 @@
 statements! {
-    LOCK_SHARDS = "SELECT capacity_shard, row_count, observed_at_ms FROM runlimit_gcra_shards WHERE capacity_shard = ANY($1) ORDER BY capacity_shard FOR UPDATE";
-
-    SAMPLE_TIME = r"
-WITH sample AS MATERIALIZED (SELECT pg_catalog.clock_timestamp() AS database_now)
-SELECT database_now, pg_catalog.floor(extract(epoch FROM database_now) * 1000::numeric)::BIGINT AS now_ms
-FROM sample";
-
-    READ_COUNTERS = r"
-SELECT input.ordinality - 1 AS input_index, stored.tat_scaled::pg_catalog.text AS tat_scaled,
-    stored.expires_at_ms, pg_catalog.clock_timestamp() AS response_now
-FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.bytea[]), pg_catalog.unnest($2::pg_catalog.bytea[])) WITH ORDINALITY AS input(fingerprint, subject, ordinality)
-LEFT JOIN runlimit_gcra AS stored ON stored.config_fingerprint = input.fingerprint
-    AND stored.subject_key = input.subject
-ORDER BY input.ordinality";
-
-    UPSERT = r"
-INSERT INTO runlimit_gcra(config_fingerprint, subject_key, tat_scaled, expires_at_ms)
-SELECT fingerprint, subject, tat::NUMERIC, expires
-FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.bytea[]), pg_catalog.unnest($2::pg_catalog.bytea[]), pg_catalog.unnest($3::pg_catalog.text[]), pg_catalog.unnest($4::BIGINT[])) AS input(fingerprint, subject, tat, expires)
-ON CONFLICT (config_fingerprint, subject_key) DO UPDATE
-SET tat_scaled = EXCLUDED.tat_scaled, expires_at_ms = EXCLUDED.expires_at_ms";
-
-    UPDATE_WATERMARKS = r"
-WITH updated AS (
-    UPDATE runlimit_gcra_shards SET observed_at_ms = $2 WHERE capacity_shard = ANY($1)
-    RETURNING 1
-)
-SELECT pg_catalog.count(*) AS updated_count, pg_catalog.clock_timestamp() AS response_now FROM updated";
+    ADMIT = "SELECT * FROM runlimit_gcra_admit($1, $2, $3, $4, $5, $6, $7) ORDER BY input_index";
 
     CLEANUP_LOCKS = r"
 WITH sample AS MATERIALIZED (
@@ -47,9 +20,7 @@ SELECT capacity.capacity_shard FROM runlimit_gcra_shards AS capacity
 WHERE capacity.capacity_shard IN (SELECT capacity_shard FROM candidates)
 ORDER BY capacity.capacity_shard FOR UPDATE OF capacity SKIP LOCKED";
 
-    /// Advances each locked shard's watermark. Each shard advances on its own
-    /// clock: sharing the most advanced candidate's watermark would expire
-    /// still-active counters in the other candidates.
+    /// Advances each locked shard's watermark independently on its own clock.
     CLEANUP_ADVANCE_TIME = r"
 WITH sample AS MATERIALIZED (
     SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::BIGINT AS now_ms

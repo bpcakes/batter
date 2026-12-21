@@ -1,7 +1,7 @@
 use super::Outcome;
 use batter::runlimit::{
     Admission, RunResult,
-    native::{Allowance, Denial, QuotaDenial},
+    native::{Allowance, QuotaDenial},
     postgres::BatchCheckError,
 };
 use std::{convert::Infallible, error::Error, fmt};
@@ -35,7 +35,9 @@ impl Error for UnexpectedQuotaOutcome {
             RunResult::Admitted {
                 work: Err(error), ..
             } => Some(error),
-            RunResult::Admitted { work: Ok(()), .. } | RunResult::Rejected { .. } => None,
+            RunResult::Admitted { work: Ok(()), .. }
+            | RunResult::Rejected { .. }
+            | RunResult::StorageCapacity { .. } => None,
         }
     }
 }
@@ -59,7 +61,7 @@ pub(super) fn expect_exhaustion(result: QuotaOutcome) -> Outcome<QuotaDenial> {
     match result {
         RunResult::Rejected {
             index: 0,
-            denial: Denial::QuotaExceeded(exhausted),
+            denial: exhausted,
             ..
         } => Ok(exhausted),
         result => Err(Box::new(UnexpectedQuotaOutcome {

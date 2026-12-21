@@ -25,3 +25,7 @@ zeroize = "1.9.1"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "encoding"
+harness = false

@@ -8,7 +8,7 @@ use sqlx::{
     types::Uuid,
 };
 
-mod support;
+use crate::support;
 
 fn sqlx_source(error: &Error) -> &sqlx::Error {
     use std::error::Error as _;

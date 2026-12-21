@@ -4,10 +4,12 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
-use super::super::transaction_settings::{cap_local_lock_timeout_tx, set_local_lock_timeout_tx};
+use super::super::transaction_settings::{
+    PostgresTimeout, cap_local_lock_timeout_tx, set_local_lock_timeout_tx,
+};
 
-const JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT: &str = "1s";
-const JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT_MS: i64 = 1_000;
+const JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT: PostgresTimeout =
+    PostgresTimeout::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "callers must inspect Updated/NotFound/Rejected"]
@@ -38,11 +40,8 @@ struct JobPayloadUuidArrayFieldUpdateCandidate {
     enqueue_request: Option<Value>,
 }
 
-/// Updates one UUID-array payload field on a direct, unclaimed pending job.
-///
-/// Returns a classified rejection when the row is already claimed or terminal,
-/// belongs to a workflow step, or has an idempotency request snapshot that this
-/// API cannot keep consistent.
+/// Updates one UUID-array payload field on an unclaimed pending direct job.
+/// Rejects claimed, terminal, workflow-step, or idempotency-keyed snapshot rows.
 pub async fn update_job_payload_uuid_array_field(
     pool: &DbPool,
     organization_id: Uuid,
@@ -182,7 +181,6 @@ async fn cap_job_payload_uuid_array_field_update_lock_timeout_tx(
     cap_local_lock_timeout_tx(
         tx,
         JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT,
-        JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT_MS,
         "set job payload uuid array update lock timeout",
     )
     .await

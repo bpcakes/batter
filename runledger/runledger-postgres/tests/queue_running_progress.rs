@@ -1,84 +1,40 @@
+use crate::support;
+
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobEventType, JobStage, JobStatus, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobQueueRecord,
-    JobRunningUpdate, claim_jobs, enqueue_job, get_job_by_id, list_job_events, mark_job_running,
-    mark_job_running_for_lease, update_job_ordinary_progress,
-    update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
+    JobEnqueue, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
+    enqueue_job, list_job_events, mark_job_running, mark_job_running_for_lease,
+    update_job_ordinary_progress, update_job_ordinary_progress_for_lease,
 };
-use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
+use runledger_test_support::{
+    record_postgres_server_version, setup_ephemeral_pool, teardown_ephemeral_pool,
+};
 use serde_json::json;
 use sqlx::types::Uuid;
 
+use support::{
+    claim_one_job, claimed_lease, event_types, load_job, register_test_job_definition, test_job,
+};
+
 const JOB_TYPE: &str = "jobs.test.running_progress";
-
-async fn record_postgres_server_version(pool: &DbPool, diagnostic: &str) {
-    let server_version = sqlx::query_scalar::<_, String>("SHOW server_version")
-        .fetch_one(pool)
-        .await
-        .expect("read PostgreSQL server_version");
-    let server_version_num =
-        sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-            .fetch_one(pool)
-            .await
-            .expect("read PostgreSQL server_version_num");
-    eprintln!(
-        "{diagnostic} PostgreSQL server_version={server_version}, server_version_num={server_version_num}"
-    );
-}
-
-async fn register_job_definition(pool: &DbPool) {
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 60,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit definition transaction");
-}
 
 async fn enqueue_and_claim(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
     let payload = json!({"case": "running-progress"});
     let job_id = enqueue_job(
         pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
             stage: Some(JobStage::Queued),
+            ..test_job(JobType::new(JOB_TYPE), &payload)
         },
     )
     .await
     .expect("enqueue job");
 
-    let claimed = claim_jobs(pool, worker_id, 30, 1)
-        .await
-        .expect("claim job")
-        .pop()
-        .expect("job should be claimed");
+    let claimed = claim_one_job(pool, worker_id).await;
     assert_eq!(claimed.id, job_id);
     claimed
-}
-
-async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists")
 }
 
 async fn execution_started_persisted_at(
@@ -98,15 +54,6 @@ async fn execution_started_persisted_at(
     .fetch_one(pool)
     .await
     .expect("load execution-start marker")
-}
-
-async fn event_types(pool: &DbPool, job_id: Uuid) -> Vec<JobEventType> {
-    list_job_events(pool, None, job_id, 10, None)
-        .await
-        .expect("list job events")
-        .into_iter()
-        .map(|event| event.event_type)
-        .collect()
 }
 
 async fn fail_stage_changed_insert_for_job(pool: &DbPool, job_id: Uuid) {
@@ -143,19 +90,10 @@ async fn fail_stage_changed_insert_for_job(pool: &DbPool, job_id: Uuid) {
 async fn running_transition_commits_checkpoint_progress_marker_and_audit_together() {
     let (pool, database) = setup_ephemeral_pool("postgres_running_progress_atomic", 4).await;
     record_postgres_server_version(&pool, "running transition atomic progress regression").await;
-    register_job_definition(&pool).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-running-progress").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let identity = claimed_lease(&claimed);
     let checkpoint = json!({"cursor": 42, "source": "running-transition"});
 
     mark_job_running_for_lease(
@@ -209,19 +147,10 @@ async fn running_transition_commits_checkpoint_progress_marker_and_audit_togethe
 async fn running_transition_rolls_back_as_one_crash_safe_unit_when_audit_fails() {
     let (pool, database) = setup_ephemeral_pool("postgres_running_progress_rollback", 4).await;
     record_postgres_server_version(&pool, "running transition rollback regression").await;
-    register_job_definition(&pool).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-running-rollback").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let identity = claimed_lease(&claimed);
     let checkpoint = json!({"cursor": "must-not-commit"});
     fail_stage_changed_insert_for_job(&pool, claimed.id).await;
 
@@ -261,19 +190,10 @@ async fn running_transition_rolls_back_as_one_crash_safe_unit_when_audit_fails()
 async fn ordinary_progress_is_stage_free_and_does_not_mark_execution_started() {
     let (pool, database) = setup_ephemeral_pool("postgres_ordinary_progress_stage_free", 4).await;
     record_postgres_server_version(&pool, "ordinary stage-free progress regression").await;
-    register_job_definition(&pool).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-ordinary-progress").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let identity = claimed_lease(&claimed);
     let checkpoint = json!({"cursor": 17});
 
     update_job_ordinary_progress(
@@ -281,7 +201,7 @@ async fn ordinary_progress_is_stage_free_and_does_not_mark_execution_started() {
         claimed.id,
         claimed.run_number,
         claimed.attempt,
-        worker_id.as_str(),
+        identity.worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(2),
             progress_total: Some(5),
@@ -312,17 +232,15 @@ async fn ordinary_progress_is_stage_free_and_does_not_mark_execution_started() {
 #[tokio::test]
 async fn ordinary_progress_preserves_running_stage_and_execution_marker() {
     let (pool, database) = setup_ephemeral_pool("postgres_running_stage_preserved", 4).await;
-    register_job_definition(&pool).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
     let claimed = enqueue_and_claim(&pool, "worker-stage-preserved").await;
-    let worker_id = claimed.worker_id.as_deref().expect("claimed worker");
-    let identity =
-        JobLeaseIdentity::new(claimed.id, claimed.run_number, claimed.attempt, worker_id);
+    let identity = claimed_lease(&claimed);
     mark_job_running(
         &pool,
         claimed.id,
         claimed.run_number,
         claimed.attempt,
-        worker_id,
+        identity.worker_id,
         &JobRunningUpdate {
             progress_done: Some(1),
             progress_total: Some(3),

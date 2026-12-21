@@ -8,22 +8,9 @@ use super::persistence::{ScheduleActiveStatePolicy, persist_job_schedule_tx};
 use super::row::{JobScheduleRow, job_schedule_from_row};
 use super::validation::{validate_job_schedule_name, validate_job_schedule_upsert};
 
-/// Creates or updates a cron-backed job schedule in its own transaction.
-///
-/// Schedules are keyed by name. On conflict, this refreshes the schedule
-/// definition while preserving scheduler-managed state. `organization_id` and
-/// `is_active` are insert-only. `next_fire_at` is preserved unless the cron
-/// expression changes, in which case the supplied cursor is stored. Use
-/// [`set_job_schedule_active`] to pause or resume an existing schedule and
-/// [`set_job_schedule_next_fire_at`] to retime it without changing the
-/// definition.
-///
-/// # Errors
-/// Returns an error if a transaction cannot be opened or committed, if
-/// [`JobScheduleUpsert`] validation fails, or if PostgreSQL rejects the upsert,
-/// including when the referenced job definition row does not exist. Returns a
-/// validation error when the upsert would leave the schedule active for a
-/// disabled job definition.
+/// Upserts a cron schedule by name, preserving `organization_id`, `is_active`, and
+/// unchanged cursors (use [`set_job_schedule_active`] / [`set_job_schedule_next_fire_at`]).
+/// Fails on invalid [`JobScheduleUpsert`] or a missing/disabled job definition.
 pub async fn upsert_job_schedule(
     pool: &DbPool,
     payload: &JobScheduleUpsert<'_>,
@@ -39,15 +26,8 @@ pub async fn upsert_job_schedule(
     Ok(schedule)
 }
 
-/// Creates or updates a cron-backed job schedule inside an existing transaction.
-///
-/// This has the same conflict semantics as [`upsert_job_schedule`].
-///
-/// # Errors
-/// Returns an error if [`JobScheduleUpsert`] validation fails or if PostgreSQL
-/// rejects the upsert, including when the referenced job definition row does not
-/// exist. Returns a validation error when the upsert would leave the schedule
-/// active for a disabled job definition.
+/// Upserts a cron schedule inside an existing transaction with [`upsert_job_schedule`]
+/// semantics. Fails on invalid [`JobScheduleUpsert`] or a missing/disabled definition.
 pub async fn upsert_job_schedule_tx(
     tx: &mut DbTx<'_>,
     payload: &JobScheduleUpsert<'_>,
@@ -81,13 +61,8 @@ pub async fn upsert_job_schedule_tx(
     .await
 }
 
-/// Loads a schedule by name.
-///
-/// Returns `Ok(None)` when no schedule exists for `name`.
-///
-/// # Errors
-/// Returns an error if `name` is blank or has surrounding whitespace, if
-/// PostgreSQL rejects the query, or if the stored job type cannot be decoded.
+/// Loads a schedule by name, returning `Ok(None)` when absent.
+/// Fails if `name` is blank, has surrounding whitespace, or fails decoding.
 pub async fn get_job_schedule_by_name(
     pool: &DbPool,
     name: &str,
@@ -116,15 +91,8 @@ pub async fn get_job_schedule_by_name(
     row.map(job_schedule_from_row).transpose()
 }
 
-/// Activates or deactivates a schedule in its own transaction.
-///
-/// Returns `true` when a schedule row existed for `name`.
-///
-/// # Errors
-/// Returns an error if `name` is blank or has surrounding whitespace, if a
-/// transaction cannot be opened or committed, or if PostgreSQL rejects the
-/// update. Returns a validation error when activating a schedule whose job
-/// definition is disabled.
+/// Activates or deactivates a schedule by name, returning `true` if a row existed.
+/// Fails on blank/padded `name` or when activating a schedule for a disabled definition.
 pub async fn set_job_schedule_active(pool: &DbPool, name: &str, is_active: bool) -> Result<bool> {
     let mut tx = pool
         .begin()
@@ -137,14 +105,8 @@ pub async fn set_job_schedule_active(pool: &DbPool, name: &str, is_active: bool)
     Ok(updated)
 }
 
-/// Activates or deactivates a schedule inside an existing transaction.
-///
-/// Returns `true` when a schedule row existed for `name`.
-///
-/// # Errors
-/// Returns an error if `name` is blank or has surrounding whitespace, or if
-/// PostgreSQL rejects the update. Returns a validation error when activating a
-/// schedule whose job definition is disabled.
+/// Activates or deactivates a schedule inside an existing transaction (`true` if found).
+/// Fails on blank/padded `name` or when activating a schedule for a disabled definition.
 pub async fn set_job_schedule_active_tx(
     tx: &mut DbTx<'_>,
     name: &str,
@@ -187,14 +149,8 @@ pub async fn set_job_schedule_active_tx(
     Ok(result.rows_affected() > 0)
 }
 
-/// Moves a schedule's next fire cursor in its own transaction.
-///
-/// Returns `true` when a schedule row existed for `name`.
-///
-/// # Errors
-/// Returns an error if `name` is blank or has surrounding whitespace, if a
-/// transaction cannot be opened or committed, or if PostgreSQL rejects the
-/// update.
+/// Updates a schedule's `next_fire_at` cursor in its own transaction (`true` if found).
+/// Fails if `name` is blank or has surrounding whitespace.
 pub async fn set_job_schedule_next_fire_at(
     pool: &DbPool,
     name: &str,
@@ -211,13 +167,8 @@ pub async fn set_job_schedule_next_fire_at(
     Ok(updated)
 }
 
-/// Moves a schedule's next fire cursor inside an existing transaction.
-///
-/// Returns `true` when a schedule row existed for `name`.
-///
-/// # Errors
-/// Returns an error if `name` is blank or has surrounding whitespace, or if
-/// PostgreSQL rejects the update.
+/// Updates a schedule's `next_fire_at` cursor inside an existing transaction (`true` if
+/// found). Fails if `name` is blank or has surrounding whitespace.
 pub async fn set_job_schedule_next_fire_at_tx(
     tx: &mut DbTx<'_>,
     name: &str,

@@ -4,11 +4,15 @@ use std::time::Duration;
 pub const DISCONNECT: Duration = Duration::from_secs(1);
 pub use crate::http_process::REPORT_DELAY;
 
-pub fn shutdown(case: &str) -> ShutdownBudget {
-    if matches!(
+pub fn delayed_report(case: &str) -> bool {
+    matches!(
         case,
         "delayed_shutdown_report" | "delayed_missing_reconciliation_event"
-    ) {
+    )
+}
+
+pub fn shutdown(case: &str) -> ShutdownBudget {
+    if delayed_report(case) {
         return crate::http_process::delayed_report_budget();
     }
     let force = matches!(

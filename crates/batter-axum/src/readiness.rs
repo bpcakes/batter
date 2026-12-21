@@ -14,10 +14,8 @@ use tracing::Level;
 
 pub use batter_core::readiness::ReadinessDecision;
 
-/// Map a valid readiness decision to its default HTTP status.
-///
-/// This returns 200 only for [`ReadinessDecision::Ready`]; every unready
-/// decision returns 503. Observation severity is independent.
+/// Map a readiness decision to its default HTTP status: 200 for
+/// [`ReadinessDecision::Ready`], 503 otherwise.
 ///
 /// ```
 /// use axum::http::StatusCode;
@@ -37,12 +35,8 @@ pub const fn readiness_status(decision: ReadinessDecision) -> StatusCode {
     }
 }
 
-/// Map a valid readiness decision to its default observation severity.
-///
-/// Ready, Starting and Draining use INFO. Stopped, dependency-unready and
-/// unsatisfied application-condition decisions use WARN. A custom
-/// [`ReadinessPolicy::with_level`] callback can delegate unmatched decisions
-/// here instead of copying the default table.
+/// Map a readiness decision to its default observation severity (`INFO` for `Ready`,
+/// `Starting`, and `Draining`; `WARN` otherwise).
 ///
 /// ```
 /// use batter_core::readiness::{ReadinessDecision, ReadinessUnreadyReason};
@@ -79,15 +73,9 @@ pub const fn default_readiness_level(decision: ReadinessDecision) -> Level {
     }
 }
 
-/// Read-only dependency, lifecycle and application-condition readiness with
-/// explicit severity policy.
-///
-/// Reads never invoke the probe, refresh a timestamp or retain writer ownership.
-/// Lifecycle is checked after dependency sampling and any application
-/// conditions, so an observed drain overrides cached success. This is a
-/// point-in-time decision, not atomic with later drain. Mount outside
-/// admission, as [`crate::HttpBoundary::with_readiness`] and
-/// [`crate::HttpBoundary::with_rendered_readiness`] do.
+/// Read-only dependency, lifecycle, and application-condition readiness with explicit
+/// severity policy. Reads never invoke probes or retain shutdown control; lifecycle is
+/// checked last so drain overrides cached success. Mount outside admission.
 ///
 /// ```
 /// use axum::{Router, routing::get};
@@ -99,8 +87,6 @@ pub const fn default_readiness_level(decision: ReadinessDecision) -> Level {
 /// }
 /// ```
 ///
-/// Root shutdown control cannot be retained by readiness policy:
-///
 /// ```compile_fail,E0308
 /// use batter_core::{health::HealthReader, lifecycle::ShutdownHandle};
 /// use batter_axum::ReadinessPolicy;
@@ -109,11 +95,6 @@ pub const fn default_readiness_level(decision: ReadinessDecision) -> Level {
 ///     let policy = ReadinessPolicy::new(control, health);
 /// }
 /// ```
-///
-/// The pre-cutover `ReadinessReason` name is intentionally unavailable from
-/// both the adapter and foundation, so changing only an import cannot make an
-/// old typed extension lookup compile and silently return `None`. Match the
-/// explicitly unready-only [`ReadinessUnreadyReason`] inside the decision:
 ///
 /// ```compile_fail,E0432
 /// use batter_axum::ReadinessReason;
@@ -138,11 +119,8 @@ impl<E> Clone for ReadinessPolicy<E> {
 }
 
 impl ReadinessPolicy<Infallible> {
-    /// Use lifecycle and application conditions without creating a dependency monitor.
-    ///
-    /// This asserts no continuous dependency observation, not healthy remote
-    /// connectivity. Conditions run before the final lifecycle read and can
-    /// only narrow readiness. The ordinary status and severity mappings apply.
+    /// Create a readiness policy using lifecycle and application conditions without a dependency
+    /// monitor. Conditions run before the final lifecycle read and can only narrow readiness.
     ///
     /// ```
     /// use batter_axum::ReadinessPolicy;
@@ -172,24 +150,15 @@ impl<E> ReadinessPolicy<E> {
         }
     }
 
-    /// Explicitly override completion severity without changing status or body.
-    /// The callback receives only the sanitized decision and runs during
-    /// rendering, never in a destructor. Subscriber filters still determine
-    /// event delivery.
+    /// Override completion observation severity without changing HTTP status or body.
+    /// The callback receives only the sanitized decision and runs during rendering.
     pub fn with_level(mut self, level: fn(ReadinessDecision) -> Level) -> Self {
         self.level = level;
         self
     }
 
-    /// Narrow readiness with an application condition.
-    ///
-    /// While `satisfied` returns `false`, a decision that would otherwise be
-    /// Ready is `Unready(ReadinessUnreadyReason::Condition(condition))`, which
-    /// renders 503 and defaults to WARN. The condition is asked only when the
-    /// dependency is ready or absent and cannot make an unready lifecycle or dependency
-    /// ready; see [`ReadinessEvaluator::with_condition`] for when it runs.
-    /// Conditions accumulate in the order added. Condition names are validated
-    /// [`ReadinessCondition`]s, never raw strings:
+    /// Narrow readiness with an accumulated [`ReadinessCondition`] predicate, evaluated only
+    /// when lifecycle and any dependency are ready; returning `false` yields 503 (`WARN`).
     ///
     /// ```compile_fail,E0308
     /// use batter_axum::ReadinessPolicy;
@@ -234,15 +203,7 @@ impl<E> ReadinessPolicy<E> {
 pub(crate) type ReadinessRenderer =
     dyn Fn(ReadinessDecision, &Parts) -> PolicyResponse + Send + Sync;
 
-/// Serve [`ReadinessPolicy`]'s read-only decision outside guarded routes.
-///
-/// Migration: `batter_axum::dependency_readiness` moved to
-/// `batter_axum::low_level::dependency_readiness` with the same caller obligations.
-///
-/// Migration: `batter_axum::low_level::readiness`, the status-only lifecycle
-/// probe, is removed. Serve this handler with
-/// [`ReadinessPolicy::lifecycle_only`] for the same 200 or 503 statuses; it
-/// also selects INFO rather than WARN for an expected Starting or Draining 503.
+/// Axum handler serving [`ReadinessPolicy`]'s read-only decision outside guarded routes.
 pub async fn dependency_readiness<E>(State(policy): State<ReadinessPolicy<E>>) -> Response {
     policy.response()
 }

@@ -1,9 +1,5 @@
-//! Application-owned authentication seam for the reference command.
-//!
-//! The production root maps one opaque bearer token to one configured owner.
-//! Trusted direct-peer metadata is established separately by
-//! [`crate::request`]; correlation and transport metadata cannot select the
-//! owner returned here.
+//! Application-owned bearer authentication seam mapping one opaque token to one owner.
+//! Correlation and transport metadata from [`crate::request`] cannot select the owner.
 //!
 //! ```
 //! use axum::http::HeaderValue;

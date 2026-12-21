@@ -428,10 +428,9 @@ fn validate_workflow_step_append_rejects_duplicate_existing_step_key() {
 }
 
 #[test]
-fn validate_workflow_step_append_checks_each_step_before_duplicate_step_keys() {
-    let existing_step_keys = BTreeSet::new();
-    let payload = serde_json::json!({"ok": true});
-    let new_steps = vec![
+fn appending_checks_dependencies_before_duplicate_keys_but_new_workflows_check_keys_first() {
+    let payload = serde_json::json!({});
+    let steps = vec![
         unchecked_external_step(
             "duplicate",
             &payload,
@@ -442,13 +441,64 @@ fn validate_workflow_step_append_checks_each_step_before_duplicate_step_keys() {
         ),
         unchecked_external_step("duplicate", &payload, Vec::new()),
     ];
-
-    let result = validate_workflow_step_append(&existing_step_keys, &new_steps);
-
     assert_eq!(
-        result,
+        validate_workflow_step_append(&BTreeSet::new(), &steps),
         Err(WorkflowDagValidationError::BlankDependencyStepKey {
             step_key: "duplicate".to_owned(),
+        })
+    );
+
+    let enqueue = WorkflowRunEnqueue {
+        workflow_type: WorkflowType::new("workflow.test"),
+        organization_id: None,
+        metadata: &payload,
+        idempotency_key: None,
+        active_key: None,
+        result_step_key: None,
+        steps,
+    };
+    let duplicate = Err(WorkflowDagValidationError::DuplicateStepKey {
+        step_key: "duplicate".to_owned(),
+    });
+    assert_eq!(validate_workflow_run_enqueue(&enqueue), duplicate);
+    assert_eq!(
+        validate_workflow_dag(
+            enqueue.workflow_type(),
+            &[
+                dag_step(
+                    "duplicate",
+                    WorkflowStepExecutionKind::External,
+                    None,
+                    None,
+                    vec![" "]
+                ),
+                dag_step(
+                    "duplicate",
+                    WorkflowStepExecutionKind::External,
+                    None,
+                    None,
+                    vec![]
+                ),
+            ],
+        ),
+        duplicate
+    );
+}
+
+#[test]
+fn missing_dependency_precedes_invalid_later_dependency_in_a_new_dag() {
+    let step = dag_step(
+        "a",
+        WorkflowStepExecutionKind::External,
+        None,
+        None,
+        vec!["missing", "a"],
+    );
+    assert_eq!(
+        validate_workflow_dag(WorkflowType::new("workflow.test"), &[step]),
+        Err(WorkflowDagValidationError::MissingDependency {
+            step_key: "a".to_owned(),
+            prerequisite_step_key: "missing".to_owned(),
         })
     );
 }

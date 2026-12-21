@@ -54,20 +54,25 @@ enum PreparedEnqueue<'a> {
     Unkeyed,
 }
 
-struct PreparedKeyedEnqueue<'a> {
-    idempotency_key: &'a str,
-    enqueue_request: Value,
+pub(super) struct PreparedKeyedEnqueue<'a> {
+    pub(super) idempotency_key: &'a str,
+    pub(super) enqueue_request: Value,
+}
+
+impl JobEnqueue<'_> {
+    pub(super) fn stage_db_value(&self) -> &'static str {
+        self.stage.unwrap_or(JobStage::Queued).as_db_value()
+    }
 }
 
 impl<'a> PreparedKeyedEnqueue<'a> {
-    fn new(
+    pub(super) fn new(
         payload: &JobEnqueue<'_>,
         idempotency_key: &'a str,
-        stage: &'static str,
         execution_resource_key: Option<&str>,
     ) -> Result<Self> {
-        let enqueue_request =
-            canonical_job_enqueue_request_v1(payload, stage, execution_resource_key)?;
+        validate_execution_resource_key(execution_resource_key)?;
+        let enqueue_request = canonical_job_enqueue_request_v1(payload, execution_resource_key)?;
 
         Ok(Self {
             idempotency_key,
@@ -77,18 +82,14 @@ impl<'a> PreparedKeyedEnqueue<'a> {
 }
 
 impl<'a> PreparedEnqueue<'a> {
-    fn new(
-        payload: &JobEnqueue<'a>,
-        stage: &'static str,
-        execution_resource_key: Option<&str>,
-    ) -> Result<Self> {
+    fn new(payload: &JobEnqueue<'a>, execution_resource_key: Option<&str>) -> Result<Self> {
         let Some(idempotency_key) = payload.idempotency_key else {
+            validate_execution_resource_key(execution_resource_key)?;
             return Ok(Self::Unkeyed);
         };
         Ok(Self::Keyed(PreparedKeyedEnqueue::new(
             payload,
             idempotency_key,
-            stage,
             execution_resource_key,
         )?))
     }
@@ -119,19 +120,8 @@ pub(super) enum IntentEnqueueResolution {
     },
 }
 
-/// Enqueues a job and returns the existing job id for an identical keyed retry.
-///
-/// Use this for one independent unit of retried work. If the work has
-/// dependencies, fan-out/fan-in, or needs to be canceled as one logical run, use
-/// the workflow DAG APIs instead: build a `WorkflowRunEnqueue` with
-/// `WorkflowRunEnqueueBuilder` and `WorkflowStepEnqueueBuilder`, then call
-/// `enqueue_workflow_run` or `enqueue_workflow_run_tx`.
-///
-/// Idempotency is strict for the submitted request snapshot, including the
-/// requested initial stage and schedule. Later runtime mutations of those
-/// fields do not affect retries because keyed rows compare the stored original
-/// request. Unkeyed rows do not store snapshots, and keyed rows without
-/// snapshots are rejected by the idempotency cutover.
+/// Enqueues a job in `tx` and returns the existing ID for an identical keyed retry.
+/// Idempotency compares the full canonical request snapshot; use workflow APIs for DAGs.
 pub async fn enqueue_job_with_outcome_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -156,18 +146,8 @@ where
     .await
 }
 
-/// Enqueues a job that must exclusively own one durable execution resource
-/// while leased.
-///
-/// Jobs blocked by an existing owner remain pending and consume neither an
-/// attempt nor a returned claim slot. Claim ordering is evaluated within a
-/// worker's allowed job-type set, so workers with different type filters can
-/// choose different heads for the same resource; the resource claim still
-/// enforces mutual exclusion. Keys must be non-blank and at most 512 bytes.
-/// Their scope is global across organizations; namespace them in the
-/// application when tenants must not coordinate. For an idempotently keyed
-/// job, the resource key is part of the canonical enqueue request and cannot
-/// change on retry.
+/// Enqueues a job requiring exclusive ownership of one global execution resource key.
+/// Key must be non-blank, at most 512 bytes, and part of the canonical idempotency request.
 pub async fn enqueue_job_with_execution_resource_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -218,20 +198,16 @@ pub(in crate::jobs) async fn enqueue_replayed_job_with_outcome_tx(
 pub(super) async fn enqueue_job_from_intent_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
+    prepared: PreparedKeyedEnqueue<'_>,
     execution_resource_key: Option<&str>,
 ) -> Result<IntentEnqueueResolution> {
-    let stage = payload.stage.unwrap_or(JobStage::Queued).as_db_value();
-    let prepared =
-        PreparedKeyedEnqueue::new(payload, idempotency_key, stage, execution_resource_key)?;
-    match enqueue_idempotent_job_with_existing_lock_read_committed_tx(
-        tx,
+    match enqueue_job_with_existing_lock_tx_inner(
+        tx.as_tx(),
         payload,
-        prepared,
+        PreparedEnqueue::Keyed(prepared),
         execution_resource_key,
         ExistingJobLock::MutationReady,
         EnqueuedEventPayload::Ordinary,
-        stage,
     )
     .await
     {
@@ -264,66 +240,23 @@ async fn enqueue_job_with_existing_lock_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let stage = payload
-        .stage
-        .unwrap_or(runledger_core::jobs::JobStage::Queued)
-        .as_db_value();
-    if let Some(execution_resource_key) = execution_resource_key {
-        validate_execution_resource_key(execution_resource_key)?;
+    let prepared = PreparedEnqueue::new(payload, execution_resource_key)?;
+    if matches!(prepared, PreparedEnqueue::Keyed(_)) {
+        require_read_committed(
+            tx,
+            "job idempotent enqueue",
+            "job.enqueue_idempotency_unsupported_isolation",
+            "Job idempotent enqueue requires READ COMMITTED transaction isolation.",
+        )
+        .await?;
     }
-    match PreparedEnqueue::new(payload, stage, execution_resource_key)? {
-        PreparedEnqueue::Keyed(prepared) => {
-            require_read_committed(
-                tx,
-                "job idempotent enqueue",
-                "job.enqueue_idempotency_unsupported_isolation",
-                "Job idempotent enqueue requires READ COMMITTED transaction isolation.",
-            )
-            .await?;
-
-            enqueue_job_with_existing_lock_tx_inner(
-                tx,
-                payload,
-                PreparedEnqueue::Keyed(prepared),
-                execution_resource_key,
-                existing_job_lock,
-                event_payload,
-                stage,
-            )
-            .await
-        }
-        PreparedEnqueue::Unkeyed => {
-            enqueue_job_with_existing_lock_tx_inner(
-                tx,
-                payload,
-                PreparedEnqueue::Unkeyed,
-                execution_resource_key,
-                existing_job_lock,
-                event_payload,
-                stage,
-            )
-            .await
-        }
-    }
-}
-
-async fn enqueue_idempotent_job_with_existing_lock_read_committed_tx(
-    tx: &mut ReadCommittedTx<'_, '_>,
-    payload: &JobEnqueue<'_>,
-    prepared: PreparedKeyedEnqueue<'_>,
-    execution_resource_key: Option<&str>,
-    existing_job_lock: ExistingJobLock,
-    event_payload: EnqueuedEventPayload<'_>,
-    stage: &'static str,
-) -> Result<JobEnqueueOutcome> {
     enqueue_job_with_existing_lock_tx_inner(
-        tx.as_tx(),
+        tx,
         payload,
-        PreparedEnqueue::Keyed(prepared),
+        prepared,
         execution_resource_key,
         existing_job_lock,
         event_payload,
-        stage,
     )
     .await
 }
@@ -335,11 +268,11 @@ async fn enqueue_job_with_existing_lock_tx_inner<T>(
     execution_resource_key: Option<&str>,
     existing_job_lock: ExistingJobLock,
     event_payload: EnqueuedEventPayload<'_>,
-    stage: &'static str,
 ) -> Result<JobEnqueueOutcome>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    let stage = payload.stage_db_value();
     let insert_sql = format!(
         "WITH defaults AS (
             SELECT
@@ -401,14 +334,7 @@ where
         let PreparedEnqueue::Keyed(prepared) = &prepared else {
             return Err(job_definition_unavailable_error());
         };
-        return resolve_existing_idempotent_job_tx(
-            tx,
-            payload,
-            prepared.idempotency_key,
-            &prepared.enqueue_request,
-            existing_job_lock,
-        )
-        .await;
+        return resolve_existing_idempotent_job_tx(tx, payload, prepared, existing_job_lock).await;
     };
 
     let job_id: Uuid = row.id;
@@ -460,21 +386,14 @@ where
 async fn resolve_existing_idempotent_job_tx<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
-    enqueue_request: &Value,
+    prepared: &PreparedKeyedEnqueue<'_>,
     existing_job_lock: ExistingJobLock,
 ) -> Result<JobEnqueueOutcome>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    let Some(existing) = load_existing_idempotent_job_tx(
-        tx,
-        payload,
-        idempotency_key,
-        enqueue_request,
-        existing_job_lock,
-    )
-    .await?
+    let Some(existing) =
+        load_existing_idempotent_job_tx(tx, payload, prepared, existing_job_lock).await?
     else {
         if job_definition_available_tx(tx, payload.job_type.as_str()).await? {
             return Err(idempotent_job_missing_existing_error(
@@ -525,107 +444,36 @@ where
 async fn load_existing_idempotent_job_tx<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
-    idempotency_key: &str,
-    enqueue_request: &Value,
+    prepared: &PreparedKeyedEnqueue<'_>,
     existing_job_lock: ExistingJobLock,
 ) -> Result<Option<ExistingIdempotentJobRow>>
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    // The outcome API gives callers a mutation-ready lock. The legacy UUID-only
-    // API uses KEY SHARE so identical keyed enqueues remain concurrent while a
-    // later compare-and-requeue can acquire NO KEY UPDATE without a lock upgrade
-    // cycle. Neither path permits the row identity to be deleted or changed.
-    // Keep the nullable scope split so PostgreSQL can prove the predicate of the
-    // matching partial unique index. `IS NOT DISTINCT FROM` is logically
-    // equivalent here but forces a scan.
-    let result = match (payload.organization_id, existing_job_lock) {
-        (Some(organization_id), ExistingJobLock::MutationReady) => {
-            sqlx::query_as!(
+    macro_rules! lookup {
+        ($lock:literal) => {
+            super::super::scoped_read::keyed_lookup!(
                 ExistingIdempotentJobRow,
+                tx.executor(),
+                payload,
+                prepared,
                 r#"SELECT
                 id,
                 status::text AS "status!",
                 run_number,
-                enqueue_request = $4::jsonb AS "enqueue_request_matches?"
-             FROM job_queue
-             WHERE job_type = $1
-               AND organization_id = $2
-               AND idempotency_key = $3
-             LIMIT 1
-             FOR NO KEY UPDATE"#,
-                payload.job_type as _,
-                organization_id,
-                idempotency_key,
-                enqueue_request,
+                enqueue_request"#,
+                r#"AS "enqueue_request_matches?"
+             FROM job_queue"#,
+                $lock,
             )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (None, ExistingJobLock::MutationReady) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                id,
-                status::text AS "status!",
-                run_number,
-                enqueue_request = $3::jsonb AS "enqueue_request_matches?"
-             FROM job_queue
-             WHERE job_type = $1
-               AND organization_id IS NULL
-               AND idempotency_key = $2
-             LIMIT 1
-             FOR NO KEY UPDATE"#,
-                payload.job_type as _,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (Some(organization_id), ExistingJobLock::KeyShare) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                    id,
-                    status::text AS "status!",
-                    run_number,
-                    enqueue_request = $4::jsonb AS "enqueue_request_matches?"
-                 FROM job_queue
-                 WHERE job_type = $1
-                   AND organization_id = $2
-                   AND idempotency_key = $3
-                 LIMIT 1
-                 FOR KEY SHARE"#,
-                payload.job_type as _,
-                organization_id,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
-        (None, ExistingJobLock::KeyShare) => {
-            sqlx::query_as!(
-                ExistingIdempotentJobRow,
-                r#"SELECT
-                    id,
-                    status::text AS "status!",
-                    run_number,
-                    enqueue_request = $3::jsonb AS "enqueue_request_matches?"
-                 FROM job_queue
-                 WHERE job_type = $1
-                   AND organization_id IS NULL
-                   AND idempotency_key = $2
-                 LIMIT 1
-                 FOR KEY SHARE"#,
-                payload.job_type as _,
-                idempotency_key,
-                enqueue_request,
-            )
-            .fetch_optional(tx.executor())
-            .await
-        }
+        };
+    }
+
+    // The legacy UUID-only path must compose with a later compare-and-requeue
+    // without a lock upgrade cycle. Outcome callers need a mutation-ready lock.
+    let result = match existing_job_lock {
+        ExistingJobLock::MutationReady => lookup!("NO KEY UPDATE"),
+        ExistingJobLock::KeyShare => lookup!("KEY SHARE"),
     };
     result
         .map_err(|error| Error::from_query_sqlx_with_context("load idempotent job enqueue", error))
@@ -671,9 +519,8 @@ fn validate_existing_idempotent_job(
     }
 }
 
-pub(super) fn canonical_job_enqueue_request_v1(
+fn canonical_job_enqueue_request_v1(
     payload: &JobEnqueue<'_>,
-    stage: &'static str,
     execution_resource_key: Option<&str>,
 ) -> Result<Value> {
     serde_json::to_value(CanonicalJobEnqueueRequest {
@@ -686,7 +533,7 @@ pub(super) fn canonical_job_enqueue_request_v1(
         next_run_at: payload
             .next_run_at
             .map(|next_run_at| next_run_at.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        stage,
+        stage: payload.stage_db_value(),
         execution_resource_key,
     })
     .map_err(|error| {
@@ -699,7 +546,10 @@ pub(super) fn canonical_job_enqueue_request_v1(
     })
 }
 
-pub(super) fn validate_execution_resource_key(execution_resource_key: &str) -> Result<()> {
+fn validate_execution_resource_key(execution_resource_key: Option<&str>) -> Result<()> {
+    let Some(execution_resource_key) = execution_resource_key else {
+        return Ok(());
+    };
     if execution_resource_key.trim().is_empty() || execution_resource_key.len() > 512 {
         return Err(Error::QueryError(QueryError::from_classified(
             QueryErrorCategory::Validation,
@@ -742,15 +592,8 @@ fn legacy_job_idempotency_snapshot_missing_error(job_type: &str, job_id: Uuid) -
     ))
 }
 
-/// Enqueues a job in its own transaction.
-///
-/// Use this for one independent unit of retried work. For dependent work, use
-/// the workflow DAG APIs instead of polling job state or enqueueing follow-up
-/// jobs from handlers.
-///
-/// Calls without an idempotency key always create a new job. Calls with an
-/// idempotency key return the existing job id only when the canonical request
-/// snapshot matches.
+/// Enqueues a job in its own transaction, reusing existing IDs on matching keyed retries.
+/// Use workflow DAG APIs instead of polling or child-job enqueueing for dependent work.
 pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid> {
     let mut tx = pool
         .begin()
@@ -763,9 +606,8 @@ pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid
     Ok(id)
 }
 
-/// Enqueues a job and commits its own transaction, reporting Inserted/Existing.
-/// Identical keyed requests reuse the existing row; changed requests still fail.
-/// Returned state is an observation at commit, not a lock held after return.
+/// Enqueues a job in its own transaction and reports `Inserted` or `Existing`.
+/// Returned state is a point-in-time observation at commit; changed keyed requests fail.
 pub async fn enqueue_job_with_outcome(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,
@@ -821,18 +663,20 @@ mod idempotency_tests {
             stage: None,
         };
 
-        let prepared = PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-            .expect("prepare keyed enqueue");
+        let prepared = PreparedEnqueue::new(&enqueue, None).expect("prepare keyed enqueue");
         let PreparedEnqueue::Keyed(prepared) = prepared else {
             panic!("keyed enqueue must carry its canonical request");
         };
         assert_eq!(prepared.idempotency_key, "prepared-key");
         assert_eq!(prepared.enqueue_request["payload"], payload);
 
+        assert_eq!(prepared.enqueue_request["stage"], "queued");
+        assert!(PreparedEnqueue::new(&enqueue, Some(" ")).is_err());
+
         enqueue.idempotency_key = None;
+        assert!(PreparedEnqueue::new(&enqueue, Some(" ")).is_err());
         assert!(matches!(
-            PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-                .expect("prepare unkeyed enqueue"),
+            PreparedEnqueue::new(&enqueue, None).expect("prepare unkeyed enqueue"),
             PreparedEnqueue::Unkeyed
         ));
     }
@@ -857,8 +701,7 @@ mod idempotency_tests {
         };
 
         let canonical =
-            canonical_job_enqueue_request_v1(&enqueue, JobStage::Scheduled.as_db_value(), None)
-                .expect("canonicalize job enqueue");
+            canonical_job_enqueue_request_v1(&enqueue, None).expect("canonicalize job enqueue");
 
         assert_eq!(
             canonical,

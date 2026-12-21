@@ -8,40 +8,10 @@ use zeroize::Zeroizing;
 
 use crate::{Error, MAC_BYTES, MAC_SHA384_BYTES, MAC_SHA512_BYTES};
 
-/// Compares two byte strings for equality without short-circuiting on content mismatches.
-///
-/// Use this function to compare fixed-length, domain-separated digests (such as
-/// stored SHA-384 or SHA-256 outputs of high-entropy secrets) when no HMAC key
-/// is involved. It delegates to the same `ctutils` slice comparison
-/// (`ctutils::CtEq`) used by [`MacKey::verify`], [`MacKeySha384::verify`], and
-/// [`MacKeySha512::verify`].
-///
-/// # Security boundary
-///
-/// - **Content comparison and target-dependent timing:** When
-///   `left.len() == right.len()`, every chunk and remainder byte of both slices
-///   is folded into the comparison without algorithmic short-circuiting on an
-///   early mismatch. When `left.len() != right.len()`, this function returns
-///   `false` on the length check without inspecting content bytes. Underneath
-///   `ctutils`, `cmov` uses architecture-specific inline-assembly predication on
-///   `aarch64`, `x86`, and `x86_64` to avoid content-dependent timing branches;
-///   on other Unix targets (such as `powerpc64le`) and under Miri it uses a
-///   portable best-effort backend (with inline-assembly mask helpers only on
-///   `arm`, `riscv32`, and `riscv64`) that cannot guarantee branch-free code
-///   generation, and final `Choice`-to-`bool` lowering remains subject to the
-///   optimizer.
-/// - **Not hidden (length):** Input lengths are **not** hidden. Mismatched
-///   lengths return `false` immediately on `left.len() != right.len()`, and work
-///   for equal-length inputs scales with `left.len()`. Comparing fixed-size
-///   digests removes input-length dependence from `constant_time_eq` itself, not
-///   from an enclosing request or operation that hashes or MACs a
-///   variable-length secret on the observable path (whose hash/MAC computation
-///   still takes time proportional to the number of input blocks).
-/// - **Not keyed:** No key, hashing, or framing is applied. Prefer
-///   [`MacKeySha384::verify`], [`MacKeySha512::verify`], or [`MacKey::verify`]
-///   (and their `verify_segments` counterparts) when verifying keyed
-///   authentication tags, and apply explicit domain separation when computing
-///   unkeyed digests of high-entropy values.
+/// Compares equal-length byte slices without content-dependent short-circuiting, suitable for
+/// fixed-length, domain-separated digests. Returns `false` immediately on length mismatch;
+/// lengths are not hidden and timing relies on `ctutils::CtEq`. Prefer [`MacKeySha384::verify`],
+/// [`MacKeySha512::verify`], or [`MacKey::verify`] for keyed authentication tags.
 ///
 /// ```
 /// use batter_at_rest::constant_time_eq;
@@ -55,9 +25,6 @@ use crate::{Error, MAC_BYTES, MAC_SHA384_BYTES, MAC_SHA512_BYTES};
 /// assert!(!constant_time_eq(&expected, &expected[..31]));
 /// ```
 ///
-/// Ignoring the boolean outcome fails to compile when `unused_must_use` is
-/// denied, preventing callers from mistaking it for [`MacKey::verify`]:
-///
 /// ```compile_fail
 /// use batter_at_rest::constant_time_eq;
 ///
@@ -66,9 +33,6 @@ use crate::{Error, MAC_BYTES, MAC_SHA384_BYTES, MAC_SHA512_BYTES};
 ///     constant_time_eq(left, right);
 /// }
 /// ```
-///
-/// Passing a string slice (such as hex text instead of decoded digest bytes)
-/// fails to compile:
 ///
 /// ```compile_fail,E0308
 /// use batter_at_rest::constant_time_eq;
@@ -103,10 +67,8 @@ macro_rules! define_mac_key {
                 Self::from_zeroizing(Zeroizing::new(bytes))
             }
 
-            /// Copies exact-size, final key material into owned, zeroizing storage.
-            ///
-            /// The input slice remains the caller's responsibility. No key derivation
-            /// is applied.
+            /// Copies exact-size, final key material into owned, zeroizing storage without derivation.
+            /// Caller remains responsible for clearing the input slice.
             pub fn try_from_slice(bytes: &[u8]) -> Result<Self, Error> {
                 if bytes.len() != $bytes {
                     return Err(Error::InvalidMacKey);
@@ -116,22 +78,27 @@ macro_rules! define_mac_key {
                 Ok(Self::from_zeroizing(owned))
             }
 
-            #[doc = concat!("Derives a new fixed-size HMAC key with standard ", $hkdf_label, ".")]
-            ///
-            /// Returns [`Error::InvalidMacKey`] when `input_key_material` is empty,
-            /// preventing an unset or zero-length secret from silently deriving a
-            /// deterministic key. Callers remain responsible for provisioning
-            /// high-entropy `input_key_material`; non-empty low-entropy inputs cannot
-            /// be distinguished locally.
-            ///
-            /// The `salt` and `info` are used exactly as supplied; this crate adds no
-            /// prefix. When deriving multiple keys from the same input key material,
-            /// supply distinct domain-separating `info` values. The input key material
-            /// remains the caller's responsibility.
-            ///
-            /// Migration: `derive_hkdf` now returns `Result<Self, Error>` instead of
-            /// `Self` and rejects empty `input_key_material` with
-            /// [`Error::InvalidMacKey`]; handle or propagate the `Result`.
+            #[doc = concat!(
+                "Derives a fixed-size HMAC key with ",
+                $hkdf_label,
+                " using `salt` and `info` verbatim. Returns [`Error::InvalidMacKey`] if `input_key_material` is empty; supply high-entropy input and distinct `info` per derived key.\n",
+                "Migration: returns `Result<Self, Error>` instead of `Self`.\n\n",
+                "```rust\n",
+                "use batter_at_rest::{Error, ", stringify!($name), "};\n\n",
+                "let key = ", stringify!($name), "::derive_hkdf(\n",
+                "    b\"example-high-entropy-ikm-bytes!!\",\n",
+                "    Some(b\"example-salt\"),\n",
+                "    b\"example:identity-mac:v1\",\n",
+                ")?;\n",
+                "let tag = key.sign(b\"message\");\n",
+                "key.verify(b\"message\", &tag)?;\n\n",
+                "assert_eq!(\n",
+                "    ", stringify!($name), "::derive_hkdf(b\"\", None, b\"example:identity-mac:v1\").err(),\n",
+                "    Some(Error::InvalidMacKey)\n",
+                ");\n",
+                "# Ok::<(), Error>(())\n",
+                "```"
+            )]
             pub fn derive_hkdf(
                 input_key_material: &[u8],
                 salt: Option<&[u8]>,
@@ -153,14 +120,10 @@ macro_rules! define_mac_key {
                 self.sign_segments([message])
             }
 
-            #[doc = concat!("Computes ", $hmac_label, " over the exact concatenation of byte segments.")]
-            ///
-            /// Segment boundaries are not encoded. A caller authenticating multiple
-            /// variable-length fields must supply canonical framing bytes as segments
-            /// (for example, big-endian length prefixes) so distinct field boundaries
-            /// cannot collide.
-            ///
             #[doc = concat!(
+                "Computes ",
+                $hmac_label,
+                " over the exact concatenation of `segments`. Segment boundaries are not encoded; include canonical framing bytes to prevent collisions.\n\n",
                 "```rust\n",
                 "use batter_at_rest::{", stringify!($bytes), ", Error, ", stringify!($name), "};\n\n",
                 "let key = ", stringify!($name), "::from_bytes([9_u8; ", stringify!($bytes), "]);\n",
@@ -211,11 +174,11 @@ macro_rules! define_mac_key {
                 self.verify_segments([message], expected)
             }
 
-            #[doc = concat!("Verifies an ", $hmac_label, " tag over the exact concatenation of segments.")]
-            ///
-            /// Segment boundaries are not encoded; supply the exact same canonical
-            /// framing segments used with [`Self::sign_segments`]. Verification uses
-            /// the HMAC implementation's constant-time tag check.
+            #[doc = concat!(
+                "Verifies an ",
+                $hmac_label,
+                " tag in constant time over the exact concatenation of `segments`. Supply the exact canonical framing segments used with [`Self::sign_segments`]."
+            )]
             pub fn verify_segments<'a, I>(&self, segments: I, expected: &[u8]) -> Result<(), Error>
             where
                 I: IntoIterator<Item = &'a [u8]>,
@@ -249,17 +212,8 @@ macro_rules! define_mac_key {
 }
 
 define_mac_key! {
-    /// An opaque, independently owned 32-byte HMAC-SHA256 key.
-    ///
-    /// Prefer [`MacKeySha384`] or [`MacKeySha512`] for new CNSA 2.0-aligned
-    /// keyed identities; retain `MacKey` when interoperating with or migrating
-    /// existing 32-byte HMAC-SHA256 tags.
-    ///
-    /// Imported bytes are final key material: construction never applies a
-    /// hidden derivation or domain prefix. Call [`Self::derive_hkdf`]
-    /// explicitly when a new key should be derived. The owned bytes are
-    /// zeroized on final drop; cloning shares the same allocation rather than
-    /// copying the secret.
+    /// An opaque, zeroizing 32-byte HMAC-SHA256 key; clones share the underlying allocation.
+    /// Imports raw key material verbatim; prefer [`MacKeySha384`] or [`MacKeySha512`] for new CNSA 2.0 identities.
     pub struct MacKey,
     digest = Sha256,
     bytes = MAC_BYTES,
@@ -269,14 +223,8 @@ define_mac_key! {
 }
 
 define_mac_key! {
-    /// An opaque, independently owned 48-byte HMAC-SHA384 key aligned with
-    /// CNSA 1.0 and CNSA 2.0.
-    ///
-    /// Imported bytes are final key material: construction never applies a
-    /// hidden derivation or domain prefix. Call [`Self::derive_hkdf`]
-    /// explicitly when a new key should be derived. The owned bytes are
-    /// zeroized on final drop; cloning shares the same allocation rather than
-    /// copying the secret.
+    /// An opaque, zeroizing 48-byte HMAC-SHA384 key aligned with CNSA 1.0/2.0; clones share the allocation.
+    /// Imports raw key material verbatim; call [`Self::derive_hkdf`] for key derivation.
     pub struct MacKeySha384,
     digest = Sha384,
     bytes = MAC_SHA384_BYTES,
@@ -286,14 +234,8 @@ define_mac_key! {
 }
 
 define_mac_key! {
-    /// An opaque, independently owned 64-byte HMAC-SHA512 key aligned with
-    /// CNSA 2.0.
-    ///
-    /// Imported bytes are final key material: construction never applies a
-    /// hidden derivation or domain prefix. Call [`Self::derive_hkdf`]
-    /// explicitly when a new key should be derived. The owned bytes are
-    /// zeroized on final drop; cloning shares the same allocation rather than
-    /// copying the secret.
+    /// An opaque, zeroizing 64-byte HMAC-SHA512 key aligned with CNSA 2.0; clones share the allocation.
+    /// Imports raw key material verbatim; call [`Self::derive_hkdf`] for key derivation.
     pub struct MacKeySha512,
     digest = Sha512,
     bytes = MAC_SHA512_BYTES,

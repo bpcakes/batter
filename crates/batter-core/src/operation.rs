@@ -54,11 +54,8 @@ pub enum OperationError<E> {
     Interrupted(#[from] Interruption),
 }
 
-/// A deadline and cancellation lineage, not a dependency container.
-///
-/// Clones share observation/execution capability, without cancellation authority.
-/// Owners create independent roots; children derive both deadline and cancellation
-/// from this context. Dropping a context alone does not cancel its clones.
+/// Shared deadline and cancellation lineage without cancellation authority.
+/// Children inherit deadline and cancellation; dropping a context does not cancel clones.
 ///
 /// ```compile_fail,E0624
 /// use batter_core::operation::OperationContext;
@@ -86,23 +83,9 @@ pub struct OperationContext {
     cancellation: CancellationToken,
 }
 
-/// Lower-level manual work and finalization contexts sharing one deadline.
-///
-/// Prefer [`PhasedOperation`] for library-owned sequencing and retained outcomes.
-/// This escape hatch exposes both contexts and leaves ordering with the caller.
-///
-/// Work stops before the reserved finalization interval. Finalization can use
-/// all time remaining until the original deadline, including time saved by
-/// work completing early. The contexts are siblings: cancelling work does not
-/// cancel finalization, while cancellation of their parent cancels both.
-///
-/// The caller must explicitly await finalization after observing the work
-/// result. This value does not run cleanup on drop, own spawned descendants,
-/// shield parent cancellation, or guarantee scheduling within the reserve.
-///
-/// Migration: `OperationPhases` is no longer `Clone`, because [`Self::cancel_work`]
-/// is cancellation authority. Share clones of [`Self::work`] and
-/// [`Self::finalization`] with tasks instead of cloning the pair.
+/// Lower-level sibling work and finalization contexts sharing one total deadline;
+/// prefer [`PhasedOperation`] for library-owned sequencing. Cancelling work leaves
+/// finalization active, parent cancellation cancels both, and callers must await finalization.
 #[derive(Debug)]
 pub struct OperationPhases {
     work: OperationContext,
@@ -110,9 +93,8 @@ pub struct OperationPhases {
 }
 
 impl OperationPhases {
-    /// Validate a positive, clock-representable reserve of at most one year.
-    /// Adapters use this before registration, without creating an invocation.
-    /// Creating phases still checks that the current deadline leaves work time.
+    /// Validate a positive, clock-representable finalization reserve of at most one year.
+    /// Phase creation still checks that the current deadline leaves work time.
     ///
     /// ```
     /// use batter_core::operation::OperationPhases;
@@ -135,10 +117,8 @@ impl OperationPhases {
         &self.work
     }
 
-    /// Sibling context bounded by the original total deadline.
-    ///
-    /// Use this after work completes, even when work returned an error or
-    /// exhausted its deadline. Parent cancellation still interrupts this phase.
+    /// Sibling finalization context bounded by the original total deadline.
+    /// Still usable after work errors or expires, unless the parent was cancelled.
     pub fn finalization(&self) -> &OperationContext {
         &self.finalization
     }
@@ -172,21 +152,9 @@ impl OperationContext {
         }
     }
 
-    /// Create a child whose deadline is no later than this context's deadline.
+    /// Create a child [`OperationOwner`] inheriting cancellation, capped at `maximum` from now
+    /// or this deadline. Returns [`ConfigurationError`] if zero, over 1 year, or unrepresentable.
     ///
-    /// The child's deadline is the earlier of `maximum` after this call and
-    /// this context's deadline, so derive it just before the step it limits; it
-    /// can shorten the remaining time but never extend it. The child inherits
-    /// this context's cancellation, so an expired or cancelled context yields
-    /// an already expired or cancelled child rather than an error. The returned
-    /// owner can cancel only the child and its descendants. A zero `maximum`,
-    /// one longer than a year, or one the runtime clock cannot represent is
-    /// rejected with [`ConfigurationError`].
-    ///
-    /// Migration: `OperationContext::child` previously returned another context;
-    /// it now returns an [`OperationOwner`]. Use `parent.child(budget)?.into_context()`
-    /// to keep the former execution handle, or retain the owner and use `context()`
-    /// when the caller needs explicit child cancellation authority.
     /// ```
     /// # use batter_core::operation::OperationOwner;
     /// # use std::time::Duration;
@@ -205,11 +173,8 @@ impl OperationContext {
         })
     }
 
-    /// Create a child bounded by the earlier of `deadline` and this deadline.
-    ///
-    /// A past or current instant yields an expired child, not a configuration
-    /// error. Cancellation travels from this context to the child; the returned
-    /// owner can cancel the child without cancelling this context.
+    /// Create a child owner inheriting cancellation and bounded by `min(deadline, self.deadline)`.
+    /// A past or current `deadline` yields an already-expired child.
     ///
     /// ```
     /// use batter_core::operation::OperationOwner;
@@ -227,22 +192,9 @@ impl OperationContext {
         }
     }
 
-    /// Lower-level manual reservation before this context's total deadline.
-    /// Prefer [`PhasedOperation`] to own work/finalization order and outcomes.
-    ///
-    /// The reserve must leave positive work time when this method is called.
-    /// The work deadline is the original deadline minus `reserve`; the
-    /// finalization deadline remains the original deadline. Pass `work()` to
-    /// retry/admission so their waits cannot consume the reserved interval.
-    /// Both phases inherit cancellation from this context independently.
-    ///
-    /// Explicitly await finalization after observing the work result; using
-    /// `?` to return early on a work failure would skip it. Neither this method
-    /// nor the returned contexts provide cancellation shielding or async Drop.
-    /// Use [`crate::command::Command::within`] for finite work whose owner must
-    /// retain cleanup independently of work cancellation and borrowed waiters.
-    /// When reserving inside a `run` scope, finish both phases before that
-    /// enclosing scope returns and cancels its descendants.
+    /// Reserve `reserve` before this deadline for manual finalization; prefer [`PhasedOperation`].
+    /// Requires positive remaining work time when called; callers must explicitly await
+    /// finalization after work (this is not cancellation-shielded or async `Drop`).
     pub fn reserve_finalization(
         &self,
         reserve: Duration,
@@ -251,15 +203,8 @@ impl OperationContext {
         self.phases_before(reserve)
     }
 
-    /// Split work and finalization without reserving an interval between them.
-    ///
-    /// This is the zero-reserve form of [`Self::reserve_finalization`], which
-    /// still rejects `Duration::ZERO`. Both phases end at this context's
-    /// deadline, so finalization has time left only when work finishes or is
-    /// cancelled early; once the work deadline passes, finalization has expired
-    /// too. They remain siblings: cancelling work leaves finalization active,
-    /// and cancellation of this context cancels both. This context must have
-    /// positive time remaining when called.
+    /// Zero-reserve form of [`Self::reserve_finalization`]; both phases share this deadline.
+    /// Requires positive time remaining when called; cancelling work leaves finalization active.
     ///
     /// ```
     /// use batter_core::operation::{Interruption, OperationOwner};
@@ -319,17 +264,9 @@ impl OperationContext {
         }
     }
 
-    /// Run a fresh future inside a child cancellation scope.
-    ///
-    /// The factory is not invoked when already cancelled or expired. The
-    /// child is cancelled on success, error, timeout, or dropping this run
-    /// future. This NOTIFIES descendants; it does not join spawned tasks.
-    ///
-    /// When simultaneously ready, cancellation wins over deadline, and
-    /// deadline wins over completion. A future that blocks a runtime thread
-    /// cannot be preempted. Panics propagate to the caller/task boundary.
-    /// Completion and drop diagnostics retain the subscriber from first poll,
-    /// including when a task is aborted outside that subscriber's scope.
+    /// Run a future in a child cancellation scope (cancelled on any exit, not joined).
+    /// Skips invoking the factory if already cancelled or expired; precedence on ties is
+    /// cancellation > deadline > completion, and panics propagate.
     pub async fn run<T, E, F, Fut>(
         &self,
         operation: &'static str,
@@ -367,20 +304,9 @@ impl OperationContext {
         )
     }
 
-    /// Resolve retained application evidence before recording the operation outcome.
-    ///
-    /// This is for protocols whose externally visible result can become known
-    /// before cancellable local cleanup finishes. `resolve` runs exactly once
-    /// after this boundary selects completion, cancellation, or deadline, and
-    /// before telemetry is finalized. It is synchronous: it cannot extend the
-    /// deadline or perform more work. Return [`OperationError::Interrupted`] only
-    /// when the final application result is still interruption; translate a
-    /// retained success or failure into the corresponding `Ok` or
-    /// [`OperationError::Failed`] value.
-    ///
-    /// The resolver is application policy. Batter does not verify remote effects
-    /// or whether retained state is authoritative. Dropping this method's outer
-    /// future still records `dropped` and does not invoke `resolve`.
+    /// Run a future and synchronously classify retained evidence via `resolve` before telemetry.
+    /// `resolve` runs once on completion, cancellation, or deadline without extending the budget;
+    /// dropping the outer future skips `resolve` and records `dropped`.
     ///
     /// ```
     /// use batter_core::operation::{OperationContext, OperationError};

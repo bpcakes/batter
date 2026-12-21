@@ -1,11 +1,61 @@
 use std::{
-    future,
+    borrow::Cow,
+    error::Error as StdError,
+    fmt, future,
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
     time::Duration,
 };
 
+use sqlx::error::{DatabaseError, ErrorKind};
+
+#[path = "../../tests/support/sqlstate.rs"]
+mod sqlstate;
+
 use super::*;
+use crate::BatchCheckError;
+use sqlstate::source_sqlstate;
+
+#[derive(Debug)]
+struct FakeDbError(&'static str);
+
+impl fmt::Display for FakeDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl StdError for FakeDbError {}
+
+impl DatabaseError for FakeDbError {
+    fn message(&self) -> &str {
+        self.0
+    }
+
+    fn code(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(self.0))
+    }
+
+    fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::Other
+    }
+}
+
+fn db_error(code: &'static str) -> future::Ready<Result<(), sqlx::Error>> {
+    future::ready(Err(sqlx::Error::Database(Box::new(FakeDbError(code)))))
+}
 
 fn rejected<T>() -> future::Ready<Result<T, sqlx::Error>> {
     future::ready(Err(sqlx::Error::RowNotFound))
@@ -220,4 +270,113 @@ fn only_an_attempted_commit_is_uncertain() {
         Check::commit_outcome_unknown(sqlx::Error::RowNotFound).consumption(),
         possibly_consumed
     );
+}
+
+#[tokio::test]
+async fn lock_timeout_preserves_native_source_and_reusable_connection() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+
+    let Err(ConnectionOutcome::Reusable(lock_err)) = before_commit::<Check, ()>(
+        deadline,
+        CheckPhase::AcquiringCapacityShardLocks,
+        db_error("55P03"),
+    )
+    .await
+    else {
+        panic!("55P03 must return a reusable pre-commit error");
+    };
+    assert!(matches!(lock_err, CheckError::DefinitelyNotConsumed(_)));
+    assert_eq!(
+        lock_err.consumption(),
+        runlimit_core::ConsumptionStatus::NotConsumed
+    );
+    assert_eq!(source_sqlstate(&lock_err).as_deref(), Some("55P03"));
+    let batch_lock_err = BatchCheckError::from(lock_err);
+    assert_eq!(
+        batch_lock_err.consumption(),
+        runlimit_core::ConsumptionStatus::NotConsumed
+    );
+    assert_eq!(source_sqlstate(&batch_lock_err).as_deref(), Some("55P03"));
+
+    let Err(ConnectionOutcome::Reusable(stmt_err)) =
+        before_commit::<Check, ()>(deadline, CheckPhase::UpdatingCounters, db_error("57014")).await
+    else {
+        panic!("57014 must return a reusable pre-commit error");
+    };
+    assert!(matches!(
+        stmt_err,
+        CheckError::TimedOutBeforeCommit {
+            phase: CheckPhase::UpdatingCounters
+        }
+    ));
+    assert_eq!(
+        stmt_err.consumption(),
+        runlimit_core::ConsumptionStatus::NotConsumed
+    );
+    assert_eq!(source_sqlstate(&stmt_err), None);
+
+    let Err(ConnectionOutcome::MustClose(client_err)) = before_commit::<Check, ()>(
+        Instant::now(),
+        CheckPhase::AcquiringCapacityShardLocks,
+        future::pending(),
+    )
+    .await
+    else {
+        panic!("client deadline must close the connection");
+    };
+    assert!(matches!(
+        client_err,
+        CheckError::TimedOutBeforeCommit {
+            phase: CheckPhase::AcquiringCapacityShardLocks
+        }
+    ));
+    assert_eq!(source_sqlstate(&client_err), None);
+
+    let Err(ConnectionOutcome::Reusable(maint_lock_err)) = before_commit::<Maintenance, ()>(
+        deadline,
+        CleanupPhase::DeletingExpiredWindows,
+        db_error("55P03"),
+    )
+    .await
+    else {
+        panic!("maintenance 55P03 must return a reusable pre-commit error");
+    };
+    assert!(matches!(maint_lock_err, MaintenanceError::Database(_)));
+    assert!(!maint_lock_err.may_have_removed_rows());
+    assert_eq!(source_sqlstate(&maint_lock_err).as_deref(), Some("55P03"));
+
+    let Err(ConnectionOutcome::Reusable(maint_stmt_err)) = before_commit::<Maintenance, ()>(
+        deadline,
+        CleanupPhase::DeletingExpiredWindows,
+        db_error("57014"),
+    )
+    .await
+    else {
+        panic!("maintenance 57014 must return a reusable timeout error");
+    };
+    assert!(matches!(
+        maint_stmt_err,
+        MaintenanceError::TimedOutBeforeCommit {
+            phase: CleanupPhase::DeletingExpiredWindows
+        }
+    ));
+    assert!(!maint_stmt_err.may_have_removed_rows());
+    assert_eq!(source_sqlstate(&maint_stmt_err), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_preflight_does_not_poll_a_ready_admission_query() {
+    let expired = Instant::now();
+    let result = before_commit::<Check, ()>(expired, CheckPhase::PreflightingCounters, async {
+        panic!("expired admission reached the database");
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(ConnectionOutcome::MustClose(
+            CheckError::TimedOutBeforeCommit {
+                phase: CheckPhase::PreflightingCounters
+            }
+        ))
+    ));
 }

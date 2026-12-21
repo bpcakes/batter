@@ -16,22 +16,15 @@ use primitives::{
 };
 
 impl Keyring {
-    /// Seals bounded bytes under the current wrapping key, explicit context,
-    /// and active [`FormatPolicy`].
-    ///
-    /// [`FormatPolicy::V2Only`] and [`FormatPolicy::MigrateReadV1SealV2`] seal
-    /// format version 2; [`FormatPolicy::MigrateReadV2SealV1`] seals format
-    /// version 1.
+    /// Seals bounded bytes under the current wrapping key, explicit context, and [`FormatPolicy`].
+    /// `V2Only` and `MigrateReadV1SealV2` seal v2; `MigrateReadV2SealV1` seals v1.
     pub fn seal(&self, context: &Context, plaintext: &[u8]) -> Result<SealedPayload, Error> {
         let mut random = SystemRandom;
         self.seal_with_random(context, plaintext, &mut random)
     }
 
-    /// Authenticates and opens a borrowed header/body view under the supplied
-    /// context and active [`FormatPolicy`].
-    ///
-    /// No plaintext is returned until wrapper authentication, version-2 key
-    /// commitment verification, and body authentication all succeed.
+    /// Authenticates and opens a borrowed header/body view under `context` and [`FormatPolicy`].
+    /// Returns plaintext only after wrapper, v2 key-commitment, and body authentication succeed.
     pub fn open(
         &self,
         context: &Context,
@@ -68,28 +61,15 @@ impl Keyring {
         }
     }
 
-    /// Authenticates the input wrapper and returns its descriptor paired with a
-    /// current-key replacement wrapper.
+    /// Authenticates the wrapper (plus v2 key commitment) and returns its descriptor with a
+    /// current-key wrapper (or the exact input if current) without reading the body. Persist with
+    /// CAS over the full header/revision while fencing stale policies.
     ///
-    /// This metadata-only operation does not read or authenticate a ciphertext
-    /// body. For version 2 envelopes, it additionally verifies the descriptor's
-    /// key commitment against the unwrapped data key and context. Policy checks
-    /// precede key lookup and wrapper authentication: under
-    /// [`FormatPolicy::V2Only`], version-1 envelopes fail with
-    /// [`Error::LegacyFormatDisabled`]; under
-    /// [`FormatPolicy::MigrateReadV1SealV2`], version-1 envelopes fail with
-    /// [`Error::LegacyFormatRequiresReseal`] so callers upgrade them via
-    /// open-and-reseal. Neither policy error authenticates the input wrapper.
+    /// # Errors
     ///
-    /// Persist the returned complete header with the original body using a
-    /// compare-and-swap against the complete input envelope or a revision
-    /// covering every header change. The storage owner must also fence obsolete
-    /// key policies. A decoded or reconstructed [`Envelope`] is only
-    /// structurally validated; this method does not turn the type into a
-    /// general body-authentication proof.
-    ///
-    /// If the wrapper already uses the current key, it is authenticated first
-    /// and the exact original envelope is returned without requesting randomness.
+    /// Policy checks precede key lookup and authentication: v1 headers fail with
+    /// [`Error::LegacyFormatDisabled`] (`V2Only`) or [`Error::LegacyFormatRequiresReseal`]
+    /// (`MigrateReadV1SealV2`).
     ///
     /// ```
     /// use batter_at_rest::{
@@ -121,9 +101,6 @@ impl Keyring {
     /// # Ok::<(), batter_at_rest::Error>(())
     /// ```
     ///
-    /// The complete result cannot be passed directly to the low-level wrapper
-    /// composer for a different envelope:
-    ///
     /// ```compile_fail,E0308
     /// use batter_at_rest::{Context, FormatPolicy, KeyId, Keyring, SecretKey};
     /// let id = KeyId::new("current")?;
@@ -148,18 +125,14 @@ impl Keyring {
         self.rewrap_envelope_with_random(context, envelope, &mut random)
     }
 
-    /// Low-level compatibility: authenticate a wrapper and return only its
-    /// current-key replacement metadata.
+    /// Low-level compatibility: authenticates a wrapper (plus v2 commitment) and returns only
+    /// current-key replacement metadata without reading any body; prefer [`Keyring::rewrap_envelope`].
     ///
-    /// This operation deliberately does not inspect or attest to any ciphertext
-    /// body. Format-policy checks precede key lookup and wrapper authentication:
-    /// version-1 envelopes fail with [`Error::LegacyFormatDisabled`] under
-    /// [`FormatPolicy::V2Only`] and [`Error::LegacyFormatRequiresReseal`] under
-    /// [`FormatPolicy::MigrateReadV1SealV2`] without authenticating the wrapper.
-    /// The caller must preserve and reattach the exact input descriptor and
-    /// body. Prefer [`Keyring::rewrap_envelope`] when persisting a complete header.
-    /// When allowed by policy and already current, the authenticated original
-    /// wrapper is returned exactly.
+    /// # Errors
+    ///
+    /// Policy checks precede key lookup and authentication: v1 headers fail with
+    /// [`Error::LegacyFormatDisabled`] (`V2Only`) or [`Error::LegacyFormatRequiresReseal`]
+    /// (`MigrateReadV1SealV2`).
     pub fn rewrap(&self, context: &Context, envelope: &Envelope) -> Result<WrappedKey, Error> {
         let mut random = SystemRandom;
         self.rewrap_with_random(context, envelope, &mut random)

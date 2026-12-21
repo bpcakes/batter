@@ -2,7 +2,7 @@
 mod commit;
 #[path = "intent_reconciliation/fixture.rs"]
 mod fixture;
-mod support;
+use crate::support;
 
 use fixture::*;
 use runledger_core::jobs::JobType;
@@ -239,7 +239,7 @@ async fn reconciliation_is_scoped_and_coherent_across_promotion_and_retention() 
 
 #[tokio::test]
 async fn metadata_only_grants_cover_missing_definitions_and_conflicts() {
-    use runledger_postgres::jobs::{JobEnqueue, enqueue_job, record_job_enqueue_intent};
+    use runledger_postgres::jobs::{enqueue_job, record_job_enqueue_intent};
     let f = Fixture::new("reconcile_metadata").await;
     let original = serde_json::json!({"private": "original"});
     let changed = serde_json::json!({"private": "changed"});
@@ -257,17 +257,7 @@ async fn metadata_only_grants_cover_missing_definitions_and_conflicts() {
     .expect("complete fixture database operation");
     enqueue_job(
         &f.pool,
-        &JobEnqueue {
-            job_type: JobType::new(TYPE),
-            organization_id: None,
-            payload: &changed,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("conflict"),
-            stage: None,
-        },
+        &support::keyed_test_job(JobType::new(TYPE), &changed, "conflict"),
     )
     .await
     .expect("complete fixture database operation");

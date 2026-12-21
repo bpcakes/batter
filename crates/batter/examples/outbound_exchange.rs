@@ -1,14 +1,10 @@
-//! One provider mutation through the protected outbound exchange, and one
-//! attempt whose connection the operating system refuses. Both stay on
-//! loopback: a local fixture stands in for the provider and answers one
-//! request, and the second client targets the reserved client-side port of an
-//! established loopback connection.
+//! Loopback example demonstrating protected outbound HTTP exchange and connection refusal.
 
 use batter::{
     BoxError,
     operation::{OperationContext, OperationError, OperationOwner},
     outbound_http::{
-        Body, Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
+        Client, ConnectTimeout, Exchange, Origin, ResponseLimit,
         http::{HeaderName, HeaderValue, Method, StatusCode},
     },
 };
@@ -36,9 +32,9 @@ enum Fence {
 fn settle(exchange: &Exchange) -> Fence {
     match exchange {
         Exchange::NotStarted(_) | Exchange::NotDispatched(_) => Fence::Released,
-        Exchange::Unknown(_) => Fence::Held,
-        Exchange::Responded(response) => match (response.status(), response.body()) {
-            (StatusCode::CREATED, Body::Complete(_receipt)) => Fence::Settled,
+        Exchange::Unknown(_) | Exchange::PartialResponse(_) => Fence::Held,
+        Exchange::Responded(response) => match response.status() {
+            StatusCode::CREATED => Fence::Settled,
             _ => Fence::Held,
         },
     }

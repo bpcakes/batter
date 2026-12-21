@@ -1,5 +1,5 @@
 use super::{
-    End, Frontend, OBSERVE, OperationOwner, Peer, PgDecisionError, SQL, Script, VALIDATION,
+    APPLY_AND_VERIFY, End, Frontend, OBSERVE, OperationOwner, Peer, PgDecisionError, SQL, Script,
     peer::{StaleBindFailures, StalePlan, Transcript},
     query, read, retired_after_statement, statement,
 };
@@ -17,7 +17,7 @@ fn assert_stale_bind_transcript(transcript: &Transcript, reason: StalePlan) {
         "expected exactly one Bind-phase reprepare/resend: {messages:?}"
     );
     let setup = &messages[..messages.len() - expected.len()];
-    assert!(setup.contains(&Frontend::NamedParse(VALIDATION.into())));
+    assert!(setup.contains(&Frontend::NamedParse(APPLY_AND_VERIFY.into())));
     assert!(!setup.iter().any(|message| message.carries_sql(SQL)));
 }
 

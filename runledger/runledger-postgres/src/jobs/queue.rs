@@ -1,5 +1,8 @@
+use runledger_core::jobs::JobType;
+
 pub(crate) mod advance;
 mod attempts;
+pub(in crate::jobs) mod candidate;
 mod claim;
 mod definitions;
 mod enqueue;
@@ -51,3 +54,10 @@ pub(crate) use self::enqueue::{
     enqueue_job_with_execution_resource_in_transaction, enqueue_job_with_outcome_in_transaction,
 };
 pub(crate) use self::intents::record_job_enqueue_intent_in_transaction;
+
+fn job_type_strings(job_types: &[JobType<'_>]) -> Vec<String> {
+    job_types
+        .iter()
+        .map(|job_type| job_type.as_str().to_owned())
+        .collect()
+}

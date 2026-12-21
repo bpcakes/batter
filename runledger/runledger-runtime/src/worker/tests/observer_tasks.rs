@@ -14,12 +14,7 @@ fn every_terminal_event_exposes_its_embedded_observed_job_identity() {
             progress_done: None,
             progress_total: None,
         }),
-        TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-            job: job.clone(),
-            duration: Duration::from_millis(1),
-            progress_done: None,
-            progress_total: None,
-        }),
+        success_event(job.clone(), Duration::from_millis(1)),
         TerminalJobObserverEvent::Failed(JobFailedEvent {
             job: job.clone(),
             duration: Duration::from_millis(1),
@@ -55,32 +50,7 @@ fn every_terminal_event_exposes_its_embedded_observed_job_identity() {
 async fn observer_task_owner_drops_newest_terminal_task_at_cap() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(2);
     let job = observer_task_test_job();
-    let started = Arc::new(AtomicUsize::new(0));
-    let (release_tx, release_rx) = watch::channel(false);
-
-    for _ in 0..2 {
-        let started = started.clone();
-        let mut release_rx = release_rx.clone();
-        tasks
-            .spawn_terminal(
-                async move {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    while !*release_rx.borrow() {
-                        if release_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                },
-                &job,
-            )
-            .await;
-    }
-
-    assert!(
-        wait_for_counter_at_least(&started, 2, Duration::from_millis(500)).await,
-        "initial observer tasks should start"
-    );
-    assert_eq!(tasks.in_flight_count().await, 2);
+    let release_tx = occupy_terminal_slots(&tasks, 2).await;
 
     let overflow_started = Arc::new(AtomicUsize::new(0));
     let overflow_started_for_task = overflow_started.clone();
@@ -132,29 +102,7 @@ async fn observer_task_owner_drains_completed_tasks_before_new_admission() {
         "completed task should remain in the JoinSet until admission drains it"
     );
 
-    let second_started = Arc::new(AtomicUsize::new(0));
-    let second_started_for_task = second_started.clone();
-    let (release_tx, mut release_rx) = watch::channel(false);
-    tasks
-        .spawn_terminal(
-            async move {
-                second_started_for_task.fetch_add(1, Ordering::SeqCst);
-                while !*release_rx.borrow() {
-                    if release_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            },
-            &job,
-        )
-        .await;
-
-    assert!(
-        wait_for_counter_at_least(&second_started, 1, Duration::from_millis(500)).await,
-        "new observer task should be admitted after completed task is drained"
-    );
-    assert_eq!(tasks.in_flight_count().await, 1);
-
+    let release_tx = occupy_terminal_slots(&tasks, 1).await;
     release_tx
         .send(true)
         .expect("release receiver should still exist");
@@ -162,103 +110,33 @@ async fn observer_task_owner_drains_completed_tasks_before_new_admission() {
 }
 
 #[tokio::test]
-async fn observer_task_owner_aborts_running_drain_overflow() {
+async fn running_callback_does_not_consume_terminal_capacity() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(1);
-    let job = observer_task_test_job();
-
-    let first_running_started = Arc::new(AtomicUsize::new(0));
-    let first_running_started_for_task = first_running_started.clone();
-    let first_running_task = tokio::spawn(async move {
-        first_running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    });
-    assert!(
-        wait_for_counter_at_least(&first_running_started, 1, Duration::from_millis(500)).await,
-        "first underlying running observer should start"
-    );
-
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(first_running_task, job),
-            tracing::Span::current(),
-        )
-        .await;
-    assert_eq!(tasks.in_flight_count().await, 1);
-
-    let overflow_running_started = Arc::new(AtomicUsize::new(0));
-    let overflow_running_started_for_task = overflow_running_started.clone();
+    let started = Arc::new(Notify::new());
     let drops = Arc::new(AtomicUsize::new(0));
-    let drop_notify = DropNotify {
+    let observers = JobLifecycleObservers::from_observer(HangingDropRunningObserver {
+        started: started.clone(),
         drops: drops.clone(),
-    };
-    let overflow_running_task = tokio::spawn(async move {
-        let _drop_notify = drop_notify;
-        overflow_running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
     });
-    assert!(
-        wait_for_counter_at_least(&overflow_running_started, 1, Duration::from_millis(500)).await,
-        "overflow underlying running observer should start"
+    let notification = JobRunningNotification::spawn_in(
+        observers,
+        observer_task_observed_job(),
+        &tasks.registry(),
     );
+    timeout(Duration::from_millis(500), started.notified())
+        .await
+        .expect("running callback should start");
 
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(overflow_running_task, observer_task_test_job()),
-            tracing::Span::current(),
-        )
-        .await;
-
+    assert_eq!(tasks.in_flight_count().await, 0);
     assert!(
-        wait_for_counter_at_least(&drops, 1, Duration::from_millis(500)).await,
-        "dropped running drain should abort the underlying running observer task"
+        tasks
+            .spawn_terminal(async {}, &observer_task_test_job())
+            .await
     );
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(tasks.in_flight_count().await, 1);
-
     tasks.drain_for_shutdown().await;
-}
-
-#[tokio::test]
-async fn observer_task_owner_runs_terminal_when_running_drains_are_at_cap() {
-    let tasks = TerminalObserverTasks::owned_with_max_concurrency(1);
-    let running_job = observer_task_test_job();
-
-    let running_started = Arc::new(AtomicUsize::new(0));
-    let running_started_for_task = running_started.clone();
-    let running_task = tokio::spawn(async move {
-        running_started_for_task.fetch_add(1, Ordering::SeqCst);
-        pending::<()>().await;
-    });
-    assert!(
-        wait_for_counter_at_least(&running_started, 1, Duration::from_millis(500)).await,
-        "underlying running observer should start"
-    );
-
-    tasks
-        .spawn_running(
-            RunningObserverHandle::new(running_task, running_job),
-            tracing::Span::current(),
-        )
-        .await;
-    assert_eq!(tasks.in_flight_count().await, 1);
-
-    let terminal_started = Arc::new(AtomicUsize::new(0));
-    let terminal_started_for_task = terminal_started.clone();
-    tasks
-        .spawn_terminal(
-            async move {
-                terminal_started_for_task.fetch_add(1, Ordering::SeqCst);
-            },
-            &observer_task_test_job(),
-        )
-        .await;
-
-    assert!(
-        wait_for_counter_at_least(&terminal_started, 1, Duration::from_millis(500)).await,
-        "terminal observer should run even while running drains are at cap"
-    );
-
-    tasks.drain_for_shutdown().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(notification);
+    assert!(wait_for_counter_at_least(&drops, 1, Duration::from_millis(500)).await);
 }
 
 #[tokio::test]
@@ -275,18 +153,7 @@ async fn empty_lifecycle_observers_skip_running_and_terminal_tasks() {
         "empty observers should not create a running observer task"
     );
     assert_eq!(tasks.in_flight_count().await, 0);
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    notify_success(&mut running_notification, &tasks, observers, observed_job).await;
 
     assert_eq!(
         tasks.in_flight_count().await,
@@ -317,18 +184,7 @@ async fn finished_running_observer_is_reaped_before_terminal_task_admission() {
     .await
     .expect("running observer task should finish");
 
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    notify_success(&mut running_notification, &tasks, observers, observed_job).await;
 
     assert!(
         running_notification.handle.is_none(),
@@ -341,31 +197,7 @@ async fn finished_running_observer_is_reaped_before_terminal_task_admission() {
 #[tokio::test]
 async fn terminal_observer_rejection_does_not_abort_same_job_running_observer() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(1);
-    let cap_job = observer_task_test_job();
-    let cap_started = Arc::new(AtomicUsize::new(0));
-    let cap_started_for_task = cap_started.clone();
-    let (release_tx, mut release_rx) = watch::channel(false);
-    assert!(
-        tasks
-            .spawn_terminal(
-                async move {
-                    cap_started_for_task.fetch_add(1, Ordering::SeqCst);
-                    while !*release_rx.borrow() {
-                        if release_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                },
-                &cap_job,
-            )
-            .await,
-        "initial terminal observer should be admitted"
-    );
-    assert!(
-        wait_for_counter_at_least(&cap_started, 1, Duration::from_millis(500)).await,
-        "initial terminal observer should start"
-    );
-    assert_eq!(tasks.in_flight_count().await, 1);
+    let release_tx = occupy_terminal_slots(&tasks, 1).await;
 
     let running_started = Arc::new(Notify::new());
     let running_drops = Arc::new(AtomicUsize::new(0));
@@ -380,18 +212,7 @@ async fn terminal_observer_rejection_does_not_abort_same_job_running_observer() 
         .await
         .expect("running observer should start");
 
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    notify_success(&mut running_notification, &tasks, observers, observed_job).await;
 
     assert!(
         running_notification.handle.is_some(),
@@ -424,95 +245,25 @@ async fn terminal_observer_rejection_does_not_abort_same_job_running_observer() 
 #[tokio::test]
 async fn terminal_observer_waits_for_running_observer_for_same_job() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(2);
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let running_started = Arc::new(Notify::new());
-    let release_running = Arc::new(Notify::new());
-    let terminal_seen = Arc::new(Notify::new());
-    let observer = OrderedLifecycleObserver {
-        events: events.clone(),
-        running_started: running_started.clone(),
-        release_running: release_running.clone(),
-        terminal_seen: terminal_seen.clone(),
-    };
-    let observers = JobLifecycleObservers::from_observer(observer);
-    let observed_job = observer_task_observed_job();
-    let mut running_notification =
-        JobRunningNotification::spawn(observers.clone(), observed_job.clone());
-
-    timeout(Duration::from_millis(500), running_started.notified())
-        .await
-        .expect("running observer should start");
-
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    let observer = OrderedLifecycleObserver::queue_success(&tasks).await;
 
     sleep(Duration::from_millis(25)).await;
     assert_eq!(
-        *events
-            .lock()
-            .expect("ordered observer events lock should not be poisoned"),
+        observer.events(),
         vec!["running"],
         "terminal observer must not run before the running observer completes"
     );
 
-    release_running.notify_one();
-    timeout(Duration::from_millis(500), terminal_seen.notified())
-        .await
-        .expect("terminal observer should run after running observer completes");
+    observer.release_and_wait().await;
     tasks.drain_for_shutdown().await;
 
-    assert_eq!(
-        *events
-            .lock()
-            .expect("ordered observer events lock should not be poisoned"),
-        vec!["running", "succeeded"]
-    );
+    assert_eq!(observer.events(), vec!["running", "succeeded"]);
 }
 
 #[tokio::test]
 async fn terminal_observer_shutdown_waits_for_same_job_running_observer() {
     let tasks = TerminalObserverTasks::owned_with_max_concurrency(2);
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let running_started = Arc::new(Notify::new());
-    let release_running = Arc::new(Notify::new());
-    let terminal_seen = Arc::new(Notify::new());
-    let observer = OrderedLifecycleObserver {
-        events: events.clone(),
-        running_started: running_started.clone(),
-        release_running: release_running.clone(),
-        terminal_seen: terminal_seen.clone(),
-    };
-    let observers = JobLifecycleObservers::from_observer(observer);
-    let observed_job = observer_task_observed_job();
-    let mut running_notification =
-        JobRunningNotification::spawn(observers.clone(), observed_job.clone());
-
-    timeout(Duration::from_millis(500), running_started.notified())
-        .await
-        .expect("running observer should start");
-
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    let observer = OrderedLifecycleObserver::queue_success(&tasks).await;
 
     let tasks_for_shutdown = tasks.clone();
     let mut drain_task = tokio::spawn(async move {
@@ -523,17 +274,12 @@ async fn terminal_observer_shutdown_waits_for_same_job_running_observer() {
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        *events
-            .lock()
-            .expect("ordered observer events lock should not be poisoned"),
+        observer.events(),
         vec!["running"],
         "shutdown must not deliver terminal observer before the same-job running observer settles"
     );
 
-    release_running.notify_one();
-    timeout(Duration::from_millis(500), terminal_seen.notified())
-        .await
-        .expect("terminal observer should run after running observer is released");
+    observer.release_and_wait().await;
     await_spawned_task(
         &mut drain_task,
         Duration::from_secs(2),
@@ -542,12 +288,7 @@ async fn terminal_observer_shutdown_waits_for_same_job_running_observer() {
     )
     .await;
 
-    assert_eq!(
-        *events
-            .lock()
-            .expect("ordered observer events lock should not be poisoned"),
-        vec!["running", "succeeded"]
-    );
+    assert_eq!(observer.events(), vec!["running", "succeeded"]);
 }
 
 #[tokio::test]
@@ -589,18 +330,7 @@ async fn terminal_observer_shutdown_delivers_after_multiple_hanging_observer_cal
         "running observer fanout should start every hanging callback before one observer timeout"
     );
 
-    running_notification
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job: observed_job,
-                duration: Duration::from_millis(1),
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
-        .await;
+    notify_success(&mut running_notification, &tasks, observers, observed_job).await;
 
     let tasks_for_shutdown = tasks.clone();
     let mut drain_task = tokio::spawn(async move {
@@ -633,14 +363,8 @@ async fn run_worker_loop_exits_when_shutdown_sender_is_dropped() {
         .expect("construct lazy pool");
     let registry = JobRegistry::new();
     let config = JobsConfig {
-        worker_id: "dropped-shutdown-worker".to_string(),
         poll_interval: Duration::from_secs(30),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
+        ..worker_config("dropped-shutdown-worker")
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop(pool, registry, config, shutdown_rx));
@@ -660,44 +384,22 @@ async fn run_worker_loop_exits_when_shutdown_sender_is_dropped() {
 #[tokio::test]
 async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_observer_shutdown", 8).await;
-    let job_type = JobType::new("jobs.test.handler_panic_successor");
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[PANIC_SUCCESSOR], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"terminal-observer-shutdown"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            PANIC_SUCCESSOR,
+            &json!({"kind":"terminal-observer-shutdown"}),
+        ),
     )
     .await
     .expect("enqueue job");
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(LoopSuccessHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, runs.clone()));
 
     let observer_calls = Arc::new(AtomicUsize::new(0));
     let observer_started = Arc::new(Notify::new());
@@ -707,16 +409,7 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
         started: observer_started.clone(),
         release: observer_release.clone(),
     });
-    let config = JobsConfig {
-        worker_id: "terminal-observer-shutdown-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("terminal-observer-shutdown-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop_with_observer(
         pool.clone(),
@@ -750,10 +443,7 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
     .await;
     assert_eq!(exit, RuntimeLoopExit::Shutdown);
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after terminal observer shutdown")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer_calls.load(Ordering::SeqCst), 1);
@@ -768,46 +458,21 @@ async fn run_worker_loop_shutdown_delivers_terminal_after_hanging_running_observ
     let (pool, database) =
         setup_ephemeral_pool("jobs_worker_terminal_after_hanging_running", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new(JOB_TYPE)], 3, 30).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-after-hanging-running"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new(JOB_TYPE),
+            &json!({"kind":"terminal-after-hanging-running"}),
+        ),
     )
     .await
     .expect("enqueue job");
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FixedSuccessHandler {
-        job_type_name: JOB_TYPE,
-        completion: JobCompletion::success(),
-        runs: runs.clone(),
-    });
+    registry.register(FixedHandler::success(JobType::new(JOB_TYPE), runs.clone()));
 
     let running_started = Arc::new(Notify::new());
     let succeeded_seen = Arc::new(Notify::new());
@@ -817,16 +482,7 @@ async fn run_worker_loop_shutdown_delivers_terminal_after_hanging_running_observ
         succeeded_seen: succeeded_seen.clone(),
         succeeded_calls: succeeded_calls.clone(),
     });
-    let config = JobsConfig {
-        worker_id: "terminal-after-hanging-running-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("terminal-after-hanging-running-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_task = tokio::spawn(run_worker_loop_with_observer(
         pool.clone(),
@@ -905,16 +561,7 @@ async fn supervised_terminal_overflow_preserves_processing_and_cleanup_uncertain
         .await
         .expect("observer overflow fixture remains owned");
     running
-        .spawn_terminal_observer(
-            &tasks,
-            observers,
-            TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                job,
-                duration: Duration::ZERO,
-                progress_done: None,
-                progress_total: None,
-            }),
-        )
+        .spawn_terminal_observer(&tasks, observers, success_event(job, Duration::ZERO))
         .await;
     assert!(
         running.handle.is_some(),
@@ -986,12 +633,7 @@ async fn start_destruction_observer(
             .spawn_terminal_observer(
                 &owner,
                 observers,
-                TerminalJobObserverEvent::Succeeded(JobSucceededEvent {
-                    job: observer_task_observed_job(),
-                    duration: Duration::ZERO,
-                    progress_done: None,
-                    progress_total: None,
-                }),
+                success_event(observer_task_observed_job(), Duration::ZERO),
             )
             .await;
         notification

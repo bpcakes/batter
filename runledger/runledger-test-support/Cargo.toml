@@ -8,7 +8,6 @@ license = "MIT"
 description = "Test support utilities for Runledger PostgreSQL integration tests"
 readme = "../README.md"
 repository = "https://github.com/bpcakes/batter"
-homepage = "https://github.com/bpcakes/batter"
 documentation = "https://docs.rs/runledger-test-support"
 keywords = ["jobs", "workflows", "postgres", "testing"]
 categories = ["development-tools::testing", "database"]
@@ -32,8 +31,8 @@ large_futures = "deny"
 large_stack_frames = "deny"
 
 [dependencies]
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "migrate"] }
 bollard = { version = "0.21.1", features = ["ssl"] }
 docker_credential = "1.4.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

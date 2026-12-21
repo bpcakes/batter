@@ -1,6 +1,7 @@
-use super::scope::ScopeSavepoint;
+use super::scope::{
+    ScopeSavepoint, check_transaction_row, transaction_validate_sql, validate_and_follow,
+};
 use super::{PgAtomicTransaction, PgRollbackConfirmed, PgScopeFailure, PgScopedSql};
-use crate::PgTransactionError;
 
 #[allow(
     clippy::large_enum_variant,
@@ -12,13 +13,6 @@ pub(crate) enum FastOperation<T, E> {
 }
 
 impl PgAtomicTransaction {
-    // One guard at birth, not one per operation. A failed transaction cannot
-    // answer the XID query; rolling back this guard restores that capability
-    // without accepting a replacement transaction as the original one.
-    pub(crate) async fn begin_fast_guard(&mut self) -> Result<ScopeSavepoint, PgTransactionError> {
-        ScopeSavepoint::begin(self.lease.connection_mut()).await
-    }
-
     pub(crate) async fn fast_operation<T, E>(
         mut self,
         guard: &ScopeSavepoint,
@@ -37,13 +31,23 @@ impl PgAtomicTransaction {
                 Ok(FastOperation::Continue(self, value))
             }
             Err(application) => {
-                let rollback = async {
-                    guard.rollback(self.lease.connection_mut()).await?;
-                    self.rollback().await
-                }
-                .await;
-                match rollback {
-                    Ok(confirmed) => Ok(FastOperation::Rejected(confirmed, application)),
+                let profile = self.profile.as_deref();
+                let sql = format!(
+                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}; {}; ROLLBACK",
+                    transaction_validate_sql(profile),
+                    sp = guard.name()
+                );
+                // Work SQL ran since the last check; validate continuity and
+                // profile state before acknowledging rollback.
+                match validate_and_follow(self.lease.connection_mut(), sql, |row| {
+                    check_transaction_row(row, &self.xid, profile)
+                })
+                .await
+                {
+                    Ok(()) => Ok(FastOperation::Rejected(
+                        PgRollbackConfirmed(()),
+                        application,
+                    )),
                     Err(recovery) => Err(PgScopeFailure::Recovery {
                         application,
                         recovery: recovery.into(),

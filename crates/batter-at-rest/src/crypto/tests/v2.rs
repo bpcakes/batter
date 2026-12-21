@@ -97,7 +97,6 @@ fn three_phase_rollout_policies_enforce_v1_and_v2_boundaries() {
     );
     let phase3 = keyring("new", &[("old", 7), ("new", 9)]);
 
-    // Phase 1 seals v1, opens v1 and v2, and preserves each version on rewrap.
     let v1_record = phase1_old.seal(&context, b"live v1 secret").unwrap();
     assert_eq!(
         v1_record.envelope().content_descriptor().format_version(),
@@ -122,7 +121,6 @@ fn three_phase_rollout_policies_enforce_v1_and_v2_boundaries() {
         b"live v1 secret"
     );
 
-    // Phase 2 seals v2, still opens v1, and rejects v1 rewrap so callers reseal.
     let v2_record = phase2.seal(&context, b"fresh v2 secret").unwrap();
     assert_eq!(
         v2_record.envelope().content_descriptor().format_version(),
@@ -153,7 +151,6 @@ fn three_phase_rollout_policies_enforce_v1_and_v2_boundaries() {
         Error::LegacyFormatRequiresReseal
     );
 
-    // Reseal upgrades v1 -> v2, which Phase 3 (V2Only) opens while rejecting v1.
     let plaintext = phase2.open(&context, v1_record.as_ref()).unwrap();
     let resealed = phase2.seal(&context, &plaintext).unwrap();
     assert_eq!(
@@ -284,8 +281,6 @@ fn forged_wrapper_with_wrong_key_commitment_is_rejected_on_open_and_rewrap() {
     let ring = keyring("primary", &[("primary", 7)]);
     let sealed = ring.seal(&context, b"committed payload").unwrap();
 
-    // Unwrap the real data key, forge a valid wrapper over a descriptor whose
-    // key commitment was flipped, and verify the explicit CMT-4 check rejects it.
     let data_key = ring
         .unwrap_v2_data_key(&context, sealed.envelope())
         .unwrap();
@@ -337,7 +332,6 @@ fn v2_randomness_exhaustion_fails_cleanly_at_every_draw_boundary() {
     let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
 
-    // v2 seal draws data_key (32), payload_nonce (12), wrapping_salt (32), wrapping_nonce (12).
     for available in [
         0,
         SECRET_KEY_BYTES,
@@ -353,7 +347,6 @@ fn v2_randomness_exhaustion_fails_cleanly_at_every_draw_boundary() {
         assert!(random.is_exhausted());
     }
 
-    // v2 changed-key rewrap draws wrapping_salt (32) then wrapping_nonce (12).
     let sealed = old.seal(&context, b"payload").unwrap();
     for available in [0, WRAPPING_SALT_BYTES] {
         let mut random = FixedRandom::new(vec![0x33; available]);

@@ -43,6 +43,7 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
         tokio::time::timeout(Duration::from_secs(15), async {
             let (client, _) = listener.accept().await?;
             let server = TcpStream::connect(upstream).await?;
+            client.set_nodelay(true)?;
             let (mut client_read, mut client_write) = client.into_split();
             let (mut server_read, mut server_write) = server.into_split();
             let request = tokio::io::copy(&mut client_read, &mut server_write);

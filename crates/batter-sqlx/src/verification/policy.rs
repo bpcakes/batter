@@ -17,6 +17,24 @@ use std::fmt;
 
 pub(crate) const MAX_MIGRATION_CHECKSUM_BYTES: usize = 1_024;
 pub(crate) const MAX_MIGRATION_LEDGER_ROWS: usize = 10_000;
+// One limit for exact-role manifests and the authority policy they compile to,
+// so a manifest that passes its own preflights never fails policy validation.
+// On the measured routine-heavy exact-role workload, compile and verification
+// cost scale linearly here and stay well below the ~55,000 inputs where
+// verification's separate 10,000-row per-query catalog bound refuses that
+// shape (other shapes, such as many relation ACLs, columns, or zero-argument
+// PUBLIC routines, can hit the catalog bound earlier).
+pub(crate) const MAX_AUTHORITY_INPUTS: usize = 20_000;
+
+pub(crate) const fn ensure_authority_inputs(count: usize) -> Result<(), PolicyError> {
+    if count > MAX_AUTHORITY_INPUTS {
+        return Err(PolicyError::AuthorityInputs {
+            limit: MAX_AUTHORITY_INPUTS,
+            count,
+        });
+    }
+    Ok(())
+}
 
 /// A validated PostgreSQL identifier.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -40,13 +58,8 @@ impl Identifier {
     }
 }
 
-/// A validated PostgreSQL configuration-parameter name.
-///
-/// Unlike a catalog identifier, a custom parameter name can contain multiple
-/// dot-separated identifier components and its complete spelling is not
-/// limited to 63 bytes; the verifier accepts at most 1,024 bytes. ASCII letters
-/// are normalized to lowercase comparison keys, including mixed-case built-ins. The value is used only as a bound catalog value; it is
-/// never interpolated into SQL.
+/// Validated PostgreSQL configuration-parameter name (up to 1,024 bytes, dot-separated).
+/// Normalized to ASCII lowercase for comparisons and always bound, never interpolated.
 ///
 /// ```
 /// use batter_sqlx::verification::ParameterName;
@@ -118,13 +131,8 @@ impl QualifiedName {
     }
 }
 
-/// One canonical PostgreSQL input type used by a [`RoutineSignature`].
-///
-/// The schema and type name must be the exact `pg_type` identity. In
-/// particular, this type does not parse aliases, typmods, argument names or
-/// arbitrary SQL type expressions. PostgreSQL stores every dimensionality of a
-/// true array under the same routine argument type OID, so this representation
-/// distinguishes only scalar from true array identity.
+/// Canonical `pg_type` input type for [`RoutineSignature`] (no aliases or typmods).
+/// Distinguishes only scalar vs. true array identity, matching PostgreSQL's OID model.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RoutineType {
     name: QualifiedName,
@@ -173,12 +181,8 @@ impl RoutineType {
     }
 }
 
-/// A structural `schema.name(catalog_type, ...)` routine identity.
-///
-/// Callers provide canonical [`RoutineType`] values rather than a SQL
-/// signature string. This prevents named arguments, aliases, typmods and
-/// case-folding from silently selecting a different overload. The rendered
-/// string returned by [`Self::as_str`] is for diagnostics only.
+/// Structural `schema.name(catalog_type, ...)` routine identity built from [`RoutineType`].
+/// Prevents overload ambiguity; [`Self::as_str`] is for diagnostics only.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RoutineSignature {
     schema: Identifier,
@@ -243,14 +247,11 @@ pub enum AdditionalMigrations {
     /// Reject every migration version not in `MigrationPolicy::required`.
     #[default]
     Reject,
-    /// Permit successful rows whose version is later than the required
-    /// boundary. Earlier or equal unlisted rows remain unexpected. With an
-    /// empty required set there is no boundary, so every ledger row is
-    /// unexpected under this deliberately conservative policy.
+    /// Permit successful ledger rows strictly after the required boundary.
+    /// Rejects all ledger rows when the required set is empty.
     AllowSuccessful,
-    /// Permit only the explicitly listed later rows and successful checksums.
-    /// An empty required set likewise has no lower boundary; listed rows are
-    /// therefore not considered later and are rejected.
+    /// Permit only explicitly listed later rows with matching checksums.
+    /// Rejects all rows when the required set is empty.
     AllowListed(Vec<MigrationExpectation>),
 }
 
@@ -282,11 +283,7 @@ impl MigrationExpectation {
 }
 
 /// Generic SQLx-compatible migration policy.
-///
-/// Verification accepts at most 10,000 expected rows across the required and
-/// allowlisted sets, and expected checksums of at most 1,024 bytes. These fixed
-/// bounds keep the startup check from materializing an attacker-sized ledger or
-/// checksum value.
+/// Caps expected rows at 10,000 total and checksums at 1,024 bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MigrationPolicy {
     pub(crate) ledger: QualifiedName,
@@ -318,9 +315,7 @@ impl MigrationPolicy {
     }
 
     /// Select how successful rows after the required boundary are handled.
-    ///
-    /// Required and allowlisted rows share the policy's 10,000-row capacity;
-    /// duplicate versions across both sets and oversized checksums are rejected.
+    /// Shares the 10,000-row limit; rejects duplicate versions and oversized checksums.
     pub fn with_additional(
         mut self,
         additional: AdditionalMigrations,
@@ -397,21 +392,9 @@ pub struct PublicGrant {
     pub privilege: AllowedPrivilege,
 }
 
-/// Mutable input for compiling a generic authority policy.
-///
-/// Required privileges describe current-role needs. Allowances constrain the
-/// authenticated login's potential authority, including reachable SET/ADMIN
-/// roles. Discovery defaults apply only inside the explicit schema scope. This
-/// builder is deliberately not accepted by verification execution; call
-/// [`Self::build`] to obtain an immutable [`AuthorityPolicy`].
-///
-/// Set-like inputs (`DiscoveryScope::Schemas`, allowed role names, and required
-/// unsupported surfaces) are sorted and deduplicated. Repeating an identical
-/// privilege atom in one allowance or legacy [`PublicGrant`] is idempotent;
-/// disagreeing grant-option atoms are rejected. Keyed policy declarations,
-/// exact [`PublicAllowance`] entries, and required object/privilege pairs must
-/// be unique and reject duplicates. A schema-qualified identity also cannot be
-/// declared as both a relation (including a column parent) and a sequence.
+/// Mutable draft for compiling an [`AuthorityPolicy`] via [`Self::build`].
+/// Deduplicates sets and identical [`PublicGrant`] atoms; rejects conflicting grant
+/// options, duplicate [`PublicAllowance`] keys, and relation/sequence collisions.
 ///
 /// ```
 /// use batter_sqlx::verification::{AuthorityPolicyBuilder, DiscoveryScope,
@@ -459,18 +442,12 @@ pub struct AuthorityPolicyBuilder {
     pub public_grants: Vec<PublicGrant>,
     /// Exact PUBLIC allowances, including an empty list to reject every grant.
     pub public_overrides: Vec<PublicAllowance>,
-    /// Unsupported coverage that the caller explicitly requires. Merely
-    /// allowing a routine ACL does not request proof of its body or
-    /// `search_path`; those are required only when listed here.
+    /// Unsupported surfaces explicitly required by the caller (e.g. bodies or `search_path`).
     pub required_surfaces: Vec<RequiredSurface>,
 }
 
-/// An immutable, structurally valid PostgreSQL authority policy.
-///
-/// Values are produced by [`AuthorityPolicyBuilder::build`] or by compiling an
-/// [`crate::verification::ExactRoleManifest`]. Verification accepts this type,
-/// never the mutable builder, so policy errors are resolved before operation
-/// polling and connection acquisition.
+/// Immutable, validated PostgreSQL authority policy produced by
+/// [`AuthorityPolicyBuilder::build`] or [`crate::verification::ExactRoleManifest`].
 ///
 /// ```compile_fail
 /// use batter_sqlx::verification::AuthorityPolicy;
@@ -527,8 +504,21 @@ pub enum RequiredSurface {
 /// Invalid policy input, before any network work begins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolicyError {
-    /// Authority input exceeds 10,000 entries (including nested data), or one allowance list exceeds 32 entries.
+    /// One allowance list exceeds 32 entries, or migration rows or inspected schemas exceed 10,000.
     AuthorityCapacity,
+    /// Authority inputs, counting nested columns, arguments and allowance entries, exceed `limit`
+    /// (currently `20_000`).
+    ///
+    /// `count` is the number observed at the rejecting stage: exact for policy validation and
+    /// compiled-manifest policy preflight, `limit + 1` when bounded iterator collection stops
+    /// early, and raw declaration or expansion counts for earlier manifest preflights (which may
+    /// be below or above the normalized policy's count).
+    AuthorityInputs {
+        /// The largest accepted input count.
+        limit: usize,
+        /// The inputs observed at the rejecting stage, at least `limit + 1`.
+        count: usize,
+    },
     /// Duplicate required object/privilege pair.
     DuplicateRequiredPrivilege,
     /// Required privilege is invalid for the object or forbidden by its allowance.
@@ -564,6 +554,12 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::AuthorityInputs { limit, count } => {
+                return write!(
+                    formatter,
+                    "authority policy has {count} inputs, over its capacity of {limit}"
+                );
+            }
             Self::DuplicateRequiredPrivilege => "duplicate required privilege",
             Self::ContradictoryRequiredPrivilege => {
                 "required privilege contradicts authority policy"

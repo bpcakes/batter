@@ -1,11 +1,12 @@
 use std::cmp::min;
 use std::sync::Arc;
 
+use crate::join_error::log_join_error;
 use crate::settlement::TaskSet;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 mod completion;
 mod dead_letter;
@@ -96,7 +97,7 @@ struct WorkerLoop {
 
 enum WorkerLoopControl {
     Continue,
-    Drain(RuntimeLoopExit),
+    Drain,
 }
 
 impl WorkerLoop {
@@ -147,22 +148,22 @@ impl WorkerLoop {
         loop {
             match self.iteration().await {
                 WorkerLoopControl::Continue => {}
-                WorkerLoopControl::Drain(exit) => return self.drain(exit).await,
+                WorkerLoopControl::Drain => return self.drain().await,
             }
         }
     }
 
     async fn iteration(&mut self) -> WorkerLoopControl {
-        self.drain_finished_tasks().await;
+        self.drain_finished_tasks();
         self.terminal_observer_tasks.drain_finished().await;
 
         if shutdown::is_requested_or_closed(&self.shutdown) {
-            return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
+            return WorkerLoopControl::Drain;
         }
 
         if self.claimable_job_types.is_empty() {
             if self.wait_for_shutdown_or_poll_interval().await {
-                return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
+                return WorkerLoopControl::Drain;
             }
             return WorkerLoopControl::Continue;
         }
@@ -170,7 +171,7 @@ impl WorkerLoop {
         let available = self.available_capacity();
         if available == 0 {
             if self.wait_for_shutdown_job_exit_or_poll_interval().await {
-                return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
+                return WorkerLoopControl::Drain;
             }
             return WorkerLoopControl::Continue;
         }
@@ -185,7 +186,7 @@ impl WorkerLoop {
 
         if shutdown::is_requested_or_closed(&self.shutdown) {
             self.release_claims_overtaken_by_stop(claimed).await;
-            return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
+            return WorkerLoopControl::Drain;
         }
 
         let claimed_len = claimed.len();
@@ -196,7 +197,7 @@ impl WorkerLoop {
         }
 
         if self.wait_for_shutdown_or_poll_interval().await {
-            return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
+            return WorkerLoopControl::Drain;
         }
 
         WorkerLoopControl::Continue
@@ -297,27 +298,18 @@ impl WorkerLoop {
         }
     }
 
-    async fn drain(mut self, exit: RuntimeLoopExit) -> RuntimeLoopExit {
-        self.log_drain_start(&exit);
+    async fn drain(mut self) -> RuntimeLoopExit {
+        if !self.join_set.is_empty() {
+            info!("worker shutdown requested; draining in-flight jobs");
+        }
         while let Some(result) = self.join_set.join_next().await {
             log_drained_job_task_result(result);
         }
         self.terminal_observer_tasks.drain_for_shutdown().await;
-        exit
+        RuntimeLoopExit::Shutdown
     }
 
-    fn log_drain_start(&self, exit: &RuntimeLoopExit) {
-        if self.join_set.is_empty() {
-            return;
-        }
-        match exit {
-            RuntimeLoopExit::Shutdown => log_worker_shutdown_drain(),
-            RuntimeLoopExit::InvalidConfig(_) => log_worker_invalid_config_drain(),
-            RuntimeLoopExit::Completed => log_worker_completed_drain(),
-        }
-    }
-
-    async fn drain_finished_tasks(&mut self) {
+    fn drain_finished_tasks(&mut self) {
         while let Some(result) = self.join_set.try_join_next() {
             log_finished_job_task_result(result);
         }
@@ -355,26 +347,11 @@ fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) 
     is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
-fn log_worker_shutdown_drain() {
-    info!("worker shutdown requested; draining in-flight jobs");
-}
-
-fn log_worker_invalid_config_drain() {
-    warn!("worker loop rejected invalid config; draining in-flight jobs");
-}
-
-fn log_worker_completed_drain() {
-    warn!("worker loop completed before shutdown; draining in-flight jobs");
-}
-
-// `JoinError` Display and Debug include the panic payload, so these helpers log
-// only its task id and classification.
 fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
+        log_join_error!(
+            error,
+            &error,
             "job task crashed while draining in-flight jobs"
         );
     }
@@ -382,12 +359,7 @@ fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::Jo
 
 fn log_finished_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
     if let Err(error) = result {
-        error!(
-            task_id = %error.id(),
-            is_panic = error.is_panic(),
-            is_cancelled = error.is_cancelled(),
-            "job task crashed"
-        );
+        log_join_error!(error, &error, "job task crashed");
     }
 }
 

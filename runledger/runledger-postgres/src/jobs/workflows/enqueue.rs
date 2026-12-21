@@ -23,7 +23,7 @@ use super::steps::{
     insert_workflow_step_dependencies_tx, insert_workflow_steps_tx,
 };
 use super::validation::workflow_dag_validation_error;
-use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
+use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_executor};
 use crate::{DbPool, DbTx, Error, Result};
 
 #[doc(alias = "dag")]
@@ -74,15 +74,9 @@ fn workflow_run_from_classified_outcome(
     }
 }
 
-/// Enqueues a workflow under a reusable active key and explicitly classifies
-/// insertion, active collision, and permanent idempotency collision.
-///
-/// Active-key scope is global when `organization_id` is absent and otherwise
-/// organization-local; workflow type is not part of the scope. Claims remain
-/// reserved until terminal work and canceled leases are quiescent, so
-/// [`EnqueueActiveWorkflowOutcome::ExistingActive`] may carry a terminal
-/// canceled run. Callers must make their decision from the outcome rather than
-/// status alone.
+/// Enqueues a workflow under a reusable scope-local active key (ignoring workflow type).
+/// Claims persist until canceled leases quiesce, so
+/// [`EnqueueActiveWorkflowOutcome::ExistingActive`] may contain a terminal canceled run.
 pub async fn enqueue_or_get_active_workflow(
     pool: &DbPool,
     payload: &WorkflowRunEnqueue<'_>,
@@ -102,9 +96,7 @@ pub async fn enqueue_or_get_active_workflow(
 }
 
 /// Caller-transaction counterpart to [`enqueue_or_get_active_workflow`].
-///
-/// The transaction must use `READ COMMITTED`. This function neither commits nor
-/// rolls it back.
+/// Requires a `READ COMMITTED` transaction and neither commits nor rolls it back.
 pub async fn enqueue_or_get_active_workflow_tx(
     tx: &mut DbTx<'_>,
     payload: &WorkflowRunEnqueue<'_>,
@@ -121,7 +113,7 @@ async fn enqueue_workflow_run_classified_tx(
 ) -> Result<EnqueueActiveWorkflowOutcome> {
     validate_workflow_run_enqueue(payload).map_err(workflow_dag_validation_error)?;
     if payload.idempotency_key().is_some() || payload.active_key().is_some() {
-        let mut read_committed_tx = ensure_read_committed_tx(
+        let mut read_committed_tx = ensure_read_committed_executor(
             tx,
             "workflow coordinated enqueue",
             "workflow.enqueue_idempotency_unsupported_isolation",

@@ -4,6 +4,10 @@ use batter_axum::quota_observation::{QuotaRecorder, QuotaTerminalFacts};
 use runlimit_core::QuotaDenial;
 use serde_json::Value;
 
+async fn allow_owner(_: AuthInput) -> Result<Principal, AuthError> {
+    Ok(Principal("owner-a"))
+}
+
 async fn assert_fixed_response(response: Response, status: StatusCode, code: &str) {
     assert_eq!(response.status(), status);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -30,29 +34,18 @@ async fn nested_check_process_cancellation_uses_admission_renderer_and_original_
     let running = running().await;
     let control = running.handle();
     let capture = Capture::new("info");
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let client = HttpQuota::new(
-        Quota::new(memory()),
-        vec![policy("owner", 1)],
-        hasher,
-        move |_input: AuthInput| {
-            let control = control.clone();
-            async move {
-                control.request();
-                std::future::pending::<Result<Principal, AuthError>>().await
-            }
-        },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
+    let client = owner_quota(memory(), move |_input: AuthInput| {
+        let control = control.clone();
+        async move {
+            control.request();
+            std::future::pending::<Result<Principal, AuthError>>().await
+        }
+    })
     .prepare(request_policy(&running, 1000), routes())
     .in_process();
-    let response = capture
-        .run(client.request(request("/work", "Bearer secret-a"), peer()))
-        .await;
+    let response = capture.request_work(&client).await;
     assert_admission_interruption(response, "operation_cancelled").await;
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
+    capture.assert_outcomes(&["not_checked"]);
     finish(running).await;
 }
 
@@ -61,15 +54,10 @@ async fn process_cancellation_after_native_grant_keeps_consumption_and_uses_admi
     let running = running().await;
     let control = running.handle();
     let capture = Capture::new("info");
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let client = HttpQuota::new(
-        Quota::new(Backend::new(Mode::RequestDrainThenAllow(control))),
-        vec![policy("owner", 1)],
-        hasher,
-        |_input: AuthInput| async { Ok::<_, AuthError>(Principal("owner-a")) },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
+    let client = owner_quota(
+        Backend::new(Mode::RequestDrainThenAllow(control)),
+        allow_owner,
     )
-    .unwrap()
     .prepare(
         request_policy(&running, 5000),
         Router::new().route(
@@ -80,12 +68,9 @@ async fn process_cancellation_after_native_grant_keeps_consumption_and_uses_admi
         ),
     )
     .in_process();
-    let response = capture
-        .run(client.request(request("/work", "Bearer secret-a"), peer()))
-        .await;
+    let response = capture.request_work(&client).await;
     assert_admission_interruption(response, "operation_cancelled").await;
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"allowed\""));
+    capture.assert_outcomes(&["allowed"]);
     assert!(capture.events()[0].contains("quota_consumption=\"consumed\""));
     finish(running).await;
 }
@@ -93,18 +78,10 @@ async fn process_cancellation_after_native_grant_keeps_consumption_and_uses_admi
 #[tokio::test(start_paused = true)]
 async fn deadline_during_authentication_uses_admission_renderer() {
     let running = running().await;
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let client = HttpQuota::new(
-        Quota::new(memory()),
-        vec![policy("owner", 1)],
-        hasher,
-        |_input: AuthInput| async move {
-            tokio::time::advance(Duration::from_millis(11)).await;
-            Ok::<_, AuthError>(Principal("owner-a"))
-        },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
+    let client = owner_quota(memory(), |_input: AuthInput| async move {
+        tokio::time::advance(Duration::from_millis(11)).await;
+        Ok::<_, AuthError>(Principal("owner-a"))
+    })
     .prepare(request_policy(&running, 10), routes())
     .in_process();
     let response = client
@@ -128,18 +105,10 @@ async fn public_probe_cannot_claim_quota_writer() {
             }
         })
         .unwrap();
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let client = HttpQuota::new(
-        Quota::new(memory()),
-        vec![policy("owner", 1)],
-        hasher,
-        |_input: AuthInput| async { Ok::<_, AuthError>(Principal("owner-a")) },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
-    .with_public_probes(probe)
-    .prepare(request_policy(&running, 1000), routes())
-    .in_process();
+    let client = owner_quota(memory(), allow_owner)
+        .with_public_probes(probe)
+        .prepare(request_policy(&running, 1000), routes())
+        .in_process();
     let response = capture
         .run(client.request(
             Request::builder().uri("/live").body(Body::empty()).unwrap(),
@@ -151,42 +120,31 @@ async fn public_probe_cannot_claim_quota_writer() {
         to_bytes(response.into_body(), 64).await.unwrap(),
         "unavailable"
     );
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
+    capture.assert_outcomes(&["not_checked"]);
     finish(running).await;
 }
 
 #[tokio::test]
 async fn empty_public_probe_set_prepares_without_public_handlers() {
     let running = running().await;
-    for probes in [PublicProbes::new()] {
-        let hasher = KeyHasher::new([9; 32]).unwrap();
-        let client = HttpQuota::new(
-            Quota::new(memory()),
-            vec![policy("owner", 1)],
-            hasher,
-            |_input: AuthInput| async { Ok::<_, AuthError>(Principal("owner-a")) },
-            |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-        )
-        .unwrap()
-        .with_public_probes(probes)
+    let client = owner_quota(memory(), allow_owner)
+        .with_public_probes(PublicProbes::new())
         .prepare(request_policy(&running, 1000), routes())
         .in_process();
-        assert_eq!(
-            client
-                .request(request("/work", "Bearer secret-a"), peer())
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            client
-                .request(request("/probe/missing", "invalid"), peer())
-                .await
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-    }
+    assert_eq!(
+        client
+            .request(request("/work", "Bearer secret-a"), peer())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .request(request("/probe/missing", "invalid"), peer())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     finish(running).await;
 }
 
@@ -249,10 +207,7 @@ async fn nested_protected_fallback_requires_authentication_and_quota_before_body
     assert_fixed_response(response, StatusCode::TOO_MANY_REQUESTS, "quota_exhausted").await;
     assert_eq!(denied_polls.load(Ordering::SeqCst), 0);
     assert_eq!(entered.load(Ordering::SeqCst), 1);
-    assert_eq!(capture.events().len(), 3);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
-    assert!(capture.events()[1].contains("quota_outcome=\"allowed\""));
-    assert!(capture.events()[2].contains("quota_outcome=\"quota_denied\""));
+    capture.assert_outcomes(&["not_checked", "allowed", "quota_denied"]);
     finish(running).await;
 }
 
@@ -333,40 +288,67 @@ async fn protected_get_colliding_with_public_probe_panics_during_prepare() {
     finish(running).await;
 }
 
+fn root_fallback_client(
+    policy: batter_axum::RequestPolicy,
+    probes: Option<PublicProbes>,
+) -> (TestClient, Arc<AtomicUsize>) {
+    let entries = Arc::new(AtomicUsize::new(0));
+    let fallback_entries = entries.clone();
+    let business = routes().fallback(move |principal: Authenticated<Principal>| {
+        fallback_entries.fetch_add(1, Ordering::SeqCst);
+        async move {
+            (
+                StatusCode::NOT_FOUND,
+                format!("private:{}", principal.principal().0),
+            )
+        }
+    });
+    let quota = owner_quota(memory(), authenticate_owner);
+    let quota = match probes {
+        Some(probes) => quota.with_public_probes(probes),
+        None => quota,
+    };
+    let client = quota.prepare(policy, business).in_process();
+
+    (client, entries)
+}
+
+async fn assert_root_fallback(client: &TestClient, entries: &AtomicUsize) {
+    let capture = Capture::new("info");
+    let unauthorized = capture
+        .run(client.request(request("/missing", "invalid"), peer()))
+        .await;
+    assert_fixed_response(
+        unauthorized,
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+
+    let admitted = capture
+        .run(client.request(request("/missing", "Bearer secret-a"), peer()))
+        .await;
+    assert_eq!(admitted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        to_bytes(admitted.into_body(), 64).await.unwrap(),
+        "private:owner-a"
+    );
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+
+    let denied = capture
+        .run(client.request(request("/missing", "Bearer secret-a"), peer()))
+        .await;
+    assert_fixed_response(denied, StatusCode::TOO_MANY_REQUESTS, "quota_exhausted").await;
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    capture.assert_outcomes(&["not_checked", "allowed", "quota_denied"]);
+}
+
 #[tokio::test]
 async fn protected_root_fallback_survives_declared_public_probe() {
-    assert!(matches!(
-        PublicProbes::new().get("/{*tail}", || async { "public" }),
-        Err(PublicProbePathError::Pattern)
-    ));
     let running = running().await;
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let business = routes().fallback(|principal: Authenticated<Principal>| async move {
-        (
-            StatusCode::NOT_FOUND,
-            format!("private:{}", principal.principal().0),
-        )
-    });
-    let probes = PublicProbes::new()
-        .get("/live", || async { "live" })
-        .unwrap();
-    let client = HttpQuota::new(
-        Quota::new(memory()),
-        vec![policy("owner", 1)],
-        hasher,
-        |input: AuthInput| async move {
-            match input.headers.get(header::AUTHORIZATION) {
-                Some(value) if value == "Bearer secret-a" => Ok(Principal("owner-a")),
-                _ => Err(AuthError),
-            }
-        },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
-    .with_public_probes(probes)
-    .prepare(request_policy(&running, 1000), business)
-    .in_process();
-
+    let (client, entries) =
+        root_fallback_client(request_policy(&running, 1000), Some(live_probe()));
     let public = client
         .request(
             Request::builder().uri("/live").body(Body::empty()).unwrap(),
@@ -375,45 +357,55 @@ async fn protected_root_fallback_survives_declared_public_probe() {
         .await;
     assert_eq!(public.status(), StatusCode::OK);
     assert_eq!(to_bytes(public.into_body(), 64).await.unwrap(), "live");
-    let rejected = client.request(request("/missing", "invalid"), peer()).await;
-    assert_fixed_response(
-        rejected,
-        StatusCode::UNAUTHORIZED,
-        "authentication_required",
-    )
-    .await;
-    let admitted = client
-        .request(request("/missing", "Bearer secret-a"), peer())
-        .await;
-    assert_eq!(admitted.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        to_bytes(admitted.into_body(), 64).await.unwrap(),
-        "private:owner-a"
-    );
-    let denied = client
-        .request(request("/missing", "Bearer secret-a"), peer())
-        .await;
-    assert_fixed_response(denied, StatusCode::TOO_MANY_REQUESTS, "quota_exhausted").await;
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+    assert_root_fallback(&client, &entries).await;
     finish(running).await;
+}
+
+#[tokio::test]
+async fn protected_root_fallback_without_probes_keeps_all_request_gates() {
+    let running = running().await;
+    let (client, entries) = root_fallback_client(request_policy(&running, 1000), None);
+    assert_root_fallback(&client, &entries).await;
+    finish(running).await;
+}
+
+fn probe_renderer(
+    policy: batter_axum::RequestPolicy,
+    expected: batter_axum::HttpFailure,
+    claims: &Arc<AtomicUsize>,
+) -> batter_axum::RequestPolicy {
+    let claims = claims.clone();
+    policy.with_failure_renderer(move |failure, parts| {
+        assert_eq!(failure, expected);
+        let mut request = Request::from_parts(parts.clone(), Body::empty());
+        if let Some(writer) = QuotaRecorder::take(&mut request) {
+            claims.fetch_add(1, Ordering::SeqCst);
+            writer.start().finish(QuotaTerminalFacts::Allowed);
+        }
+        failure.status().into_response()
+    })
+}
+
+async fn assert_quota_untouched(client: &TestClient, backend: &Backend, claims: &AtomicUsize) {
+    let capture = Capture::new("info");
+    let response = capture.request_work(client).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(claims.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    capture.assert_outcomes(&["not_checked"]);
 }
 
 #[tokio::test]
 async fn unavailable_renderer_cannot_publish_quota_before_native_check() {
     let running = running().await;
-    let capture = Capture::new("info");
     let backend = Backend::new(Mode::Return(allowed()));
     let claims = Arc::new(AtomicUsize::new(0));
-    let claims_in_renderer = claims.clone();
-    let http_policy =
-        request_policy(&running, 1000).with_failure_renderer(move |failure, parts| {
-            assert_eq!(failure, batter_axum::HttpFailure::Unavailable);
-            let mut request = Request::from_parts(parts.clone(), Body::empty());
-            if let Some(writer) = QuotaRecorder::take(&mut request) {
-                claims_in_renderer.fetch_add(1, Ordering::SeqCst);
-                writer.start().finish(QuotaTerminalFacts::Allowed);
-            }
-            failure.status().into_response()
-        });
+    let http_policy = probe_renderer(
+        request_policy(&running, 1000),
+        batter_axum::HttpFailure::Unavailable,
+        &claims,
+    );
     let client = prepare(
         Quota::new(backend.clone()),
         vec![policy("owner", 1)],
@@ -422,51 +414,23 @@ async fn unavailable_renderer_cannot_publish_quota_before_native_check() {
     )
     .in_process();
     finish(running).await;
-    let response = capture
-        .run(client.request(request("/work", "Bearer secret-a"), peer()))
-        .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(claims.load(Ordering::SeqCst), 0);
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
+    assert_quota_untouched(&client, &backend, &claims).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn timeout_renderer_cannot_publish_quota_during_authentication() {
     let running = running().await;
-    let capture = Capture::new("info");
     let backend = Backend::new(Mode::Return(allowed()));
     let claims = Arc::new(AtomicUsize::new(0));
-    let claims_in_renderer = claims.clone();
-    let http_policy = request_policy(&running, 10).with_failure_renderer(move |failure, parts| {
-        assert_eq!(failure, batter_axum::HttpFailure::DeadlineExceeded);
-        let mut request = Request::from_parts(parts.clone(), Body::empty());
-        if let Some(writer) = QuotaRecorder::take(&mut request) {
-            claims_in_renderer.fetch_add(1, Ordering::SeqCst);
-            writer.start().finish(QuotaTerminalFacts::Allowed);
-        }
-        failure.status().into_response()
-    });
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let client = HttpQuota::new(
-        Quota::new(backend.clone()),
-        vec![policy("owner", 1)],
-        hasher,
-        |_input: AuthInput| std::future::pending::<Result<Principal, AuthError>>(),
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
-    .prepare(http_policy, routes())
-    .in_process();
-    let response = capture
-        .run(client.request(request("/work", "Bearer secret-a"), peer()))
-        .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(claims.load(Ordering::SeqCst), 0);
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
+    let http_policy = probe_renderer(
+        request_policy(&running, 10),
+        batter_axum::HttpFailure::DeadlineExceeded,
+        &claims,
+    );
+    let client = owner_quota(backend.clone(), |_| std::future::pending())
+        .prepare(http_policy, routes())
+        .in_process();
+    assert_quota_untouched(&client, &backend, &claims).await;
     finish(running).await;
 }
 
@@ -598,17 +562,14 @@ async fn backend_consumption_projects_every_native_state_into_http_completion() 
             routes(),
         )
         .in_process();
-        let response = capture
-            .run(client.request(request("/work", "Bearer secret-a"), peer()))
-            .await;
+        let response = capture.request_work(&client).await;
         assert_fixed_response(
             response,
             StatusCode::SERVICE_UNAVAILABLE,
             "quota_backend_failed",
         )
         .await;
-        assert_eq!(capture.events().len(), 1);
-        assert!(capture.events()[0].contains("quota_outcome=\"backend_failed\""));
+        capture.assert_outcomes(&["backend_failed"]);
         assert!(capture.events()[0].contains(&format!("quota_consumption=\"{expected}\"")));
     }
     finish(running).await;
@@ -634,72 +595,6 @@ async fn unsupported_public_probe_method_has_no_application_fallback() {
     let response = capture.run(client.request(unsupported, peer())).await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-    assert_eq!(capture.events().len(), 1);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
-    finish(running).await;
-}
-
-#[tokio::test]
-async fn protected_root_fallback_without_probes_keeps_all_request_gates() {
-    let running = running().await;
-    let capture = Capture::new("info");
-    let hasher = KeyHasher::new([9; 32]).unwrap();
-    let entries = Arc::new(AtomicUsize::new(0));
-    let fallback_entries = entries.clone();
-    let business = routes().fallback(move |principal: Authenticated<Principal>| {
-        fallback_entries.fetch_add(1, Ordering::SeqCst);
-        async move {
-            (
-                StatusCode::NOT_FOUND,
-                format!("private:{}", principal.principal().0),
-            )
-        }
-    });
-    let client = HttpQuota::new(
-        Quota::new(memory()),
-        vec![policy("owner", 1)],
-        hasher,
-        |input: AuthInput| async move {
-            match input.headers.get(header::AUTHORIZATION) {
-                Some(value) if value == "Bearer secret-a" => Ok(Principal("owner-a")),
-                _ => Err(AuthError),
-            }
-        },
-        |principal: &Principal, _peer: DirectPeer, subject| subject.derive(principal.0),
-    )
-    .unwrap()
-    .prepare(request_policy(&running, 1000), business)
-    .in_process();
-
-    let unauthorized = capture
-        .run(client.request(request("/missing", "invalid"), peer()))
-        .await;
-    assert_fixed_response(
-        unauthorized,
-        StatusCode::UNAUTHORIZED,
-        "authentication_required",
-    )
-    .await;
-    assert_eq!(entries.load(Ordering::SeqCst), 0);
-
-    let admitted = capture
-        .run(client.request(request("/missing", "Bearer secret-a"), peer()))
-        .await;
-    assert_eq!(admitted.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        to_bytes(admitted.into_body(), 64).await.unwrap(),
-        "private:owner-a"
-    );
-    assert_eq!(entries.load(Ordering::SeqCst), 1);
-
-    let denied = capture
-        .run(client.request(request("/missing", "Bearer secret-a"), peer()))
-        .await;
-    assert_fixed_response(denied, StatusCode::TOO_MANY_REQUESTS, "quota_exhausted").await;
-    assert_eq!(entries.load(Ordering::SeqCst), 1);
-    assert_eq!(capture.events().len(), 3);
-    assert!(capture.events()[0].contains("quota_outcome=\"not_checked\""));
-    assert!(capture.events()[1].contains("quota_outcome=\"allowed\""));
-    assert!(capture.events()[2].contains("quota_outcome=\"quota_denied\""));
+    capture.assert_outcomes(&["not_checked"]);
     finish(running).await;
 }

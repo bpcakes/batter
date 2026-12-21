@@ -3,43 +3,19 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OnlineIndexProblem {
-    /// The migration is recorded as applied but the index does not exist,
-    /// including when the inspection snapshot retains an index that was
-    /// removed, renamed away or swapped out by `REINDEX CONCURRENTLY` since,
-    /// and no builder or other migration-lock holder is visible.
+    /// Migration is applied but the declared index is absent and no builder/lock holder is visible.
     Missing,
     Invalid,
-    /// A relation with the declared name exists that is not the declared
-    /// index: a different definition, an index on another table, or another
-    /// kind of relation.
+    /// A relation with the declared name exists with a different definition, table, or kind.
     DefinitionMismatch,
     /// The bundled migration SQL does not contain the declared statement
     /// exactly once. This is a packaging defect, not a database state.
     StatementNotEmbedded,
-    /// Another session in this database may still be building the index: its
-    /// progress identifies the index, concurrent reindex holds its original
-    /// index lock, hidden progress is correlated with a build lock on its table,
-    /// or another session holds the migration lock while the index is missing
-    /// or `INVALID`. Hidden identity conservatively
-    /// defers other indexes on the same table. An index removed, renamed away
-    /// or swapped out by `REINDEX CONCURRENTLY` since the inspection snapshot
-    /// is reported here while a builder or another session's migration lock is
-    /// visible. Retry after the build ends.
+    /// Another session appears to be building or reindexing this index (or holds the migration
+    /// lock while the index is missing or `INVALID`). Retry after the active build finishes.
     BuildInProgress,
-    /// The inspected INVALID index was replaced, removed or renamed away
-    /// before repair locked it. No replacement is removed; inspect the
-    /// database before trying again. A removed index is built by the next run.
-    ///
-    /// Repair runs inside an online build, so this problem is never returned at
-    /// top level. It is the
-    /// [`OnlineIndexExecutionError::cause`](crate::OnlineIndexExecutionError::cause)
-    /// of [`SchemaCompatibilityError::OnlineIndexExecution`](crate::SchemaCompatibilityError::OnlineIndexExecution)
-    /// or, when rolling back the refused repair also fails, the
-    /// [`OnlineIndexRollbackError::operation_error`](crate::OnlineIndexRollbackError::operation_error)
-    /// of that cause. When releasing the migration lock also fails, the
-    /// execution error is itself the
-    /// [`MigrationCleanupError::operation_error`](crate::MigrationCleanupError::operation_error)
-    /// of [`SchemaCompatibilityError::MigrationCleanup`](crate::SchemaCompatibilityError::MigrationCleanup).
+    /// The inspected `INVALID` index was replaced, removed, or renamed before repair locked it.
+    /// No replacement is dropped; inspect the database before retrying (a removed index rebuilds).
     ///
     /// ```rust
     /// use runledger_postgres::{OnlineIndexProblem, SchemaCompatibilityError};
@@ -100,10 +76,9 @@ impl fmt::Display for OnlineIndexProblem {
     }
 }
 
-/// Outcome of [`crate::prepare_online_indexes_for_external_migrator`].
+/// Outcome of [`crate::prepare_online_indexes_for_external_migrator`], constructed only when
+/// preparation succeeds:
 ///
-/// Only a successful preparation constructs it, so a refused preparation
-/// cannot be turned into an empty report:
 /// ```compile_fail,E0277
 /// # async fn example(db: &runledger_postgres::RunledgerDatabase) {
 /// let report = runledger_postgres::prepare_online_indexes_for_external_migrator(db)
@@ -131,23 +106,15 @@ impl OnlineIndexPreparation {
         &self.already_valid
     }
 
-    /// Pending indexes not built by this call: an adoptable index whose
-    /// migration cannot run yet because an earlier bundled migration is
-    /// unapplied, or any index whose table does not exist. On a fresh database
-    /// the pending migrations build these on empty tables. On a populated
-    /// database, apply the migrations through the version preceding the
-    /// adoptable index's own migration, then call
-    /// [`crate::prepare_online_indexes_for_external_migrator`] again; otherwise
-    /// the external migrator builds the index with a blocking statement.
+    /// Pending indexes skipped because their table is missing or an earlier migration is unapplied.
+    /// On populated databases, apply preceding migrations and re-run preparation to avoid blocking.
     #[must_use]
     pub fn deferred(&self) -> &[&'static str] {
         &self.deferred
     }
 
-    /// Pending indexes on an existing table whose canonical statement has no
-    /// `IF NOT EXISTS`, and whose index name is absent at inspection, so an external migrator builds them with a blocking
-    /// `CREATE INDEX`. Only [`crate::migrate_after_idempotency_cutover`] builds
-    /// them online.
+    /// Pending indexes on existing tables whose canonical statement lacks `IF NOT EXISTS` and
+    /// whose name is absent; only [`crate::migrate_after_idempotency_cutover`] builds them online.
     #[must_use]
     pub fn external_build_blocks(&self) -> &[&'static str] {
         &self.external_build_blocks

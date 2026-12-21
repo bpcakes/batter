@@ -1,77 +1,40 @@
-use super::{AttemptState, Clock, MemoryAttemptError, MemoryAttemptLimiter};
+use super::{AttemptState, MemoryAttemptError, MemoryAttemptLimiter};
+use crate::test_support::{
+    ManualClock,
+    attempts::{admit, assert_busy, ms, policy, user, with_clock},
+};
 use runlimit_core::{
-    KeyHasher, PolicyId, QuotaPeriod, ScopeId,
+    KeyHasher,
     attempts::{
         AttemptAdmission, AttemptCompletionResult, AttemptDenial, AttemptObservation,
-        AttemptObserver, AttemptOutcome, AttemptPolicy, FailedAttempts,
+        AttemptObserver, AttemptOutcome, FailedAttempts,
     },
 };
 use std::{
-    num::{NonZeroU32, NonZeroUsize},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-#[derive(Clone, Default)]
-struct TestClock(Arc<AtomicU64>);
-impl Clock for TestClock {
-    fn now(&self) -> Duration {
-        Duration::from_millis(self.0.load(Ordering::SeqCst))
-    }
-}
 #[derive(Default)]
 struct Recorder(Mutex<Vec<AttemptObservation>>);
+
 impl AttemptObserver for Recorder {
     fn observe(&self, observation: AttemptObservation) {
         self.0.lock().unwrap().push(observation);
     }
 }
-fn ms(value: u64) -> Duration {
-    Duration::from_millis(value)
-}
-
-fn policy() -> AttemptPolicy {
-    let period = |value| QuotaPeriod::new(ms(value)).unwrap();
-    AttemptPolicy::new(
-        PolicyId::new("auth").unwrap(),
-        ScopeId::new("identifier").unwrap(),
-        period(10),
-        period(40),
-        period(100),
-        period(20),
-    )
-    .unwrap()
-}
 
 #[test]
 fn a_refused_lease_deadline_still_stores_the_settled_subject() {
-    #[derive(Clone)]
-    struct Late(Arc<Mutex<Duration>>);
-    impl Clock for Late {
-        fn now(&self) -> Duration {
-            *self.0.lock().unwrap()
-        }
-    }
     let policy = policy();
     let end = Duration::MAX;
-    let clock = Late(Arc::new(Mutex::new(end.saturating_sub(ms(150)))));
-    let limiter = MemoryAttemptLimiter::builder(NonZeroUsize::MIN)
-        .with_clock(clock.clone())
-        .build();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    let AttemptAdmission::Admitted(_abandoned) = limiter.admit(subject).unwrap() else {
-        panic!("first admission was denied");
-    };
-    assert!(matches!(
-        limiter.admit(subject).unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
-    *clock.0.lock().unwrap() = end.saturating_sub(ms(10));
+    let clock = ManualClock::at(end.saturating_sub(ms(150)));
+    let limiter = with_clock(&clock, 1);
+    let subject = user(&policy);
+    let _abandoned = admit(&limiter, subject);
+    assert_busy(&limiter, subject);
+    clock.set(end.saturating_sub(ms(10)));
     assert!(matches!(
         limiter.admit(subject),
         Err(MemoryAttemptError::ClockExhausted)
@@ -82,22 +45,13 @@ fn a_refused_lease_deadline_still_stores_the_settled_subject() {
 #[test]
 fn an_exhausted_receipt_sequence_still_stores_the_settled_subject() {
     let policy = policy();
-    let clock = TestClock::default();
-    let limiter = MemoryAttemptLimiter::builder(NonZeroUsize::MIN)
-        .with_clock(clock.clone())
-        .build();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    let AttemptAdmission::Admitted(_abandoned) = limiter.admit(subject).unwrap() else {
-        panic!("first admission was denied");
-    };
-    assert!(matches!(
-        limiter.admit(subject).unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
+    let clock = ManualClock::default();
+    let limiter = with_clock(&clock, 1);
+    let subject = user(&policy);
+    let _abandoned = admit(&limiter, subject);
+    assert_busy(&limiter, subject);
     limiter.state.lock().unwrap().generation = u64::MAX;
-    clock.0.store(120, Ordering::SeqCst);
+    clock.set(ms(120));
     assert!(matches!(
         limiter.admit(subject),
         Err(MemoryAttemptError::SequenceExhausted)
@@ -108,24 +62,12 @@ fn an_exhausted_receipt_sequence_still_stores_the_settled_subject() {
 #[test]
 fn cleanup_stores_the_failure_of_an_expired_lease_it_retains() {
     let policy = policy();
-    let clock = TestClock::default();
-    let limiter = MemoryAttemptLimiter::builder(NonZeroUsize::new(2).unwrap())
-        .with_clock(clock.clone())
-        .build();
+    let clock = ManualClock::default();
+    let limiter = with_clock(&clock, 2);
     let hasher = KeyHasher::new([7; 32]).unwrap();
-    let AttemptAdmission::Admitted(_abandoned) = limiter
-        .admit(hasher.hash_attempt_for(&policy, b"first"))
-        .unwrap()
-    else {
-        panic!("first admission was denied");
-    };
-    clock.0.store(25, Ordering::SeqCst);
-    let AttemptAdmission::Admitted(_held) = limiter
-        .admit(hasher.hash_attempt_for(&policy, b"second"))
-        .unwrap()
-    else {
-        panic!("second admission was denied");
-    };
+    let _abandoned = admit(&limiter, hasher.hash_attempt_for(&policy, b"first"));
+    clock.set(ms(25));
+    let _held = admit(&limiter, hasher.hash_attempt_for(&policy, b"second"));
     let state = limiter.state.lock().unwrap();
     let expired = AttemptState::Failed(FailedAttempts::new(NonZeroU32::MIN, ms(20), ms(30)));
     let mut states: Vec<_> = state.entries.values().map(|entry| entry.state).collect();
@@ -137,25 +79,18 @@ fn cleanup_stores_the_failure_of_an_expired_lease_it_retains() {
 #[test]
 fn completing_an_expired_receipt_counts_the_expiry_without_waiting_for_an_admission() {
     let policy = policy();
-    let clock = TestClock::default();
+    let clock = ManualClock::default();
     let recorder = Arc::new(Recorder::default());
-    let limiter = MemoryAttemptLimiter::builder(NonZeroUsize::MIN)
-        .with_clock(clock.clone())
-        .build()
-        .with_observer(recorder.clone());
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    let stored = |limiter: &MemoryAttemptLimiter<TestClock>| {
+    let limiter = with_clock(&clock, 1).with_observer(recorder.clone());
+    let subject = user(&policy);
+    let stored = |limiter: &MemoryAttemptLimiter<ManualClock>| {
         let state = limiter.state.lock().unwrap();
         assert!(state.entries.len() <= 1);
         state.entries.values().next().map(|entry| entry.state)
     };
 
-    let AttemptAdmission::Admitted(expired) = limiter.admit(subject).unwrap() else {
-        panic!("first admission was denied");
-    };
-    clock.0.store(25, Ordering::SeqCst);
+    let expired = admit(&limiter, subject);
+    clock.set(ms(25));
     assert_eq!(
         limiter.complete(expired, AttemptOutcome::Success).unwrap(),
         AttemptCompletionResult::Stale
@@ -176,11 +111,9 @@ fn completing_an_expired_receipt_counts_the_expiry_without_waiting_for_an_admiss
         AttemptAdmission::Denied(denial) if denial == backoff
     ));
 
-    clock.0.store(30, Ordering::SeqCst);
-    let AttemptAdmission::Admitted(quiet) = limiter.admit(subject).unwrap() else {
-        panic!("admission after the delay was denied");
-    };
-    clock.0.store(150, Ordering::SeqCst);
+    clock.set(ms(30));
+    let quiet = admit(&limiter, subject);
+    clock.set(ms(150));
     assert_eq!(
         limiter.complete(quiet, AttemptOutcome::Failure).unwrap(),
         AttemptCompletionResult::Stale

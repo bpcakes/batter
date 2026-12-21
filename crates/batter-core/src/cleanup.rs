@@ -1,8 +1,6 @@
-//! Explicit asynchronous, LIFO teardown with retained outcomes.
-//!
-//! This is NOT asynchronous RAII. The caller must await `close`; dropping its
-//! future aborts its directly owned cleanup task but cannot await completion.
-//! Hooks must not detach work or block runtime threads.
+//! Explicit asynchronous, LIFO teardown with retained outcomes. Not async RAII: callers must
+//! await `close` (dropping its future aborts the owned task without awaiting completion), and
+//! hooks must not detach work or block runtime threads.
 
 mod acquisition;
 pub mod low_level;
@@ -114,14 +112,8 @@ impl CleanupRecord {
     }
 }
 
-/// A cleanup hook intentionally not invoked.
-///
-/// Not invoked does not mean retained: a skipped hook's captured values are
-/// still dropped. For the library's drop-only finalizers,
-/// [`CleanupSlot::acquire_semaphore`] and [`CleanupSlot::bind_udp`], that drop
-/// is the whole release. An entry naming one of them therefore describes a
-/// permit or socket reference that has been released, in the same LIFO order,
-/// but without evidence that its dependents had stopped first.
+/// A cleanup hook intentionally not invoked because dependent teardown was skipped; its
+/// captured values are still dropped (which releases semaphore permits and UDP sockets).
 #[derive(Debug)]
 pub struct SkippedCleanup {
     /// Developer-controlled name.
@@ -130,9 +122,8 @@ pub struct SkippedCleanup {
     pub reason: SkipReason,
 }
 
-/// All teardown outcomes; a first error does not conceal later errors.
-/// Inspect the report even after awaiting cleanup: completion can contain failures.
-/// Debug and Display never include retained error contents.
+/// All teardown outcomes; a first failure does not conceal later ones. Always inspect after
+/// awaiting cleanup; `Debug` and `Display` redact retained error contents.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -192,30 +183,17 @@ struct Hook {
     action: Box<dyn FnOnce() -> CleanupFuture + Send + 'static>,
 }
 
-/// A LIFO stack of explicitly awaited finalizers.
-///
-/// For supported resources, reserve a slot before acquisition and use
-/// [`CleanupSlot::acquire_semaphore`], [`CleanupSlot::bind_udp`], or adapter-owned
-/// acquisition such as SQLx `pool_in`. Those operations own registration before
-/// releasing the acquired handle. Manual [`Self::push`] and [`CleanupSlot::register`]
-/// are lower-level paths: the caller owns the acquisition-to-registration gap.
-/// Use them for application hooks and resource protocols without a supported adapter.
-///
-/// Register dependencies first and their dependents later: close reverses
-/// registration order. No hook is run by Drop. Values captured by hooks must
-/// be owned and Send; borrowed resources need application-owned teardown.
+/// LIFO stack of explicitly awaited finalizers (register dependencies first; nothing runs on
+/// `Drop`). Prefer `Self::reserve` with native/adapter acquisition over manual
+/// [`Self::push`]; captured values must be owned and `Send`.
 #[derive(Default)]
 pub struct CleanupStack {
     hooks: Vec<Hook>,
 }
 
-/// A validated name and exclusive registration slot, reserved before acquisition.
-///
-/// Prefer [`Self::acquire_semaphore`] or [`Self::bind_udp`] for supported native
-/// resources; use adapter-owned acquisition such as SQLx `pool_in` for others. The following manual handoff is a lower-level escape hatch.
-/// Dropping an unused slot registers nothing. After acquisition succeeds, call
-/// [`Self::register`] without an intervening await. It cannot reject the name.
-/// This does not own an acquisition future or finalize an unregistered resource.
+/// Validated name and exclusive registration slot reserved before resource acquisition;
+/// dropping an unused slot registers nothing. Prefer [`Self::acquire_semaphore`] or
+/// [`Self::bind_udp`], or call [`Self::register`] immediately after manual acquisition.
 ///
 /// ```
 /// use batter_core::cleanup::CleanupStack;
@@ -255,15 +233,9 @@ impl CleanupStack {
         Self::default()
     }
 
-    /// Lower-level manual registration of a finalizer factory.
-    ///
-    /// Prefer [`CleanupSlot::acquire_semaphore`], [`CleanupSlot::bind_udp`], or
-    /// adapter-owned acquisition for supported resources. This method does not
-    /// own acquisition or protect the interval before registration, and can
-    /// reject the name after the caller has acquired a resource. For application
-    /// hooks or unsupported resources, [`Self::reserve`] validates the name first;
-    /// the caller still owns acquisition-to-registration sequencing.
-    /// The factory is only invoked inside a supervised cleanup task.
+    /// Lower-level manual finalizer registration; prefer native slot acquisition or
+    /// [`Self::reserve`] so name validation precedes resource acquisition. The factory is only
+    /// invoked inside a supervised cleanup task.
     pub fn push<F, Fut>(&mut self, name: &'static str, action: F) -> Result<(), RegistrationError>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -273,11 +245,8 @@ impl CleanupStack {
         Ok(())
     }
 
-    /// Validate before acquisition and hold exclusive registration authority.
-    ///
-    /// A rejected reservation consumes no finalizer or resource. Existing
-    /// [`Self::push`] retains its original consume-on-error behavior; use this
-    /// method when acquisition must not precede a possible registration failure.
+    /// Validate `name` before acquisition and reserve an exclusive registration slot; rejected
+    /// reservations consume no finalizer or resource.
     pub fn reserve(&mut self, name: &'static str) -> Result<CleanupSlot<'_>, RegistrationError> {
         validation::name(name)?;
         if self.hooks.iter().any(|hook| hook.name == name) {
@@ -296,9 +265,8 @@ impl CleanupStack {
         self.hooks.is_empty()
     }
 
-    /// Record that dependent teardown cannot safely proceed.
-    /// All skip warnings and metric counts precede captured-value destruction.
-    /// A captured destructor panic still propagates, preventing report return.
+    /// Record that dependent teardown cannot safely proceed and drop captured values without
+    /// running hooks. A panic in a captured destructor still propagates.
     pub fn skip(mut self, reason: SkipReason) -> CleanupReport {
         let mut report = CleanupReport::default();
         self.skip_remaining(&mut report, reason);
@@ -328,14 +296,8 @@ impl CleanupStack {
         }
     }
 
-    /// Await LIFO teardown. Continue after returned errors and joined panics.
-    ///
-    /// On timeout, abort and attempt to join the directly owned hook. If that
-    /// join cannot be observed, skip dependent hooks rather than claiming
-    /// teardown is safe. Abort observation shares a final absolute bound of
-    /// `start + total + abort_reap`; it cannot extend indefinitely per hook.
-    /// Every skipped hook is reported and logged once, in LIFO order. Polling
-    /// and destruction retain the tracing subscriber captured on first poll.
+    /// Await LIFO teardown, continuing after errors and joined panics. On hook timeout, aborts
+    /// the hook within a shared `total + abort_reap` bound and skips dependents if join fails.
     pub async fn close(self, budget: CleanupBudget) -> CleanupReport {
         self.close_before(budget, None).await
     }

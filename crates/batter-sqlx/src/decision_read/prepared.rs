@@ -38,9 +38,9 @@ pub(super) struct ExecuteOutput {
 
 impl<'c> Prepared<'c> {
     pub(super) fn new(connection: &'c mut PgConnection) -> Option<Self> {
-        // Mandatory profile verification just executed a persistent query on this
-        // physical connection. An entry proves its cache is enabled, including
-        // when the pool's current connect options differ from this checkout's.
+        // Every physical connection entering Prepared has already executed a
+        // persistent query (in after_connect or during idle decision acquisition),
+        // so cached_statements_size() > 0 proves caching on this exact connection.
         (connection.cached_statements_size() > 0).then_some(Self { connection })
     }
 

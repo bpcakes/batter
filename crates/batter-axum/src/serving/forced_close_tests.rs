@@ -94,18 +94,19 @@ async fn wait_for_close(
     mut serving: Pin<&mut impl Future<Output = io::Result<()>>>,
     gate: &Gate,
 ) -> Option<Instant> {
-    timeout(WAIT, async {
-        loop {
-            tokio::select! {
-                biased;
-                _ = serving.as_mut() => unreachable!("the serving future never returns"),
-                () = tokio::time::sleep(Duration::from_millis(1)) => {}
-            }
+    // Only polling the serving future can close this gate. A separate polling
+    // timer would mask a lost wake when the abort deadline changes.
+    timeout(
+        WAIT,
+        poll_fn(|cx| {
+            assert!(serving.as_mut().poll(cx).is_pending());
             if gate.is_closed() {
-                return Instant::now();
+                Poll::Ready(Instant::now())
+            } else {
+                Poll::Pending
             }
-        }
-    })
+        }),
+    )
     .await
     .ok()
 }
@@ -286,17 +287,9 @@ async fn the_close_is_recomputed_when_the_abort_deadline_moves_earlier_afterward
     assert!(first);
     assert!(!gate.is_closed());
     release.send(()).unwrap();
-    timeout(WAIT, async {
-        while !gate.is_closed() {
-            tokio::select! {
-                biased;
-                _ = serving.as_mut() => unreachable!("the serving future never returns"),
-                () = tokio::time::sleep(Duration::from_millis(5)) => {}
-            }
-        }
-    })
-    .await
-    .expect("closed at the recomputed midpoint, not the original one");
+    wait_for_close(serving.as_mut(), &gate)
+        .await
+        .expect("closed at the recomputed midpoint, not the original one");
     let report = timeout(WAIT, running.wait()).await.unwrap().unwrap();
     assert!(report.forced_cancellation);
 }

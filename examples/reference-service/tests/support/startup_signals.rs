@@ -9,6 +9,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 const PRIVATE: &str = "fixture-token";
 const SIGNAL_ACKNOWLEDGEMENT_BOUND: Duration = Duration::from_secs(2);
+// The first launch of a relinked macOS binary can take over three seconds.
+// No signal has been sent until the executable connects.
+const EXECUTABLE_CONNECT_LIMIT: Duration = Duration::from_secs(8);
 
 pub async fn schema(pool: PgPool, signal: Signal) -> ProbeResult {
     initialize_schema(&pool).await?;
@@ -78,7 +81,7 @@ pub async fn schema(pool: PgPool, signal: Signal) -> ProbeResult {
 pub async fn acquisition(signal: Signal) -> ProbeResult {
     let (listener, endpoint) = held_endpoint().await?;
     let child = StartupChild::start("postgres.acquire", &endpoint)?;
-    let socket = match accept(&listener).await {
+    let socket = match accept(&listener, Duration::from_secs(3)).await {
         Ok(socket) => socket,
         Err(_) => {
             let diagnostics = child.abort_diagnostics(&[&endpoint, PRIVATE]);
@@ -92,18 +95,19 @@ pub async fn acquisition(signal: Signal) -> ProbeResult {
 }
 
 pub async fn executable(signal: Signal) -> ProbeResult {
-    executable_process(
-        signal,
-        ExecutableChild::start_signal_fixture,
-        "signal fixture",
-    )
-    .await?;
-    executable_process(
-        signal,
-        ExecutableChild::start_production,
-        "production executable",
-    )
-    .await
+    let (fixture, production) = tokio::join!(
+        executable_process(
+            signal,
+            ExecutableChild::start_signal_fixture,
+            "signal fixture"
+        ),
+        executable_process(
+            signal,
+            ExecutableChild::start_production,
+            "production executable"
+        ),
+    );
+    fixture.and(production)
 }
 
 async fn executable_process(
@@ -113,7 +117,7 @@ async fn executable_process(
 ) -> ProbeResult {
     let (listener, endpoint) = held_endpoint().await?;
     let child = start(&endpoint)?;
-    let socket = match accept(&listener).await {
+    let socket = match accept(&listener, EXECUTABLE_CONNECT_LIMIT).await {
         Ok(socket) => socket,
         Err(_) => {
             let diagnostics = child.abort_diagnostics(&[&endpoint, PRIVATE]);
@@ -135,8 +139,8 @@ async fn held_endpoint() -> Result<(TcpListener, String), batter::BoxError> {
     Ok((listener, endpoint))
 }
 
-async fn accept(listener: &TcpListener) -> Result<TcpStream, batter::BoxError> {
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+async fn accept(listener: &TcpListener, limit: Duration) -> Result<TcpStream, batter::BoxError> {
+    let (socket, _) = tokio::time::timeout(limit, listener.accept()).await??;
     Ok(socket)
 }
 

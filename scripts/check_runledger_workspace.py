@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check the actual local Runledger/foundation Cargo graph and bundled assets."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +69,20 @@ def validate_graph(metadata, root):
         raise ValueError("Runledger quick start requires runnable producer and worker examples")
 
 
+def validate_test_suites(package):
+    """With autotests disabled every integration test needs exactly one suite."""
+    tests = Path(package["manifest_path"]).parent / "tests"
+    roots = [Path(target["src_path"]) for target in package["targets"]
+             if target["kind"] == ["test"] and target["test"]]
+    owners = Counter(roots)
+    for root in roots:
+        for name in re.findall(r"^mod (\w+);$", root.read_text(), re.MULTILINE):
+            owners[root.parent / (name + ".rs")] += 1
+    for case in sorted([*tests.glob("*.rs"), *tests.glob("*/main.rs")]):
+        if owners[case] != 1:
+            raise ValueError(f"{case} must belong to exactly one integration suite, found {owners[case]}")
+
+
 def files(directory, suffix):
     return {path.name: path.read_bytes() for path in directory.glob("*" + suffix)}
 
@@ -90,6 +106,8 @@ def main():
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--all-features", "--locked"], cwd=ROOT))
     validate_graph(metadata, ROOT)
+    for name in ("runledger-postgres", "runledger-runtime"):
+        validate_test_suites(next(p for p in metadata["packages"] if p["name"] == name))
     validate_assets(ROOT)
     print("Runledger: publishable local packages, one foundation identity, acyclic ownership, matching migration and query assets")
 

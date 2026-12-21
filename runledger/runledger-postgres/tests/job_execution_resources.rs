@@ -1,19 +1,23 @@
+use crate::support;
+
 use std::time::Duration;
 
 use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::jobs::{
-    JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry,
-    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, cancel_job, claim_jobs,
-    claim_jobs_for_types, claim_prestart_jobs, complete_job_continuation,
-    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_job,
-    enqueue_job_with_execution_resource, get_job_by_id, heartbeat_job, reap_expired_leases,
-    reap_expired_leases_with_diagnostics, release_unstarted_job_claim, upsert_job_definition_tx,
+    JobCompletionUpdate, JobContinuationUpdate, JobEnqueue, JobFailureRetry, JobFailureUpdate,
+    JobFailureUpdateKind, JobLeaseIdentity, cancel_job, claim_jobs, claim_jobs_for_types,
+    claim_prestart_jobs, complete_job_continuation, complete_job_failure_with_outcome_for_lease,
+    complete_job_success, enqueue_job, enqueue_job_with_execution_resource, get_job_by_id,
+    heartbeat_job, reap_expired_leases, reap_expired_leases_with_diagnostics,
+    release_unstarted_job_claim, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 use tokio::task::JoinSet;
+
+use support::{test_job, test_job_definition};
 
 const JOB_TYPE: &str = "jobs.test.execution_resource";
 const FILTERED_JOB_TYPE: &str = "jobs.test.execution_resource.filtered";
@@ -22,19 +26,9 @@ const RESOURCE: &str = "provider-account:one";
 async fn register_definition(pool: &DbPool) {
     let mut tx = pool.begin().await.expect("begin definition transaction");
     for job_type in [JOB_TYPE, FILTERED_JOB_TYPE] {
-        upsert_job_definition_tx(
-            &mut tx,
-            &JobDefinitionUpsert {
-                job_type: JobType::new(job_type),
-                version: 1,
-                max_attempts: 3,
-                default_timeout_seconds: 60,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert definition");
+        upsert_job_definition_tx(&mut tx, &test_job_definition(job_type))
+            .await
+            .expect("upsert definition");
     }
     tx.commit().await.expect("commit definition transaction");
 }
@@ -54,15 +48,9 @@ async fn enqueue_resource_job_with(
     enqueue_job_with_execution_resource(
         pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
             organization_id,
-            payload: &payload,
             priority,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(JobType::new(JOB_TYPE), &payload)
         },
         resource,
     )
@@ -82,15 +70,8 @@ async fn enqueue_typed_resource_job(
     enqueue_job_with_execution_resource(
         pool,
         &JobEnqueue {
-            job_type: JobType::new(job_type),
-            organization_id: None,
-            payload: &payload,
             priority: Some(priority),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(JobType::new(job_type), &payload)
         },
         resource,
     )
@@ -111,22 +92,9 @@ async fn database_rejects_whitespace_only_execution_resource_keys() {
     let (pool, database) = setup_ephemeral_pool("postgres_execution_resource_whitespace", 4).await;
     register_definition(&pool).await;
     let payload = json!({"sequence": 1});
-    let job_id = enqueue_job(
-        &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
-        },
-    )
-    .await
-    .expect("enqueue unconstrained job");
+    let job_id = enqueue_job(&pool, &test_job(JobType::new(JOB_TYPE), &payload))
+        .await
+        .expect("enqueue unconstrained job");
 
     for whitespace in ["\t", "\u{00a0}"] {
         let error = sqlx::query(
@@ -267,15 +235,8 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
     let free_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &free_payload,
             priority: Some(-1),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(JobType::new(JOB_TYPE), &free_payload)
         },
     )
     .await
@@ -456,15 +417,8 @@ async fn keyed_enqueue_rejects_a_changed_execution_resource() {
     register_definition(&pool).await;
     let payload = json!({"request": "stable"});
     let enqueue = JobEnqueue {
-        job_type: JobType::new(JOB_TYPE),
-        organization_id: None,
-        payload: &payload,
-        priority: None,
-        max_attempts: None,
-        timeout_seconds: None,
-        next_run_at: None,
         idempotency_key: Some("resource-idempotency"),
-        stage: None,
+        ..test_job(JobType::new(JOB_TYPE), &payload)
     };
     enqueue_job_with_execution_resource(&pool, &enqueue, "resource:original")
         .await
@@ -572,15 +526,8 @@ async fn bounded_reaper_does_not_release_a_resource_before_its_owner_is_reaped()
     let free_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &free_payload,
             priority: Some(300),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: None,
+            ..test_job(JobType::new(JOB_TYPE), &free_payload)
         },
     )
     .await

@@ -1,31 +1,24 @@
-mod validation;
-
+#[cfg(test)]
+mod tests;
+pub(crate) mod validation;
 use sqlx::{Connection, PgConnection};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use validation::{ProfileSql, RESET_STATEMENTS, StatementPersistence, is_insufficient_privilege};
 
-/// Validated set of all four PostgreSQL server session timeouts.
-///
-/// Each duration must be an exact whole number of milliseconds in
-/// `0..=i32::MAX`. Zero explicitly disables that timeout, even over a nonzero
-/// startup or role/database default. Use [`Self::new`] to declare all four
-/// bounds or [`Self::disabled`] to explicitly disable all four (`0ms`).
-///
-/// `idle_in_transaction_session_timeout` bounds each idle interval inside a
-/// transaction; `transaction_timeout` bounds the entire transaction.
-/// PostgreSQL ignores a statement or idle timeout when a nonzero transaction
-/// timeout is shorter or equal; relative values are application policy, not
-/// parent/child operation deadlines.
-///
-/// There is deliberately no `Default` implementation, so a caller cannot omit
-/// timeouts silently:
+/// Validated PostgreSQL session timeouts (`0..=i32::MAX` whole milliseconds; `0` explicitly
+/// disables). Construct via [`Self::new`] or [`Self::disabled`] (no `Default`;
+/// `transaction_timeout` supersedes equal/longer statement and idle timeouts).
 ///
 /// ```compile_fail,E0599
 /// use batter_sqlx::PgSessionTimeouts;
 ///
 /// let _ = PgSessionTimeouts::default();
 /// ```
-///
-/// Fields are private so unvalidated durations cannot bypass construction:
 ///
 /// ```compile_fail,E0451
 /// use batter_sqlx::PgSessionTimeouts;
@@ -46,12 +39,8 @@ pub struct PgSessionTimeouts {
 }
 
 impl PgSessionTimeouts {
-    /// Declare all four PostgreSQL server timeouts in exact whole milliseconds
-    /// within `0..=i32::MAX`.
-    ///
-    /// Zero explicitly disables that timeout, even over a nonzero startup
-    /// default. All four values are applied after session reset and verified at
-    /// scope boundaries.
+    /// Declare all four PostgreSQL server timeouts in exact whole milliseconds within
+    /// `0..=i32::MAX`. Zero explicitly disables that timeout over any nonzero default.
     pub const fn new(
         statement: Duration,
         lock: Duration,
@@ -82,12 +71,8 @@ impl PgSessionTimeouts {
         })
     }
 
-    /// Explicitly disable all four PostgreSQL server timeouts (`0ms`).
-    ///
-    /// This still applies and verifies `0ms` for all four settings after
-    /// session reset, overriding any nonzero startup or role/database defaults.
-    /// Use this only when cooperative operation contexts or application policy
-    /// bound execution instead of server timeouts.
+    /// Explicitly disable all four PostgreSQL server timeouts (`0ms`), overriding any
+    /// nonzero startup or role defaults.
     #[must_use = "pass the declared timeouts to PgSessionProfile::new"]
     pub const fn disabled() -> Self {
         Self {
@@ -131,15 +116,8 @@ impl PgSessionTimeouts {
     }
 }
 
-/// Explicit policy re-established after session reset. Names are quoted as
-/// identifiers; setting values are bound parameters. No setup callback can run
-/// application SQL before the policy is checked.
-/// PostgreSQL 18 is the minimum supported server.
-///
-/// Search-path schemas are a trust declaration: only include schemas whose
-/// object creators you trust. `pg_catalog` is implicitly searched first and
-/// `pg_temp` is explicitly last. The first supplied schema receives unqualified
-/// DDL. All supplied schemas must exist and be usable by the effective role.
+/// PostgreSQL 18+ session policy re-established and verified after session reset.
+/// Only include trusted schemas in `search_path`; `pg_catalog` is first and `pg_temp` last.
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -173,6 +151,7 @@ pub struct PgSessionProfile {
     search_path: String,
     timeouts: PgSessionTimeouts,
     settings: BTreeMap<String, String>,
+    sql: Arc<OnceLock<ProfileSql>>,
 }
 
 /// Redacted invalid declaration or effective-session mismatch.
@@ -199,32 +178,9 @@ impl fmt::Debug for PgSessionProfile {
 }
 
 impl PgSessionProfile {
-    /// Declare roles, an ordered trusted schema path, and all four validated
-    /// server timeouts.
-    ///
-    /// All four timeout values in `timeouts` are applied after reset and
-    /// checked at scope boundaries, including explicit zeros from
-    /// [`PgSessionTimeouts::disabled`] or [`PgSessionTimeouts::new`]. No policy
-    /// is inferred from SQLx hooks or the authenticated user's privileges.
-    ///
-    /// The minimum supported server is PostgreSQL 18. Unsupported settings fail
-    /// setup before application access, including when set to zero.
-    ///
-    /// Server termination does not cancel Rust work or release a held pool lease.
-    /// Use [`crate::run_atomic_profiled_in`] for a cooperative operation budget.
-    /// Arbitrary SQL can alter settings before revalidation; this is not a sandbox.
-    ///
-    /// Migration: `PgSessionProfile::with_timeouts` has been removed and
-    /// `PgSessionProfile::new` now takes a validated [`PgSessionTimeouts`] as
-    /// its fourth argument instead of raw timeout durations. Replace
-    /// `PgSessionProfile::with_timeouts(..., statement, lock, idle, transaction)`
-    /// with `PgSessionProfile::new(..., PgSessionTimeouts::new(statement, lock, idle, transaction)?)`,
-    /// and replace former five-argument `PgSessionProfile::new(..., statement, lock)`
-    /// calls with explicit [`PgSessionTimeouts::new`] bounds or
-    /// [`PgSessionTimeouts::disabled`] when all four timeouts are intentionally
-    /// disabled.
-    ///
-    /// Passing raw statement and lock timeouts to `new` does not compile:
+    /// Declare `login_role` (`session_user`), `effective_role` (`current_user`), trusted schemas,
+    /// and [`PgSessionTimeouts`] for PostgreSQL 18+. Use [`Self::for_connect_options`] to derive
+    /// `login_role` from finalized options (or pass it here to pin it) and [`crate::PgProfiledPool::run_atomic_in`] for budgets.
     ///
     /// ```compile_fail,E0061
     /// use batter_sqlx::PgSessionProfile;
@@ -238,8 +194,6 @@ impl PgSessionProfile {
     ///     Duration::from_secs(5),
     /// );
     /// ```
-    ///
-    /// The former `with_timeouts` spelling has been removed:
     ///
     /// ```compile_fail,E0599
     /// use batter_sqlx::PgSessionProfile;
@@ -284,22 +238,40 @@ impl PgSessionProfile {
             .chain(std::iter::once("pg_temp".into()))
             .collect::<Vec<_>>()
             .join(", ");
+        let settings = BTreeMap::new();
         Ok(Self {
             login_role,
             effective_role,
             schemas,
             search_path,
             timeouts,
-            settings: BTreeMap::new(),
+            settings,
+            sql: Arc::new(OnceLock::new()),
         })
     }
 
-    /// Declare a custom dotted setting (for example an application tenant GUC),
-    /// application_name, or timezone. Authority, path, transaction defaults and
-    /// timeouts cannot be overridden through this extension point. Values must
-    /// round-trip through current_setting exactly. Names are ASCII-lowercased
-    /// before validation; case-variant duplicates are rejected. Values are not
-    /// normalized. See [`Self::reset_and_apply`] for setup-error logging limits.
+    /// Construct a session profile by snapshotting `options.get_username()` as `login_role`.
+    /// Finalize `options` with an explicit username first (`PgConnectOptions` otherwise falls back
+    /// to `PGUSER` or the OS user); use [`Self::new`] to pin `session_user` independently.
+    pub fn for_connect_options(
+        options: &sqlx::postgres::PgConnectOptions,
+        effective_role: impl Into<String>,
+        schemas: Vec<String>,
+        timeouts: PgSessionTimeouts,
+    ) -> Result<Self, PgProfileError> {
+        Self::new(options.get_username(), effective_role, schemas, timeouts)
+    }
+
+    /// Declare PostgreSQL `application_name` (printable ASCII, up to 63 bytes; shorthand for
+    /// [`Self::with_setting`] with `"application_name"`, rejecting duplicates). Treated as
+    /// non-sensitive metadata (may appear in SQL text/logs; use custom settings for sensitive data).
+    pub fn with_application_name(self, name: impl Into<String>) -> Result<Self, PgProfileError> {
+        self.with_setting("application_name", name)
+    }
+
+    /// Declare a custom dotted GUC, `application_name` (printable ASCII, up to 63 bytes), or
+    /// `timezone` (ASCII-lowercased; duplicates and policy-managed settings are rejected). Values
+    /// must round-trip verbatim through `current_setting` (see [`Self::reset_and_apply`]).
     pub fn with_setting(
         mut self,
         name: impl Into<String>,
@@ -311,15 +283,36 @@ impl PgSessionProfile {
             && name.split('.').all(|part| {
                 !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             });
-        if !(custom || matches!(name.as_str(), "application_name" | "timezone"))
-            || value.contains('\0')
+        if !(custom || matches!(name.as_str(), "application_name" | "timezone")) {
+            return Err(PgProfileError("unsupported PostgreSQL profile setting"));
+        }
+        if name == "application_name"
+            && (value.len() > 63 || !value.bytes().all(|b| matches!(b, 0x20..=0x7E)))
         {
+            return Err(PgProfileError(
+                "PostgreSQL application_name must be printable ASCII up to 63 bytes",
+            ));
+        }
+        if value.contains('\0') {
             return Err(PgProfileError("unsupported PostgreSQL profile setting"));
         }
         if self.settings.insert(name, value).is_some() {
             return Err(PgProfileError("duplicate PostgreSQL profile setting"));
         }
+        self.sql = Arc::new(OnceLock::new());
         Ok(self)
+    }
+
+    pub(crate) fn sql(&self) -> &ProfileSql {
+        self.sql.get_or_init(|| {
+            ProfileSql::build(
+                &self.effective_role,
+                &self.schemas,
+                &self.search_path,
+                self.timeouts,
+                &self.settings,
+            )
+        })
     }
 
     /// First trusted schema, used for unqualified DDL placement.
@@ -337,83 +330,112 @@ impl PgSessionProfile {
         self.timeouts
     }
 
-    /// Reset an exclusively owned idle session, then establish and verify policy.
-    /// This performs no application work and returns no lasting validity witness.
-    /// The resource owner must retire the connection on failure/cancellation.
-    ///
-    /// Every failure is returned as [`sqlx::Error::Configuration`] containing a
-    /// [`crate::SqlxFailure`]. Default Debug/Display, including SQLx pool-hook
-    /// error logs, omit native contents. Trusted callers can downcast that
-    /// payload and inspect `SqlxFailure::native()` or its error source. This does
-    /// not redact error-chain reporters, independent SQLx query/notice logging,
-    /// or PostgreSQL server logs; configure those separately.
+    /// Reset an idle session and apply/verify this profile; retire the connection on failure or
+    /// cancellation. Failures return [`sqlx::Error::Configuration`] wrapping a redacted
+    /// [`crate::SqlxFailure`] (`SqlxFailure::native()` exposes the underlying cause).
     pub async fn reset_and_apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        async {
-            sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
-            connection.clear_cached_statements().await?;
-            sqlx::raw_sql("DISCARD ALL")
-                .execute(&mut *connection)
-                .await?;
-            self.apply(connection).await
+        self.reset_and_apply_raw(connection)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    pub(crate) async fn reset_and_apply_raw(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        self.reset_and_apply_inner(connection, StatementPersistence::Ephemeral)
+            .await
+    }
+
+    pub(crate) async fn reset_and_apply_for_connect(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        // Use a persistent statement once at physical connection establishment so
+        // cached_statements_size() proves whether this connection has an enabled
+        // statement cache for PgDecisionRead without penalizing warm checkouts.
+        self.reset_and_apply_inner(connection, StatementPersistence::Persistent)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    async fn reset_and_apply_inner(
+        &self,
+        connection: &mut PgConnection,
+        persistence: StatementPersistence,
+    ) -> Result<(), sqlx::Error> {
+        let sql = self.sql();
+        // Clear the driver's statement cache before server-side DEALLOCATE ALL.
+        connection.clear_cached_statements().await?;
+        if persistence == StatementPersistence::Ephemeral
+            && let Some(batch) = &sql.reset_apply_verify_sql
+        {
+            match self.fetch_single_observation(connection, batch).await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_insufficient_privilege(&error) => {
+                    return self
+                        .reset_with_discard_all_and_apply(connection, persistence)
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        .await
-        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+        let reset = async {
+            if let Some(reset_role) = &sql.reset_role_sql {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(reset_role.clone()))
+                    .execute(&mut *connection)
+                    .await?;
+            } else {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{RESET_STATEMENTS}; COMMIT")))
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+                    .execute(&mut *connection)
+                    .await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        }
+        .await;
+        match reset {
+            Ok(()) => {
+                self.apply_and_verify_parameterized(connection, persistence)
+                    .await
+            }
+            Err(error) if is_insufficient_privilege(&error) => {
+                self.reset_with_discard_all_and_apply(connection, persistence)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn reset_with_discard_all_and_apply(
+        &self,
+        connection: &mut PgConnection,
+        persistence: StatementPersistence,
+    ) -> Result<(), sqlx::Error> {
+        // Hardened databases may revoke EXECUTE on pg_advisory_unlock_all();
+        // native DISCARD ALL releases advisory locks internally without SQL EXECUTE.
+        let sql = self.sql();
+        connection.clear_cached_statements().await?;
+        sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+        sqlx::raw_sql("DISCARD ALL")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+            .execute(&mut *connection)
+            .await?;
+        self.apply_and_verify_parameterized(connection, persistence)
+            .await
     }
 
     pub(crate) async fn verify_idle(
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), sqlx::Error> {
-        async {
-            if !self.settings.is_empty() {
-                // Reads alone cannot prove assignment authority for privileged
-                // extension settings. Reassign current values using native
-                // permission/check hooks; using declared values could hide drift.
-                // Complete the batch before verifying every policy value, since
-                // extension assignment hooks can affect other session settings.
-                sqlx::query(include_str!("profile/revalidate_settings.sql"))
-                    .bind(self.settings.keys().collect::<Vec<_>>())
-                    .execute(&mut *connection)
-                    .await?;
-            }
-            self.verify(connection).await
-        }
-        .await
-        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
-    }
-
-    pub(crate) async fn apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        // Function EXECUTE permissions are checked before a SELECT evaluates
-        // any rows. Switch natively first so both set_config execution and GUC
-        // assignment permissions belong to the effective role, even when the
-        // login can SET that role without inheriting its privileges.
-        let role = format!("SET ROLE {}", quote(&self.effective_role));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(role))
-            .execute(&mut *connection)
-            .await?;
-        let mut assignments: Vec<(&str, String)> = Vec::with_capacity(9 + self.settings.len());
-        assignments.push(("search_path", self.search_path.clone()));
-        for (key, value) in self.timeouts.as_pairs() {
-            assignments.push((key, format!("{value}ms")));
-        }
-        for (key, value) in [
-            ("default_transaction_isolation", "read committed"),
-            ("default_transaction_read_only", "off"),
-            ("default_transaction_deferrable", "off"),
-            ("row_security", "on"),
-        ] {
-            assignments.push((key, value.to_owned()));
-        }
-        for (key, value) in &self.settings {
-            assignments.push((key.as_str(), value.clone()));
-        }
-        let (names, values): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
-        sqlx::query(include_str!("profile/apply.sql"))
-            .bind(names)
-            .bind(values)
-            .execute(&mut *connection)
-            .await?;
-        self.verify(connection).await
+        self.fetch_single_observation(connection, &self.sql().verify_idle_sql)
+            .await
+            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 }
 

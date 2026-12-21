@@ -1,27 +1,6 @@
-//! Owned initialization, explicit resource registration and running-driver handoff.
-//!
-//! [`Startup::protected`] is the canonical constructor: its initializer is an
-//! ordinary owned async closure over [`ProtectedStartupScope`] that may return
-//! typed output, delivered with the running owner by
-//! [`StartingSupervisor::finish_with_output`]. Errors stay concrete; an
-//! initializer that combines unrelated errors with `?` returns
-//! [`ApplicationError`]. Boxed [`StartupFuture`] closures through
-//! [`Startup::scoped`] remain the lower-level form.
-//!
-//! Construction is inert. [`Startup::start`] launches a coordinator that retains
-//! the supervisor while the initializer runs and through failed-startup cleanup.
-//! Borrowed waiter cancellation leaves that owner alone; dropping the startup
-//! handle requests drain. No runtime-death, asynchronous Drop or detached-child
-//! cleanup guarantee is implied. Acquisitions remain native futures.
-//!
-//! Successful initialization hands off to a running service; it does not mean
-//! that a finite command has finished. A supervisor with neither critical
-//! components nor finite-work capacity reports
-//! [`crate::lifecycle::ShutdownCause::EmptySupervisor`], even if cleanup succeeds.
-//! For a standalone command, use [`crate::command::Command`] to retain finite
-//! work and its registered finalizers independently of borrowed waiters.
-//! Configuring finite-work capacity supports component-free process supervision,
-//! but does not turn this initializer into a finite-command owner.
+//! Owned initialization, resource registration, and running-driver handoff. Use
+//! [`Startup::protected`] with [`ProtectedStartupScope`]; inert until [`Startup::start`].
+//! Use [`crate::command::Command`] for standalone finite commands.
 
 mod application;
 mod driver;
@@ -45,23 +24,12 @@ use crate::{
 };
 use std::{future::Future, pin::Pin};
 
-/// A native initializer future borrowing its startup scope.
-/// One box permits that borrow across awaits without a shared resource registry.
-///
-/// This is the lower-level caller-boxed form accepted by [`Startup::new`] and
-/// [`Startup::scoped`]. Protected composition should use
-/// [`Startup::protected`], whose async closure is boxed by the library and may
-/// return typed output.
+/// Caller-boxed initializer future borrowing its startup scope for [`Startup::new`] and
+/// [`Startup::scoped`]; prefer [`Startup::protected`].
 pub type StartupFuture<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
-/// Inert startup specification. Dropping it abandons the unstarted supervisor
-/// without invoking initialization or asynchronous cleanup.
-///
-/// This executable example initializes a service, handles a real channel request,
-/// then shuts down. Its capacity permit stays owned until the service has joined.
-/// Application-selected budgets and the supervisor are constructed here, rather
-/// than supplied by a hidden caller. See the `finite_command` example for work
-/// that finishes without starting a service.
+/// Inert startup specification; dropping it abandons the unstarted supervisor without
+/// invoking initialization or asynchronous cleanup.
 ///
 /// ```
 /// use batter_core::{
@@ -144,15 +112,9 @@ impl<F> Startup<F> {
         }
     }
 
-    /// Hand off a successfully initialized driver without approving application
-    /// readiness. Registered components may still acknowledge their own startup;
-    /// admission remains [`crate::lifecycle::Readiness::Starting`] until the
-    /// caller consumes the returned
-    /// [`crate::lifecycle::UnapprovedSupervisor`] approval capability.
-    ///
-    /// This is useful for a staged composition root that can run infrastructure
-    /// before its business handler is available. Initialization failure retains
-    /// the same owned cleanup behavior as [`Self::new`].
+    /// Defer readiness approval after initialization until
+    /// [`crate::lifecycle::UnapprovedSupervisor`] is consumed (admission remains
+    /// [`crate::lifecycle::Readiness::Starting`]).
     ///
     /// ```
     /// use batter_core::{
@@ -194,9 +156,8 @@ impl<F> Startup<F> {
         DeferredStartup { startup: self }
     }
 
-    /// Launch owned startup on the current Tokio runtime.
-    /// Captured values must be owned and Send; failures remain concrete E.
-    /// The runtime must outlive initialization, handoff and awaited cleanup.
+    /// Launch owned startup on the current Tokio runtime (`Send` captures, concrete `E`).
+    /// The runtime must outlive initialization, handoff, and awaited cleanup.
     pub fn start<E>(self) -> StartingSupervisor<E>
     where
         F: for<'a> FnOnce(&'a mut StartupScope) -> StartupFuture<'a, E> + Send + 'static,
@@ -206,10 +167,8 @@ impl<F> Startup<F> {
     }
 }
 
-/// An inert startup specification whose successful handoff retains the one-shot
-/// application-readiness decision. Obtain this through
-/// [`Startup::without_readiness_approval`]; that method's example demonstrates
-/// the complete pending-to-running transition.
+/// Inert startup specification retaining the one-shot readiness approval decision.
+/// Obtain via [`Startup::without_readiness_approval`].
 #[must_use = "start the specification or explicitly abandon deferred startup"]
 pub struct DeferredStartup<F> {
     startup: Startup<F>,
@@ -227,19 +186,9 @@ impl<F> DeferredStartup<F> {
 }
 
 impl Startup<()> {
-    /// Construct the canonical protected startup specification from an owned
-    /// async closure.
-    ///
-    /// The initializer receives a [`ProtectedStartupScope`], with no supervisor
-    /// or operation-context accessor. It can set stage metadata, reserve
-    /// finalization before acquisition and lend sealed registration authority
-    /// to supported adapters, borrowing the scope across awaits. The library
-    /// boxes its future. Its `Ok` value is delivered with the running owner by
-    /// [`StartingSupervisor::finish_with_output`], never to observers; a failed
-    /// startup never yields it. `E` stays concrete: use a concrete error type,
-    /// or [`ApplicationError`] when `?` combines unrelated errors. Construction
-    /// is inert; [`ScopedStartup::start`] uses the owned coordinator shared with
-    /// [`Startup::scoped`], including its cleanup, signal and approval policies.
+    /// Construct a protected startup specification from an owned async closure over
+    /// [`ProtectedStartupScope`]. `Ok` output is delivered via
+    /// [`StartingSupervisor::finish_with_output`]; use [`ApplicationError`] for erased errors.
     ///
     /// ```
     /// use batter_core::{
@@ -296,12 +245,8 @@ impl Startup<()> {
         }
     }
 
-    /// Construct a protected startup specification from a caller-boxed
-    /// [`StartupFuture`] closure.
-    ///
-    /// This lower-level form predates [`Self::protected`] and remains for
-    /// existing callers. It has the same protected scope, coordinator and
-    /// policies, but no typed output and requires `Box::pin` at the call site.
+    /// Construct a unit-output protected startup specification from a caller-boxed
+    /// [`StartupFuture`] closure (prefer [`Self::protected`]).
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget,
@@ -369,16 +314,9 @@ impl<F> ScopedStartup<F> {
     }
 
     /// Select library-owned Unix SIGTERM/SIGINT handling for this startup.
-    ///
-    /// Selection is inert. [`Self::start`] validates and reserves `name`, then
-    /// installs both native listeners synchronously before returning its owner.
-    /// Selecting more than once is retained as
-    /// [`InitializationError::SignalPolicyAlreadySelected`] during started
-    /// cleanup; it is never last-wins. Dropping the unstarted specification
-    /// installs nothing. Tokio's process-wide signal disposition is not restored
-    /// when listeners are dropped. Select signals only at an executable root,
-    /// whose `main` installs [`crate::redacting_panic_hook`] as its first
-    /// statement; startup installs no panic hook.
+    /// Listeners install process-wide in [`Self::start`]; selecting twice yields
+    /// [`InitializationError::SignalPolicyAlreadySelected`]. Use only at roots with
+    /// [`crate::redacting_panic_hook`].
     ///
     /// ```no_run
     /// # use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}, operation::OperationContext, startup::Startup};
@@ -399,13 +337,9 @@ impl<F> ScopedStartup<F> {
         self
     }
 
-    /// Launch protected owned startup on the current Tokio runtime.
-    ///
-    /// Application failures are retained as
-    /// [`InitializationError::Application`] without strengthening `E`'s bounds.
-    /// Typed output is delivered by [`StartingSupervisor::finish_with_output`];
-    /// a boxed [`StartupFuture`] initializer has unit output and can use
-    /// [`StartingSupervisor::finish`].
+    /// Launch protected owned startup on the current Tokio runtime, retaining application
+    /// failures as [`InitializationError::Application`]. Retrieve output via
+    /// [`StartingSupervisor::finish_with_output`] (or [`StartingSupervisor::finish`] for `()`).
     pub fn start<E>(
         self,
     ) -> StartingSupervisor<InitializationError<E>, crate::lifecycle::RunningSupervisor, F::Output>
@@ -417,21 +351,17 @@ impl<F> ScopedStartup<F> {
     }
 }
 
-/// A protected startup specification whose successful handoff retains the
-/// one-shot application-readiness decision. Obtain this through
-/// [`ScopedStartup::without_readiness_approval`] and consume the handed-off
-/// [`crate::lifecycle::UnapprovedSupervisor`] after the extra readiness checks.
+/// Protected startup specification that retains the one-shot readiness decision.
+/// Created by [`ScopedStartup::without_readiness_approval`]; approve the returned
+/// [`crate::lifecycle::UnapprovedSupervisor`] after extra checks.
 #[must_use = "start the specification or explicitly abandon deferred startup"]
 pub struct DeferredScopedStartup<F> {
     startup: ScopedStartup<F>,
 }
 
 impl<F> DeferredScopedStartup<F> {
-    /// Select library-owned Unix signals while retaining deferred approval.
-    ///
-    /// As with [`ScopedStartup::with_unix_signals`], select signals only at an
-    /// executable root, whose `main` installs [`crate::redacting_panic_hook`]
-    /// as its first statement.
+    /// Select library-owned Unix signals while retaining deferred readiness approval.
+    /// Use only at an executable root running [`crate::redacting_panic_hook`] first.
     #[must_use = "the returned startup specification contains the selected Unix signal policy"]
     pub fn with_unix_signals(mut self, name: &'static str) -> Self {
         self.startup = self.startup.with_unix_signals(name);
@@ -451,11 +381,8 @@ impl<F> DeferredScopedStartup<F> {
     }
 }
 
-/// Registration-constrained access while an owned initializer runs.
-///
-/// This scope deliberately exposes no supervisor, context, process-start, or
-/// cleanup-extraction operation. Application-owned handles captured before
-/// startup remain application-owned and are not restricted by this view.
+/// Registration-constrained supervisor view passed to an owned initializer.
+/// Exposes no supervisor, context, process-start, or cleanup-extraction operations.
 ///
 /// ```compile_fail,E0599
 /// # fn restricted(scope: &mut batter_core::startup::ProtectedStartupScope) {
@@ -517,12 +444,9 @@ impl StartupScope {
         Ok(())
     }
 
-    /// Configure the unstarted supervisor using its existing native APIs.
-    ///
-    /// Reserve cleanup names and use supported native acquisition methods or
-    /// adapter-owned acquisition. Manual registration is a lower-level handoff.
-    /// Resources or cleanup explicitly extracted/replaced here leave
-    /// this owner's contract. Do not start a replacement driver from this borrow.
+    /// Borrow the unstarted supervisor for configuration and resource registration.
+    /// Resources or cleanup extracted or replaced here leave this owner's contract; do not
+    /// start a replacement driver from this borrow.
     pub fn supervisor(&mut self) -> &mut Supervisor {
         &mut self.supervisor
     }

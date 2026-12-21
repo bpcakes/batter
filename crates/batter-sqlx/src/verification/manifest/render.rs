@@ -4,9 +4,7 @@ use std::fmt::{self, Write};
 /// Invalid context for pure grant-plan rendering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrantRenderError {
-    /// The role is a PostgreSQL special or reserved role target rather than an
-    /// application-owned exact role. Matching is ASCII case-insensitive so a
-    /// quoted case variant cannot bypass this high-level boundary.
+    /// The role is a PostgreSQL special or reserved target (matched ASCII case-insensitively).
     InvalidRoleTarget,
     /// The plan contains a database grant but no database identifier was given.
     MissingDatabaseContext,

@@ -1,20 +1,22 @@
+use crate::support;
+
 use runledger_core::jobs::{
     JobEventType, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
     WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
     JobQueueRecord, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
-    claim_prestart_jobs_for_types, enqueue_workflow_run, get_job_by_id, heartbeat_job,
-    list_job_events, list_workflow_steps,
+    claim_prestart_jobs_for_types, enqueue_workflow_run, heartbeat_job, list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 use sqlx::types::Uuid;
 
-mod support;
-
-use support::{enqueue_test_job as enqueue_shared_test_job, register_test_job_definition};
+use support::{
+    assert_event_types, assert_job_unchanged, enqueue_test_job as enqueue_shared_test_job,
+    load_job, register_test_job_definition,
+};
 
 const JOB_TYPE: &str = "jobs.test.lease_validation";
 const CLAIM_TRANSACTION_RESOURCE: &str = "claim-transaction-resource";
@@ -24,39 +26,11 @@ async fn enqueue_test_job(pool: &DbPool, case_name: &str) -> Uuid {
     enqueue_shared_test_job(pool, JOB_TYPE, None, &payload).await
 }
 
-async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
-    get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists")
-}
-
-async fn assert_job_unchanged(pool: &DbPool, job_id: Uuid, before: &JobQueueRecord) {
-    let after = load_job(pool, job_id).await;
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.attempt, before.attempt);
-    assert_eq!(after.worker_id, before.worker_id);
-    assert_eq!(after.lease_expires_at, before.lease_expires_at);
-    assert_eq!(after.last_heartbeat_at, before.last_heartbeat_at);
-    assert_eq!(after.started_at, before.started_at);
-    assert_eq!(after.updated_at, before.updated_at);
-}
-
 async fn assert_jobs_unchanged(pool: &DbPool, jobs: &[(Uuid, JobQueueRecord)]) {
     for (job_id, before) in jobs {
         assert_job_unchanged(pool, *job_id, before).await;
         assert_event_types(pool, *job_id, &[JobEventType::Enqueued]).await;
     }
-}
-
-async fn assert_event_types(pool: &DbPool, job_id: Uuid, expected: &[JobEventType]) {
-    let actual = list_job_events(pool, None, job_id, 10, None)
-        .await
-        .expect("list job events")
-        .into_iter()
-        .map(|event| event.event_type)
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
 }
 
 fn assert_invalid_lease_duration_error(error: Error) {
@@ -144,6 +118,26 @@ async fn claim_entrypoints_reject_non_positive_lease_duration_without_mutating_p
     assert_jobs_unchanged(&pool, &pending_jobs).await;
 
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn empty_type_filters_validate_the_lease_but_do_not_acquire_a_connection() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+
+    for result in [
+        claim_jobs_for_types(&pool, "worker", 0, 1, &[]).await,
+        claim_prestart_jobs_for_types(&pool, "worker", -1, 1, &[]).await,
+    ] {
+        assert_invalid_lease_duration_error(result.expect_err("invalid lease"));
+    }
+    for result in [
+        claim_jobs_for_types(&pool, "worker", 30, 1, &[]).await,
+        claim_prestart_jobs_for_types(&pool, "worker", 30, 1, &[]).await,
+    ] {
+        assert!(result.expect("no connection needed").is_empty());
+    }
 }
 
 #[tokio::test]

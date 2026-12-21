@@ -1,22 +1,11 @@
 use crate::exchange::{
-    Body, BodyFailure, ConnectFailure, NotDispatched, NotStarted, Response, StartRefusal,
-    UnknownReason,
+    ConnectFailure, IncompleteBody, NotDispatched, NotStarted, PartialResponse, Response,
+    StartRefusal, UnknownReason,
 };
 use std::fmt;
 
-/// The application's answer when a decided exchange asks whether to hand its
-/// request to the connection.
-///
-/// [`PreparedRequest::send_decided`](crate::PreparedRequest::send_decided) asks
-/// only after connection setup succeeded. `Allow` arriving with no stop ready
-/// while the connection is still running hands the request off. If the
-/// exchange has stopped, or its own idle poll has seen the connection end, it
-/// does not; the allow value comes back with the outcome either way (see
-/// `send_decided`). `Refuse` hands nothing off and comes back as
-/// [`DecidedExchange::Refused`]. What the decision checks stays with the
-/// application.
-///
-/// `Debug` shows which verdict it is, never either value.
+/// Application decision returned to `PreparedRequest::send_decided_in` (`operation` feature) or
+/// [`crate::low_level::send_decided`] after connection setup. `Debug` shows only the variant name, never `A` or `R`.
 ///
 /// ```
 /// use batter_outbound_http::Verdict;
@@ -44,28 +33,9 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
     }
 }
 
-/// What a decided exchange established, by where it stopped. Every variant is
-/// local evidence about this attempt, never a statement about what the
-/// provider did.
-///
-/// | Variant | The decision | The request |
-/// | --- | --- | --- |
-/// | `NotAsked` | Never invoked: the exchange stopped before invocation, or setup failed or timed out | Never handed off |
-/// | `Undecided` | Invoked, still pending at cancellation or the exchange deadline, then dropped | Never handed off |
-/// | `Refused` | Returned [`Verdict::Refuse`] | Never handed off |
-/// | `AllowedUnsent` | Returned [`Verdict::Allow`], then the exchange had stopped or the connection had ended | Never handed off |
-/// | `Handed` | Returned [`Verdict::Allow`] | Handed to the connection: [`Handed::Unknown`] or [`Handed::Responded`] |
-///
-/// The enum is exhaustive and must be used, like [`crate::Exchange`]. Every
-/// variant for which [`DecidedExchange::proves_unsent`] holds carries evidence
-/// that only this package constructs and that is not `Clone`: `NotAsked`'s
-/// [`NotStarted`] or [`NotDispatched`], [`Undecided`], [`Refused`] and
-/// [`AllowedUnsent`]. Code that wraps an exchange therefore cannot create
-/// unsent proof from an interruption or from a value of its own, and no
-/// variant can hold evidence of another state. The evidence is not tied to the
-/// exchange that produced it or to the application value beside it: code that
-/// holds a genuine outcome can move its evidence, once, into another outcome
-/// value, as it can with `Exchange`'s `NotStarted` and `NotDispatched`.
+/// Local outcome evidence established by a decided exchange.
+/// Every variant except `Handed` carries un-cloneable, crate-constructed proof that this
+/// attempt wrote no request bytes. `Debug` redacts `A`, `R`, URLs, headers, and bodies.
 ///
 /// ```compile_fail,E0451
 /// use batter_outbound_http::{DecidedExchange, StartRefusal, Undecided};
@@ -130,20 +100,17 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// }
 /// ```
 ///
-/// `Debug` shows the variant and the package's evidence, never `A`, `R`, URLs,
-/// header values or bodies.
-///
 /// ```
 /// use batter_outbound_http::{DecidedExchange, Handed, NotAsked, Response};
 ///
 /// /// What the application's dispatch fence becomes after one decided exchange.
 /// enum Fence { Released, Held, Settled }
 ///
-/// /// This example's provider protocol: a 2xx answer whose body arrived whole
-/// /// carries the receipt. A head without its body is not one, so the fence
-/// /// stays held until the application reconciles.
+/// /// This example's provider protocol: a complete 2xx answer carries the receipt.
+/// /// An accepted head without its full body arrives as `Handed::PartialResponse`, so
+/// /// the fence stays held until the application reconciles.
 /// fn is_receipt(response: &Response) -> bool {
-///     response.status().is_success() && response.body().complete().is_some()
+///     response.status().is_success()
 /// }
 ///
 /// fn settle<A, R>(outcome: &DecidedExchange<A, R>) -> Fence {
@@ -153,9 +120,9 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 ///         | DecidedExchange::Undecided(_)
 ///         | DecidedExchange::Refused(..)
 ///         | DecidedExchange::AllowedUnsent(..) => Fence::Released,
-///         // The provider may have acted, or still may.
-///         DecidedExchange::Handed(_, Handed::Unknown(_)) => Fence::Held,
-///         // What a status and body mean is the application's reading.
+///         // The provider may have acted, or the body was incomplete.
+///         DecidedExchange::Handed(_, Handed::Unknown(_) | Handed::PartialResponse(_)) => Fence::Held,
+///         // Complete response; what status and body mean is the application's reading.
 ///         DecidedExchange::Handed(_, Handed::Responded(response)) => {
 ///             if is_receipt(response) { Fence::Settled } else { Fence::Held }
 ///         }
@@ -174,9 +141,8 @@ pub enum DecidedExchange<A, R> {
     /// The decision was never invoked: the entry budget was too short, or the
     /// exchange stopped before invocation, or connection setup failed or timed out.
     NotAsked(NotAsked),
-    /// The decision was invoked and was still pending when cancellation or the
-    /// exchange deadline arrived. Its future was dropped; nothing was handed
-    /// off. Whatever it did before then is the application's to settle.
+    /// The decision future was still pending at stop/deadline and was dropped without
+    /// handing off the request.
     Undecided(Undecided),
     /// The decision refused with its value. Nothing was handed off.
     Refused(R, Refused),
@@ -189,13 +155,8 @@ pub enum DecidedExchange<A, R> {
 }
 
 impl<A, R> DecidedExchange<A, R> {
-    /// `true` for every variant except [`DecidedExchange::Handed`]: the
-    /// outcomes in which this attempt never handed its request to a
-    /// connection, so it wrote no request bytes.
-    ///
-    /// Like [`crate::Exchange::proves_unsent`], it says nothing about earlier
-    /// attempts or other requests in the same operation, nor about what the
-    /// decision itself did.
+    /// `true` for every variant except [`DecidedExchange::Handed`], proving this attempt
+    /// wrote no request bytes (without implying anything about other attempts or decisions).
     pub fn proves_unsent(&self) -> bool {
         !matches!(self, Self::Handed(..))
     }
@@ -227,13 +188,13 @@ impl<A, R> DecidedExchange<A, R> {
                 UnknownReason::Cancelled => "handed.unknown.cancelled",
                 UnknownReason::Transport => "handed.unknown.transport",
             },
-            Self::Handed(_, Handed::Responded(response)) => match response.body {
-                Body::Complete(_) => "handed.responded",
-                Body::TooLarge => "handed.responded.body_too_large",
-                Body::Failed(BodyFailure::Deadline) => "handed.responded.body_deadline",
-                Body::Failed(BodyFailure::Cancelled) => "handed.responded.body_cancelled",
-                Body::Failed(BodyFailure::Transport) => "handed.responded.body_transport",
+            Self::Handed(_, Handed::PartialResponse(partial)) => match partial.failure {
+                IncompleteBody::TooLarge => "handed.partial_response.too_large",
+                IncompleteBody::Deadline => "handed.partial_response.deadline",
+                IncompleteBody::Cancelled => "handed.partial_response.cancelled",
+                IncompleteBody::Transport => "handed.partial_response.transport",
             },
+            Self::Handed(_, Handed::Responded(_)) => "handed.responded",
         }
     }
 }
@@ -272,9 +233,8 @@ impl fmt::Debug for Elided {
     }
 }
 
-/// Unsent evidence from before the decision was asked: the opaque values that
-/// [`crate::Exchange::NotStarted`] and [`crate::Exchange::NotDispatched`]
-/// carry for the plain send.
+/// Opaque unsent evidence from before the decision was asked, wrapping
+/// [`crate::Exchange::NotStarted`] or [`crate::Exchange::NotDispatched`].
 ///
 /// ```
 /// use batter_outbound_http::{DecidedExchange, NotAsked, StartRefusal};
@@ -296,10 +256,8 @@ pub enum NotAsked {
     NotDispatched(NotDispatched),
 }
 
-/// Evidence that the decision was invoked and was still pending when the
-/// exchange stopped, so its future was dropped and nothing was handed off.
-///
-/// Only this package constructs it, and it is not `Clone`.
+/// Un-cloneable evidence that the decision was still pending when the exchange stopped
+/// and was dropped without handoff.
 ///
 /// ```
 /// use batter_outbound_http::{DecidedExchange, StartRefusal};
@@ -320,22 +278,15 @@ impl Undecided {
         Self { reason }
     }
 
-    /// What stopped the exchange while the decision was pending:
-    /// [`StartRefusal::Cancelled`], or [`StartRefusal::DeadlineTooClose`] when
-    /// the exchange deadline passed.
+    /// Why the exchange stopped while the decision was pending: [`StartRefusal::Cancelled`] or
+    /// [`StartRefusal::DeadlineTooClose`].
     pub fn reason(&self) -> StartRefusal {
         self.reason
     }
 }
 
-/// Evidence that a decision this package asked refused, so nothing was handed
-/// off. The refusal value is the application's, the first field of
-/// [`DecidedExchange::Refused`]; this second field is the part no caller can
-/// construct. Like the other evidence, it is not tied to its exchange or to
-/// the value beside it; see [`DecidedExchange`].
-///
-/// Only this package constructs it, and it is not `Clone`. `Debug` shows only
-/// its name.
+/// Un-cloneable, crate-constructed evidence that the decision refused handoff for
+/// [`DecidedExchange::Refused`]. `Debug` shows only the type name.
 ///
 /// ```
 /// use batter_outbound_http::DecidedExchange;
@@ -369,11 +320,8 @@ impl fmt::Debug for Refused {
     }
 }
 
-/// Evidence that the decision allowed the request and the exchange still did
-/// not hand it off: a synchronous check after the verdict found the exchange
-/// stopped or the connection ended.
-///
-/// Only this package constructs it, and it is not `Clone`.
+/// Un-cloneable, crate-constructed evidence that the decision allowed the request but
+/// stop or connection end prevented handoff.
 ///
 /// ```
 /// use batter_outbound_http::{DecidedExchange, UnsentReason};
@@ -400,11 +348,8 @@ impl AllowedUnsent {
     }
 }
 
-/// Why an allowed request was not handed off: what the exchange observed when
-/// the verdict arrived, not which event happened first. Cancellation outranks
-/// the deadline, and either outranks an ended connection, so a connection that
-/// ended before the deadline passed still yields `DeadlineTooClose` once both
-/// hold.
+/// Why an allowed request was not handed off: cancellation outranks deadline, and both
+/// outrank an ended connection.
 ///
 /// ```
 /// use batter_outbound_http::UnsentReason;
@@ -428,39 +373,45 @@ pub enum UnsentReason {
     /// The operation context had been cancelled when the verdict arrived
     /// (`operation` feature).
     Cancelled,
-    /// The exchange had seen the connection end before the verdict: its own
-    /// idle poll of the connection had returned the peer's close, bytes the
-    /// peer sent before any request, or a connection failure, such as a failed
-    /// read or flush.
+    /// Idle connection polling observed peer close, unexpected pre-request bytes, or an
+    /// I/O failure before handoff.
     ConnectionEnded,
 }
 
 /// What followed the handoff of an allowed request: the same evidence as
-/// [`crate::Exchange::Unknown`] and [`crate::Exchange::Responded`].
+/// [`crate::Exchange::Unknown`], [`crate::Exchange::PartialResponse`], and
+/// [`crate::Exchange::Responded`].
 ///
 /// ```
-/// use batter_outbound_http::{Body, Handed, UnknownReason};
+/// use batter_outbound_http::{Handed, UnknownReason};
 ///
 /// fn record(handed: &Handed) -> &'static str {
 ///     match handed {
 ///         Handed::Unknown(UnknownReason::Transport) => "transport failed after handoff",
 ///         Handed::Unknown(_) => "stopped after handoff",
-///         Handed::Responded(response) => match response.body() {
-///             Body::Complete(_) => "response",
-///             Body::TooLarge | Body::Failed(_) => "status without a complete body",
-///         },
+///         Handed::PartialResponse(_) => "status without a complete body",
+///         Handed::Responded(_) => "response",
 ///     }
 /// }
 /// assert_eq!(record(&Handed::Unknown(UnknownReason::Deadline)), "stopped after handoff");
 /// ```
+/// ```compile_fail,E0308
+/// use batter_outbound_http::{Handed, PartialResponse};
+///
+/// fn cannot_treat_partial_as_handed_responded(partial: PartialResponse) -> Handed {
+///     Handed::Responded(partial)
+/// }
+/// ```
 #[derive(Debug)]
 pub enum Handed {
-    /// The request may have reached the peer, and no response head that the
-    /// HTTP client accepted arrived. It may also still reach the peer after
-    /// this outcome is returned.
+    /// The request may have reached the peer (or still arrive later), and no accepted response
+    /// head arrived.
     Unknown(UnknownReason),
-    /// A response head arrived. Its status may come from an intermediary, and
-    /// it is kept even when the body then fails.
+    /// A response head arrived, but reading the body stopped early or exceeded
+    /// [`crate::ResponseLimit`].
+    PartialResponse(PartialResponse),
+    /// A complete response head and body arrived within [`crate::ResponseLimit`]
+    /// (close-delimited bodies cannot detect truncation).
     Responded(Response),
 }
 

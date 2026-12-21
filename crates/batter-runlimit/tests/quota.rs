@@ -1,6 +1,8 @@
 //! Native quota admission runs before work and consumes nothing until polled.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+#[path = "quota/storage_capacity.rs"]
+mod storage_capacity;
 mod support;
 use batter_core::operation::{Interruption, OperationError};
 use batter_runlimit::quota::{Admission, Checks, InterruptedCheck, Quota, RunResult};
@@ -54,7 +56,7 @@ async fn native_quota_runs_once_and_rejects_before_work_factory() {
     };
     assert_eq!(index, 0);
     assert_eq!(batch_size.get(), 1);
-    assert!(matches!(denial, Denial::QuotaExceeded(_)));
+    assert_eq!(denial.capacity().get(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -81,19 +83,13 @@ async fn storage_denial_retains_exact_retry_delay_without_running_work() {
             async { Ok::<_, Infallible>(()) }
         })
         .await;
-    let RunResult::Rejected {
+    let RunResult::StorageCapacity {
         index: 0,
         batch_size,
-        denial,
+        retry_after: Some(retry_after),
     } = result
     else {
-        panic!("expected a storage denial");
-    };
-    let Denial::StorageCapacity {
-        retry_after: Some(retry_after),
-    } = denial
-    else {
-        panic!("expected a typed storage retry delay");
+        panic!("expected a storage capacity denial with retry delay");
     };
     assert_eq!(retry_after.duration(), delay);
     assert_eq!(retry_after.seconds(), 3);
@@ -520,6 +516,10 @@ fn native_postgres_certainty_bridge_is_lossless() {
     use batter_runlimit::ConsumptionError;
     use runlimit_postgres::{BatchCheckError, CheckError, CheckPhase};
     let cases = [
+        (
+            CheckError::Overloaded.into(),
+            ConsumptionStatus::NotConsumed,
+        ),
         (
             BatchCheckError::InvalidBatch(runlimit_core::BatchError::BatchTooLarge {
                 actual: 2,

@@ -1,7 +1,4 @@
-//! Every public future is `Send` for `Send` inputs, as `tokio::spawn` and Axum
-//! handlers require. The closures are only type-checked, never called, so a
-//! regression fails to compile. Bulkhead blocking runs are pinned in
-//! `admission/blocking_outcomes.rs`.
+//! Compile-time assertions that every public future is `Send` for `Send` inputs.
 use batter_core as bulkhead_foundation;
 #[path = "support/bulkhead.rs"]
 mod bulkhead_testing;

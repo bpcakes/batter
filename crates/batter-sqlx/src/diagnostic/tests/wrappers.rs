@@ -138,6 +138,16 @@ fn managed_and_verification_errors_implement_redacted_diagnostic() {
         "policy error"
     );
     assert_eq!(
+        PolicyError::AuthorityInputs {
+            limit: 20_000,
+            count: 20_001,
+        }
+        .diagnostic_cause()
+        .code,
+        "sqlx.verification_policy_authority_inputs",
+        "authority input error"
+    );
+    assert_eq!(
         PlanError::ConflictingLedger.diagnostic_cause().code,
         "sqlx.verification_plan_conflicting_ledger",
         "plan error"

@@ -1,31 +1,8 @@
-//! Durable outcome-aware attempts. Exactly one verification lease may be active
-//! per policy/subject; crashed or abandoned attempts advance failure state.
-//! Standalone calls own bounded transactions. Host transactions use the explicit
-//! [`low_level`] seam and must publish results only after acknowledged commit.
-//!
-//! Admission decodes the locked row once into `runlimit_core`'s `AttemptState`
-//! and evaluates it with that type's `admit`, the transition the memory backend
-//! also calls. Completion has to lock the row, sample the clock and check its
-//! fence in one statement, so that statement applies the live-lease case of
-//! `AttemptState::complete` in SQL and looks its delay up in the bound
-//! `AttemptPolicy::delay_schedule`. Neither path restates expiry, the quiet
-//! period or the backoff formula. A [`PgAttemptClaim`] is this backend's one
-//! extension of that transition: it validated the lease while taking the row
-//! lock, which hides the row from admission until its transaction ends, so its
-//! completion applies even after the lease deadline.
-//!
-//! Every evaluation samples the server clock. A `Busy` or `Backoff` denial
-//! rolls back and a stale completion matches no row, so neither changes the
-//! subject's row; a `StorageCapacity` denial has no row for the subject and
-//! commits only the bounded cleanup of expired rows. Of the two choices
-//! `AttemptState` gives a backend for a regressing clock, this one re-evaluates
-//! the stored row at the earlier instant: after a backwards step behind a
-//! lease deadline, a lease already reported expired is live again until that
-//! deadline, for admission and for its own receipt. Earlier releases behave
-//! the same; `batter-ctk7.22` tracks evaluating against an instant that never
-//! decreases.
+//! Durable outcome-aware attempts with one active verification lease per policy and subject.
+//! Standalone calls own bounded transactions; host transactions use [`low_level`] and must
+//! publish results only after acknowledged commit.
 use crate::{
-    CheckError, CheckPhase, MigrateError, PostgresConfig, PostgresSchema,
+    CheckError, CheckPhase, MigrateError,
     base::{BundledHistory, PgLimiterBase},
     protocol::{ATTEMPT_LOCK_NAMESPACE, capacity_shard, shard_admits_new_row},
     statements::attempts as sql,
@@ -40,30 +17,20 @@ use runlimit_core::{
         AttemptState, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
     },
 };
-use sqlx::{PgPool, Row, migrate::Migrator, postgres::PgRow};
-use std::{fmt, sync::Arc, time::Duration};
+use sqlx::{Row, migrate::Migrator, postgres::PgRow};
+use std::time::Duration;
 
 mod row;
 
-/// Isolated migration history; install only when opting into attempt policies.
-///
-/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Isolated migration history for attempt policies. Set `search_path` to the target
+/// [`crate::PostgresSchema`] followed by `pg_temp` before running the migrator.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations");
-/// SQL suitable for a new forward-only application-owned migration.
-///
-/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Forward-only SQL for application-owned migrations. Set `search_path` to the target
+/// [`crate::PostgresSchema`] followed by `pg_temp` before executing it.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
 const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
@@ -75,11 +42,8 @@ pub struct PgAttemptReceipt {
     subject: [u8; 32],
     token: String,
 }
-/// A live receipt fenced to the exact PostgreSQL transaction that locked it.
-/// Completion may outlive its admission lease while the transaction retains
-/// the row lock. Claiming transactionally rotates its private token, so rolling
-/// back a containing savepoint invalidates the escaped claim even when the
-/// outer transaction ID stays the same. The original reservation then expires.
+/// Live receipt fenced to the PostgreSQL transaction holding its row lock.
+/// Completion may outlive the lease while locked; savepoint rollback invalidates the claim.
 pub struct PgAttemptClaim {
     receipt: PgAttemptReceipt,
     transaction_id: String,
@@ -104,86 +68,43 @@ impl std::fmt::Debug for PgAttemptReceipt {
 }
 
 /// Replica-safe attempt limiter with bounded acquisition and transaction budgets.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
+/// use sqlx::postgres::PgPoolOptions;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
+/// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
+///
+/// let schema = PostgresSchema::new("public")?;
+/// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
+///
+/// assert_eq!(limiter.config(), config);
+/// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct PostgresAttemptLimiter {
     base: PgLimiterBase<dyn AttemptObserver>,
 }
-impl fmt::Debug for PostgresAttemptLimiter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.base.fmt_debug("PostgresAttemptLimiter", formatter)
-    }
-}
+
+crate::base::impl_limiter!(PostgresAttemptLimiter, AttemptObserver);
+
 impl PostgresAttemptLimiter {
-    /// Creates a limiter over the tables in `schema`; install its isolated
-    /// migration before serving requests. Every operation the limiter owns
-    /// runs under a `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresAttemptLimiter::new(pool)` became `PostgresAttemptLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
-    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
-        Self {
-            base: PgLimiterBase::new(pool, schema),
-        }
-    }
-    /// Sets timeouts and the operational per-shard row bound.
-    #[must_use]
-    pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.base.set_config(config);
-        self
-    }
-    /// Installs a panic-isolated lifecycle observer.
-    #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
-        self.base.set_observer(observer);
-        self
-    }
-    /// Pool that transaction-owning application adapters must use for completion.
-    pub const fn pool(&self) -> &PgPool {
-        self.base.pool()
-    }
-    /// Returns the runtime configuration.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    ///
-    /// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
-    /// use sqlx::postgres::PgPoolOptions;
-    ///
-    /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// // A lazy pool opens no connection until the limiter is used.
-    /// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
-    /// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
-    ///
-    /// let schema = PostgresSchema::new("public")?;
-    /// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
-    ///
-    /// assert_eq!(limiter.config(), config);
-    /// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub const fn config(&self) -> PostgresConfig {
-        self.base.config()
-    }
-    /// Installs attempt tables. Shared application migrators must also ignore
-    /// missing migrations, or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
-    ///
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
-    /// connection pinned to it, which is always closed afterwards, so neither
-    /// the pinned path nor a migration advisory lock reaches the pool.
+    /// Installs attempt tables on a connection pinned to [`crate::PostgresSchema`] and closes it.
+    /// Shared application migrators must ignore missing versions. Strict migrators can
+    /// vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
     ///
     /// # Errors
-    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, and [`MigrateError::Migration`] for database or migration
-    /// errors.
     ///
-    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
-    /// that error is now [`MigrateError::Migration`].
+    /// Returns [`MigrateError`] if schema validation or migration execution fails.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Attempts).await
     }
@@ -192,30 +113,30 @@ impl PostgresAttemptLimiter {
             observe_attempt_safely(observer, event);
         }
     }
-    /// Admits one bounded verification lease, using database time after locks.
-    /// An unpolled future performs no work. Dropping a receipt leaves its lease
-    /// to expire as a failure; it never refunds or resets the subject.
-    /// A capacity denial may still commit cleanup of at most 16 already-expired
-    /// rows, allowing repeated calls to converge after an operational cap is
-    /// lowered. It creates no reservation or failure transition. That denial
-    /// remains authoritative even when cleanup's commit acknowledgement is lost;
-    /// the uncertain connection is retired and a later call can repeat cleanup.
+    /// Admits one bounded verification lease using database time; dropping a receipt leaves
+    /// it to expire as a failure. Never automatically retry an uncertain [`CheckError`] commit.
     ///
     /// # Errors
+    /// [`CheckError::Overloaded`] occurs before pool acquisition and creates no reservation.
     /// [`CheckError`] distinguishes no committed effect from uncertain commit.
     /// Never automatically retry an uncertain admission.
     pub async fn admit(
         &self,
         subject: AttemptSubject<'_>,
     ) -> Result<AttemptAdmission<PgAttemptReceipt>, CheckError> {
-        let mut connection = self.base.check_connection().await?;
-        let result = admit_transaction(
-            &mut connection,
-            subject,
-            self.base.config().maximum_rows_per_shard(),
-        )
-        .await;
-        let result = connection.finish(result);
+        let result = self
+            .base
+            .run_admission(|| async {
+                let mut connection = self.base.check_connection().await?;
+                let result = admit_transaction(
+                    &mut connection,
+                    subject,
+                    self.base.config().maximum_rows_per_shard(),
+                )
+                .await;
+                connection.finish(result)
+            })
+            .await;
         match &result {
             Ok(AttemptAdmission::Admitted(_)) => self.observe(AttemptObservation::Admitted),
             Ok(AttemptAdmission::Denied(denial)) => {
@@ -230,12 +151,12 @@ impl PostgresAttemptLimiter {
         }
         result
     }
-    /// Completes a receipt in an owned transaction, returning acknowledged state.
-    /// The distinct result from [`low_level::complete_in`] remains staged.
-    /// A stale receipt never resets newer failure state.
+    /// Completes a receipt in an owned transaction; stale receipts never reset newer failure
+    /// state. Errors distinguish pre-commit failures from uncertain commits.
     ///
     /// # Errors
-    /// Returns bounded database failures, explicitly distinguishing uncertain commit.
+    ///
+    /// Returns an error on database, deadline, or uncertain commit failures.
     pub async fn complete(
         &self,
         receipt: PgAttemptReceipt,
@@ -272,6 +193,13 @@ impl PostgresAttemptLimiter {
     }
 }
 
+fn admission_decode_error(error: sqlx::Error) -> ConnectionOutcome<CheckError> {
+    ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
+        "decode attempt admission response",
+        error,
+    ))
+}
+
 async fn admit_transaction(
     connection: &mut BoundedConnection<Check>,
     subject: AttemptSubject<'_>,
@@ -303,19 +231,13 @@ async fn admit_transaction(
         )
         .await?;
     let time = tx.fetch_one(PHASE, sql::SAMPLE_TIME_SQL.query()).await?;
-    let decode = |error| {
-        ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
-            "decode attempt admission response",
-            error,
-        ))
-    };
     let invariant = |detail| ConnectionOutcome::Reusable(CheckError::storage_invariant(detail));
-    let now_ms: i64 = time.try_get("now_ms").map_err(decode)?;
+    let now_ms: i64 = time.try_get("now_ms").map_err(admission_decode_error)?;
     let now = row::instant(now_ms);
     let stored = match rows.first() {
         Some(row) => Some(
             StoredAttempt::read(row)
-                .map_err(decode)?
+                .map_err(admission_decode_error)?
                 .state()
                 .map_err(invariant)?,
         ),
@@ -364,7 +286,9 @@ async fn admit_transaction(
             .await?
         }
     };
-    let token = token_row.try_get("lease_token").map_err(decode)?;
+    let token = token_row
+        .try_get("lease_token")
+        .map_err(admission_decode_error)?;
     tx.commit().await?;
     Ok(ConnectionOutcome::Reusable(AttemptAdmission::Admitted(
         PgAttemptReceipt {
@@ -379,19 +303,15 @@ async fn free_slot(
     shard: i16,
     maximum: u32,
 ) -> Result<Option<i32>, ConnectionOutcome<CheckError>> {
-    let decode = |error| {
-        ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
-            "decode attempt admission response",
-            error,
-        ))
-    };
     // A lower runtime bound counts every retained row, including slots
     // allocated by replicas using a higher bound. A hole in the new slot
     // interval is not proof that total shard occupancy is below the cap.
     let occupancy = tx
         .fetch_one(PHASE, sql::OCCUPANCY_SQL.query().bind(shard))
         .await?;
-    let row_count: i64 = occupancy.try_get("row_count").map_err(decode)?;
+    let row_count: i64 = occupancy
+        .try_get("row_count")
+        .map_err(admission_decode_error)?;
     let row_count = u64::try_from(row_count).map_err(|_| {
         ConnectionOutcome::Reusable(CheckError::storage_invariant(
             "attempt shard occupancy is negative",
@@ -409,7 +329,8 @@ async fn free_slot(
                 .bind(i64::from(maximum)),
         )
         .await?;
-    slot.try_get::<Option<i32>, _>("slot").map_err(decode)
+    slot.try_get::<Option<i32>, _>("slot")
+        .map_err(admission_decode_error)
 }
 
 async fn finish_denial(

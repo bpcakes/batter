@@ -1,7 +1,4 @@
-//! A finite PostgreSQL query whose native pool close is published before use.
-//! The database is externally provisioned and selected only by `DATABASE_URL`.
-//! The executable root owns SIGINT and SIGTERM: either cancels the query, and
-//! the registered pool close still runs under its own cleanup budget.
+//! Finite PostgreSQL query example using `DATABASE_URL` with signal-safe pool cleanup.
 
 use batter::sqlx::{PgSessionProfile, PgSessionTimeouts, SqlxFailure, pool_in, probe};
 use batter::{

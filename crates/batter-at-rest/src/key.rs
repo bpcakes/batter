@@ -4,31 +4,20 @@ use zeroize::Zeroizing;
 
 use crate::{Error, MAX_KEY_ID_BYTES, SECRET_KEY_BYTES};
 
-/// Explicit format-version policy for a [`Keyring`].
-///
-/// Only the three valid rollout states are representable; sealing version 2
-/// while refusing to open version 2 cannot be constructed.
+/// Explicit format-version rollout policy for a [`Keyring`].
+/// Only the three valid rollout states are representable (sealing v2 while refusing v2 reads is unrepresentable).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FormatPolicy {
-    /// Recommended policy for new stores: seal version 2, open and rewrap
-    /// version 2 only, and reject version 1 with [`Error::LegacyFormatDisabled`].
+    /// Seal, open, and rewrap v2 only; reject v1 with [`Error::LegacyFormatDisabled`].
     V2Only,
-    /// Rollout Phase 1 (readers before writers): open version 1 and version 2
-    /// (accepting headers up to [`crate::MAX_ENVELOPE_BYTES`]), continue sealing
-    /// version 1 until all readers support version 2, and preserve each
-    /// envelope's own version on rewrap (`v1 -> v1`, `v2 -> v2`).
+    /// Rollout Phase 1: open v1 and v2, seal v1, and preserve each envelope's version on rewrap.
     MigrateReadV2SealV1,
-    /// Rollout Phase 2 (writer cutover and backfill): open version 1 and
-    /// version 2, seal version 2, rewrap version 2 envelopes, and reject
-    /// version-1 rewraps with [`Error::LegacyFormatRequiresReseal`] so legacy
-    /// records are upgraded via open-and-reseal.
+    /// Rollout Phase 2: open v1 and v2, seal and rewrap v2, reject v1 rewrap with [`Error::LegacyFormatRequiresReseal`].
     MigrateReadV1SealV2,
 }
 
-/// An opaque, validated 32-byte master key.
-///
-/// The owned bytes are zeroized on drop. This cannot erase copies retained by
-/// the caller before construction.
+/// An opaque, validated 32-byte master key whose owned bytes are zeroized on drop.
+/// Does not erase copies retained by the caller before construction.
 pub struct SecretKey {
     bytes: Zeroizing<[u8; SECRET_KEY_BYTES]>,
 }
@@ -108,12 +97,8 @@ impl TryFrom<&str> for KeyId {
     }
 }
 
-/// An immutable collection of wrapping master keys with one current key and
-/// an explicit [`FormatPolicy`].
-///
-/// Cloning a keyring shares the same secret allocations rather than copying
-/// key bytes. Construction consumes an entry sequence so duplicate IDs can be
-/// rejected before a map would silently overwrite them.
+/// An immutable collection of wrapping master keys with one current key and [`FormatPolicy`].
+/// Clones share secret allocations; construction rejects duplicate key IDs.
 #[derive(Clone)]
 pub struct Keyring {
     pub(crate) current_id: KeyId,
@@ -122,15 +107,8 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    /// Builds a keyring with an explicit [`FormatPolicy`] and proves that the
-    /// current ID is present and unique.
-    ///
-    /// Migration: `Keyring::new` now requires an explicit [`FormatPolicy`]
-    /// parameter so existing consumers cannot silently cut over to
-    /// [`FormatPolicy::V2Only`]. Pass [`FormatPolicy::V2Only`] for new stores,
-    /// [`FormatPolicy::MigrateReadV2SealV1`] during Phase 1 (readers first),
-    /// and [`FormatPolicy::MigrateReadV1SealV2`] during Phase 2 (cutover and
-    /// reseal).
+    /// Builds a keyring with an explicit [`FormatPolicy`], verifying `current_id` is present and unique.
+    /// Migration: now requires `policy` (`V2Only` for new stores, or `MigrateReadV2SealV1` -> `MigrateReadV1SealV2` -> `V2Only`).
     pub fn new<I>(current_id: KeyId, entries: I, policy: FormatPolicy) -> Result<Self, Error>
     where
         I: IntoIterator<Item = (KeyId, SecretKey)>,
@@ -177,8 +155,7 @@ impl Keyring {
         }
     }
 
-    /// Returns a test keyring with the historical key `key_id` removed if
-    /// present, preserving the active [`FormatPolicy`].
+    /// Returns a test keyring with historical key `key_id` removed while preserving [`FormatPolicy`].
     ///
     /// # Panics
     ///

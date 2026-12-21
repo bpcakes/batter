@@ -7,26 +7,21 @@ use super::errors::{
     job_replay_idempotency_conflict_error, job_replay_missing_existing_error,
     validate_job_replay_request, workflow_requeue_not_supported_error,
 };
-use super::queue::advance::JOB_QUEUE_COLUMNS_SQL;
+use super::queue::candidate::{CandidateRead, REPLAY};
 use super::queue::enqueue_replayed_job_with_outcome_tx;
 use super::queue::events::EnqueuedEventPayload;
 use super::row_decode::parse_job_status;
 use super::rows::JobQueueRow;
 use super::transaction_isolation::{
-    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
+    ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_executor,
     finish_owned_transaction,
 };
 use super::types::{
     JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome, JobQueueRecord, JobScope,
 };
 
-/// An idempotent request to execute a successful direct job again as a fresh
-/// logical job.
-///
-/// This operation does not mutate the source row. Replay creates a new job ID
-/// and copies only the source payload and effective execution settings;
-/// progress, checkpoint, output, terminal timestamps, workflow ownership, and
-/// the original idempotency key are never copied.
+/// Idempotent request to replay a succeeded direct job as a new logical job ID.
+/// Copies only payload and settings; never mutates the source row or copies prior state.
 #[derive(Debug, Clone)]
 pub struct CompareAndReplaySucceededJob<'a> {
     pub scope: JobScope,
@@ -147,84 +142,33 @@ async fn load_or_classify_existing_replay_tx(
     existing_replay_outcome(request, existing).map(Some)
 }
 
-fn replay_candidate_from_row(row: ReplayCandidateRow) -> Result<ReplayCandidate> {
-    let job = row.job.into_record()?;
-    Ok(ReplayCandidate {
-        job,
-        workflow_managed: row.workflow_managed,
-        execution_resource_key: row.execution_resource_key,
+async fn read_replay_source_tx(
+    tx: &mut DbTx<'_>,
+    request: &CompareAndReplaySucceededJob<'_>,
+    read: CandidateRead,
+) -> Result<Option<ReplayCandidate>> {
+    let query = sqlx::query_as::<_, ReplayCandidateRow>(REPLAY.sql(read))
+        .bind(request.source_job_id)
+        .bind(request.scope.organization_id());
+    let (query, context) = match read {
+        CandidateRead::LockEligible => (
+            query.bind(request.expected_run_number),
+            "lock successful job replay source",
+        ),
+        CandidateRead::Classify => (query, "read successful job replay mismatch"),
+    };
+    let row = query
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| Error::from_query_sqlx_with_context(context, error))?;
+    row.map(|row| {
+        Ok(ReplayCandidate {
+            job: row.job.into_record()?,
+            workflow_managed: row.workflow_managed,
+            execution_resource_key: row.execution_resource_key,
+        })
     })
-}
-
-async fn lock_eligible_replay_source_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndReplaySucceededJob<'_>,
-) -> Result<Option<ReplayCandidate>> {
-    // Replay does not change the source's key, so NO KEY UPDATE composes with
-    // the replay-lineage foreign-key insert.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            execution_resource_key
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid
-           AND status = 'SUCCEEDED'
-           AND run_number = $3::int4
-           AND NOT EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-           )
-         FOR NO KEY UPDATE"
-    );
-    let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.source_job_id)
-        .bind(request.scope.organization_id())
-        .bind(request.expected_run_number)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("lock successful job replay source", error)
-        })?;
-
-    row.map(replay_candidate_from_row).transpose()
-}
-
-async fn load_replay_source_for_classification_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndReplaySucceededJob<'_>,
-) -> Result<Option<ReplayCandidate>> {
-    // A rejected or stale observation is read without retaining a row lock in
-    // the caller transaction.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            execution_resource_key
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid"
-    );
-    let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.source_job_id)
-        .bind(request.scope.organization_id())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("read successful job replay mismatch", error)
-        })?;
-
-    row.map(replay_candidate_from_row).transpose()
+    .transpose()
 }
 
 async fn lock_replay_source_tx(
@@ -232,12 +176,15 @@ async fn lock_replay_source_tx(
     request: &CompareAndReplaySucceededJob<'_>,
 ) -> Result<std::result::Result<ReplayCandidate, CompareAndReplaySucceededJobOutcome>> {
     loop {
-        if let Some(candidate) = lock_eligible_replay_source_tx(tx, request).await? {
+        if let Some(candidate) =
+            read_replay_source_tx(tx, request, CandidateRead::LockEligible).await?
+        {
             debug_assert!(!candidate.workflow_managed);
             return Ok(Ok(candidate));
         }
 
-        let Some(actual) = load_replay_source_for_classification_tx(tx, request).await? else {
+        let Some(actual) = read_replay_source_tx(tx, request, CandidateRead::Classify).await?
+        else {
             return Ok(Err(CompareAndReplaySucceededJobOutcome::NotFound));
         };
         if actual.job.status == JobStatus::Succeeded
@@ -261,19 +208,15 @@ async fn lock_replay_source_tx(
     }
 }
 
-/// Creates a fresh direct job from an exactly scoped successful source.
-///
-/// The caller transaction must use `READ COMMITTED`. This function neither
-/// commits nor rolls back. Idempotent retries with the same source run,
-/// `replay_request_key`, and reason return the existing replay job. Reusing a
-/// replay key with a different reason returns
+/// Replays a scoped succeeded job into a new direct job within a `READ COMMITTED` transaction.
+/// Same-reason retries return the existing replay; a new reason returns
 /// `job.replay_idempotency_conflict`.
 pub async fn compare_and_replay_succeeded_job_tx(
     tx: &mut DbTx<'_>,
     request: CompareAndReplaySucceededJob<'_>,
 ) -> Result<CompareAndReplaySucceededJobOutcome> {
     validate_job_replay_request(request.replay_request_key, request.reason)?;
-    let mut read_committed_tx = ensure_read_committed_tx(
+    let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "successful job compare-and-replay",
         "job.compare_and_replay_unsupported_isolation",
@@ -355,11 +298,8 @@ async fn compare_and_replay_succeeded_job_read_committed_tx(
     })
 }
 
-/// Pool-owning convenience wrapper for [`compare_and_replay_succeeded_job_tx`].
-///
-/// Request identity is validated before this function acquires a connection or
-/// begins a transaction. The caller-owned transaction API independently runs
-/// the same validator so neither entry point can bypass the contract.
+/// Pool-owning wrapper for [`compare_and_replay_succeeded_job_tx`].
+/// Validates request identity before acquiring a connection or starting a transaction.
 pub async fn compare_and_replay_succeeded_job(
     pool: &DbPool,
     request: CompareAndReplaySucceededJob<'_>,

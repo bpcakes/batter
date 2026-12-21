@@ -1,7 +1,5 @@
 statements! {
-    /// Sets the transaction's statement and lock timeouts, checks the
-    /// limiter's schema and, when it passes, pins the transaction's
-    /// `search_path` to it.
+    /// Sets transaction timeouts, validates the limiter schema, and pins `search_path` to it.
     OPEN_TRANSACTION_SQL = r"
 WITH checked (schema_missing, has_usage, public_can_create) AS MATERIALIZED (
     SELECT
@@ -44,8 +42,7 @@ SELECT
 FROM checked
 ";
 
-    /// Refreshes the transaction's statement and lock timeouts before each
-    /// later statement and the commit.
+    // Multi-statement operations need fresh budgets before each phase.
     SET_LOCAL_TIMEOUTS_SQL = r"
 SELECT
     pg_catalog.set_config('statement_timeout', $1, true),

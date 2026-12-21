@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobType;
 
 use super::super::super::errors::validate_pagination;
@@ -9,6 +10,32 @@ use super::super::super::types::{
     JobDefinitionListFilter, JobDefinitionRecord, JobDefinitionUpdate, JobDefinitionUpsert,
 };
 use crate::{DbPool, DbTx, Error, Result};
+
+struct JobDefinitionRow {
+    job_type: String,
+    version: i32,
+    max_attempts: i32,
+    default_timeout_seconds: i32,
+    default_priority: i32,
+    is_enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl JobDefinitionRow {
+    fn into_record(self) -> Result<JobDefinitionRecord> {
+        Ok(JobDefinitionRecord {
+            job_type: parse_job_type_name(self.job_type)?,
+            version: self.version,
+            max_attempts: self.max_attempts,
+            default_timeout_seconds: self.default_timeout_seconds,
+            default_priority: self.default_priority,
+            is_enabled: self.is_enabled,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
 
 /// Creates or updates a job definition inside an existing transaction.
 ///
@@ -25,98 +52,31 @@ pub async fn upsert_job_definition_tx(
             .await?;
     }
 
-    apply_job_definition_upsert_tx(tx, payload).await
-}
-
-pub(super) async fn apply_job_definition_upsert_tx(
-    tx: &mut DbTx<'_>,
-    payload: &JobDefinitionUpsert<'_>,
-) -> Result<()> {
-    sqlx::query!(
-        "INSERT INTO job_definitions (
-            job_type,
-            version,
-            max_attempts,
-            default_timeout_seconds,
-            default_priority,
-            is_enabled
-         )
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (job_type)
-         DO UPDATE
-            SET version = EXCLUDED.version,
-                max_attempts = EXCLUDED.max_attempts,
-                default_timeout_seconds = EXCLUDED.default_timeout_seconds,
-                default_priority = EXCLUDED.default_priority,
-                is_enabled = EXCLUDED.is_enabled,
-                updated_at = now()
-          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version
-             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts
-             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds
-             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority
-             OR job_definitions.is_enabled IS DISTINCT FROM EXCLUDED.is_enabled",
-        payload.job_type as _,
-        payload.version,
-        payload.max_attempts,
-        payload.default_timeout_seconds,
-        payload.default_priority,
-        payload.is_enabled,
-    )
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| Error::from_query_sqlx_with_context("upsert job definition", error))?;
-
-    Ok(())
-}
-
-pub(super) async fn upsert_job_definition_preserving_enabled_tx(
-    tx: &mut DbTx<'_>,
-    payload: &JobDefinitionUpsert<'_>,
-) -> Result<()> {
-    sqlx::query!(
-        "INSERT INTO job_definitions (
-            job_type,
-            version,
-            max_attempts,
-            default_timeout_seconds,
-            default_priority,
-            is_enabled
-         )
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (job_type)
-         DO UPDATE
-            SET version = EXCLUDED.version,
-                max_attempts = EXCLUDED.max_attempts,
-                default_timeout_seconds = EXCLUDED.default_timeout_seconds,
-                default_priority = EXCLUDED.default_priority,
-                is_enabled = job_definitions.is_enabled,
-                updated_at = now()
-          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version
-             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts
-             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds
-             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority",
-        payload.job_type as _,
-        payload.version,
-        payload.max_attempts,
-        payload.default_timeout_seconds,
-        payload.default_priority,
-        payload.is_enabled,
-    )
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("upsert job definition preserving enabled", error)
-    })?;
-
-    Ok(())
+    write_definition_tx(tx, payload, DefinitionWrite::ApplyEnabled).await
 }
 
 pub async fn insert_job_definition_if_missing_tx(
     tx: &mut DbTx<'_>,
     payload: &JobDefinitionUpsert<'_>,
 ) -> Result<()> {
-    sqlx::query!(
-        "INSERT INTO job_definitions (
+    write_definition_tx(tx, payload, DefinitionWrite::InsertIfMissing).await
+}
+
+pub(super) enum DefinitionWrite {
+    ApplyEnabled,
+    PreserveEnabled,
+    InsertIfMissing,
+}
+
+pub(super) async fn write_definition_tx(
+    tx: &mut DbTx<'_>,
+    payload: &JobDefinitionUpsert<'_>,
+    write: DefinitionWrite,
+) -> Result<()> {
+    macro_rules! insert {
+        ($first:literal $(+ $rest:literal)*) => {
+            sqlx::query!(
+                "INSERT INTO job_definitions (
             job_type,
             version,
             max_attempts,
@@ -126,20 +86,57 @@ pub async fn insert_job_definition_if_missing_tx(
          )
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (job_type)
-         DO NOTHING",
-        payload.job_type as _,
-        payload.version,
-        payload.max_attempts,
-        payload.default_timeout_seconds,
-        payload.default_priority,
-        payload.is_enabled,
-    )
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| {
-        Error::from_query_sqlx_with_context("insert job definition if missing", error)
-    })?;
+         " + $first $(+ $rest)*,
+                payload.job_type as _,
+                payload.version,
+                payload.max_attempts,
+                payload.default_timeout_seconds,
+                payload.default_priority,
+                payload.is_enabled,
+            )
+        };
+    }
 
+    macro_rules! upsert {
+        ($enabled:literal $(, $enabled_changed:literal)?) => {
+            insert!(
+                "DO UPDATE
+            SET version = EXCLUDED.version,
+                max_attempts = EXCLUDED.max_attempts,
+                default_timeout_seconds = EXCLUDED.default_timeout_seconds,
+                default_priority = EXCLUDED.default_priority,
+                is_enabled = " + $enabled + ",
+                updated_at = now()
+          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version
+             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts
+             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds
+             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority"
+                $(+ $enabled_changed)?
+            )
+        };
+    }
+
+    let (query, context) = match write {
+        DefinitionWrite::ApplyEnabled => (
+            upsert!(
+                "EXCLUDED.is_enabled",
+                "\n             OR job_definitions.is_enabled IS DISTINCT FROM EXCLUDED.is_enabled"
+            ),
+            "upsert job definition",
+        ),
+        DefinitionWrite::PreserveEnabled => (
+            upsert!("job_definitions.is_enabled"),
+            "upsert job definition preserving enabled",
+        ),
+        DefinitionWrite::InsertIfMissing => {
+            (insert!("DO NOTHING"), "insert job definition if missing")
+        }
+    };
+
+    query
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| Error::from_query_sqlx_with_context(context, error))?;
     Ok(())
 }
 
@@ -151,7 +148,8 @@ pub async fn list_job_definitions(
 
     let escaped_job_type = filter.job_type.map(escape_ilike_pattern);
 
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        JobDefinitionRow,
         "SELECT
             job_type,
             version,
@@ -175,18 +173,7 @@ pub async fn list_job_definitions(
     .map_err(|error| Error::from_query_sqlx_with_context("list job definitions", error))?;
 
     rows.into_iter()
-        .map(|row| {
-            Ok(JobDefinitionRecord {
-                job_type: parse_job_type_name(row.job_type)?,
-                version: row.version,
-                max_attempts: row.max_attempts,
-                default_timeout_seconds: row.default_timeout_seconds,
-                default_priority: row.default_priority,
-                is_enabled: row.is_enabled,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-        })
+        .map(JobDefinitionRow::into_record)
         .collect()
 }
 
@@ -226,7 +213,8 @@ pub async fn get_job_definition_by_type(
     pool: &DbPool,
     job_type: JobType<'_>,
 ) -> Result<Option<JobDefinitionRecord>> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobDefinitionRow,
         "SELECT
             job_type,
             version,
@@ -245,29 +233,11 @@ pub async fn get_job_definition_by_type(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("get job definition by type", error))?;
 
-    row.map(|row| {
-        Ok(JobDefinitionRecord {
-            job_type: parse_job_type_name(row.job_type)?,
-            version: row.version,
-            max_attempts: row.max_attempts,
-            default_timeout_seconds: row.default_timeout_seconds,
-            default_priority: row.default_priority,
-            is_enabled: row.is_enabled,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-    })
-    .transpose()
+    row.map(JobDefinitionRow::into_record).transpose()
 }
 
-/// Updates mutable operator-owned fields on a job definition.
-///
-/// Returns `Ok(None)` when no definition exists for `job_type`.
-///
-/// # Errors
-/// Returns an error if a transaction cannot be opened or committed, if
-/// PostgreSQL rejects the update, or if disabling the definition would leave an
-/// active schedule referencing this job type.
+/// Updates mutable operator-owned fields on a job definition, returning `None` if absent.
+/// Fails if disabling the definition leaves an active schedule referencing this job type.
 pub async fn update_job_definition(
     pool: &DbPool,
     job_type: JobType<'_>,
@@ -295,7 +265,8 @@ async fn apply_job_definition_update_tx(
     job_type: JobType<'_>,
     payload: &JobDefinitionUpdate,
 ) -> Result<Option<JobDefinitionRecord>> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobDefinitionRow,
         "UPDATE job_definitions
          SET max_attempts = COALESCE($2, max_attempts),
              default_timeout_seconds = COALESCE($3, default_timeout_seconds),
@@ -322,17 +293,5 @@ async fn apply_job_definition_update_tx(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("update job definition", error))?;
 
-    row.map(|row| {
-        Ok(JobDefinitionRecord {
-            job_type: parse_job_type_name(row.job_type)?,
-            version: row.version,
-            max_attempts: row.max_attempts,
-            default_timeout_seconds: row.default_timeout_seconds,
-            default_priority: row.default_priority,
-            is_enabled: row.is_enabled,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-    })
-    .transpose()
+    row.map(JobDefinitionRow::into_record).transpose()
 }

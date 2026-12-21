@@ -1,0 +1,508 @@
+use super::{
+    fixture,
+    profiled_atomic::wait_for_idle,
+    support::{Result, bounded, combine, observe, require},
+};
+use batter_core::operation::OperationOwner;
+use batter_sqlx::{PgProfiledPool, PgQueryHandle, PgSessionProfile, PgSessionTimeouts};
+use sqlx::{
+    Connection, PgConnection, Row,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DirtyExit {
+    Idle,
+    OpenTransaction,
+    AbortedTransaction,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProfileMode {
+    InlineAppName,
+    ParameterizedCustom,
+}
+
+struct IsolationFixture {
+    login: String,
+    effective: String,
+    other: String,
+    trusted_schema: String,
+    shadow_schema: String,
+    special_schema: String,
+}
+
+impl IsolationFixture {
+    fn new(suffix: &str) -> Self {
+        Self {
+            login: format!("iso_login_{suffix}"),
+            effective: format!("iso_eff_{suffix}"),
+            other: format!("iso_other_{suffix}"),
+            trusted_schema: format!("iso_trusted_{suffix}"),
+            shadow_schema: format!("iso_shadow_{suffix}"),
+            special_schema: format!(r#"iso_q'b\_{suffix}"#),
+        }
+    }
+
+    async fn setup(&self, admin: &mut PgConnection) -> Result {
+        let (login, eff, other, trusted, shadow, special) = (
+            &self.login,
+            &self.effective,
+            &self.other,
+            &self.trusted_schema,
+            &self.shadow_schema,
+            quote_ident(&self.special_schema),
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {login} LOGIN PASSWORD 'iso-test-password'; \
+             CREATE ROLE {eff}; CREATE ROLE {other}; \
+             GRANT {eff} TO {login} WITH INHERIT FALSE, SET TRUE; \
+             GRANT {other} TO {login} WITH INHERIT FALSE, SET TRUE; \
+             CREATE SCHEMA {trusted}; CREATE SCHEMA {shadow}; CREATE SCHEMA {special}; \
+             GRANT USAGE ON SCHEMA {trusted}, {shadow}, {special} TO {eff}, {other}; \
+             CREATE TABLE {trusted}.items (origin text NOT NULL); \
+             INSERT INTO {trusted}.items VALUES ('trusted'); \
+             CREATE TABLE {shadow}.items (origin text NOT NULL); \
+             INSERT INTO {shadow}.items VALUES ('shadow'); \
+             GRANT SELECT ON {trusted}.items, {shadow}.items TO {eff}, {other}; \
+             CREATE SEQUENCE {trusted}.iso_seq; \
+             GRANT USAGE ON SEQUENCE {trusted}.iso_seq TO {eff}, {other}"
+        )))
+        .execute(admin)
+        .await?;
+        Ok(())
+    }
+
+    async fn cleanup(&self, admin: &mut PgConnection) -> Result {
+        let special = quote_ident(&self.special_schema);
+        let sql = format!(
+            "DROP SCHEMA IF EXISTS {}, {}, {special} CASCADE; DROP ROLE IF EXISTS {}, {}, {}",
+            self.trusted_schema, self.shadow_schema, self.login, self.effective, self.other
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(admin)
+            .await?;
+        Ok(())
+    }
+
+    fn profile(&self, mode: ProfileMode) -> Result<PgSessionProfile> {
+        let s = Duration::from_secs;
+        let profile = PgSessionProfile::new(
+            &self.login,
+            &self.effective,
+            vec![self.trusted_schema.clone(), self.special_schema.clone()],
+            PgSessionTimeouts::new(s(7), s(2), s(5), s(11))?,
+        )?
+        .with_application_name(r#"iso'app\1"#)?;
+        match mode {
+            ProfileMode::InlineAppName => Ok(profile),
+            ProfileMode::ParameterizedCustom => Ok(profile
+                .with_setting("app.tenant", "expected-tenant")?
+                .with_setting("timezone", "UTC")?),
+        }
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+async fn contaminate_checkout(
+    connection: &mut PgConnection,
+    iso: &IsolationFixture,
+    key: i64,
+    exit: DirtyExit,
+) -> Result<i32> {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *connection)
+        .await?;
+    // Prepare a SQLx cached statement under a shadowed search_path, then
+    // restore search_path before releasing; only clearing both client and
+    // server prepared statements prevents the next checkout reading shadow.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path = {}, pg_temp",
+        iso.shadow_schema
+    )))
+    .execute(&mut *connection)
+    .await?;
+    let shadowed: String = sqlx::query_scalar("SELECT origin FROM items")
+        .fetch_one(&mut *connection)
+        .await?;
+    require!(
+        shadowed == "shadow",
+        "shadowed query did not resolve to shadow schema"
+    )?;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path = {}, {}, pg_temp; \
+         CREATE TEMP TABLE leaked_temp(id int); \
+         CREATE TEMP VIEW leaked_view AS SELECT 1 AS v; \
+         CREATE FUNCTION pg_temp.leaked_fn() RETURNS int LANGUAGE SQL AS 'SELECT 1'; \
+         DECLARE leaked_cursor CURSOR WITH HOLD FOR SELECT 1; \
+         LISTEN leaked_channel; PREPARE leaked_sql_stmt AS SELECT 99; \
+         SELECT pg_advisory_lock({key}); SELECT nextval('{trusted}.iso_seq'); \
+         SET app.leaked = 'dirty'; SET app.tenant = 'spoofed'; \
+         SET application_name = 'spoofed'; SET timezone = 'Europe/Prague'; \
+         SET statement_timeout = '99s'; SET lock_timeout = '99s'; \
+         SET idle_in_transaction_session_timeout = '99s'; SET transaction_timeout = '99s'; \
+         SET default_transaction_isolation = 'serializable'; \
+         SET default_transaction_read_only = on; SET default_transaction_deferrable = on; \
+         SET row_security = off; SET standard_conforming_strings = off; SET backslash_quote = off",
+        quote_ident(&iso.trusted_schema),
+        quote_ident(&iso.special_schema),
+        trusted = iso.trusted_schema,
+    )))
+    .execute(&mut *connection)
+    .await?;
+
+    let dirty: (bool, bool, bool, bool, i64, i64, bool) = sqlx::query_as(
+        "SELECT to_regclass('pg_temp.leaked_temp') IS NOT NULL, \
+                to_regclass('pg_temp.leaked_view') IS NOT NULL, \
+                to_regprocedure('pg_temp.leaked_fn()') IS NOT NULL, \
+                EXISTS (SELECT 1 FROM pg_cursors WHERE name = 'leaked_cursor'), \
+                (SELECT count(*) FROM pg_listening_channels()), \
+                (SELECT count(*) FROM pg_prepared_statements WHERE name = 'leaked_sql_stmt'), \
+                currval($1::regclass) > 0",
+    )
+    .bind(format!("{}.iso_seq", iso.trusted_schema))
+    .fetch_one(&mut *connection)
+    .await?;
+    assert_eq!(
+        dirty,
+        (true, true, true, true, 1, 1, true),
+        "contamination state was not established before release"
+    );
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {}", iso.other)))
+        .execute(&mut *connection)
+        .await?;
+    let spoofed_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *connection)
+        .await?;
+    assert_eq!(
+        spoofed_role, iso.other,
+        "spoofed role was not established before release"
+    );
+
+    match exit {
+        DirtyExit::Idle => {}
+        DirtyExit::OpenTransaction => {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "BEGIN READ WRITE; \
+                 SELECT pg_advisory_xact_lock({xact_key}); \
+                 DECLARE tx_cursor CURSOR FOR SELECT 1",
+                xact_key = key + 10_000,
+            )))
+            .execute(&mut *connection)
+            .await?;
+        }
+        DirtyExit::AbortedTransaction => {
+            sqlx::raw_sql("BEGIN").execute(&mut *connection).await?;
+            let failed = sqlx::query("SELECT 1 / 0").execute(&mut *connection).await;
+            require!(failed.is_err(), "aborted transaction setup must fail")?;
+        }
+    }
+    Ok(pid)
+}
+
+async fn assert_clean_atomic_state(
+    sql: &mut batter_sqlx::PgScopedSql<'_>,
+    iso: &IsolationFixture,
+    mode: ProfileMode,
+) -> std::result::Result<(i32, String), sqlx::Error> {
+    let (reused, session): (i32, Vec<String>) = sqlx::query_as(
+        "SELECT pg_backend_pid(), ARRAY[session_user::text, current_user::text, \
+                current_setting('application_name'), \
+                current_setting('standard_conforming_strings'), \
+                current_setting('backslash_quote'), \
+                coalesce(current_setting('app.leaked', true), ''), \
+                current_setting('statement_timeout'), current_setting('lock_timeout'), \
+                current_setting('idle_in_transaction_session_timeout'), \
+                current_setting('transaction_timeout'), \
+                current_setting('default_transaction_isolation'), \
+                current_setting('default_transaction_read_only'), \
+                current_setting('default_transaction_deferrable'), \
+                current_setting('row_security')]",
+    )
+    .fetch_one(sql.executor())
+    .await?;
+    assert_eq!(
+        session,
+        vec![
+            iso.login.as_str(),
+            iso.effective.as_str(),
+            r#"iso'app\1"#,
+            "on",
+            "safe_encoding",
+            "",
+            "7s",
+            "2s",
+            "5s",
+            "11s",
+            "read committed",
+            "off",
+            "off",
+            "on",
+        ],
+        "session identity, GUCs, timeouts, or policy defaults drifted across checkout"
+    );
+    let resources: (bool, bool, bool, Vec<String>, i64, i64) = sqlx::query_as(
+        "SELECT to_regclass('pg_temp.leaked_temp') IS NULL, \
+                to_regclass('pg_temp.leaked_view') IS NULL, \
+                to_regprocedure('pg_temp.leaked_fn()') IS NULL, \
+                ARRAY(SELECT name FROM pg_cursors WHERE name <> '' ORDER BY name), \
+                (SELECT count(*) FROM pg_listening_channels()), \
+                (SELECT count(*) FROM pg_prepared_statements WHERE from_sql)",
+    )
+    .fetch_one(sql.executor())
+    .await?;
+    assert_eq!(
+        resources,
+        (true, true, true, Vec::<String>::new(), 0, 0),
+        "session resources leaked across checkout"
+    );
+    if mode == ProfileMode::ParameterizedCustom {
+        let custom: (String, String) =
+            sqlx::query_as("SELECT current_setting('app.tenant'), current_setting('timezone')")
+                .fetch_one(sql.executor())
+                .await?;
+        assert_eq!(
+            custom,
+            ("expected-tenant".into(), "UTC".into()),
+            "custom session settings drifted across checkout"
+        );
+    }
+    // Must match the exact SQL text cached under shadow_schema in contaminate_checkout.
+    let origin: String = sqlx::query_scalar("SELECT origin FROM items")
+        .fetch_one(sql.executor())
+        .await?;
+    Ok((reused, origin))
+}
+
+async fn assert_clean_checkout(
+    database: &PgProfiledPool,
+    observer: &mut PgConnection,
+    iso: &IsolationFixture,
+    key: i64,
+    expected_pid: i32,
+    mode: ProfileMode,
+) -> Result {
+    // Assert client and server statement caches are empty right after release
+    // (PostgreSQL auto-replans on search_path changes).
+    let mut probe = bounded(database.pool().acquire()).await??;
+    require!(probe.cached_statements_size() == 0, "client cache leaked")?;
+    let prepared: i64 = sqlx::raw_sql("SELECT count(*) FROM pg_catalog.pg_prepared_statements")
+        .fetch_one(&mut *probe)
+        .await?
+        .try_get(0)?;
+    require!(prepared == 0, "server prepared statements leaked")?;
+    drop(probe);
+    wait_for_idle(database).await?;
+
+    let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+    let (reused_pid, origin) = database
+        .run_atomic_in(&context, "iso.verify", async |scope| {
+            scope
+                .application(async |sql| assert_clean_atomic_state(sql, iso, mode).await)
+                .await
+        })
+        .await?;
+    require!(
+        reused_pid == expected_pid,
+        "isolation check must exercise physical connection reuse"
+    )?;
+    require!(
+        origin == "trusted",
+        "cached statement from shadowed search_path leaked across checkout"
+    )?;
+    wait_for_idle(database).await?;
+
+    let mut conn = bounded(database.pool().acquire()).await??;
+    let currval_code = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT currval('{}.iso_seq')",
+        iso.trusted_schema
+    )))
+    .fetch_one(&mut *conn)
+    .await
+    .err()
+    .and_then(|e| e.into_database_error())
+    .and_then(|e| e.code().map(std::borrow::Cow::into_owned));
+    require!(
+        currval_code.as_deref() == Some("55000"),
+        "sequence currval cache survived checkout reset"
+    )?;
+    drop(conn);
+    wait_for_idle(database).await?;
+
+    let locks_free: bool = sqlx::query_scalar(
+        "SELECT (CASE WHEN pg_try_advisory_lock($1) THEN pg_advisory_unlock($1) ELSE false END) \
+         AND (CASE WHEN pg_try_advisory_lock($2) THEN pg_advisory_unlock($2) ELSE false END)",
+    )
+    .bind(key)
+    .bind(key + 10_000)
+    .fetch_one(&mut *observer)
+    .await?;
+    require!(locks_free, "advisory lock survived checkout reset")?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn profiled_checkout_clears_every_session_resource_and_role_across_reuse() -> Result {
+    let mut fixture = fixture().await?;
+    let options: PgConnectOptions = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
+    let mut admin = bounded(PgConnection::connect_with(&options)).await??;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let iso = IsolationFixture::new(&suffix);
+    let body = async {
+        iso.setup(&mut admin).await?;
+        let login_options = options.username(&iso.login).password("iso-test-password");
+        for mode in [ProfileMode::InlineAppName, ProfileMode::ParameterizedCustom] {
+            let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+                login_options.clone(),
+                iso.profile(mode)?,
+                PgPoolOptions::new().max_connections(1),
+            )?;
+            let check = async {
+                for (offset, exit) in [
+                    (0_i64, DirtyExit::Idle),
+                    (1_i64, DirtyExit::OpenTransaction),
+                    (2_i64, DirtyExit::AbortedTransaction),
+                ] {
+                    let key = fixture.key + 100 + offset;
+                    let mut conn = bounded(database.pool().acquire()).await??;
+                    let pid = contaminate_checkout(&mut conn, &iso, key, exit).await?;
+                    drop(conn);
+                    wait_for_idle(&database).await?;
+                    assert_clean_checkout(&database, &mut fixture.observer, &iso, key, pid, mode)
+                        .await?;
+                }
+                Ok(())
+            }
+            .await;
+            combine(check, bounded(database.pool().close()).await)?;
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = iso.cleanup(&mut admin).await;
+    let close = bounded(admin.close())
+        .await
+        .and_then(|result| result.map_err(Into::into));
+    fixture.finish(combine(body, combine(cleanup, close))).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn profiled_checkout_clears_session_authorization_and_replaces_dead_idle_backend() -> Result {
+    let mut fixture = fixture().await?;
+    let options = fixture.pool.connect_options().as_ref().clone();
+    let login = options.get_username().to_owned();
+    let other = format!("iso_auth_{}", fixture.key);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {other}")))
+        .execute(&mut fixture.observer)
+        .await?;
+    let profile = PgSessionProfile::for_connect_options(
+        &options,
+        &login,
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )?
+    .with_application_name("dead-backend-check")?;
+    let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+        options,
+        profile,
+        PgPoolOptions::new().max_connections(1),
+    )?;
+    let body = async {
+        let mut conn = bounded(database.pool().acquire()).await??;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET SESSION AUTHORIZATION {other}"
+        )))
+        .execute(&mut *conn)
+        .await?;
+        let (original_pid, s_user, c_user): (i32, String, String) =
+            sqlx::query_as("SELECT pg_backend_pid(), session_user::text, current_user::text")
+                .fetch_one(&mut *conn)
+                .await?;
+        require!(
+            (s_user, c_user) == (other.clone(), other.clone()),
+            "session_user must change"
+        )?;
+        drop(conn);
+        wait_for_idle(&database).await?;
+
+        let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+        let queries = PgQueryHandle::within(
+            database.pool(),
+            &context,
+            Duration::from_secs(5),
+            "iso.auth",
+            std::convert::identity,
+        )?;
+        let auth: Vec<String> = queries
+            .fetch_one(sqlx::query_scalar::<_, Vec<String>>(
+                "SELECT ARRAY[pg_backend_pid()::text, session_user::text, current_user::text]",
+            ))
+            .await?;
+        assert_eq!(
+            auth,
+            vec![original_pid.to_string(), login.clone(), login],
+            "session authorization leaked or backend was not reused"
+        );
+        wait_for_idle(&database).await?;
+
+        // Without test_before_acquire ping, terminating an idle backend must
+        // fail verify_idle and transparently open a fresh profiled backend.
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(original_pid)
+            .fetch_one(&mut fixture.observer)
+            .await?;
+        require!(terminated, "observer must terminate idle backend")?;
+        observe("terminated idle backend did not exit", async || {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(original_pid)
+                    .fetch_one(&mut fixture.observer)
+                    .await?;
+            Ok((!alive).then_some(()))
+        })
+        .await?;
+
+        let (replacement_pid, app_name): (i32, String) = database
+            .run_atomic_in(&context, "iso.replacement", async |scope| {
+                scope
+                    .application(async |sql| {
+                        sqlx::query_as::<_, (i32, String)>(
+                            "SELECT pg_backend_pid(), current_setting('application_name')",
+                        )
+                        .fetch_one(sql.executor())
+                        .await
+                    })
+                    .await
+            })
+            .await?;
+        require!(
+            replacement_pid != original_pid,
+            "terminated idle backend must be replaced"
+        )?;
+        assert_eq!(
+            app_name, "dead-backend-check",
+            "replacement backend did not apply profile"
+        );
+        Ok(())
+    }
+    .await;
+    let close = bounded(database.pool().close()).await;
+    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {other}")))
+        .execute(&mut fixture.observer)
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
+    fixture.finish(combine(body, combine(close, cleanup))).await
+}

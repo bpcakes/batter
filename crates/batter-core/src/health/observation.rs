@@ -23,10 +23,7 @@ pub enum HealthStatus {
 }
 
 impl HealthStatus {
-    /// Classify this observation for the foundation's dependency-readiness policy.
-    ///
-    /// This conversion is intentionally exhaustive. Adding an observation state
-    /// requires an explicit decision about whether it establishes readiness.
+    /// Exhaustively map this observation to [`DependencyReadiness`].
     ///
     /// ```
     /// use batter_core::health::{
@@ -51,10 +48,8 @@ impl HealthStatus {
     }
 }
 
-/// Dependency-only readiness derived from one health observation.
-///
-/// A ready value contains no failure reason. An unready value can contain only a
-/// [`DependencyUnreadyReason`], which deliberately has no healthy variant.
+/// Dependency-only readiness derived from one observation; unready states carry
+/// [`DependencyUnreadyReason`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DependencyReadiness {
     /// The latest observation is fresh and successful.
@@ -63,10 +58,7 @@ pub enum DependencyReadiness {
     Unready(DependencyUnreadyReason),
 }
 
-/// Why one dependency does not currently establish readiness.
-///
-/// Intentionally exhaustive: new reasons require a compatibility decision by
-/// consumers that distinguish individual dependency states.
+/// Reason a dependency does not establish readiness; exhaustively matched by callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DependencyUnreadyReason {
     /// No probe has completed yet.
@@ -150,10 +142,8 @@ impl<E> fmt::Debug for ProbeObservation<E> {
     }
 }
 
-/// A point-in-time read, not a perpetual readiness certificate.
-/// Obtain a fresh snapshot for every readiness decision; the foundation
-/// [`crate::readiness::ReadinessEvaluator`] also checks lifecycle readiness. A
-/// saved snapshot neither updates itself nor retains the writer.
+/// Point-in-time dependency health read that neither updates itself nor retains the writer.
+/// Fetch a fresh snapshot per readiness check.
 pub struct HealthSnapshot<E> {
     status: HealthStatus,
     observed_at: Instant,
@@ -212,9 +202,8 @@ impl<E> HealthReader<E> {
         Self { publication }
     }
 
-    /// Read result/time and writer liveness together, calculating expiration now.
-    /// A short internal mutex protects publication; no application code runs
-    /// under it. The returned snapshot can become obsolete immediately.
+    /// Read published state and writer liveness under a short lock, computing expiration now.
+    /// The returned snapshot may become stale immediately.
     pub fn snapshot(&self) -> HealthSnapshot<E> {
         let published = self
             .publication

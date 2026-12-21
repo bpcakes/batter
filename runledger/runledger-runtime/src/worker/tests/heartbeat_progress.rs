@@ -65,65 +65,64 @@ impl JobHandler for PendingHeartbeatTimeoutHandler {
     }
 }
 
-#[tokio::test]
-async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_heartbeat_progress_lock", 8).await;
-    record_postgres_server_version(&pool, "heartbeat/progress row-lock regression").await;
-
-    sqlx::query(
-        "CREATE FUNCTION runledger_test_delay_progress_update()
-         RETURNS trigger
-         LANGUAGE plpgsql
-         AS $$
+async fn run_with_blocked_progress(
+    pool: &PgPool,
+    worker_pool: &PgPool,
+    lease_ttl_seconds: i32,
+    settle_after_progress: Duration,
+    expected_heartbeats: usize,
+) -> (uuid::Uuid, JoinHandle<()>) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_progress_update() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-             IF NEW.progress_done IS DISTINCT FROM OLD.progress_done
-                AND NEW.progress_done = 1 THEN
-                 PERFORM pg_sleep(4);
-             END IF;
+             PERFORM pg_advisory_xact_lock(hashtext('runledger-test-progress'));
              RETURN NEW;
-         END;
-         $$",
+         END $$;
+         CREATE TRIGGER block_progress_update BEFORE UPDATE OF progress_done ON job_queue
+         FOR EACH ROW WHEN (NEW.progress_done IS DISTINCT FROM OLD.progress_done AND NEW.progress_done = 1)
+         EXECUTE FUNCTION block_progress_update();",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
-    .expect("create progress delay trigger function");
-    sqlx::query(
-        "CREATE TRIGGER runledger_test_delay_progress_update
-         BEFORE UPDATE OF progress_done ON job_queue
-         FOR EACH ROW
-         EXECUTE FUNCTION runledger_test_delay_progress_update()",
-    )
-    .execute(&pool)
-    .await
-    .expect("create progress delay trigger");
+    .expect("install progress blocker");
+    let mut gate = pool.begin().await.expect("begin progress blocker");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('runledger-test-progress'))")
+        .execute(&mut *gate)
+        .await
+        .expect("hold progress blocker");
 
     let (job_id, claimed_job) = enqueue_and_claim_job_with_lease_ttl(
-        &pool,
+        pool,
         JOB_TYPE,
         3,
         json!({"kind": "heartbeat-progress-lock-race"}),
         "worker-heartbeat-progress-lock-race",
-        LEASE_TTL_SECONDS,
+        lease_ttl_seconds,
     )
     .await;
     let mut registry = JobRegistry::new();
     registry.register(ProgressDuringHeartbeatHandler {
         pool: pool.clone(),
-        settle_after_progress: Duration::ZERO,
+        settle_after_progress,
     });
+    let task = tokio::spawn(process_claimed_job(
+        worker_pool.clone(),
+        Arc::new(registry),
+        claimed_job,
+        lease_ttl_seconds,
+    ));
+    wait_for_blocked_heartbeats(pool, expected_heartbeats).await;
+    gate.rollback().await.expect("release progress blocker");
+    (job_id, task)
+}
 
-    let process_pool = pool.clone();
-    let mut process_task = tokio::spawn(async move {
-        process_claimed_job(
-            process_pool,
-            Arc::new(registry),
-            claimed_job,
-            LEASE_TTL_SECONDS,
-        )
-        .await;
-    });
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
+#[tokio::test]
+async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_heartbeat_progress_lock", 8).await;
+    record_postgres_server_version(&pool, "heartbeat/progress row-lock regression").await;
 
+    let (job_id, mut process_task) =
+        run_with_blocked_progress(&pool, &pool, LEASE_TTL_SECONDS, Duration::ZERO, 1).await;
     await_spawned_task(
         &mut process_task,
         Duration::from_secs(10),
@@ -132,10 +131,7 @@ async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat/progress race")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(persisted.progress_done, Some(1));
     assert_eq!(persisted.progress_total, Some(2));
@@ -179,42 +175,6 @@ async fn transient_heartbeat_lock_timeouts_retry_within_one_maintenance_budget()
     let (pool, database) = setup_ephemeral_pool("jobs_worker_heartbeat_lock_retry", 8).await;
     record_postgres_server_version(&pool, "heartbeat lock-timeout retry regression").await;
 
-    sqlx::query(
-        "CREATE FUNCTION runledger_test_delay_retry_progress_update()
-         RETURNS trigger
-         LANGUAGE plpgsql
-         AS $$
-         BEGIN
-             IF NEW.progress_done IS DISTINCT FROM OLD.progress_done
-                AND NEW.progress_done = 1 THEN
-                 PERFORM pg_sleep(1.4);
-             END IF;
-             RETURN NEW;
-         END;
-         $$",
-    )
-    .execute(&pool)
-    .await
-    .expect("create retry progress delay trigger function");
-    sqlx::query(
-        "CREATE TRIGGER runledger_test_delay_retry_progress_update
-         BEFORE UPDATE OF progress_done ON job_queue
-         FOR EACH ROW
-         EXECUTE FUNCTION runledger_test_delay_retry_progress_update()",
-    )
-    .execute(&pool)
-    .await
-    .expect("create retry progress delay trigger");
-
-    let (job_id, claimed_job) = enqueue_and_claim_job_with_lease_ttl(
-        &pool,
-        JOB_TYPE,
-        3,
-        json!({"kind": "heartbeat-lock-retry"}),
-        "worker-heartbeat-lock-retry",
-        RETRY_TEST_LEASE_TTL_SECONDS,
-    )
-    .await;
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(database.url())
@@ -225,23 +185,14 @@ async fn transient_heartbeat_lock_timeouts_retry_within_one_maintenance_budget()
         .await
         .expect("set strict heartbeat retry lock timeout");
 
-    let mut registry = JobRegistry::new();
-    registry.register(ProgressDuringHeartbeatHandler {
-        pool: pool.clone(),
-        settle_after_progress: Duration::from_millis(500),
-    });
-    let process_pool = worker_pool.clone();
-    let mut process_task = tokio::spawn(async move {
-        process_claimed_job(
-            process_pool,
-            Arc::new(registry),
-            claimed_job,
-            RETRY_TEST_LEASE_TTL_SECONDS,
-        )
-        .await;
-    });
-
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
+    let (job_id, mut process_task) = run_with_blocked_progress(
+        &pool,
+        &worker_pool,
+        RETRY_TEST_LEASE_TTL_SECONDS,
+        Duration::from_millis(500),
+        2,
+    )
+    .await;
     await_spawned_task(
         &mut process_task,
         Duration::from_secs(4),
@@ -250,10 +201,7 @@ async fn transient_heartbeat_lock_timeouts_retry_within_one_maintenance_budget()
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat retry")
-        .expect("job exists after heartbeat retry");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
@@ -274,16 +222,6 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
 
     let (pool, database) = setup_ephemeral_pool("jobs_worker_heartbeat_timeout", 8).await;
     record_postgres_server_version(&pool, "heartbeat lease-budget recovery regression").await;
-    let (job_id, claimed_job) = enqueue_and_claim_job_with_lease_ttl(
-        &pool,
-        TIMEOUT_JOB_TYPE,
-        3,
-        json!({"kind": "heartbeat-lock-timeout"}),
-        "worker-heartbeat-lock-timeout",
-        TIMEOUT_TEST_LEASE_TTL_SECONDS,
-    )
-    .await;
-
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(database.url())
@@ -296,6 +234,16 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
             .expect("read default worker lock timeout"),
         "0"
     );
+
+    let (job_id, claimed_job) = enqueue_and_claim_job_with_lease_ttl(
+        &pool,
+        TIMEOUT_JOB_TYPE,
+        3,
+        json!({"kind": "heartbeat-lock-timeout"}),
+        "worker-heartbeat-lock-timeout",
+        TIMEOUT_TEST_LEASE_TTL_SECONDS,
+    )
+    .await;
 
     let started = Arc::new(Notify::new());
     let drops = Arc::new(AtomicUsize::new(0));
@@ -327,7 +275,7 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         .fetch_one(&mut *lock_tx)
         .await
         .expect("hold heartbeat job-row lock");
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
+    wait_for_blocked_heartbeats(&pool, 1).await;
 
     await_spawned_task(
         &mut process_task,
@@ -336,6 +284,8 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         "heartbeat-budget worker task should not panic",
     )
     .await;
+    let worker_stopped_at = Utc::now();
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "handler should be dropped");
     wait_for_observer_count(
         || observer.lease_lost().len(),
         1,
@@ -343,21 +293,17 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
     )
     .await;
 
-    assert_eq!(drops.load(Ordering::SeqCst), 1, "handler should be dropped");
     let lease_lost = observer.lease_lost();
     assert_eq!(lease_lost.len(), 1);
     assert_eq!(lease_lost[0].job.job_id, job_id);
     assert_eq!(lease_lost[0].failure.kind, JobFailureKind::LeaseExpired);
     assert_eq!(lease_lost[0].failure.code, "job.lease_maintenance_failed");
 
-    let abandoned = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after heartbeat timeout")
-        .expect("job exists after heartbeat timeout");
+    let abandoned = persisted_job(&pool, job_id).await;
     assert_eq!(abandoned.status, JobStatus::Leased);
     assert_eq!(abandoned.attempt, 1);
     assert!(
-        abandoned.lease_expires_at.expect("abandoned lease expiry") > Utc::now(),
+        abandoned.lease_expires_at.expect("abandoned lease expiry") > worker_stopped_at,
         "handler must stop before durable lease ownership expires"
     );
 
@@ -381,10 +327,7 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         1
     );
 
-    let recovered = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load reaped heartbeat-timeout job")
-        .expect("reaped job exists");
+    let recovered = persisted_job(&pool, job_id).await;
     assert_eq!(recovered.status, JobStatus::Pending);
     assert_eq!(recovered.attempt, 1, "the expired attempt remains recorded");
     let (attempt_finished, attempt_outcome, attempt_error_code) =

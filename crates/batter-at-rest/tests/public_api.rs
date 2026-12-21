@@ -314,7 +314,6 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
         FormatVersion::V1
     );
 
-    // Phase 1: readers accept v1 + v2 while continuing to seal v1.
     let phase1 = Keyring::new(
         key_id.clone(),
         [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
@@ -330,7 +329,6 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
         FormatVersion::V1
     );
 
-    // Phase 2: writers emit v2 and reseal v1 -> v2; v1 rewrap is rejected.
     let phase2 = Keyring::new(
         key_id.clone(),
         [(key_id.clone(), SecretKey::try_from_slice(&master_bytes)?)],
@@ -359,7 +357,6 @@ fn independent_v1_fixture_migrates_through_three_rollout_phases() -> Result<(), 
         FormatVersion::V2
     );
 
-    // Phase 3: default V2Only opens resealed v2 and rejects legacy v1.
     let phase3 = Keyring::new(
         key_id.clone(),
         [(key_id, SecretKey::try_from_slice(&master_bytes)?)],

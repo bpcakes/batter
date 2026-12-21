@@ -35,13 +35,18 @@ with pathlib.Path('environments.jsonl').open('a') as output:
 if sys.argv[1] == 'test':
     print('test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
     sys.exit(0)
+if '--bins' in sys.argv:
+    print(json.dumps({
+        'reason': 'compiler-message', 'target': {'name': 'runledger-test-support'},
+        'message': {'code': {'code': 'E0432'},
+                    'message': 'unresolved import `batter::runledger::native::test_support`'},
+    }))
+    sys.exit(101)
 source = pathlib.Path('src/main.rs').read_text()
 if 'fn forge(' in source:
     print('error[E0451]: field `report` is private', file=sys.stderr)
 elif 'fn discard(' in source:
     print('unused_must_use: SharedShutdownReport', file=sys.stderr)
-else:
-    print('error[E0432]: unresolved import batter::runledger::native::test_support', file=sys.stderr)
 sys.exit(101)
 """
         root_lock = (facade.ROOT / "Cargo.lock").read_bytes()
@@ -56,8 +61,8 @@ sys.exit(101)
                 cargo = [sys.executable, "-c", probe]
                 if kind == "feature":
                     facade.run_negative_case(cargo, "host", root_lock, parent, parent / "target",
-                                             ("runledger",), "runledger-test-support",
-                                             "batter::runledger::native::test_support")
+                                             ("runledger",), {"runledger-test-support":
+                                                              "batter::runledger::native::test_support"})
                 else:
                     with redirect_stdout(io.StringIO()):
                         facade.run_checked_completion_case(cargo, "host", root_lock, set(),
@@ -86,16 +91,23 @@ sys.exit(101)
             facade.run_positive_case(cargo, host, root_lock, facade.source_tuples(baseline),
                                      parent, target, ("at-rest",))
             facade.run_negative_case(cargo, host, root_lock, parent, target,
-                                     (), "at-rest", "batter::at_rest")
+                                     (), {"at-rest": "batter::at_rest"})
             # An enabled import must invalidate a purported rejection, even
             # after a different consumer with the same package name failed.
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
                     self.assertRaisesRegex(RuntimeError, "did not fail at the intended API"):
                 facade.run_negative_case(cargo, host, root_lock, parent, target,
-                                         (), "enabled-control", "batter::operation::OperationContext")
+                                         (), {"enabled-control": "batter::operation::OperationContext"})
+            # A real E0432 from a sibling binary must not mask an enabled import.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    self.assertRaisesRegex(RuntimeError, r"\['enabled-control'\] did not fail"):
+                facade.run_negative_case(cargo, host, root_lock, parent, target, (), {
+                    "enabled-control": "batter::operation::OperationContext",
+                    "disabled-control": "batter::at_rest",
+                })
             # Nor may that successful consumer mask the next disabled import.
             facade.run_negative_case(cargo, host, root_lock, parent, target,
-                                     (), "disabled-control", "batter::at_rest")
+                                     (), {"disabled-control": "batter::at_rest"})
         self.assertTrue(target.is_dir())
         self.assertEqual((facade.ROOT / "Cargo.lock").read_bytes(), root_lock)
 

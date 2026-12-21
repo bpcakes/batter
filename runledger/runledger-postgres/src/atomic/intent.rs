@@ -1,7 +1,11 @@
 use crate::{
     Error,
-    jobs::{JobEnqueueIntentDisposition, JobEnqueueIntentOutcome, JobEnqueueIntentOutcomeState},
+    jobs::{
+        JobEnqueueIntent, JobEnqueueIntentDisposition, JobEnqueueIntentOutcomeState,
+        record_job_enqueue_intent_in_transaction,
+    },
 };
+use batter_sqlx::PgScopedSql;
 use sqlx::types::Uuid;
 use std::fmt;
 
@@ -45,7 +49,14 @@ impl AcceptedIntentOutcome {
     pub fn disposition(&self) -> JobEnqueueIntentDisposition {
         self.disposition
     }
-    pub(crate) fn require(outcome: JobEnqueueIntentOutcome) -> Result<Self, RequiredIntentError> {
+
+    pub(super) async fn record(
+        sql: &mut PgScopedSql<'_>,
+        intent: &JobEnqueueIntent<'_>,
+    ) -> Result<Self, RequiredIntentError> {
+        let outcome = record_job_enqueue_intent_in_transaction(sql, intent)
+            .await
+            .map_err(RequiredIntentError::Storage)?;
         let state = match outcome.state {
             JobEnqueueIntentOutcomeState::Pending => AcceptedIntentState::Pending,
             JobEnqueueIntentOutcomeState::Promoted { job_id } => {

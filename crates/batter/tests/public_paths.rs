@@ -40,6 +40,22 @@ fn facade_exposes_redacted_diagnostic_types_with_core_identity() {
         cause.code, "configuration.invalid_reserve",
         "facade RedactedDiagnostic works from outside the crate"
     );
+    assert_eq!(
+        TypeId::of::<batter::lifecycle::EmptySupervisorError>(),
+        TypeId::of::<batter_core::lifecycle::EmptySupervisorError>(),
+        "facade EmptySupervisorError shares batter_core identity"
+    );
+    let second = std::time::Duration::from_secs(1);
+    let cleanup = batter::cleanup::CleanupBudget::new(second, second, second).unwrap();
+    let budget = batter::lifecycle::ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    let Err(empty_err) = batter::lifecycle::Supervisor::new(budget).start_unapproved() else {
+        panic!("empty supervisor must reject start_unapproved");
+    };
+    assert_eq!(
+        empty_err.diagnostic_cause().code,
+        "shutdown.empty_supervisor",
+        "facade EmptySupervisorError implements RedactedDiagnostic"
+    );
 }
 
 #[cfg(feature = "sqlx")]

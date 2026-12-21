@@ -1,42 +1,13 @@
-use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 use uuid::Uuid;
 
 use super::super::identifiers::{JobType, StepKey, WorkflowType};
-use super::super::status::JobStage;
+use super::super::status::{JobStage, db_enum};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum WorkflowStepExecutionKind {
-    Job,
-    External,
-}
-
-impl WorkflowStepExecutionKind {
-    #[must_use]
-    pub fn from_db_value(raw_kind: &str) -> Option<Self> {
-        match raw_kind {
-            "JOB" => Some(Self::Job),
-            "EXTERNAL" => Some(Self::External),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_db_value(self) -> &'static str {
-        match self {
-            Self::Job => "JOB",
-            Self::External => "EXTERNAL",
-        }
-    }
-}
-
-impl FromStr for WorkflowStepExecutionKind {
-    type Err = ();
-
-    fn from_str(raw_kind: &str) -> Result<Self, Self::Err> {
-        Self::from_db_value(raw_kind).ok_or(())
+db_enum! {
+    WorkflowStepExecutionKind {
+        Job => "JOB",
+        External => "EXTERNAL",
     }
 }
 
@@ -124,37 +95,10 @@ impl<'a> WorkflowJobStepExecution<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum WorkflowDependencyReleaseMode {
-    OnTerminal,
-    OnSuccess,
-}
-
-impl WorkflowDependencyReleaseMode {
-    #[must_use]
-    pub fn from_db_value(raw_mode: &str) -> Option<Self> {
-        match raw_mode {
-            "ON_TERMINAL" => Some(Self::OnTerminal),
-            "ON_SUCCESS" => Some(Self::OnSuccess),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_db_value(self) -> &'static str {
-        match self {
-            Self::OnTerminal => "ON_TERMINAL",
-            Self::OnSuccess => "ON_SUCCESS",
-        }
-    }
-}
-
-impl FromStr for WorkflowDependencyReleaseMode {
-    type Err = ();
-
-    fn from_str(raw_mode: &str) -> Result<Self, Self::Err> {
-        Self::from_db_value(raw_mode).ok_or(())
+db_enum! {
+    WorkflowDependencyReleaseMode {
+        OnTerminal => "ON_TERMINAL",
+        OnSuccess => "ON_SUCCESS",
     }
 }
 
@@ -333,10 +277,8 @@ pub struct WorkflowStepDependencySpec<'a> {
 }
 
 impl WorkflowStepDependencySpec<'_> {
-    /// The release mode used when evaluating or persisting this dependency.
-    ///
-    /// An omitted mode retains the historical `ON_TERMINAL` behavior while
-    /// [`Self::release_mode`] remains unchanged for canonical input handling.
+    /// Returns the effective release mode for evaluation and persistence, defaulting to
+    /// `ON_TERMINAL` when [`Self::release_mode`] is omitted.
     #[must_use]
     pub const fn effective_release_mode(&self) -> WorkflowDependencyReleaseMode {
         match self.release_mode {

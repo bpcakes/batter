@@ -183,22 +183,14 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::app::fetch::FetchedData;
     use crate::data::JobsData;
-
-    fn test_app() -> App {
-        App::new(Config {
-            database_url: "postgres://example/runledger".to_owned(),
-            org: None,
-            refresh_ms: 2_000,
-            limit: 100,
-            skip_schema_check: false,
-        })
-    }
+    use crate::test_support::{key, test_app};
 
     fn error_result(generation: u64, duration: Duration) -> FetchResult {
         FetchResult {
             generation,
-            outcome: FetchOutcome::Dashboard(Err("fetch failed".to_owned())),
+            outcome: Err("fetch failed".to_owned()),
             duration,
         }
     }
@@ -206,7 +198,7 @@ mod tests {
     fn success_result(generation: u64, duration: Duration) -> FetchResult {
         FetchResult {
             generation,
-            outcome: FetchOutcome::Jobs(Ok(Box::new(JobsData { jobs: Vec::new() }))),
+            outcome: Ok(FetchedData::Jobs(Box::new(JobsData { jobs: Vec::new() }))),
             duration,
         }
     }
@@ -258,11 +250,7 @@ mod tests {
         let first = lifecycle.start_fetch().expect("initial fetch");
 
         for _ in 0..3 {
-            let key = crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('f'),
-                crossterm::event::KeyModifiers::NONE,
-            );
-            assert!(app.handle_key(key));
+            assert!(app.handle_key(key(crossterm::event::KeyCode::Char('f'))));
             lifecycle.request_refresh();
         }
         assert_eq!(lifecycle.requested_generation, first + 3);

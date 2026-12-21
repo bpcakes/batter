@@ -4,7 +4,7 @@ use runledger_postgres::prelude::*;
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
 
-mod support;
+use crate::support;
 
 #[tokio::test]
 async fn competing_partial_progress_updates_validate_against_the_locked_row() {

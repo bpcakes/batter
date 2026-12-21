@@ -13,9 +13,13 @@ EXCLUDED_PARTS = {".git", "target", "__pycache__", ".venv"}
 AGENT_TRANSIENT = {".cache", "runtime", "tmp", "state", "plans"}
 
 
+def excluded_directory(name: str) -> bool:
+    return name in EXCLUDED_PARTS or name.startswith(".batter-")
+
+
 def eligible(path: Path, root: Path) -> bool:
     relative = path.relative_to(root)
-    if EXCLUDED_PARTS.intersection(relative.parts) or path.is_symlink() or not path.is_file():
+    if any(excluded_directory(part) for part in relative.parent.parts) or path.is_symlink() or not path.is_file():
         return False
     if len(relative.parts) > 1 and relative.parts[0] == ".agent":
         if relative.parts[1] in AGENT_TRANSIENT:
@@ -28,6 +32,18 @@ def eligible(path: Path, root: Path) -> bool:
     named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
     if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
         return True
+    if relative.parts and relative.parts[0] == "formal" and (
+        path.suffix in {".lean", ".tla", ".cfg"} or path.name == "lean-toolchain"
+    ):
+        return True
+    if (
+        len(relative.parts) >= 2
+        and relative.parts[-2] == "history"
+        and path.name.endswith(".tar.zst")
+    ):
+        inventory = path.parent.parent / "history.json"
+        if not inventory.is_symlink() and inventory.is_file():
+            return True
     return path.name != "SHA256SUMS" and (path.suffix in allowed or path.name in named)
 
 
@@ -42,7 +58,7 @@ def source_files(root: Path, skip_top_level=frozenset()):
         relative = Path(directory).relative_to(root)
         names[:] = sorted(
             name for name in names
-            if name not in EXCLUDED_PARTS
+            if not excluded_directory(name)
             and not (relative.parts == (".agent",) and name in AGENT_TRANSIENT)
             and not (not relative.parts and name in skip_top_level))
         for name in sorted(files):

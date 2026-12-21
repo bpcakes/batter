@@ -21,6 +21,8 @@ use std::{
 };
 
 pub const SECOND: Duration = Duration::from_secs(1);
+// A synchronous poll must outlast both the 150 ms idle and 200 ms total budgets.
+pub const SLOW_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Default)]
 pub struct Closed(Arc<Mutex<Vec<&'static str>>>);

@@ -125,11 +125,8 @@ impl JobContinuedEvent {
     }
 }
 
-/// The failure transition that was durably committed before observer delivery.
-///
-/// This is authoritative for the effective retry schedule. The timing retained
-/// on [`JobFailedEvent::failure`] is the handler's request, which may be ignored
-/// when the failure is dead-lettered.
+/// Durably committed failure transition, authoritative for the effective retry schedule
+/// (whereas [`JobFailedEvent::failure`] holds the handler's request, ignored if dead-lettered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobFailureDisposition {
@@ -289,6 +286,20 @@ pub struct JobLifecycleObservers {
     settlement: Option<crate::settlement::TaskRegistry>,
 }
 
+macro_rules! dispatch_event {
+    ($method:ident, $event:ty, $callback:ident) => {
+        pub(crate) async fn $method(&self, event: $event) {
+            self.notify_all_observers(
+                stringify!($callback),
+                &event,
+                &event.job,
+                |observer, event| async move { observer.$callback(event).await },
+            )
+            .await;
+        }
+    };
+}
+
 impl JobLifecycleObservers {
     #[must_use]
     pub fn empty() -> Self {
@@ -334,103 +345,26 @@ impl JobLifecycleObservers {
         self.observers.is_empty()
     }
 
-    pub(crate) async fn job_running(&self, event: JobRunningEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_running",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_running(event).await;
-            },
-        )
-        .await;
-    }
-
-    pub(crate) async fn job_succeeded(&self, event: JobSucceededEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_succeeded",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_succeeded(event).await;
-            },
-        )
-        .await;
-    }
-
-    pub(crate) async fn job_continued(&self, event: JobContinuedEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_continued",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_continued(event).await;
-            },
-        )
-        .await;
-    }
-
-    pub(crate) async fn job_failed(&self, event: JobFailedEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers("on_job_failed", event, &job, |observer, event| async move {
-            observer.on_job_failed(event).await;
-        })
-        .await;
-    }
-
-    pub(crate) async fn job_completion_persist_failed(
-        &self,
-        event: JobCompletionPersistFailedEvent,
-    ) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_completion_persist_failed",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_completion_persist_failed(event).await;
-            },
-        )
-        .await;
-    }
-
-    pub(crate) async fn job_lease_lost(&self, event: JobLeaseLostEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_lease_lost",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_lease_lost(event).await;
-            },
-        )
-        .await;
-    }
-
-    pub(crate) async fn job_lease_reaped(&self, event: JobLeaseReapedEvent) {
-        let job = event.job.clone();
-        self.notify_all_observers(
-            "on_job_lease_reaped",
-            event,
-            &job,
-            |observer, event| async move {
-                observer.on_job_lease_reaped(event).await;
-            },
-        )
-        .await;
-    }
+    dispatch_event!(job_running, JobRunningEvent, on_job_running);
+    dispatch_event!(job_succeeded, JobSucceededEvent, on_job_succeeded);
+    dispatch_event!(job_continued, JobContinuedEvent, on_job_continued);
+    dispatch_event!(job_failed, JobFailedEvent, on_job_failed);
+    dispatch_event!(
+        job_completion_persist_failed,
+        JobCompletionPersistFailedEvent,
+        on_job_completion_persist_failed
+    );
+    dispatch_event!(job_lease_lost, JobLeaseLostEvent, on_job_lease_lost);
+    dispatch_event!(job_lease_reaped, JobLeaseReapedEvent, on_job_lease_reaped);
 
     async fn notify_all_observers<E, F, Fut>(
         &self,
         callback_name: &'static str,
-        event: E,
+        event: &E,
         job: &ObservedJob,
         notify: F,
     ) where
-        E: Clone,
+        E: Clone + Sync,
         F: Fn(Arc<dyn JobLifecycleObserver>, E) -> Fut,
         Fut: Future<Output = ()> + Send,
     {
@@ -438,7 +372,6 @@ impl JobLifecycleObservers {
 
         for observer in self.observers.iter() {
             let observer = Arc::clone(observer);
-            let job = ObserverJobLogContext::from(job);
             let event = event.clone();
             pending.push(notify_observer(
                 callback_name,
@@ -458,34 +391,9 @@ impl JobLifecycleObservers {
     }
 }
 
-#[derive(Debug)]
-struct ObserverJobLogContext {
-    job_id: Uuid,
-    job_type: String,
-    organization_id: Option<Uuid>,
-    run_number: i32,
-    attempt: i32,
-    max_attempts: i32,
-    worker_id: String,
-}
-
-impl From<&ObservedJob> for ObserverJobLogContext {
-    fn from(job: &ObservedJob) -> Self {
-        Self {
-            job_id: job.job_id,
-            job_type: job.job_type.to_string(),
-            organization_id: job.organization_id,
-            run_number: job.run_number,
-            attempt: job.attempt,
-            max_attempts: job.max_attempts,
-            worker_id: job.worker_id.clone(),
-        }
-    }
-}
-
 async fn notify_observer<F>(
     callback_name: &'static str,
-    job: ObserverJobLogContext,
+    job: &ObservedJob,
     future: F,
     settlement: Option<crate::settlement::TaskRegistry>,
 ) -> Option<crate::RuntimeCallbackFailure>

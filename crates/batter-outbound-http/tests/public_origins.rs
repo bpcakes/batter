@@ -73,16 +73,16 @@ async fn public_dns_policy_survives_cloning_and_stops_before_tcp() {
         ConnectTimeout::new(Duration::from_secs(1)).unwrap(),
     )
     .unwrap();
-    let outcome = client
-        .clone()
-        .request(Method::GET, ["private"])
-        .prepare()
-        .unwrap()
-        .send(
-            Instant::now() + Duration::from_secs(2),
-            ResponseLimit::new(10).unwrap(),
-        )
-        .await;
+    let outcome = batter_outbound_http::low_level::send(
+        client
+            .clone()
+            .request(Method::GET, ["private"])
+            .prepare()
+            .unwrap(),
+        Instant::now() + Duration::from_secs(2),
+        ResponseLimit::new(10).unwrap(),
+    )
+    .await;
     assert!(matches!(outcome, Exchange::NotDispatched(_)), "{outcome:?}");
     assert!(
         timeout(Duration::from_millis(40), listener.accept())
@@ -96,7 +96,8 @@ async fn public_dns_policy_survives_cloning_and_stops_before_tcp() {
     )
     .unwrap();
     let exchange = client.request(Method::GET, ["private"]).prepare().unwrap();
-    let send = exchange.send(
+    let send = batter_outbound_http::low_level::send(
+        exchange,
         Instant::now() + Duration::from_secs(2),
         ResponseLimit::new(10).unwrap(),
     );

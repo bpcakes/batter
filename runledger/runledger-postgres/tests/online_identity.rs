@@ -1,11 +1,13 @@
 use std::time::Duration;
 
-use runledger_postgres::{OnlineIndexProblem, SchemaCompatibilityError};
+use runledger_postgres::OnlineIndexProblem;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 
-mod online_support;
-mod support;
-use online_support::{Harness, hold_writer_lock, index_catalog, sqlx_history, wait_for};
+use crate::online_support;
+use crate::support;
+use online_support::{
+    Harness, assert_index_problem, hold_writer_lock, index_catalog, sqlx_history, wait_for,
+};
 use support::{migrate_profiled, verify_profiled};
 
 const CLAIM_INDEX: &str = "idx_job_queue_execution_resource_claim_order";
@@ -21,18 +23,6 @@ async fn oid(pool: &PgPool, name: &str) -> i64 {
         .fetch_one(pool)
         .await
         .expect("index identity")
-}
-
-fn assert_problem(error: SchemaCompatibilityError, index: &str, problem: OnlineIndexProblem) {
-    let SchemaCompatibilityError::OnlineIndex {
-        index: actual,
-        problem: actual_problem,
-    } = error
-    else {
-        panic!("unexpected failure: {error}")
-    };
-    assert_eq!(actual, index);
-    assert_eq!(actual_problem, problem);
 }
 
 #[tokio::test]
@@ -89,14 +79,14 @@ async fn foreign_predicate_literals_are_refused_and_preserved_valid_or_invalid()
         );
         let identity = oid(&harness.pool, CLAIM_INDEX).await;
         let history = sqlx_history(&harness.pool).await;
-        assert_problem(
+        assert_index_problem(
             verify_profiled(&harness.pool)
                 .await
                 .expect_err("foreign predicate"),
             CLAIM_INDEX,
             OnlineIndexProblem::DefinitionMismatch,
         );
-        assert_problem(
+        assert_index_problem(
             migrate_profiled(&harness.pool)
                 .await
                 .expect_err("never repair foreign predicate"),
@@ -171,14 +161,14 @@ async fn local_build_progress_is_detected_without_an_advisory_migration_lock() {
     ).fetch_one(&harness.pool).await.expect("no migration-lock fallback"));
     let identity = oid(&harness.pool, CREATED_INDEX).await;
     assert!(!index_catalog(&harness.pool).await[CREATED_INDEX].1);
-    assert_problem(
+    assert_index_problem(
         verify_profiled(&harness.pool)
             .await
             .expect_err("active local build"),
         CREATED_INDEX,
         OnlineIndexProblem::BuildInProgress,
     );
-    assert_problem(
+    assert_index_problem(
         tokio::time::timeout(Duration::from_secs(5), migrate_profiled(&harness.pool))
             .await
             .expect("refuse without attempting to drop the active index")
@@ -278,7 +268,7 @@ async fn progress_in_a_cloned_database_does_not_prevent_local_invalid_index_repa
     })
     .await;
     assert!(!rebuild.is_finished());
-    assert_problem(
+    assert_index_problem(
         verify_profiled(&local.pool)
             .await
             .expect_err("local interrupted build"),

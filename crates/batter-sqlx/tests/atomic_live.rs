@@ -5,6 +5,10 @@
 mod cancellation;
 #[path = "atomic_live/checked_types.rs"]
 mod checked_types;
+#[path = "atomic_live/checkout_hardening.rs"]
+mod checkout_hardening;
+#[path = "atomic_live/checkout_isolation.rs"]
+mod checkout_isolation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
 #[path = "atomic_live/decision_backend.rs"]
@@ -47,10 +51,18 @@ mod profile_timeout_drift;
 mod profile_timeout_expiry;
 #[path = "atomic_live/profile_timeouts.rs"]
 mod profile_timeouts;
+#[path = "atomic_live/profiled_atomic.rs"]
+mod profiled_atomic;
+#[path = "atomic_live/profiled_atomic_guards.rs"]
+mod profiled_atomic_guards;
 #[path = "atomic_live/profiled_pool.rs"]
 mod profiled_pool;
 #[path = "atomic_live/profiled_pool_drift.rs"]
 mod profiled_pool_drift;
+#[path = "atomic_live/profiled_pool_runners.rs"]
+mod profiled_pool_runners;
+#[path = "atomic_live/profiled_return.rs"]
+mod profiled_return;
 #[path = "atomic_live/query_helpers.rs"]
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]

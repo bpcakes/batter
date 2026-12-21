@@ -1,12 +1,9 @@
 use std::fmt;
 
-mod codec;
+mod decode;
+mod encode;
 
-use codec::{
-    Decoder, MAX_V1_WRAPPED_KEY_BYTES, MAX_V2_WRAPPED_KEY_BYTES, V1_DESCRIPTOR_BYTES,
-    V2_DESCRIPTOR_BYTES, decode_descriptor, decode_wrapped_key, encode_descriptor,
-    encode_wrapped_key, push_u16_length, validate_body, validate_body_length,
-};
+use decode::{Decoder, decode_descriptor, decode_wrapped_key, validate_body, validate_body_length};
 
 use crate::{
     Error, FORMAT_VERSION_V1, FORMAT_VERSION_V2, KEY_COMMITMENT_BYTES, MAX_ENVELOPE_BYTES,
@@ -14,31 +11,24 @@ use crate::{
 };
 
 pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
-const MAX_V1_CANONICAL_ENVELOPE_BYTES: usize =
-    4 + 2 + V1_DESCRIPTOR_BYTES + 2 + MAX_V1_WRAPPED_KEY_BYTES;
-const MAX_V2_CANONICAL_ENVELOPE_BYTES: usize =
-    4 + 2 + V2_DESCRIPTOR_BYTES + 2 + MAX_V2_WRAPPED_KEY_BYTES;
-const _: () = assert!(
-    MAX_V1_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES
-        && MAX_V2_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
-    "the largest canonical v1 and v2 headers must fit the envelope limit"
-);
 const ENVELOPE_MAGIC: &[u8; 4] = b"ATRE";
 const SEALED_MAGIC: &[u8; 4] = b"ATRS";
 
+const _: () = assert!(
+    WRAPPED_DATA_KEY_BYTES == SECRET_KEY_BYTES + TAG_BYTES,
+    "wrapped data key is ciphertext plus GCM tag"
+);
+
 /// Cryptographic envelope format version.
-///
-/// Migration: `FORMAT_VERSION` was replaced by [`FormatVersion`],
-/// [`FORMAT_VERSION_V1`], and [`FORMAT_VERSION_V2`];
-/// [`ContentDescriptor::format_version`] now returns this exhaustive enum
-/// instead of a raw `u8`.
+/// Migration: replaces `FORMAT_VERSION` (`u8`) alongside [`FORMAT_VERSION_V1`] and
+/// [`FORMAT_VERSION_V2`]; [`ContentDescriptor::format_version`] now returns this enum.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FormatVersion {
     /// Legacy format version 1: AES-256-GCM, HKDF-SHA256, fixed wrapping salt.
     V1 = FORMAT_VERSION_V1,
-    /// Current CNSA 2.0 format version 2: AES-256-GCM, HKDF-SHA384, 32-byte
-    /// per-wrap random salt, and 32-byte CMT-4 payload key commitment.
+    /// CNSA 2.0 format version 2: AES-256-GCM, HKDF-SHA384, 32-byte per-wrap salt,
+    /// and 32-byte CMT-4 payload key commitment.
     V2 = FORMAT_VERSION_V2,
 }
 
@@ -69,11 +59,8 @@ pub(crate) enum DescriptorBody {
     },
 }
 
-/// Structurally validated content metadata: cryptographic format, payload
-/// nonce, and (in version 2) payload key commitment.
-///
-/// Decoding does not authenticate these values; successful cryptographic
-/// operations do.
+/// Structurally validated content metadata: format version, payload nonce, and (in v2) key
+/// commitment. Decoding validates structure only; cryptographic operations authenticate values.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ContentDescriptor {
     body: DescriptorBody,
@@ -107,20 +94,8 @@ impl ContentDescriptor {
         decode_descriptor(bytes)
     }
 
-    /// Encodes the descriptor canonically (14 bytes for version 1, 47 bytes for
-    /// version 2).
-    ///
-    /// Migration: `ContentDescriptor::encode` previously returned `[u8; 14]`
-    /// for version 1 only; it now returns `Vec<u8>` to carry both versions.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        encode_descriptor(&self.body)
-    }
-
     /// Returns the cryptographic format version.
-    ///
-    /// Migration: `ContentDescriptor::format_version` previously returned a raw
-    /// `u8`; it now returns the exhaustive [`FormatVersion`] enum.
+    /// Migration: previously returned a raw `u8`; now returns [`FormatVersion`].
     #[must_use]
     pub fn format_version(&self) -> FormatVersion {
         match self.body {
@@ -218,21 +193,10 @@ impl WrappedKey {
         Self { body }
     }
 
-    /// Low-level reconstruction: decodes one exact canonical wrapper for the
-    /// supplied descriptor version.
-    ///
-    /// This checks structure, not whether the wrapper belongs to that descriptor.
-    /// Prefer [`crate::Keyring::rewrap_envelope`] for ordinary key rotation;
-    /// split-storage readers must keep the decoded descriptor, wrapper, and body
-    /// from the same authoritative record before authenticating them with `open`.
+    /// Low-level: decodes a canonical wrapper for `descriptor`'s version (structure only,
+    /// not pairing). Prefer [`crate::Keyring::rewrap_envelope`] for rotation; verify via `open`.
     pub fn decode_for(descriptor: &ContentDescriptor, bytes: &[u8]) -> Result<Self, Error> {
         decode_wrapped_key(descriptor.format_version(), bytes)
-    }
-
-    /// Encodes this wrapper without duplicating the descriptor's format version.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        encode_wrapped_key(&self.body)
     }
 
     /// Returns the format version for which this wrapper was decoded or built.
@@ -294,9 +258,7 @@ impl fmt::Debug for WrappedKey {
     }
 }
 
-/// A structurally validated header with immutable content and rotatable key
-/// metadata guaranteed to share one [`FormatVersion`].
-///
+/// Structurally validated header whose descriptor and wrapper share one [`FormatVersion`].
 /// Construction and decoding do not verify authentication tags.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Envelope {
@@ -305,18 +267,9 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Low-level reconstruction: combines independently validated parts of the
-    /// same [`FormatVersion`].
-    ///
-    /// Rejects cross-version pairs with [`Error::VersionMismatch`]. This does
-    /// not authenticate descriptor/wrapper pairing. Prefer
-    /// [`crate::Keyring::rewrap_envelope`] when rotating a complete header;
-    /// split-storage callers must retain the original descriptor and wrapper
-    /// association and authenticate before using the resulting envelope.
-    ///
-    /// Migration: `Envelope::from_parts` now returns `Result<Self, Error>` and
-    /// rejects cross-version descriptor/wrapper pairs with
-    /// [`Error::VersionMismatch`].
+    /// Low-level: combines same-version parts without authenticating their pairing, rejecting
+    /// version mismatches with [`Error::VersionMismatch`]. Prefer [`crate::Keyring::rewrap_envelope`].
+    /// Migration: now returns `Result<Self, Error>` instead of `Self`.
     pub fn from_parts(
         descriptor: ContentDescriptor,
         wrapped_key: WrappedKey,
@@ -347,22 +300,6 @@ impl Envelope {
         })
     }
 
-    /// Encodes the complete canonical envelope header.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let descriptor = self.descriptor.encode();
-        let wrapped_key = self.wrapped_key.encode();
-        let mut encoded = Vec::with_capacity(4 + 2 + descriptor.len() + 2 + wrapped_key.len());
-        encoded.extend_from_slice(ENVELOPE_MAGIC);
-        push_u16_length(&mut encoded, &descriptor);
-        push_u16_length(&mut encoded, &wrapped_key);
-        debug_assert!(
-            encoded.len() <= MAX_ENVELOPE_BYTES,
-            "encoded header exceeds the envelope limit"
-        );
-        encoded
-    }
-
     /// Returns the immutable content descriptor.
     #[must_use]
     pub fn content_descriptor(&self) -> &ContentDescriptor {
@@ -375,16 +312,9 @@ impl Envelope {
         &self.wrapped_key
     }
 
-    /// Low-level compatibility: returns a header with this descriptor and the
-    /// supplied replacement wrapper of the same [`FormatVersion`].
-    ///
-    /// Rejects cross-version wrappers with [`Error::VersionMismatch`]. A
-    /// same-version wrapper may still belong to another descriptor; that
-    /// mismatch is rejected only when authentication runs. Prefer
-    /// [`crate::Keyring::rewrap_envelope`] for ordinary key rotation.
-    ///
-    /// Migration: `Envelope::with_wrapped_key` now returns `Result<Self, Error>`
-    /// and rejects cross-version wrappers with [`Error::VersionMismatch`].
+    /// Low-level compatibility: pairs this descriptor with a same-version `wrapped_key` without
+    /// authenticating match, rejecting mismatches with [`Error::VersionMismatch`].
+    /// Migration: now returns `Result<Self, Error>`; prefer [`crate::Keyring::rewrap_envelope`].
     pub fn with_wrapped_key(&self, wrapped_key: WrappedKey) -> Result<Self, Error> {
         Self::from_parts(self.descriptor.clone(), wrapped_key)
     }
@@ -427,20 +357,6 @@ impl SealedPayload {
         })
     }
 
-    /// Encodes the envelope and body into one canonical portable value.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let envelope = self.envelope.encode();
-        let body_length =
-            u32::try_from(self.ciphertext.len()).expect("validated ciphertext body fits u32");
-        let mut encoded = Vec::with_capacity(4 + 2 + envelope.len() + 4 + self.ciphertext.len());
-        encoded.extend_from_slice(SEALED_MAGIC);
-        push_u16_length(&mut encoded, &envelope);
-        encoded.extend_from_slice(&body_length.to_be_bytes());
-        encoded.extend_from_slice(&self.ciphertext);
-        encoded
-    }
-
     /// Returns the validated envelope header.
     #[must_use]
     pub fn envelope(&self) -> &Envelope {
@@ -474,13 +390,8 @@ impl fmt::Debug for SealedPayload {
     }
 }
 
-/// A decoded composite with an owned header and a ciphertext slice borrowed
-/// directly from the canonical encoding. Decoding validates structure only;
-/// [`crate::Keyring::open`] authenticates the header, body, and supplied context.
-///
-/// The encoded buffer must remain alive while this value is used. Parsing may
-/// allocate for header fields, and opening allocates a plaintext buffer, but
-/// decoding does not copy the ciphertext body.
+/// Decoded envelope with an owned header and a borrowed ciphertext slice from the input buffer.
+/// Validates structure only; call [`crate::Keyring::open`] to authenticate header and body.
 ///
 /// ```
 /// use batter_at_rest::{
@@ -505,8 +416,6 @@ impl fmt::Debug for SealedPayload {
 /// # example().unwrap();
 /// ```
 ///
-/// The view cannot outlive the encoded buffer:
-///
 /// ```compile_fail
 /// use batter_at_rest::{BorrowedSealedPayload, Error};
 /// fn invalid() -> Result<(), Error> {
@@ -517,8 +426,6 @@ impl fmt::Debug for SealedPayload {
 ///     Ok(())
 /// }
 /// ```
-///
-/// A view returned by `as_ref` also cannot outlive the decoded header owner:
 ///
 /// ```compile_fail
 /// use batter_at_rest::{BorrowedSealedPayload, Error};
@@ -531,8 +438,6 @@ impl fmt::Debug for SealedPayload {
 ///     Ok(())
 /// }
 /// ```
-///
-/// A scoped view compiles because both owners remain alive through its use:
 ///
 /// ```
 /// use batter_at_rest::{BorrowedSealedPayload, Error};

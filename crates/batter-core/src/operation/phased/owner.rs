@@ -38,15 +38,9 @@ impl<T, E, U, F> RunningPhasedOperation<T, E, U, F> {
         self.observer.clone()
     }
 
-    /// Wait for both phases. Dropping this borrowed waiter changes neither.
-    ///
-    /// # Errors
-    /// Returns [`PhasedFailure::Report`] if either phase failed, retaining both
-    /// outcomes. A coordinator failure is [`PhasedFailure::Coordinator`].
-    /// An `Ok` value carries both accepted phase values.
-    /// Migration: `RunningPhasedOperation::wait` now returns [`PhasedSuccess`].
-    /// # Panics
-    /// Panics if runtime death destroys publication before it completes.
+    /// Wait for both phases (dropping this future cancels neither).
+    /// Returns [`PhasedFailure::Report`] on phase failure or [`PhasedFailure::Coordinator`] on
+    /// coordinator failure; panics if runtime death drops publication.
     pub async fn wait(&self) -> Result<PhasedSuccess<T, U>, PhasedFailure<T, E, U, F>> {
         self.observer.wait().await
     }
@@ -72,17 +66,8 @@ impl<T, E, U, F> Clone for PhasedObserver<T, E, U, F> {
 }
 
 impl<T, E, U, F> PhasedObserver<T, E, U, F> {
-    /// Wait for the same retained outcome; cancelling a waiter has no effect.
-    ///
-    /// # Errors
-    /// Returns the complete failed report or a coordinator join failure.
-    /// `Ok` is returned only when both phases succeeded.
-    /// Unread completion retains its producer tracing context for destruction.
-    /// Returning from this wait transfers shared result destruction to the caller;
-    /// cloning an observer or cancelling a pending waiter does not.
-    /// Migration: `PhasedObserver::wait` now returns [`PhasedSuccess`].
-    /// # Panics
-    /// Panics if runtime death destroys publication before it completes.
+    /// Wait for the retained phased outcome without affecting execution; returns `Ok` only if
+    /// both phases succeeded, and panics if runtime death drops publication.
     pub async fn wait(&self) -> Result<PhasedSuccess<T, U>, PhasedFailure<T, E, U, F>> {
         wait_published(self.completion.clone())
             .await

@@ -4,10 +4,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// An explicitly independent root's absolute deadline.
-///
-/// This value does not witness a parent relationship. Derive children from an
-/// existing [`OperationContext`] instead. Reusing this value never resets time.
+/// Absolute deadline for an independent root operation; reusing it never resets time.
+/// Derive dependent scopes from an existing [`OperationContext`] instead.
 ///
 /// ```
 /// use batter_core::operation::{OperationOwner, RootDeadline};
@@ -42,19 +40,8 @@ impl RootDeadline {
     }
 }
 
-/// Explicit cancellation authority for one root or derived child operation.
-///
-/// Share [`Self::context`] with work; context clones cannot cancel this scope.
-/// The owner is not cloneable. Dropping it alone does not request cancellation
-/// or join work. Execution boundaries still cancel their own children on exit.
-///
-/// Migration: this owner replaces the removed `OperationContext::new` and
-/// `OperationContext::at` constructors and the removed `OperationContext::cancel`.
-/// Build a root here, hand `context()` or `into_context()` to work, and keep the
-/// owner where cancellation is decided. Derive a child from a parent through
-/// [`OperationContext::child`]; the former `OperationContext::under` is not
-/// public. No deprecated constructor is kept, because a context that can
-/// cancel itself is the state this split removed.
+/// Non-cloneable cancellation authority for a root or child operation; share
+/// [`Self::context`] with work. Dropping the owner alone neither cancels nor joins work.
 ///
 /// ```
 /// use batter_core::operation::{Interruption, OperationOwner};

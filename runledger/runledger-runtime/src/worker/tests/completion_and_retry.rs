@@ -43,7 +43,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_success", 8).await;
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.handler_panic_successor"),
+        PANIC_SUCCESSOR,
         3,
         json!({"kind":"observer-success"}),
         "worker-observer-success",
@@ -51,7 +51,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
     .await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(LoopSuccessHandler { runs: runs.clone() });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, runs.clone()));
     let observer = RecordingObserver::default();
     let committed_status = Arc::new(Mutex::new(None));
     let commit_checked = Arc::new(Notify::new());
@@ -71,10 +71,7 @@ async fn process_claimed_job_observer_reports_success_after_commit() {
         .await
         .expect("success observer should verify committed state");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer.running().len(), 1);
@@ -125,10 +122,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.continued().len(), 1, Duration::from_millis(500)).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load continued job")
-        .expect("continued job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -162,10 +156,7 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let succeeded = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load succeeded job")
-        .expect("succeeded job exists");
+    let succeeded = persisted_job(&pool, job_id).await;
     assert_eq!(succeeded.status, JobStatus::Succeeded);
     assert_eq!(succeeded.run_number, 2);
     assert_eq!(succeeded.attempt, 1);
@@ -224,27 +215,48 @@ async fn handler_continuation_reuses_the_job_with_a_fresh_attempt_budget() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
-#[tokio::test]
-async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failure() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_continuation_lease_loss", 8).await;
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.continuation_lease_loss"),
+async fn process_with_expiring_lease(
+    pool: &PgPool,
+    observer: &RecordingObserver,
+    job_type: JobType<'static>,
+    kind: &str,
+    outcome: Result<JobCompletion, JobFailure>,
+) -> uuid::Uuid {
+    let (job_id, job) = enqueue_and_claim_job(
+        pool,
+        job_type,
         3,
-        json!({"kind": "continuation-lease-loss"}),
-        "worker-continuation-lease-loss",
+        json!({"kind": kind}),
+        &format!("worker-{kind}"),
     )
     .await;
     let mut registry = JobRegistry::new();
-    registry.register(ExpireLeaseThenContinueHandler { pool: pool.clone() });
-    let observer = RecordingObserver::default();
-
+    registry.register(ExpireLeaseHandler {
+        pool: pool.clone(),
+        job_type,
+        outcome,
+    });
     process_claimed_job_with_observer(
         pool.clone(),
         Arc::new(registry),
-        claimed_job,
+        job,
         30,
         observer.lifecycle_observers(),
+    )
+    .await;
+    job_id
+}
+
+#[tokio::test]
+async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failure() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_continuation_lease_loss", 8).await;
+    let observer = RecordingObserver::default();
+    let job_id = process_with_expiring_lease(
+        &pool,
+        &observer,
+        JobType::new("jobs.test.continuation_lease_loss"),
+        "continuation-lease-loss",
+        Ok(JobCompletion::continue_now()),
     )
     .await;
     wait_for_observer_count(
@@ -262,10 +274,7 @@ async fn continuation_lease_mismatch_reports_lease_loss_instead_of_persist_failu
     assert!(observer.persist_failed().is_empty());
     assert!(observer.continued().is_empty());
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load expired continuation lease")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Leased);
     assert_eq!(persisted.run_number, 1);
 
@@ -277,41 +286,23 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_lease_loss", 8).await;
     let observer = RecordingObserver::default();
 
-    let (success_job_id, success_job) = enqueue_and_claim_job(
+    let success_job_id = process_with_expiring_lease(
         &pool,
+        &observer,
         JobType::new("jobs.test.success_lease_loss"),
-        3,
-        json!({"kind": "success-lease-loss"}),
-        "worker-success-lease-loss",
+        "success-lease-loss",
+        Ok(JobCompletion::success()),
     )
     .await;
-    let mut success_registry = JobRegistry::new();
-    success_registry.register(ExpireLeaseThenSucceedHandler { pool: pool.clone() });
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(success_registry),
-        success_job,
-        30,
-        observer.lifecycle_observers(),
-    )
-    .await;
-
-    let (failure_job_id, failure_job) = enqueue_and_claim_job(
+    let failure_job_id = process_with_expiring_lease(
         &pool,
+        &observer,
         JobType::new("jobs.test.failure_lease_loss"),
-        3,
-        json!({"kind": "failure-lease-loss"}),
-        "worker-failure-lease-loss",
-    )
-    .await;
-    let mut failure_registry = JobRegistry::new();
-    failure_registry.register(ExpireLeaseThenFailHandler { pool: pool.clone() });
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(failure_registry),
-        failure_job,
-        30,
-        observer.lifecycle_observers(),
+        "failure-lease-loss",
+        Err(JobFailure::terminal(
+            "job.test.failure_after_lease_loss",
+            "failure completion should observe lease loss",
+        )),
     )
     .await;
 
@@ -349,21 +340,7 @@ async fn success_and_failure_lease_mismatches_report_lease_loss() {
 async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_workflow_continuation", 8).await;
     let job_type = JobType::new("jobs.test.continue_then_success");
-    let mut tx = pool.begin().await.expect("begin definition transaction");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert workflow job definition");
-    tx.commit().await.expect("commit definition transaction");
+    register_jobs(&pool, &[job_type], 3, 30).await;
 
     let payload = json!({"kind": "workflow-continuation"});
     let metadata = json!({"test": "workflow-continuation"});
@@ -397,10 +374,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     let registry = Arc::new(registry);
     process_claimed_job(pool.clone(), registry.clone(), claim, 30).await;
 
-    let continued = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load workflow job")
-        .expect("workflow job exists");
+    let continued = persisted_job(&pool, job_id).await;
     assert_eq!(continued.status, JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
     assert_eq!(continued.attempt, 0);
@@ -428,10 +402,7 @@ async fn opted_in_workflow_managed_handler_continuation_runs_again_then_succeeds
     assert_eq!(second_claim.attempt, 1);
     process_claimed_job(pool.clone(), registry, second_claim, 30).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load terminal workflow job")
-        .expect("workflow job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(persisted.run_number, 2);
     assert_eq!(persisted.attempt, 1);
@@ -503,13 +474,11 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(FixedSuccessHandler {
-        job_type_name: JOB_TYPE,
-        completion: {
-            JobCompletion::success()
-                .progress(7, 10)
-                .expect("observer test progress is valid")
-        },
+    registry.register(FixedHandler {
+        job_type: JobType::new(JOB_TYPE),
+        outcome: Ok(JobCompletion::success()
+            .progress(7, 10)
+            .expect("observer test progress is valid")),
         runs: runs.clone(),
     });
     let observer = RecordingObserver::default();
@@ -524,10 +493,7 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
     .await;
     wait_for_observer_count(|| observer.succeeded().len(), 1, Duration::from_millis(500)).await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after success")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     let succeeded = observer.succeeded();
     assert_eq!(succeeded.len(), 1);
     assert_eq!(persisted.status, JobStatus::Succeeded);
@@ -540,6 +506,18 @@ async fn process_claimed_job_success_observer_reports_committed_progress() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
+fn slow_running_observers(count: usize) -> (JobLifecycleObservers, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observers = (0..count)
+        .map(|_| {
+            Arc::new(SlowRunningObserver {
+                calls: calls.clone(),
+            }) as Arc<dyn JobLifecycleObserver>
+        })
+        .collect();
+    (JobLifecycleObservers::from_arc_observers(observers), calls)
+}
+
 #[tokio::test]
 async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_running_observers() {
     const JOB_TYPE: &str = "jobs.test.slow_running_observer_heartbeat";
@@ -547,43 +525,19 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     const SLOW_RUNNING_OBSERVERS: usize = 25;
 
     let (pool, database) = setup_ephemeral_pool("jobs_worker_slow_running_observer", 8).await;
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new(JOB_TYPE),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 10,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
+    register_jobs(&pool, &[JobType::new(JOB_TYPE)], 3, 10).await;
 
     let job_id = enqueue_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new(JOB_TYPE),
-            organization_id: None,
-            payload: &json!({"kind":"slow-running-observer-heartbeat"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        &queued_job(
+            JobType::new(JOB_TYPE),
+            &json!({"kind":"slow-running-observer-heartbeat"}),
+        ),
     )
     .await
     .expect("enqueue job");
-    let mut claimed =
-        claim_prestart_jobs(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS, 1)
-            .await
-            .expect("claim job with short lease");
-    let claimed_job = claimed.pop().expect("expected one claimed job");
+    let claimed_job =
+        claim_with_lease_ttl(&pool, "worker-slow-running-observer", LEASE_TTL_SECONDS).await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -593,15 +547,7 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
         sleep_for: Duration::from_millis(2_200),
     });
 
-    let running_calls = Arc::new(AtomicUsize::new(0));
-    let observers: Vec<Arc<dyn JobLifecycleObserver>> = (0..SLOW_RUNNING_OBSERVERS)
-        .map(|_| {
-            Arc::new(SlowRunningObserver {
-                calls: running_calls.clone(),
-            }) as Arc<dyn JobLifecycleObserver>
-        })
-        .collect();
-    let observers = JobLifecycleObservers::from_arc_observers(observers);
+    let (observers, running_calls) = slow_running_observers(SLOW_RUNNING_OBSERVERS);
 
     let mut job_task = tokio::spawn(process_claimed_job_with_observer(
         pool.clone(),
@@ -626,10 +572,7 @@ async fn process_claimed_job_does_not_block_handler_or_heartbeats_on_slow_runnin
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after slow running observer test")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert!(
@@ -666,15 +609,7 @@ async fn process_claimed_job_dead_letter_hook_is_not_delayed_by_slow_running_obs
         dead_letter_notified: dead_letter_notified.clone(),
     });
 
-    let running_calls = Arc::new(AtomicUsize::new(0));
-    let observers: Vec<Arc<dyn JobLifecycleObserver>> = (0..SLOW_RUNNING_OBSERVERS)
-        .map(|_| {
-            Arc::new(SlowRunningObserver {
-                calls: running_calls.clone(),
-            }) as Arc<dyn JobLifecycleObserver>
-        })
-        .collect();
-    let observers = JobLifecycleObservers::from_arc_observers(observers);
+    let (observers, running_calls) = slow_running_observers(SLOW_RUNNING_OBSERVERS);
 
     let mut job_task = tokio::spawn(process_claimed_job_with_observer(
         pool.clone(),
@@ -705,548 +640,8 @@ async fn process_claimed_job_dead_letter_hook_is_not_delayed_by_slow_running_obs
     )
     .await;
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
-}
-
-#[tokio::test]
-async fn process_claimed_job_observer_reports_retryable_failure_after_commit() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_retry_failure", 8).await;
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.observer.retry_failure"),
-        3,
-        json!({"kind":"observer-retry-failure"}),
-        "worker-observer-retry-failure",
-    )
-    .await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.retry_failure",
-        failure: JobFailure::retryable("job.test.retry", "retryable failure"),
-        runs: runs.clone(),
-    });
-    let observer = RecordingObserver::default();
-
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(registry),
-        claimed_job,
-        30,
-        observer.lifecycle_observers(),
-    )
-    .await;
-    wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after retryable failure")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Pending);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(observer.running().len(), 1);
-    let failed = observer.failed();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].job.job_id, job_id);
-    assert_eq!(failed[0].failure.kind, JobFailureKind::Retryable);
-    assert_eq!(failed[0].failure.code, "job.test.retry");
-    assert!(matches!(
-        failed[0].disposition,
-        JobFailureDisposition::RetryScheduled { .. }
-    ));
-    assert!(observer.succeeded().is_empty());
-    assert!(observer.persist_failed().is_empty());
-    assert!(observer.lease_lost().is_empty());
-
-    teardown_ephemeral_pool(pool, database).await;
-}
-
-#[tokio::test]
-async fn process_claimed_job_observer_reports_absolute_retry_time_after_commit() {
-    let (pool, database) =
-        setup_ephemeral_pool("jobs_worker_observer_absolute_retry_failure", 8).await;
-    let (job_id, claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.observer.absolute_retry_failure"),
-        3,
-        json!({"kind":"observer-absolute-retry-failure"}),
-        "worker-observer-absolute-retry-failure",
-    )
-    .await;
-    let requested_retry_at = database_now(&pool).await + ChronoDuration::minutes(5);
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.absolute_retry_failure",
-        failure: JobFailure::retryable(
-            "job.test.provider_rate_limited",
-            "provider supplied an absolute reset time",
-        )
-        .retry_not_before(requested_retry_at),
-        runs: runs.clone(),
-    });
-    let observer = RecordingObserver::default();
-
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(registry),
-        claimed_job,
-        30,
-        observer.lifecycle_observers(),
-    )
-    .await;
-    wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after absolute retryable failure")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Pending);
-    assert_eq!(persisted.next_run_at, requested_retry_at);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let failed = observer.failed();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].job.job_id, job_id);
-    assert_eq!(failed[0].failure.kind, JobFailureKind::Retryable);
-    assert_eq!(failed[0].failure.code, "job.test.provider_rate_limited");
-    assert_eq!(
-        failed[0].disposition,
-        JobFailureDisposition::RetryScheduledAt {
-            requested_retry_at,
-            next_run_at: requested_retry_at,
-        }
-    );
-    assert!(observer.succeeded().is_empty());
-    assert!(observer.persist_failed().is_empty());
-    assert!(observer.lease_lost().is_empty());
-
-    teardown_ephemeral_pool(pool, database).await;
-}
-
-#[tokio::test]
-async fn process_claimed_job_observer_reports_dead_letter_failure_from_completion_outcome() {
-    let (pool, database) =
-        setup_ephemeral_pool("jobs_worker_observer_dead_letter_failure", 8).await;
-    let (job_id, mut claimed_job) = enqueue_and_claim_job(
-        &pool,
-        JobType::new("jobs.test.observer.dead_letter_failure"),
-        1,
-        json!({"kind":"observer-dead-letter-failure"}),
-        "worker-observer-dead-letter-failure",
-    )
-    .await;
-    claimed_job.max_attempts = 99;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(FailingHandler {
-        job_type_name: "jobs.test.observer.dead_letter_failure",
-        failure: JobFailure::retryable(
-            "job.test.retryable_exhausted",
-            "retryable failure should exhaust attempts",
-        )
-        .retry_not_before_delay(Duration::ZERO),
-        runs: runs.clone(),
-    });
-    let observer = RecordingObserver::default();
-
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(registry),
-        claimed_job,
-        30,
-        observer.lifecycle_observers(),
-    )
-    .await;
-    wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after dead-letter failure")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let failed = observer.failed();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].job.job_id, job_id);
-    assert_eq!(failed[0].job.max_attempts, 1);
-    assert_eq!(failed[0].failure.kind, JobFailureKind::Retryable);
-    assert_eq!(failed[0].failure.code, "job.test.retryable_exhausted");
-    assert_eq!(
-        failed[0].disposition,
-        JobFailureDisposition::DeadLettered {
-            reason: JobDeadLetterReason::AttemptsExhausted,
-        }
-    );
-    assert!(observer.succeeded().is_empty());
-    assert!(observer.persist_failed().is_empty());
-    assert!(observer.lease_lost().is_empty());
-
-    teardown_ephemeral_pool(pool, database).await;
-}
-
-#[tokio::test]
-async fn process_claimed_job_observer_reports_timeout_failure_after_commit() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_observer_timeout_failure", 8).await;
-    let job_type = JobType::new("jobs.test.observer.timeout");
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type,
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 1,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
-        &pool,
-        &JobEnqueue {
-            job_type,
-            organization_id: None,
-            payload: &json!({"kind":"observer-timeout"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: Some(1),
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-    let claimed_job = claim_one_job(&pool, "worker-observer-timeout").await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(HangingHandler {
-        job_type_name: "jobs.test.observer.timeout",
-        runs: runs.clone(),
-    });
-    let observer = RecordingObserver::default();
-
-    process_claimed_job_with_observer(
-        pool.clone(),
-        Arc::new(registry),
-        claimed_job,
-        30,
-        observer.lifecycle_observers(),
-    )
-    .await;
-    wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_millis(500)).await;
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job after timeout")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Pending);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(observer.running().len(), 1);
-    let failed = observer.failed();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].job.job_id, job_id);
-    assert_eq!(failed[0].failure.kind, JobFailureKind::Timeout);
-    assert_eq!(failed[0].failure.code, "job.timeout_exceeded");
-    assert!(matches!(
-        failed[0].disposition,
-        JobFailureDisposition::RetryScheduled { .. }
-    ));
-    assert!(observer.succeeded().is_empty());
-    assert!(observer.persist_failed().is_empty());
-    assert!(observer.lease_lost().is_empty());
-
-    teardown_ephemeral_pool(pool, database).await;
-}
-
-fn assert_next_run_at_around_delay(observation: &RetryDelayOverrideObservation, delay_ms: i32) {
-    let lower_bound = observation.db_now_before + ChronoDuration::milliseconds(i64::from(delay_ms));
-    let upper_bound = observation.db_now_after
-        + ChronoDuration::milliseconds(i64::from(delay_ms))
-        + ChronoDuration::seconds(1);
-
-    assert!(
-        observation.next_run_at >= lower_bound && observation.next_run_at <= upper_bound,
-        "expected next_run_at {} to be between {} and {}",
-        observation.next_run_at,
-        lower_bound,
-        upper_bound
-    );
-}
-
-#[tokio::test]
-async fn process_claimed_job_uses_registered_retry_delay_override() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_retry_override",
-        "jobs.test.retry_override",
-        |_| {
-            JobFailure::retryable(
-                "job.test.waiting_for_external_refresh",
-                "waiting for external refresh",
-            )
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.retry_override"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.runs, 1);
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(OVERRIDE_RETRY_DELAY_MS)
-    );
-    assert_next_run_at_around_delay(&observation, OVERRIDE_RETRY_DELAY_MS);
-}
-
-#[tokio::test]
-async fn process_claimed_job_handler_retry_after_cannot_shorten_registered_override() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_handler_retry_after",
-        "jobs.test.handler_retry_after",
-        |_| {
-            JobFailure::retryable(
-                "job.test.waiting_for_external_refresh",
-                "provider supplied a relative reset delay",
-            )
-            .retry_not_before_delay(Duration::from_secs(45))
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.handler_retry_after"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.runs, 1);
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert!(observation.retry_event_requested_retry_at.is_some());
-    assert_eq!(observation.retry_event_count, 1);
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(OVERRIDE_RETRY_DELAY_MS)
-    );
-    assert_next_run_at_around_delay(&observation, OVERRIDE_RETRY_DELAY_MS);
-}
-
-#[tokio::test]
-async fn process_claimed_job_handler_not_before_sets_effective_schedule_beyond_override() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_handler_retry_at",
-        "jobs.test.handler_retry_at",
-        |db_now_before| {
-            JobFailure::retryable(
-                "job.test.waiting_for_external_refresh",
-                "provider supplied an absolute reset time",
-            )
-            .retry_not_before(db_now_before + ChronoDuration::minutes(5))
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.handler_retry_at"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    let requested_retry_at = observation
-        .retry_event_requested_retry_at
-        .expect("absolute retry event should record the provider reset time");
-    assert_eq!(observation.runs, 1);
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert_eq!(observation.retry_event_count, 1);
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(OVERRIDE_RETRY_DELAY_MS)
-    );
-    assert_eq!(observation.next_run_at, requested_retry_at);
-    assert_eq!(
-        requested_retry_at,
-        observation.db_now_before + ChronoDuration::minutes(5)
-    );
-}
-
-#[tokio::test]
-async fn process_claimed_job_zero_handler_retry_bound_falls_back_to_override() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_invalid_handler_retry_timing",
-        "jobs.test.invalid_handler_retry_timing",
-        |_| {
-            JobFailure::retryable(
-                "job.test.waiting_for_external_refresh",
-                "provider supplied an empty reset delay",
-            )
-            .retry_not_before_delay(Duration::ZERO)
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.invalid_handler_retry_timing"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.runs, 1);
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_eq!(observation.retry_event_count, 1);
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert_eq!(observation.retry_event_requested_retry_at, None);
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(OVERRIDE_RETRY_DELAY_MS)
-    );
-    assert_eq!(
-        observation.failed_event_error_code.as_deref(),
-        Some("job.test.waiting_for_external_refresh")
-    );
-}
-
-#[tokio::test]
-async fn process_claimed_job_does_not_apply_override_to_other_job_type() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_retry_override_type",
-        "jobs.test.retry_override.other",
-        |_| {
-            JobFailure::retryable(
-                "job.test.waiting_for_external_refresh",
-                "waiting for external refresh",
-            )
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.retry_override"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_ne!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(observation.default_retry_delay_ms))
-    );
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(observation.default_retry_delay_ms)
-    );
-}
-
-#[tokio::test]
-async fn process_claimed_job_does_not_apply_override_to_other_failure_code() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_retry_override_code",
-        "jobs.test.retry_override",
-        |_| {
-            JobFailure::retryable(
-                "job.test.other_waiting_reason",
-                "waiting for a different reason",
-            )
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.retry_override"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.status, JobStatus::Pending);
-    assert_ne!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(OVERRIDE_RETRY_DELAY_MS))
-    );
-    assert_eq!(
-        observation.retry_event_delay_ms,
-        Some(i64::from(observation.default_retry_delay_ms))
-    );
-    assert_eq!(
-        observation.attempt_retry_delay_ms,
-        Some(observation.default_retry_delay_ms)
-    );
-}
-
-#[tokio::test]
-async fn process_claimed_job_ignores_retry_delay_override_for_terminal_failure() {
-    const OVERRIDE_RETRY_DELAY_MS: i32 = 120_000;
-
-    let observation = observe_retry_delay_override_failure(
-        "jobs_worker_retry_override_terminal",
-        "jobs.test.retry_override",
-        |_| {
-            JobFailure::terminal(
-                "job.test.waiting_for_external_refresh",
-                "terminal failure with matching code",
-            )
-            .retry_not_before_delay(Duration::ZERO)
-        },
-        3,
-        Some((
-            JobType::new("jobs.test.retry_override"),
-            "job.test.waiting_for_external_refresh",
-            OVERRIDE_RETRY_DELAY_MS,
-        )),
-    )
-    .await;
-
-    assert_eq!(observation.runs, 1);
-    assert_eq!(observation.status, JobStatus::DeadLettered);
-    assert_eq!(observation.retry_event_delay_ms, None);
-    assert_eq!(observation.retry_event_requested_retry_at, None);
-    assert_eq!(observation.retry_event_count, 0);
-    assert_eq!(
-        observation.failed_event_error_code.as_deref(),
-        Some("job.test.waiting_for_external_refresh")
-    );
-    assert_eq!(observation.attempt_retry_delay_ms, None);
 }

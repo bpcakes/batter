@@ -19,6 +19,7 @@ TARGETS = {
     # this target separate from other live sessions and restore the ACL.
     "profile_privileges_live": {
         "function_acl_restore_survives_fixture_drop_failure",
+        "profiles_handle_revoked_advisory_unlock_and_idle_set_config_revocation",
         "profiles_use_effective_role_function_permissions",
     },
     "atomic_live": {
@@ -61,6 +62,17 @@ TARGETS = {
         "combined_validation_rejects_each_setting_and_recovers_local_changes",
         "combined_validation_rejects_role_and_schema_privilege_drift",
         "atomic_scope_statement_counts_include_recovery_and_completion",
+        "profiled_pool_atomic_trims_fresh_reset_and_commit_validation",
+        "profiled_pool_atomic_keeps_continuity_retirement_and_fail_fast_rollback_check",
+        "profiled_checkout_clears_every_session_resource_and_role_across_reuse",
+        "profiled_checkout_clears_session_authorization_and_replaces_dead_idle_backend",
+        "profiled_reset_survives_serializable_deferrable_timeout_and_operator_hijack",
+        "only_the_owned_pool_reuses_a_commit_after_reset_even_on_fast_acquire",
+        "sql_error_rollback_and_unconfirmed_commit_retire_the_profiled_session",
+        "cancellation_and_unwind_after_work_retire_the_profiled_session",
+        "failed_release_verification_closes_without_reclassifying_commit",
+        "release_exceeding_the_pool_budget_discards_the_checkout",
+        "profiled_pool_direct_runners_trim_fresh_reset_and_keep_guards",
         "profiled_scope_checks_external_schema_loss_before_work",
         "profiled_schema_lookup_remains_index_eligible",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",
@@ -230,6 +242,7 @@ TARGETS = {
         "verification_checks_mixed_case_builtin_parameter_names",
         "verification_rejects_oversized_parameter_acl_catalog",
         "verification_rejects_oversized_parameter_name",
+        "verification_probes_more_than_ten_thousand_absent_builtin_parameters",
         "verification_required_privileges_follow_current_inheritance",
         "verification_discovery_checks_unlisted_objects_and_exact_overrides",
         "verification_distinguishes_hidden_parameters_from_missing_objects",

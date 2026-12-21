@@ -1,14 +1,14 @@
-use std::{error::Error as StdError, fmt};
+use std::{collections::BTreeSet, error::Error as StdError, fmt};
 
 use crate::{DbTx, Error, QueryError, QueryErrorCategory, Result};
 use runledger_core::jobs::JobTypeName;
 
 use super::super::super::row_decode::parse_job_type_name;
 use super::super::super::schedule_definition_guard::{
-    self, GuardLockContext, ScheduleDefinitionLockError,
+    self, GuardLockContext, ScheduleDefinitionLockError, ScheduleJobTypes,
 };
 use super::super::super::types::{JobDefinitionUpsert, JobScheduleJobTypeReference};
-use super::crud::{apply_job_definition_upsert_tx, upsert_job_definition_preserving_enabled_tx};
+use super::crud::{DefinitionWrite, write_definition_tx};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobDefinitionCatalogSyncReport {
@@ -18,11 +18,8 @@ pub struct JobDefinitionCatalogSyncReport {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobDefinitionCatalogSyncMode {
-    /// Preserve stored `is_enabled` for enabled catalog definitions on conflict.
-    ///
-    /// This keeps operator pauses in place when a worker restarts with the same
-    /// enabled catalog. Disabled definitions in the payload still write
-    /// `is_enabled = false`.
+    /// Preserves stored `is_enabled` for enabled catalog definitions on conflict.
+    /// Disabled definitions in the payload still write `is_enabled = false`.
     PreserveExistingEnabledForEnabledDefinitions,
     RestoreCatalogEnabledState,
 }
@@ -113,56 +110,66 @@ impl StdError for JobDefinitionCatalogSyncError {
     }
 }
 
-enum ValidatedDefinitionCatalogSyncScope {
-    Additive { mode: JobDefinitionCatalogSyncMode },
-    Exact { absent_job_types: Vec<JobTypeName> },
+enum CatalogScope<'a> {
+    Additive(JobDefinitionCatalogSyncMode),
+    Exact(&'a [JobTypeName]),
 }
 
 struct DefinitionCatalogSync<'definitions, 'payload> {
     definitions: &'definitions [JobDefinitionUpsert<'payload>],
-    disabled_job_types: Vec<JobTypeName>,
-    scope: ValidatedDefinitionCatalogSyncScope,
+    mode: JobDefinitionCatalogSyncMode,
+    disabled_job_types: Vec<String>,
+    absent_job_types: Vec<String>,
 }
 
 impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
-    fn additive(
+    fn prepare(
         definitions: &'definitions [JobDefinitionUpsert<'payload>],
-        mode: JobDefinitionCatalogSyncMode,
+        scope: CatalogScope<'_>,
     ) -> std::result::Result<Self, JobDefinitionCatalogSyncError> {
-        let disabled_job_types = definition_job_type_names(
-            definitions
-                .iter()
-                .filter(|definition| !definition.is_enabled),
-        )?;
+        let mut disabled_job_types = Vec::new();
+        let mut catalog = BTreeSet::new();
+        let exact = matches!(scope, CatalogScope::Exact(_));
+        for definition in definitions {
+            if definition.is_enabled && !exact {
+                continue;
+            }
+
+            let raw = definition.job_type.as_str();
+            let name = parse_job_type_name(raw.to_owned()).map_err(|error| {
+                JobDefinitionCatalogSyncError::DefinitionInspectFailure(Box::new(error))
+            })?;
+            if !definition.is_enabled {
+                disabled_job_types.push(name.into_inner());
+            }
+            if exact {
+                catalog.insert(raw);
+            }
+        }
+        disabled_job_types.sort();
+
+        let (mode, absent_job_types) = match scope {
+            CatalogScope::Additive(mode) => (mode, Vec::new()),
+            CatalogScope::Exact(scope_job_types) => {
+                validate_non_empty_job_types("exact catalog sync job definitions", definitions)
+                    .and_then(|()| {
+                        validate_non_empty_job_types("exact catalog sync scope", scope_job_types)
+                    })
+                    .map_err(|error| {
+                        JobDefinitionCatalogSyncError::ValidationFailure(Box::new(error))
+                    })?;
+                (
+                    JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState,
+                    job_types_absent_from_catalog(scope_job_types, &catalog),
+                )
+            }
+        };
 
         Ok(Self {
             definitions,
+            mode,
             disabled_job_types,
-            scope: ValidatedDefinitionCatalogSyncScope::Additive { mode },
-        })
-    }
-
-    fn exact(
-        definitions: &'definitions [JobDefinitionUpsert<'payload>],
-        scope_job_types: &[JobTypeName],
-    ) -> std::result::Result<Self, JobDefinitionCatalogSyncError> {
-        let catalog_job_types = definition_job_type_names(definitions.iter())?;
-        validate_non_empty_job_types("exact catalog sync job definitions", &catalog_job_types)
-            .map_err(|error| JobDefinitionCatalogSyncError::ValidationFailure(Box::new(error)))?;
-        validate_non_empty_job_types("exact catalog sync scope", scope_job_types)
-            .map_err(|error| JobDefinitionCatalogSyncError::ValidationFailure(Box::new(error)))?;
-
-        let disabled_job_types = definition_job_type_names(
-            definitions
-                .iter()
-                .filter(|definition| !definition.is_enabled),
-        )?;
-        let absent_job_types = job_types_absent_from_catalog(scope_job_types, &catalog_job_types);
-
-        Ok(Self {
-            definitions,
-            disabled_job_types,
-            scope: ValidatedDefinitionCatalogSyncScope::Exact { absent_job_types },
+            absent_job_types,
         })
     }
 
@@ -173,13 +180,12 @@ impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
         // Preserve the disable protocol's lock and validation order: acquire
         // the guard, reject unsafe schedule references, write definitions, and
         // only then disable exact-scope rows absent from the catalog.
-        if self.requires_disable_guard() {
+        if !self.disabled_job_types.is_empty() || !self.absent_job_types.is_empty() {
             prepare_definition_disable_critical_section_tx(tx).await?;
         }
 
         let disabled_catalog_job_types = self.inspect_disabled_catalog_definitions_tx(tx).await?;
-        self.reject_active_schedules_for_absent_definitions_tx(tx)
-            .await?;
+        reject_active_schedules_tx(tx, ScheduleJobTypes::Absent(&self.absent_job_types)).await?;
         self.upsert_definitions_tx(tx).await?;
         let disabled_absent_job_types = self.disable_absent_definitions_tx(tx).await?;
 
@@ -187,17 +193,6 @@ impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
             disabled_absent_job_types,
             disabled_catalog_job_types,
         })
-    }
-
-    fn requires_disable_guard(&self) -> bool {
-        !self.disabled_job_types.is_empty()
-            || matches!(
-                &self.scope,
-                ValidatedDefinitionCatalogSyncScope::Exact {
-                    absent_job_types,
-                }
-                if !absent_job_types.is_empty()
-            )
     }
 
     async fn inspect_disabled_catalog_definitions_tx(
@@ -208,37 +203,13 @@ impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
             return Ok(Vec::new());
         }
 
-        reject_active_schedules_for_disabled_job_types_tx(tx, &self.disabled_job_types).await?;
+        reject_active_schedules_tx(tx, ScheduleJobTypes::Disabled(&self.disabled_job_types))
+            .await?;
         list_job_types_missing_or_enabled_definitions_tx(tx, &self.disabled_job_types)
             .await
             .map_err(|error| {
                 JobDefinitionCatalogSyncError::DefinitionInspectFailure(Box::new(error))
             })
-    }
-
-    async fn reject_active_schedules_for_absent_definitions_tx(
-        &self,
-        tx: &mut DbTx<'_>,
-    ) -> std::result::Result<(), JobDefinitionCatalogSyncError> {
-        let ValidatedDefinitionCatalogSyncScope::Exact { absent_job_types } = &self.scope else {
-            return Ok(());
-        };
-        if absent_job_types.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(reference) =
-            schedule_definition_guard::find_active_schedule_for_enabled_job_types_tx(
-                tx,
-                absent_job_types,
-            )
-            .await
-            .map_err(|error| JobDefinitionCatalogSyncError::ScheduleCheckFailure(Box::new(error)))?
-        {
-            return Err(JobDefinitionCatalogSyncError::ActiveScheduleForAbsentJobType(reference));
-        }
-
-        Ok(())
     }
 
     async fn upsert_definitions_tx(
@@ -248,52 +219,36 @@ impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
         // Exact sync restores catalog enabled state. Re-enabling cannot orphan
         // an active schedule, so it does not independently require the disable
         // guard when no definition is being disabled.
+        let preserve_enabled =
+            self.mode == JobDefinitionCatalogSyncMode::PreserveExistingEnabledForEnabledDefinitions;
         for definition in self.definitions {
-            let upsert_result = match (self.upsert_mode(), definition.is_enabled) {
-                (
-                    JobDefinitionCatalogSyncMode::PreserveExistingEnabledForEnabledDefinitions,
-                    true,
-                ) => upsert_job_definition_preserving_enabled_tx(tx, definition).await,
-                (
-                    JobDefinitionCatalogSyncMode::PreserveExistingEnabledForEnabledDefinitions,
-                    false,
-                )
-                | (JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState, _) => {
-                    apply_job_definition_upsert_tx(tx, definition).await
-                }
+            let write = if preserve_enabled && definition.is_enabled {
+                DefinitionWrite::PreserveEnabled
+            } else {
+                DefinitionWrite::ApplyEnabled
             };
-            upsert_result.map_err(|source| {
-                JobDefinitionCatalogSyncError::DefinitionSyncFailure {
-                    job_type: definition.job_type.as_str().to_owned(),
-                    source: Box::new(source),
-                }
-            })?;
+            write_definition_tx(tx, definition, write)
+                .await
+                .map_err(
+                    |source| JobDefinitionCatalogSyncError::DefinitionSyncFailure {
+                        job_type: definition.job_type.as_str().to_owned(),
+                        source: Box::new(source),
+                    },
+                )?;
         }
 
         Ok(())
-    }
-
-    fn upsert_mode(&self) -> JobDefinitionCatalogSyncMode {
-        match self.scope {
-            ValidatedDefinitionCatalogSyncScope::Additive { mode } => mode,
-            ValidatedDefinitionCatalogSyncScope::Exact { .. } => {
-                JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState
-            }
-        }
     }
 
     async fn disable_absent_definitions_tx(
         &self,
         tx: &mut DbTx<'_>,
     ) -> std::result::Result<Vec<JobTypeName>, JobDefinitionCatalogSyncError> {
-        let ValidatedDefinitionCatalogSyncScope::Exact { absent_job_types } = &self.scope else {
-            return Ok(Vec::new());
-        };
-        if absent_job_types.is_empty() {
+        if self.absent_job_types.is_empty() {
             return Ok(Vec::new());
         }
 
-        disable_enabled_job_definitions_tx(tx, absent_job_types)
+        disable_enabled_job_definitions_tx(tx, &self.absent_job_types)
             .await
             .map_err(|error| JobDefinitionCatalogSyncError::DisableAbsentFailure(Box::new(error)))
     }
@@ -304,7 +259,7 @@ pub async fn sync_catalog_job_definitions_tx(
     definitions: &[JobDefinitionUpsert<'_>],
     mode: JobDefinitionCatalogSyncMode,
 ) -> std::result::Result<JobDefinitionCatalogSyncReport, JobDefinitionCatalogSyncError> {
-    DefinitionCatalogSync::additive(definitions, mode)?
+    DefinitionCatalogSync::prepare(definitions, CatalogScope::Additive(mode))?
         .execute(tx)
         .await
 }
@@ -314,16 +269,15 @@ pub async fn sync_catalog_job_definitions_exact_tx(
     definitions: &[JobDefinitionUpsert<'_>],
     scope_job_types: &[JobTypeName],
 ) -> std::result::Result<JobDefinitionCatalogSyncReport, JobDefinitionCatalogSyncError> {
-    DefinitionCatalogSync::exact(definitions, scope_job_types)?
+    DefinitionCatalogSync::prepare(definitions, CatalogScope::Exact(scope_job_types))?
         .execute(tx)
         .await
 }
 
 async fn list_job_types_missing_or_enabled_definitions_tx(
     tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
+    job_types: &[String],
 ) -> Result<Vec<JobTypeName>> {
-    let job_types = job_type_strings(job_types);
     let rows = sqlx::query_scalar!(
         "SELECT catalog.job_type as \"job_type!\"
          FROM unnest($1::text[]) AS catalog(job_type)
@@ -331,7 +285,7 @@ async fn list_job_types_missing_or_enabled_definitions_tx(
             ON job_definitions.job_type = catalog.job_type
          WHERE job_definitions.job_type IS NULL
             OR job_definitions.is_enabled = true",
-        job_types.as_slice(),
+        job_types,
     )
     .fetch_all(&mut **tx)
     .await
@@ -344,11 +298,10 @@ async fn list_job_types_missing_or_enabled_definitions_tx(
 
 async fn disable_enabled_job_definitions_tx(
     tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
+    job_types: &[String],
 ) -> Result<Vec<JobTypeName>> {
     validate_non_empty_job_types("disable enabled job definitions list", job_types)?;
 
-    let job_types = job_type_strings(job_types);
     let rows = sqlx::query_scalar!(
         "UPDATE job_definitions
          SET is_enabled = false,
@@ -356,7 +309,7 @@ async fn disable_enabled_job_definitions_tx(
          WHERE is_enabled = true
            AND job_type = ANY($1::text[])
          RETURNING job_type",
-        job_types.as_slice(),
+        job_types,
     )
     .fetch_all(&mut **tx)
     .await
@@ -369,41 +322,16 @@ async fn disable_enabled_job_definitions_tx(
 
 fn job_types_absent_from_catalog(
     scope_job_types: &[JobTypeName],
-    catalog_job_types: &[JobTypeName],
-) -> Vec<JobTypeName> {
-    let mut absent_job_types = scope_job_types
+    catalog: &BTreeSet<&str>,
+) -> Vec<String> {
+    scope_job_types
         .iter()
-        .filter(|job_type| !catalog_job_types.contains(job_type))
-        .cloned()
-        .collect::<Vec<_>>();
-    absent_job_types.sort();
-    absent_job_types.dedup();
-    absent_job_types
-}
-
-fn job_type_strings(job_types: &[JobTypeName]) -> Vec<String> {
-    job_types
-        .iter()
-        .map(|job_type| job_type.as_str().to_owned())
-        .collect()
-}
-
-fn definition_job_type_names<'definition, 'payload, I>(
-    definitions: I,
-) -> std::result::Result<Vec<JobTypeName>, JobDefinitionCatalogSyncError>
-where
-    'payload: 'definition,
-    I: IntoIterator<Item = &'definition JobDefinitionUpsert<'payload>>,
-{
-    let mut job_types = definitions
+        .map(JobTypeName::as_str)
+        .filter(|name| !catalog.contains(name))
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|definition| parse_job_type_name(definition.job_type.as_str().to_owned()))
-        .collect::<Result<Vec<_>>>()
-        .map_err(|error| {
-            JobDefinitionCatalogSyncError::DefinitionInspectFailure(Box::new(error))
-        })?;
-    job_types.sort();
-    Ok(job_types)
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn prepare_definition_disable_critical_section_tx(
@@ -429,19 +357,22 @@ async fn prepare_definition_disable_critical_section_tx(
     })
 }
 
-async fn reject_active_schedules_for_disabled_job_types_tx(
+async fn reject_active_schedules_tx(
     tx: &mut DbTx<'_>,
-    job_types: &[JobTypeName],
+    job_types: ScheduleJobTypes<'_>,
 ) -> std::result::Result<(), JobDefinitionCatalogSyncError> {
-    if let Some(reference) =
-        schedule_definition_guard::find_active_schedule_for_job_types_tx(tx, job_types)
-            .await
-            .map_err(|error| JobDefinitionCatalogSyncError::ScheduleCheckFailure(Box::new(error)))?
-    {
-        return Err(JobDefinitionCatalogSyncError::ActiveScheduleForDisabledJobType(reference));
+    let reference = schedule_definition_guard::find_active_schedule_for_job_types_tx(tx, job_types)
+        .await
+        .map_err(|error| JobDefinitionCatalogSyncError::ScheduleCheckFailure(Box::new(error)))?;
+    match (reference, job_types) {
+        (None, _) => Ok(()),
+        (Some(reference), ScheduleJobTypes::Disabled(_)) => {
+            Err(JobDefinitionCatalogSyncError::ActiveScheduleForDisabledJobType(reference))
+        }
+        (Some(reference), ScheduleJobTypes::Absent(_)) => {
+            Err(JobDefinitionCatalogSyncError::ActiveScheduleForAbsentJobType(reference))
+        }
     }
-
-    Ok(())
 }
 
 fn parse_job_type_rows(rows: Vec<String>) -> Result<Vec<JobTypeName>> {
@@ -453,7 +384,7 @@ fn parse_job_type_rows(rows: Vec<String>) -> Result<Vec<JobTypeName>> {
     Ok(job_types)
 }
 
-fn validate_non_empty_job_types(context: &'static str, job_types: &[JobTypeName]) -> Result<()> {
+fn validate_non_empty_job_types<T>(context: &'static str, job_types: &[T]) -> Result<()> {
     if job_types.is_empty() {
         return Err(Error::QueryError(QueryError::from_classified(
             QueryErrorCategory::Validation,
@@ -467,9 +398,14 @@ fn validate_non_empty_job_types(context: &'static str, job_types: &[JobTypeName]
 
 #[cfg(test)]
 mod tests {
-    use runledger_core::jobs::JobTypeName;
+    use std::collections::BTreeSet;
 
-    use super::job_types_absent_from_catalog;
+    use runledger_core::jobs::{JobType, JobTypeName};
+
+    use super::{
+        CatalogScope, DefinitionCatalogSync, JobDefinitionCatalogSyncError,
+        JobDefinitionCatalogSyncMode, JobDefinitionUpsert, job_types_absent_from_catalog,
+    };
 
     fn job_types(values: &[&str]) -> Vec<JobTypeName> {
         values
@@ -478,10 +414,69 @@ mod tests {
             .collect()
     }
 
+    fn definition(job_type: &str, is_enabled: bool) -> JobDefinitionUpsert<'_> {
+        JobDefinitionUpsert {
+            job_type: JobType::new(job_type),
+            version: 1,
+            max_attempts: 3,
+            default_timeout_seconds: 300,
+            default_priority: 0,
+            is_enabled,
+        }
+    }
+
+    #[test]
+    fn exact_and_additive_sync_keep_distinct_disable_filters() {
+        let definitions = [
+            definition("gamma", false),
+            definition("alpha", false),
+            definition("beta", true),
+            definition("gamma", false),
+        ];
+        let scope = job_types(&["beta", "missing", "gamma", "missing"]);
+        let preserve = JobDefinitionCatalogSyncMode::PreserveExistingEnabledForEnabledDefinitions;
+        let additive =
+            DefinitionCatalogSync::prepare(&definitions, CatalogScope::Additive(preserve))
+                .expect("valid additive sync");
+        let exact = DefinitionCatalogSync::prepare(&definitions, CatalogScope::Exact(&scope))
+            .expect("valid exact sync");
+        assert_eq!(additive.mode, preserve);
+        assert_eq!(
+            exact.mode,
+            JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState
+        );
+        assert_eq!(additive.disabled_job_types, ["alpha", "gamma", "gamma"]);
+        assert_eq!(exact.disabled_job_types, additive.disabled_job_types);
+        assert!(additive.absent_job_types.is_empty());
+        assert_eq!(exact.absent_job_types, ["missing"]);
+    }
+
+    #[test]
+    fn exact_inspection_precedes_empty_scope_validation() {
+        let mode = JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState;
+        for enabled in [true, false] {
+            let definitions = [definition("  ", enabled)];
+            assert!(matches!(
+                DefinitionCatalogSync::prepare(&definitions, CatalogScope::Exact(&[])),
+                Err(JobDefinitionCatalogSyncError::DefinitionInspectFailure(_))
+            ));
+            let additive =
+                DefinitionCatalogSync::prepare(&definitions, CatalogScope::Additive(mode));
+            if enabled {
+                assert!(additive.is_ok());
+            } else {
+                assert!(matches!(
+                    additive,
+                    Err(JobDefinitionCatalogSyncError::DefinitionInspectFailure(_))
+                ));
+            }
+        }
+    }
+
     #[test]
     fn absent_job_types_are_empty_when_catalog_covers_scope() {
         let scope = job_types(&["jobs.test.alpha", "jobs.test.beta"]);
-        let catalog = job_types(&["jobs.test.alpha", "jobs.test.beta"]);
+        let catalog = BTreeSet::from(["jobs.test.alpha", "jobs.test.beta"]);
 
         assert!(job_types_absent_from_catalog(&scope, &catalog).is_empty());
     }
@@ -494,15 +489,15 @@ mod tests {
             "jobs.test.beta",
             "jobs.test.gamma",
         ]);
-        let partial_catalog = job_types(&["jobs.test.beta"]);
+        let partial_catalog = BTreeSet::from(["jobs.test.beta"]);
 
         assert_eq!(
             job_types_absent_from_catalog(&scope, &partial_catalog),
-            job_types(&["jobs.test.alpha", "jobs.test.gamma"])
+            ["jobs.test.alpha", "jobs.test.gamma"]
         );
         assert_eq!(
-            job_types_absent_from_catalog(&scope, &[]),
-            job_types(&["jobs.test.alpha", "jobs.test.beta", "jobs.test.gamma"])
+            job_types_absent_from_catalog(&scope, &BTreeSet::new()),
+            ["jobs.test.alpha", "jobs.test.beta", "jobs.test.gamma"]
         );
     }
 }

@@ -83,10 +83,8 @@ pub struct ReapExpiredLeasesResult {
     pub terminal_dead_lettered: Vec<ReapedTerminalLeaseRecord>,
 }
 
-/// Detailed lease-reaper outcome, including post-commit coordination cleanup.
-///
-/// Lease transitions commit before active/resource claim cleanup. A non-empty
-/// `cleanup_errors` therefore does not roll back the reaped jobs in `summary`.
+/// Lease-reaper outcome including post-commit coordination cleanup; a non-empty
+/// `cleanup_errors` does not roll back the reaped jobs in `summary`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReapExpiredLeasesDetailedResult {

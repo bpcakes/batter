@@ -1,24 +1,6 @@
-//! Caller-controlled Axum admission middleware for Runlimit.
-//!
-//! [`RateLimitLayer`] evaluates one [`runlimit_core::Check`] before calling the
-//! wrapped service. Applications supply both trust-sensitive operations:
-//!
-//! - a synchronous [`ExtractSubjectKey`] implementation that supplies an
-//!   opaque subject key from the request; and
-//! - a rejection mapper that converts extraction failures, enforced denials,
-//!   and backend failures into an Axum [`Response`].
-//!
-//! This crate never interprets forwarding headers, connection metadata, or
-//! application identities. It also does not select response status codes,
-//! bodies, or headers.
-//!
-//! Every admitted request carries an [`Admissions`] request extension. Each
-//! layer the request passed through appends one [`Admission`] naming its
-//! policy and the [`runlimit_core::Admitted`] outcome, so stacking a client
-//! gate and an identity gate loses neither decision. A shadow denial is
-//! admitted and recorded just like an allowance; an enforced denial never
-//! reaches the extension because it is handed to the rejection mapper as a
-//! [`runlimit_core::Denial`].
+//! Caller-controlled Axum admission middleware (`RateLimitLayer`) delegating key
+//! extraction (`ExtractSubjectKey`) and rejection mapping to the application without
+//! interpreting request metadata. Admitted requests carry an [`Admissions`] extension.
 
 use std::{
     any::type_name,
@@ -38,35 +20,19 @@ use runlimit_core::{
 };
 use tower::{Layer, Service};
 
-/// A synchronous, application-owned request-to-subject-key boundary.
-///
-/// The extractor receives the complete request and the configured policy.
-/// Implementations decide whether request metadata is trusted and how an
-/// application identity is normalized. Closures with the matching signature
-/// implement this trait automatically.
-///
-/// Every implementation returns only an already-opaque, secret-keyed
-/// [`SubjectKey`]. The layer, not the extractor, binds that key to its
-/// configured policy before constructing a check. Consequently an extractor
-/// can choose the subject identity but cannot replace the policy evaluated or
-/// recorded by the layer.
-///
-/// A named implementation that derives keys with
-/// [`runlimit_core::KeyHasher::hash_for`] must explicitly call
-/// [`runlimit_core::PolicySubject::into_unbound_subject_key`]. This deliberate
-/// unbinding is safe at this boundary because the layer immediately binds the
-/// key to its own configured policy. Raw identities should not cross into a
-/// Runlimit backend or generic error and telemetry paths.
+/// Synchronous boundary deriving an opaque [`SubjectKey`] from a request and policy (also
+/// implemented for matching closures). The layer binds the key to its configured policy,
+/// preventing raw identities or policy overrides from crossing into backends.
 pub trait ExtractSubjectKey<P: RateLimitPolicy + ?Sized, B>: Send + Sync {
     /// Application-defined extraction failure.
     type Error;
 
-    /// Derives the opaque subject key for this request and policy.
+    /// Derives an opaque subject key for the request and policy, returning an application
+    /// error if usable or trusted subject material is absent.
     ///
     /// # Errors
     ///
-    /// Returns an application-defined error when the request does not contain
-    /// usable or trusted subject material.
+    /// Returns an application error when usable or trusted subject material is absent.
     fn extract_subject_key(
         &self,
         request: &Request<B>,
@@ -89,19 +55,9 @@ where
     }
 }
 
-/// A rate-limit rejection handed to the application-owned response mapper.
-///
-/// This type deliberately does not implement `IntoResponse`: the application
-/// controls its status, response body, headers, and operational-failure
-/// policy.
-///
-/// The enum is exhaustive. A mapper names every variant, so a new rejection
-/// category is a compile error in every application instead of landing in
-/// whatever response a wildcard arm returns. The denied variant carries a
-/// [`Denial`] rather than a full decision: an allowed or shadow-denied
-/// outcome is never rejected, so the mapper never handles one. The backend
-/// variant carries the limiter's single-check error type
-/// ([`Limiter::CheckError`]), which never includes batch-only failures.
+/// Exhaustive rejection passed to the application response mapper (deliberately omits
+/// `IntoResponse`). Carries key extraction errors, enforced [`Denial`] outcomes, or
+/// single-check [`Limiter::CheckError`] failures.
 pub enum RateLimitRejection<KeyError, BackendError> {
     /// The application-owned key extractor rejected the request.
     Key(KeyError),
@@ -143,11 +99,8 @@ pub enum RejectionKind {
     Backend,
 }
 
-/// One layer's admitted decision, keyed by the policy it evaluated.
-///
-/// The policy is identified by its identifier, scope, and storage fingerprint
-/// rather than by a clone of the policy value, so admissions from layers with
-/// different policy types share one collection.
+/// Single layer's admitted decision, keyed by policy identifier, scope, and storage
+/// fingerprint so heterogeneous policy layers share one collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Admission {
     policy_id: PolicyId,
@@ -194,12 +147,8 @@ impl Admission {
     }
 }
 
-/// The admitted decisions of every [`RateLimitLayer`] a request passed.
-///
-/// Each layer appends its [`Admission`] before calling the wrapped service,
-/// so the collection lists layers in evaluation order: the outermost layer's
-/// admission first. Handlers read it as an `Extension<Admissions>` extractor
-/// or from `Request::extensions`. A rejected request never carries one.
+/// Ordered collection of [`Admission`] outcomes from every [`RateLimitLayer`] an admitted
+/// request passed (outermost first), stored as a request extension.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Admissions {
     entries: Vec<Admission>,
@@ -218,11 +167,8 @@ impl Admissions {
         self.entries.push(admission);
     }
 
-    /// Returns the admission recorded for `policy`, when a layer evaluated it.
-    ///
-    /// A policy matches by identifier, scope, and storage fingerprint. If
-    /// several layers evaluated the same policy, the outermost layer's
-    /// admission is returned; iterate the collection to see every entry.
+    /// Returns the outermost admission recorded for `policy` (matched by ID, scope, and
+    /// storage fingerprint), if any.
     pub fn get<P: RateLimitPolicy + ?Sized>(&self, policy: &P) -> Option<&Admission> {
         self.entries.iter().find(|entry| entry.is_for(policy))
     }
@@ -260,17 +206,17 @@ impl From<Admission> for Admissions {
     }
 }
 
-/// A Tower layer that performs one Runlimit admission check per request.
-///
-/// The layer owns one policy and shares the limiter and callback state across
-/// clones. It extracts the key and starts the limiter operation before the
-/// wrapped service is called. Neither the layer nor its service reads or polls
-/// the request body.
+struct AdmissionConfig<P, K, R> {
+    policy: P,
+    key_extractor: K,
+    rejection_mapper: R,
+}
+
+/// Checks admission before calling the inner service, without polling the body.
+/// Clones share the limiter, policy, key extractor and rejection mapper.
 pub struct RateLimitLayer<L: Limiter, K, R> {
     limiter: Arc<L>,
-    policy: Arc<L::Policy>,
-    key_extractor: Arc<K>,
-    rejection_mapper: Arc<R>,
+    config: Arc<AdmissionConfig<L::Policy, K, R>>,
 }
 
 impl<L: Limiter, K, R> RateLimitLayer<L, K, R> {
@@ -288,9 +234,11 @@ impl<L: Limiter, K, R> RateLimitLayer<L, K, R> {
     ) -> Self {
         Self {
             limiter,
-            policy: Arc::new(policy),
-            key_extractor: Arc::new(key_extractor),
-            rejection_mapper: Arc::new(rejection_mapper),
+            config: Arc::new(AdmissionConfig {
+                policy,
+                key_extractor,
+                rejection_mapper,
+            }),
         }
     }
 
@@ -301,7 +249,17 @@ impl<L: Limiter, K, R> RateLimitLayer<L, K, R> {
 
     /// Returns the policy evaluated for every request.
     pub fn policy(&self) -> &L::Policy {
-        self.policy.as_ref()
+        &self.config.policy
+    }
+
+    fn finish_debug(&self, fields: &mut fmt::DebugStruct<'_, '_>) -> fmt::Result {
+        fields
+            .field("limiter_type", &type_name::<L>())
+            .field("limiter", &Redacted)
+            .field("policy", self.policy())
+            .field("key_extractor", &Redacted)
+            .field("rejection_mapper", &Redacted)
+            .finish()
     }
 }
 
@@ -309,23 +267,14 @@ impl<L: Limiter, K, R> Clone for RateLimitLayer<L, K, R> {
     fn clone(&self) -> Self {
         Self {
             limiter: Arc::clone(&self.limiter),
-            policy: Arc::clone(&self.policy),
-            key_extractor: Arc::clone(&self.key_extractor),
-            rejection_mapper: Arc::clone(&self.rejection_mapper),
+            config: Arc::clone(&self.config),
         }
     }
 }
 
 impl<L: Limiter, K, R> fmt::Debug for RateLimitLayer<L, K, R> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RateLimitLayer")
-            .field("limiter_type", &type_name::<L>())
-            .field("limiter", &Redacted)
-            .field("policy", &self.policy)
-            .field("key_extractor", &Redacted)
-            .field("rejection_mapper", &Redacted)
-            .finish()
+        self.finish_debug(&mut formatter.debug_struct("RateLimitLayer"))
     }
 }
 
@@ -335,10 +284,7 @@ impl<S, L: Limiter, K, R> Layer<S> for RateLimitLayer<L, K, R> {
     fn layer(&self, inner: S) -> Self::Service {
         RateLimitService {
             inner,
-            limiter: Arc::clone(&self.limiter),
-            policy: Arc::clone(&self.policy),
-            key_extractor: Arc::clone(&self.key_extractor),
-            rejection_mapper: Arc::clone(&self.rejection_mapper),
+            layer: self.clone(),
         }
     }
 }
@@ -346,36 +292,23 @@ impl<S, L: Limiter, K, R> Layer<S> for RateLimitLayer<L, K, R> {
 /// The service produced by [`RateLimitLayer`].
 pub struct RateLimitService<S, L: Limiter, K, R> {
     inner: S,
-    limiter: Arc<L>,
-    policy: Arc<L::Policy>,
-    key_extractor: Arc<K>,
-    rejection_mapper: Arc<R>,
+    layer: RateLimitLayer<L, K, R>,
 }
 
 impl<S: Clone, L: Limiter, K, R> Clone for RateLimitService<S, L, K, R> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            limiter: Arc::clone(&self.limiter),
-            policy: Arc::clone(&self.policy),
-            key_extractor: Arc::clone(&self.key_extractor),
-            rejection_mapper: Arc::clone(&self.rejection_mapper),
-        }
+        self.layer.layer(self.inner.clone())
     }
 }
 
 impl<S, L: Limiter, K, R> fmt::Debug for RateLimitService<S, L, K, R> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RateLimitService")
-            .field("inner_type", &type_name::<S>())
-            .field("inner", &Redacted)
-            .field("limiter_type", &type_name::<L>())
-            .field("limiter", &Redacted)
-            .field("policy", &self.policy)
-            .field("key_extractor", &Redacted)
-            .field("rejection_mapper", &Redacted)
-            .finish()
+        self.layer.finish_debug(
+            formatter
+                .debug_struct("RateLimitService")
+                .field("inner_type", &type_name::<S>())
+                .field("inner", &Redacted),
+        )
     }
 }
 
@@ -422,25 +355,26 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        let limiter = Arc::clone(&self.limiter);
-        let policy = Arc::clone(&self.policy);
-        let key_extractor = Arc::clone(&self.key_extractor);
-        let rejection_mapper = Arc::clone(&self.rejection_mapper);
-
+        let layer = self.layer.clone();
         let inner_clone = self.inner.clone();
         let mut ready_inner = mem::replace(&mut self.inner, inner_clone);
 
         ResponseFuture {
             inner: Box::pin(async move {
-                let subject = match key_extractor.extract_subject_key(&request, policy.as_ref()) {
+                let AdmissionConfig {
+                    policy,
+                    key_extractor,
+                    rejection_mapper,
+                } = layer.config.as_ref();
+                let subject = match key_extractor.extract_subject_key(&request, policy) {
                     Ok(subject) => subject,
                     Err(error) => {
                         return Ok(rejection_mapper(RateLimitRejection::Key(error)));
                     }
                 };
 
-                let check = Check::new(subject.bind(policy.as_ref()));
-                let decision = match limiter.check(&check).await {
+                let check = Check::new(subject.bind(policy));
+                let decision = match layer.limiter.check(&check).await {
                     Ok(decision) => decision,
                     Err(error) => {
                         return Ok(rejection_mapper(RateLimitRejection::Backend(error)));
@@ -454,7 +388,7 @@ where
                     }
                 };
 
-                let admission = Admission::new(policy.as_ref(), admitted);
+                let admission = Admission::new(policy, admitted);
                 match request.extensions_mut().get_mut::<Admissions>() {
                     Some(admissions) => admissions.push(admission),
                     None => {

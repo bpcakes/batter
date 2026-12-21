@@ -123,10 +123,7 @@ async fn awaited_progress_commits_before_return_and_continuation_resumes_checkpo
     timeout(Duration::from_secs(3), committed.notified())
         .await
         .expect("progress acknowledged");
-    let saved = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("read durable job")
-        .expect("job");
+    let saved = persisted_job(&pool, job_id).await;
     assert_eq!(saved.status, JobStatus::Leased);
     assert_eq!(saved.checkpoint, Some(json!(1)));
     assert_eq!(
@@ -156,10 +153,7 @@ async fn awaited_progress_commits_before_return_and_continuation_resumes_checkpo
         .expect("continued job");
     assert_eq!(next.run_number, 2);
     process_claimed_job(pool.clone(), registry, next, 30).await;
-    let done = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("read result")
-        .expect("job");
+    let done = persisted_job(&pool, job_id).await;
     assert_eq!(done.status, JobStatus::Succeeded);
     assert_eq!(done.checkpoint, Some(json!(1)));
     teardown_ephemeral_pool(pool, database).await;
@@ -200,10 +194,7 @@ async fn runtime_deadline_cancels_handler_and_dead_letter_gets_committed_checkpo
     )
     .await;
     assert!(started.elapsed() >= Duration::from_secs(1));
-    let saved = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("read timed-out job")
-        .expect("job");
+    let saved = persisted_job(&pool, job_id).await;
     assert_eq!(saved.status, JobStatus::DeadLettered);
     assert_eq!(
         saved.last_error_code.as_deref(),
@@ -306,10 +297,7 @@ async fn progress_detects_expired_and_replaced_leases_and_aborts_even_if_error_i
         .await;
         assert_eq!(*outcome.lock().expect("write outcome"), Some("lease_lost"));
         wait_for_observer_count(|| observer.lease_lost().len(), 1, Duration::from_secs(2)).await;
-        let saved = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("read abandoned job")
-            .expect("job");
+        let saved = persisted_job(&pool, job_id).await;
         assert_eq!(saved.checkpoint, None);
         assert_eq!(saved.status, JobStatus::Leased);
         assert!(saved.finished_at.is_none());
@@ -351,10 +339,7 @@ async fn failed_progress_transaction_does_not_acknowledge_or_persist_checkpoint(
         *outcome.lock().expect("outcome"),
         Some("persistence_failed")
     );
-    let saved = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("read after failed update")
-        .expect("job");
+    let saved = persisted_job(&pool, job_id).await;
     assert_eq!(saved.checkpoint, None);
     await_spawned_task(
         &mut task,
@@ -422,10 +407,7 @@ async fn assert_deadline_bounds_blocked_progress(connections: u32) {
         "worker joins",
     )
     .await;
-    let saved = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("read timed-out write")
-        .expect("job");
+    let saved = persisted_job(&pool, job_id).await;
     assert_eq!(
         saved.checkpoint, None,
         "cancelled locked update must not commit later"
@@ -487,10 +469,7 @@ async fn a_handler_returning_success_or_continuation_after_the_cutoff_is_timed_o
             1,
             "handler actually returned a result"
         );
-        let saved = get_job_by_id(&pool, None, job_id)
-            .await
-            .expect("read")
-            .expect("job");
+        let saved = persisted_job(&pool, job_id).await;
         assert_eq!(saved.status, JobStatus::DeadLettered);
         assert_eq!(
             saved.run_number, 1,

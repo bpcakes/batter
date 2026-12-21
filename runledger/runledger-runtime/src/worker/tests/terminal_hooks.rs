@@ -3,158 +3,80 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 
-#[tokio::test]
-async fn process_claimed_job_survives_terminal_failure_hook_panic() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_panic", 8).await;
-    record_postgres_server_version(&pool, "worker terminal-hook panic policy").await;
-
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.terminal_hook_panic"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
-        &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.terminal_hook_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-hook-panic"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-terminal-hook-panic").await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let terminal_failures = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(TerminalHookPanicHandler {
-        runs: runs.clone(),
-        terminal_failures: terminal_failures.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-
-    teardown_ephemeral_pool(pool, database).await;
+#[derive(Clone, Copy)]
+enum HookCase {
+    Panic,
+    Timeout,
+    AbortParent,
 }
 
-#[tokio::test]
-async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_terminal_hook_hang", 8).await;
-    record_postgres_server_version(&pool, "worker terminal-hook timeout policy").await;
-
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.terminal_hook_hang"),
-            version: 1,
-            max_attempts: 1,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
-        &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.terminal_hook_hang"),
-            organization_id: None,
-            payload: &json!({"kind":"terminal-hook-hang"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
-    )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-terminal-hook-hang").await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let terminal_failures = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(TerminalHookHangHandler {
-        runs: runs.clone(),
-        terminal_failures: terminal_failures.clone(),
-    });
-
-    timeout(
-        Duration::from_secs(2),
-        process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30),
-    )
-    .await
-    .expect("process_claimed_job should return even when terminal hook hangs");
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_failures.load(Ordering::SeqCst), 1);
-
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
-
-    teardown_ephemeral_pool(pool, database).await;
+struct TerminalHookHandler {
+    case: HookCase,
+    runs: AtomicUsize,
+    calls: AtomicUsize,
+    started: Notify,
+    drops: Arc<AtomicUsize>,
 }
 
-#[tokio::test]
-async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_aborted() {
-    let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_hook_cancel", 8).await;
+#[async_trait::async_trait]
+impl JobHandler for TerminalHookHandler {
+    fn job_type(&self) -> JobType<'static> {
+        JobType::new("jobs.test.terminal_hook")
+    }
 
-    let (_job_id, claimed_job) = enqueue_and_claim_job(
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Err(JobFailure::terminal(
+            "job.test.terminal_failure",
+            "terminal failure for hook isolation",
+        ))
+    }
+
+    async fn on_dead_letter(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+        _dead_letter: JobDeadLetterInfo,
+    ) {
+        let _drop_notify = DropNotify {
+            drops: self.drops.clone(),
+        };
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        match self.case {
+            HookCase::Panic => panic!("panic from worker terminal failure hook"),
+            HookCase::Timeout | HookCase::AbortParent => pending().await,
+        }
+    }
+}
+
+async fn assert_terminal_hook_isolated(label: &str, case: HookCase) {
+    let (pool, database) = setup_ephemeral_pool(label, 8).await;
+    record_postgres_server_version(&pool, label).await;
+
+    let handler = Arc::new(TerminalHookHandler {
+        case,
+        runs: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        started: Notify::new(),
+        drops: Arc::default(),
+    });
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.hanging_dead_letter_hook"),
+        handler.job_type(),
         1,
-        json!({"kind":"dead-letter-hook-cancel"}),
-        "worker-dead-letter-hook-cancel",
+        json!({"kind": label}),
+        "worker-terminal-hook",
     )
     .await;
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let hook_started = Arc::new(Notify::new());
-    let hook_drops = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
-    registry.register(HangingDeadLetterFailureHandler {
-        runs: runs.clone(),
-        started: hook_started.clone(),
-        drops: hook_drops.clone(),
-    });
-
+    registry
+        .try_register_boxed(handler.clone())
+        .expect("unique terminal hook");
     let job_task = tokio::spawn(process_claimed_job(
         pool.clone(),
         Arc::new(registry),
@@ -162,55 +84,74 @@ async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_ab
         30,
     ));
 
-    timeout(Duration::from_millis(500), hook_started.notified())
+    // The worker persists the dead letter before starting its hook timeout.
+    timeout(Duration::from_secs(10), handler.started.notified())
         .await
         .expect("dead-letter hook should start");
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    job_task.abort();
-    let _ = job_task.await;
-
-    assert!(
-        wait_for_counter_at_least(&hook_drops, 1, Duration::from_millis(500)).await,
-        "dead-letter hook future should be dropped when the parent job task is aborted"
-    );
-
+    match case {
+        HookCase::AbortParent => {
+            assert_eq!(handler.drops.load(Ordering::SeqCst), 0);
+            job_task.abort();
+            assert!(
+                job_task
+                    .await
+                    .expect_err("parent must be aborted")
+                    .is_cancelled()
+            );
+        }
+        HookCase::Panic | HookCase::Timeout => {
+            timeout(Duration::from_secs(2), job_task)
+                .await
+                .expect("terminal hook must not stall the worker")
+                .expect("terminal hook must not unwind the worker");
+        }
+    }
+    assert_eq!(handler.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.drops.load(Ordering::SeqCst), 1);
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::DeadLettered);
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_survives_terminal_failure_hook_panic() {
+    assert_terminal_hook_isolated("jobs_worker_terminal_hook_panic", HookCase::Panic).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
+    assert_terminal_hook_isolated("jobs_worker_terminal_hook_hang", HookCase::Timeout).await;
+}
+
+#[tokio::test]
+async fn process_claimed_job_cancels_inflight_dead_letter_hook_when_parent_is_aborted() {
+    assert_terminal_hook_isolated("jobs_worker_dead_letter_hook_cancel", HookCase::AbortParent)
+        .await;
 }
 
 #[tokio::test]
 async fn process_claimed_job_reports_attempt_exhaustion_to_dead_letter_hook() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_attempts", 8).await;
 
+    let job_type = JobType::new("jobs.test.dead_letter_attempts");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.dead_letter_attempts"),
+        job_type,
         1,
         json!({"kind":"dead-letter-attempts"}),
         "worker-dead-letter-attempts",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.dead_letter_attempts",
-        failure: JobFailure::retryable(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::retryable(
             "job.test.retryable_exhausted",
             "retryable failure should exhaust attempts",
         )
-        .retry_not_before_delay(Duration::ZERO),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        .retry_not_before_delay(Duration::ZERO))
+    })
+    .await;
     assert_eq!(dead_letter.reason, JobDeadLetterReason::AttemptsExhausted);
     assert_eq!(
         dead_letter.origin,
@@ -220,10 +161,7 @@ async fn process_claimed_job_reports_attempt_exhaustion_to_dead_letter_hook() {
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Retryable);
     assert_eq!(dead_letter.max_attempts, Some(1));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -262,10 +200,7 @@ async fn worker_dead_letter_hook_receives_latest_committed_checkpoint() {
         );
     }
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load dead-lettered job")
-        .expect("dead-lettered job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(
         persisted.checkpoint,
@@ -279,35 +214,24 @@ async fn worker_dead_letter_hook_receives_latest_committed_checkpoint() {
 async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_dead_letter_non_retryable", 8).await;
 
+    let job_type = JobType::new("jobs.test.dead_letter_non_retryable");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.dead_letter_non_retryable"),
+        job_type,
         3,
         json!({"kind":"dead-letter-non-retryable"}),
         "worker-dead-letter-non-retryable",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.dead_letter_non_retryable",
-        failure: JobFailure::terminal(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::terminal(
             "job.test.non_retryable",
             "terminal failure should remain non-retryable",
         )
-        .retry_not_before_delay(Duration::ZERO),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        .retry_not_before_delay(Duration::ZERO))
+    })
+    .await;
     assert_eq!(
         dead_letter.reason,
         JobDeadLetterReason::FailureKindNonRetryable
@@ -315,10 +239,7 @@ async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook()
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
     assert_eq!(dead_letter.max_attempts, Some(3));
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -328,34 +249,23 @@ async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook()
 async fn process_claimed_job_persists_handler_failure_with_reserved_lease_code() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_reserved_lease_code", 8).await;
 
+    let job_type = JobType::new("jobs.test.reserved_lease_code");
     let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        JobType::new("jobs.test.reserved_lease_code"),
+        job_type,
         3,
         json!({"kind":"reserved-lease-code"}),
         "worker-reserved-lease-code",
     )
     .await;
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let dead_letters = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = JobRegistry::new();
-    registry.register(RecordingDeadLetterHandler {
-        job_type_name: "jobs.test.reserved_lease_code",
-        failure: JobFailure::terminal(
+    let dead_letter = process_and_capture_dead_letter(&pool, job_type, claimed_job, || {
+        Err(JobFailure::terminal(
             "job.lease_owner_mismatch",
             "handler failure should not be treated as internal lease loss",
-        ),
-        runs: runs.clone(),
-        dead_letters: dead_letters.clone(),
-    });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    let dead_letters = clone_dead_letters(&dead_letters);
-    assert_eq!(dead_letters.len(), 1);
-    let dead_letter = &dead_letters[0];
+        ))
+    })
+    .await;
     assert_eq!(
         dead_letter.reason,
         JobDeadLetterReason::FailureKindNonRetryable
@@ -363,10 +273,7 @@ async fn process_claimed_job_persists_handler_failure_with_reserved_lease_code()
     assert_eq!(dead_letter.failure.kind, JobFailureKind::Terminal);
     assert_eq!(dead_letter.failure.code, "job.lease_owner_mismatch");
 
-    let persisted = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(&pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(
         persisted.last_error_code.as_deref(),
@@ -385,52 +292,20 @@ async fn process_claimed_job_catches_main_handler_panic() {
     let expected_message = "Job handler panicked.";
     let secret = "handler-panic-secret";
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    upsert_job_definition_tx(
-        &mut tx,
-        &JobDefinitionUpsert {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            version: 1,
-            max_attempts: 3,
-            default_timeout_seconds: 30,
-            default_priority: 100,
-            is_enabled: true,
-        },
-    )
-    .await
-    .expect("upsert job definition");
-    tx.commit().await.expect("commit tx");
-
-    let job_id = enqueue_job(
+    let (job_id, claimed_job) = enqueue_and_claim_job(
         &pool,
-        &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"handler-panic"}),
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
-        },
+        JobType::new("jobs.test.handler_panic"),
+        3,
+        json!({"kind":"handler-panic"}),
+        "worker-handler-panic",
     )
-    .await
-    .expect("enqueue job");
-
-    let claimed_job = claim_one_job(&pool, "worker-handler-panic").await;
+    .await;
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
     registry.register(PanickingHandler { runs: runs.clone() });
 
-    let logs = PanicTestLogs::default();
-    let log_writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || log_writer.clone())
-        .finish();
+    let logs = crate::test_logs::LogBuffer::default();
     let (shutdown, _) = crate::shutdown::ShutdownSignal::channel();
     let settlement = crate::settlement::TaskRegistry::supervised(shutdown.clone());
     shutdown.request();
@@ -442,7 +317,7 @@ async fn process_claimed_job_catches_main_handler_panic() {
         JobLifecycleObservers::empty(),
         TerminalObserverTasks::with_registry(settlement.clone()),
     )
-    .with_subscriber(subscriber)
+    .with_subscriber(logs.dispatch(tracing::Level::INFO))
     .await;
     settlement.wait().await;
 
@@ -450,7 +325,7 @@ async fn process_claimed_job_catches_main_handler_panic() {
 
     assert_handler_panic_records(&pool, job_id, expected_message, secret).await;
 
-    let logs = String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("UTF-8 logs");
+    let logs = logs.text();
     let dead_letter_log = logs
         .lines()
         .find(|line| line.contains("job dead lettered after handler failure"))
@@ -477,10 +352,7 @@ async fn assert_handler_panic_records(
     expected_message: &str,
     secret: &str,
 ) {
-    let persisted = get_job_by_id(pool, None, job_id)
-        .await
-        .expect("load job")
-        .expect("job exists");
+    let persisted = persisted_job(pool, job_id).await;
     assert_eq!(persisted.status, JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("PANICKED"));
     assert_eq!(
@@ -564,39 +436,22 @@ async fn assert_handler_panic_records(
 async fn run_worker_loop_continues_processing_after_handler_panic() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_handler_panic_loop", 8).await;
 
-    let mut tx = pool.begin().await.expect("begin tx");
-    for job_type in [
-        JobType::new("jobs.test.handler_panic"),
-        JobType::new("jobs.test.handler_panic_successor"),
-    ] {
-        upsert_job_definition_tx(
-            &mut tx,
-            &JobDefinitionUpsert {
-                job_type,
-                version: 1,
-                max_attempts: 1,
-                default_timeout_seconds: 30,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert job definition");
-    }
-    tx.commit().await.expect("commit tx");
+    register_jobs(
+        &pool,
+        &[JobType::new("jobs.test.handler_panic"), PANIC_SUCCESSOR],
+        1,
+        30,
+    )
+    .await;
 
     let panic_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic"),
-            organization_id: None,
-            payload: &json!({"kind":"loop-panic"}),
             priority: Some(200),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(
+                JobType::new("jobs.test.handler_panic"),
+                &json!({"kind":"loop-panic"}),
+            )
         },
     )
     .await
@@ -604,15 +459,8 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
     let success_job_id = enqueue_job(
         &pool,
         &JobEnqueue {
-            job_type: JobType::new("jobs.test.handler_panic_successor"),
-            organization_id: None,
-            payload: &json!({"kind":"loop-success"}),
             priority: Some(100),
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: None,
-            stage: Some(runledger_core::jobs::JobStage::Queued),
+            ..queued_job(PANIC_SUCCESSOR, &json!({"kind":"loop-success"}))
         },
     )
     .await
@@ -624,20 +472,9 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
     registry.register(PanickingHandler {
         runs: panic_runs.clone(),
     });
-    registry.register(LoopSuccessHandler {
-        runs: success_runs.clone(),
-    });
+    registry.register(FixedHandler::success(PANIC_SUCCESSOR, success_runs.clone()));
 
-    let config = JobsConfig {
-        worker_id: "handler-panic-loop-worker".to_string(),
-        poll_interval: Duration::from_millis(25),
-        claim_batch_size: 1,
-        lease_ttl_seconds: 30,
-        max_global_concurrency: 1,
-        reaper_interval: Duration::from_secs(30),
-        schedule_poll_interval: Duration::from_secs(30),
-        reaper_retry_delay_ms: 1_000,
-    };
+    let config = worker_config("handler-panic-loop-worker");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_task = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
 
@@ -671,18 +508,4 @@ async fn run_worker_loop_continues_processing_after_handler_panic() {
         .expect("worker loop should shut down cleanly");
 
     teardown_ephemeral_pool(pool, database).await;
-}
-
-#[derive(Clone, Default)]
-struct PanicTestLogs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for PanicTestLogs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
