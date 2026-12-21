@@ -222,10 +222,17 @@ impl PgLease {
         .await
     }
 
-    /// Run SQLx migrations and apply a [`managed::ManagedObjectManifest`] in one transaction
-    /// under a ledger advisory lock, retiring the connection on error, cancellation, or unlock
-    /// failure. Rejects `no_tx` migrations via [`NonTransactionalMigration`]; among errors, only
-    /// [`managed::ManagedApplyError::CommitUnconfirmed`] (or interruption) leaves state uncertain.
+    /// Commit each pending SQLx migration, then apply a [`managed::ManagedObjectManifest`] in
+    /// a separate transaction while holding one ledger advisory lock across both. Rejects `no_tx`
+    /// migrations via [`NonTransactionalMigration`] before running any.
+    ///
+    /// # Errors
+    ///
+    /// Migrations that already committed (including one in progress on transport failure or
+    /// interruption) stay committed on every error or interruption, including
+    /// [`managed::ManagedApplyError::Release`]. Managed changes roll back, except that
+    /// [`managed::ManagedApplyError::CommitUnconfirmed`] and interruption leave them uncertain.
+    /// Any error, interruption, or post-commit unlock failure retires the connection.
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
@@ -276,10 +283,16 @@ impl PgLease {
         operation.await
     }
 
-    /// Migrate, apply the managed manifest, and run [`PgScopedSql`] callbacks in one transaction
-    /// before commit, always retiring the connection afterward. Callback errors abort the apply
-    /// transaction (keeping committed migrations); explicit `COMMIT` reports unconfirmed, and
-    /// `no_tx` migrations are rejected with [`NonTransactionalMigration`].
+    /// Commit each pending SQLx migration, then apply the managed manifest and run the
+    /// [`PgScopedSql`] callback together in a separate transaction under one ledger advisory
+    /// lock, always retiring the connection afterward. Rejects `no_tx` migrations first.
+    ///
+    /// # Errors
+    ///
+    /// Committed migrations stay committed on every error or interruption, including a refused
+    /// release. [`managed::ManagedApplyWithError::Application`] and `ManagedStateChanged` roll
+    /// back managed and callback changes; `Unconfirmed`, `Apply(CommitUnconfirmed)`, and
+    /// interruption leave them uncertain.
     ///
     /// ```no_run
     /// use batter_sqlx::{PgLease, managed::ManagedObjectManifest};

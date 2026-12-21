@@ -161,7 +161,8 @@ crate::shell::impl_store!(
 );
 
 impl<C: Clock> GcraStore<C> {
-    /// Evaluates and, when allowed, consumes one GCRA check.
+    /// Evaluates and, when allowed, consumes one GCRA check. A denial is `Ok`; enforce the
+    /// [`Decision`].
     ///
     /// # Errors
     ///
@@ -171,6 +172,7 @@ impl<C: Clock> GcraStore<C> {
     }
 
     /// Evaluates a nonempty atomic batch of GCRA checks, consuming quota only if all pass.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     ///
     /// # Errors
     ///

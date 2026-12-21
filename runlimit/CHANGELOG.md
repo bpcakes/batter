@@ -5,6 +5,16 @@ Batter workspace ([IMPORT.md](IMPORT.md)).
 
 ## Unreleased
 
+**Changed:** `Decision`, `BatchDecision`, `attempts::AttemptAdmission`,
+`attempts::AttemptCompletionResult`, `attempts::StagedAttemptCompletion` and
+`runlimit_postgres::attempts::PgAttemptClaimResult` are `#[must_use]`, as are
+`Decision::{permits_request, view}` and `BatchDecision::{permits_request, view}`.
+A denial or stale completion is an `Ok` value, so
+`limiter.check(&check).await?;` compiled without a warning and enforced nothing.
+Code that relied on `?` alone now warns and fails under `-D warnings`; enforce
+decisions with `Decision::admit`, `permits_request` or `view`, and match attempt
+variants before proceeding or committing.
+
 `runlimit-postgres` now calls `runlimit_gcra_admit` once after pinning the schema
 and timeouts. Apply the new GCRA migration and grant the admission role
 `EXECUTE` before updating clients. The function runs as the invoker and keeps

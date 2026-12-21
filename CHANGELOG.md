@@ -41,6 +41,11 @@ re-exported under `batter::at_rest`.
 
 **Breaking:** `batter_core::lifecycle::Supervisor::start_unapproved` (also via `batter::lifecycle`) now returns `Result<UnapprovedSupervisor, EmptySupervisorError>` when no components or process capacity are registered (`EmptySupervisorError` implements `RedactedDiagnostic` with `"shutdown.empty_supervisor"` and exposes `into_supervisor()` / `into_cleanup()` to recover pending finalizers; `Supervisor::is_empty()` is now public). Propagate with `?` after registering a component or process capacity, or use `ShutdownHandle::new_with_readiness_approval()` for standalone readiness; `Supervisor::start` and `Startup` continue reporting `ShutdownCause::EmptySupervisor` after cleanup.
 
+**Changed:** The Runlimit decision and attempt outcome types exposed under
+`batter::runlimit::native` and `batter::runlimit::postgres` are `#[must_use]`,
+so ignoring a denial after `?` is a compiler warning. See
+[the Runlimit changelog](runlimit/CHANGELOG.md).
+
 **Breaking:** `batter_outbound_http` (also via `batter::outbound_http`) splits incomplete responses into `Exchange::PartialResponse(PartialResponse)` and `Handed::PartialResponse(PartialResponse)` with flat `IncompleteBody::{TooLarge, Deadline, Cancelled, Transport}`, removing `Body` and `BodyFailure`. `Response::body()` and `Response::into_parts()` now return redacted `ResponseBody` (use `.as_slice()`, `.as_bytes()`, or `.into_bytes()` for raw bytes), and incomplete-body labels changed from `responded.body_*` / `handed.responded.body_*` to `partial_response.*` / `handed.partial_response.*`. Bare-`Instant` `PreparedRequest::send` and `PreparedRequest::send_decided` moved to `batter_outbound_http::low_level::{send, send_decided}`; use `PreparedRequest::send_in` / `send_decided_in` with an `OperationContext` when `operation` is enabled. See [ADR-015](docs/adr/015-outbound-transport-evidence.md#response-completeness-and-cancellation-boundary-2026-12-16).
 
 **Changed:** `runlimit_postgres` (also via `batter::runlimit::postgres`) now
