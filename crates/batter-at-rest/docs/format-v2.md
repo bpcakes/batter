@@ -176,15 +176,21 @@ Services with live version-1 records migrate in three explicit phases via
 `Keyring::new`:
 
 1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** Widen persisted
-   header/descriptor columns and size checks for version 2 (47-byte
-   `ContentDescriptor` in split storage and up to `MAX_ENVELOPE_BYTES` = 384
-   bytes for encoded `Envelope` headers), and deploy readers accepting both
-   version-1 and version-2 envelopes while writers continue sealing version 1.
+   columns and size checks for every encoded form before cutting over writers:
+   `ContentDescriptor` from 14 to 47 bytes, split-storage `WrappedKey` from
+   65–192 to 98–225 bytes (+33 bytes), `Envelope` headers from 87–214 to
+   153–280 bytes (up to `MAX_ENVELOPE_BYTES` = 384 bytes), and composite
+   `SealedPayload` values by +66 bytes. Deploy readers accepting both version-1
+   and version-2 envelopes while writers continue sealing version 1.
    `rewrap_envelope` preserves each envelope's version (`v1 -> v1`, `v2 -> v2`).
 2. **Writer cutover and backfill (`FormatPolicy::MigrateReadV1SealV2`):** Once
-   storage schemas and every reader support version 2, writers emit version 2
-   while readers still open version 1 and version 2. `rewrap_envelope` rejects
-   version-1 headers with `Error::LegacyFormatRequiresReseal` so legacy records
-   are upgraded via open-and-reseal instead of remaining on version 1.
-3. **Sunset (`FormatPolicy::V2Only`):** Once live storage and recoverable
-   backups no longer require version 1, switch to `FormatPolicy::V2Only`.
+   storage schemas and every reader support version 2, cut every writer over to
+   emit version 2 while readers still open version 1 and version 2.
+   `rewrap_envelope` rejects version-1 headers with
+   `Error::LegacyFormatRequiresReseal` so legacy records are upgraded via
+   open-and-reseal.
+3. **Sunset (`FormatPolicy::V2Only`):** Drain or fence all Phase-1 writers
+   (including in-flight transactions and background jobs) before the final
+   version-1 inventory check so no late version-1 write can land after backfill.
+   Once live storage and recoverable backups no longer require version 1, switch
+   to `FormatPolicy::V2Only`.

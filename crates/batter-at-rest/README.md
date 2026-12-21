@@ -80,15 +80,19 @@ those remote effects.
 Services migrating live version-1 records advance through three explicit
 `FormatPolicy` phases via `Keyring::new`:
 
-1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** deploy readers
-   accepting `MAX_ENVELOPE_BYTES` (384 bytes) and both v1 and v2 while writers
-   continue sealing v1 (preserving instant rollback for older readers).
-2. **Cutover and backfill (`FormatPolicy::MigrateReadV1SealV2`):** seal new
-   records as v2 while continuing to open v1; `rewrap_envelope` rejects v1
-   headers with `Error::LegacyFormatRequiresReseal` so legacy records are
-   upgraded via open-and-reseal.
-3. **Sunset (`FormatPolicy::V2Only`):** reject v1 once live stores and required
-   backups no longer contain version-1 records.
+1. **Readers first (`FormatPolicy::MigrateReadV2SealV1`):** widen persisted
+   columns and size checks for v2 (47-byte `ContentDescriptor`, 98–225 byte
+   split-storage `WrappedKey`, `Envelope` up to `MAX_ENVELOPE_BYTES` = 384
+   bytes, composite +66 bytes) and deploy readers accepting both v1 and v2 while
+   writers continue sealing v1 (preserving instant rollback for older readers).
+2. **Cutover and backfill (`FormatPolicy::MigrateReadV1SealV2`):** cut all
+   writers over to seal v2 while readers continue opening v1; `rewrap_envelope`
+   rejects v1 headers with `Error::LegacyFormatRequiresReseal` so legacy records
+   are upgraded via open-and-reseal.
+3. **Sunset (`FormatPolicy::V2Only`):** drain or fence all Phase-1 writers
+   (including in-flight transactions and background jobs) before the final v1
+   inventory, then reject v1 once live stores and required backups no longer
+   contain version-1 records.
 
 ```rust
 use batter_at_rest::{Context, FormatPolicy, FormatVersion, KeyId, Keyring, SecretKey};
@@ -259,6 +263,6 @@ A key ID is a permanent name for one exact master-key value. Never replace the b
 
 Rewrap is routine key-rotation metadata work, not master-key compromise recovery: it preserves the existing data key and ciphertext body. If a master key is disclosed, an attacker with an old wrapper copy can still recover that data key after rewrap. Recovery therefore requires authorized open-and-reseal under an uncompromised master, producing a fresh data key and body, plus explicit handling of replicas, snapshots, and backups that retain old wrappers or plaintext.
 
-Version 2 derives a fresh single-use wrapping key per wrap using a 32-byte random salt, removing version 1's `2^32` wrapping-nonce ceiling. While migrating or sealing version 1 (`FormatPolicy::MigrateReadV2SealV1`), version 1's fixed-salt random 96-bit wrapping nonces still require keeping wrapper encryptions below `2^32` for each `(master-key, namespace, purpose)` derived wrapping key across all processes sharing those master bytes. Payload encryption uses a fresh random data key for each seal in both versions.
+Version 2 derives a fresh single-use wrapping key per wrap using a 32-byte random salt, removing version 1's `2^32` wrapping-nonce ceiling. Whenever sealing or rewrapping version 1 (`FormatPolicy::MigrateReadV2SealV1`), version 1's cumulative lifetime budget across pre-migration and Phase-1 wraps still requires staying below `2^32` wrapper encryptions per `(master-key, namespace, purpose)` across all processes sharing those master bytes (same-key rewrap does not consume the budget; this stateless crate keeps no durable count, so rotate before the limit—see [format-v1.md](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md)). Payload encryption uses a fresh random data key for each seal in both versions.
 
 This crate does not protect against a compromised application process, live-memory or allocator forensics, a root-equivalent host or deployment operator, a malicious database superuser able to rewrite the complete graph and observe application behavior, a compromised build/dependency path, or data already sent to an external provider. Zeroizing directly owned buffers does not claim erasure of copies in callers, crypto libraries, allocators, kernels, storage drivers, or backups.

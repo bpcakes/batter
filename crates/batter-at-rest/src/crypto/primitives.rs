@@ -23,16 +23,29 @@ const HKDF_PAYLOAD_COMMITMENT_ROLE: u8 = 5;
 const V2_WRAPPING_HKDF_SALT_BYTES: usize = V2_WRAPPING_SALT_PREFIX.len() + WRAPPING_SALT_BYTES;
 const V2_PAYLOAD_HKDF_SALT_BYTES: usize = V2_PAYLOAD_SALT_PREFIX.len() + NONCE_BYTES;
 
+pub(crate) fn wrapping_hkdf_info(version: u8, context: &Context) -> Zeroizing<Vec<u8>> {
+    let namespace = context.namespace();
+    let purpose = context.purpose();
+    let capacity = 10 + namespace.len() + purpose.len();
+    let mut info = Zeroizing::new(Vec::with_capacity(capacity));
+    info.extend_from_slice(HKDF_MAGIC);
+    info.extend_from_slice(&[version, HKDF_WRAPPING_ROLE]);
+    push_frame(&mut info, namespace);
+    push_frame(&mut info, purpose);
+    debug_assert_eq!(
+        info.len(),
+        capacity,
+        "wrapping HKDF info capacity must match encoded length"
+    );
+    info
+}
+
 pub(crate) fn derive_v1_wrapping_key(
     master_key: &SecretKey,
     context: &Context,
 ) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Error> {
     let hkdf = Hkdf::<Sha256>::new(Some(V1_HKDF_SALT), master_key.as_bytes());
-    let mut info = Zeroizing::new(Vec::with_capacity(64));
-    info.extend_from_slice(HKDF_MAGIC);
-    info.extend_from_slice(&[FORMAT_VERSION_V1, HKDF_WRAPPING_ROLE]);
-    push_frame(&mut info, context.namespace());
-    push_frame(&mut info, context.purpose());
+    let info = wrapping_hkdf_info(FORMAT_VERSION_V1, context);
 
     let mut key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
     hkdf.expand(&info, &mut key[..])
@@ -50,11 +63,7 @@ pub(crate) fn derive_v2_wrapping_key(
     salt[V2_WRAPPING_SALT_PREFIX.len()..].copy_from_slice(wrapping_salt);
 
     let hkdf = Hkdf::<Sha384>::new(Some(&salt), master_key.as_bytes());
-    let mut info = Zeroizing::new(Vec::with_capacity(64));
-    info.extend_from_slice(HKDF_MAGIC);
-    info.extend_from_slice(&[FORMAT_VERSION_V2, HKDF_WRAPPING_ROLE]);
-    push_frame(&mut info, context.namespace());
-    push_frame(&mut info, context.purpose());
+    let info = wrapping_hkdf_info(FORMAT_VERSION_V2, context);
 
     let mut key = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
     hkdf.expand(&info, &mut key[..])
@@ -125,19 +134,24 @@ pub(crate) fn v2_wrapping_aad(
     key_id: &KeyId,
     wrapping_salt: &[u8; WRAPPING_SALT_BYTES],
 ) -> Zeroizing<Vec<u8>> {
-    let descriptor_bytes = descriptor.encode();
-    let mut aad = Zeroizing::new(Vec::with_capacity(
-        14 + key_id.as_str().len()
-            + wrapping_salt.len()
-            + descriptor_bytes.len()
-            + context.encoded().len(),
-    ));
+    let descriptor_len = descriptor.encoded_len();
+    let capacity =
+        14 + key_id.as_str().len() + wrapping_salt.len() + descriptor_len + context.encoded().len();
+    let mut aad = Zeroizing::new(Vec::with_capacity(capacity));
     aad.extend_from_slice(AAD_MAGIC);
     aad.extend_from_slice(&[WRAPPING_ROLE, FORMAT_VERSION_V2]);
     push_frame(&mut aad, key_id.as_str().as_bytes());
     push_frame(&mut aad, wrapping_salt);
-    push_frame(&mut aad, &descriptor_bytes);
+    let descriptor_prefix =
+        u16::try_from(descriptor_len).expect("validated descriptor length fits u16");
+    aad.extend_from_slice(&descriptor_prefix.to_be_bytes());
+    descriptor.encode_into(&mut aad);
     push_frame(&mut aad, context.encoded());
+    debug_assert_eq!(
+        aad.len(),
+        capacity,
+        "v2 wrapping AAD capacity must match encoded length"
+    );
     aad
 }
 

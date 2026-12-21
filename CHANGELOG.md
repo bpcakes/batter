@@ -17,9 +17,10 @@ exhaustive `Error` enum adds `VersionMismatch`, `LegacyFormatDisabled`, and
 `LegacyFormatRequiresReseal`. See [batter-at-rest README](crates/batter-at-rest/README.md)
 and [format-v2.md](crates/batter-at-rest/docs/format-v2.md).
 
-**Added:** `batter_at_rest::MacKeySha384` (`MAC_SHA384_BYTES = 48`) and
-`batter_at_rest::MacKeySha512` (`MAC_SHA512_BYTES = 64`), re-exported under
-`batter::at_rest`, for CNSA 2.0-aligned HMAC-SHA384 and HMAC-SHA512 identities.
+**Added:** `batter_at_rest::MacKeySha384` (`MAC_SHA384_BYTES = 48`),
+`batter_at_rest::MacKeySha512` (`MAC_SHA512_BYTES = 64`), `WRAPPING_SALT_BYTES`,
+`KEY_COMMITMENT_BYTES`, `Keyring::format_policy`, and `WrappedKey::format_version`,
+re-exported under `batter::at_rest`.
 
 **Breaking:** `batter_sqlx::verification::PolicyError` (also via `batter::sqlx::verification`) adds `PolicyError::AuthorityInputs { limit, count }`, returned (inside `ManifestError::Policy` for exact-role manifests) when authority inputs exceed the limit; it displays as "authority policy has {count} inputs, over its capacity of {limit}" with the diagnostic code `sqlx.verification_policy_authority_inputs`. `PolicyError::AuthorityCapacity` now covers only the 32-entry allowance lists and the 10,000-row migration and schema-inspection lists. Update an exhaustive `match` on `PolicyError` (including one reached through `ManifestError::Policy`) by adding a `PolicyError::AuthorityInputs { limit, count }` arm; code that matched `AuthorityCapacity` and alerts or telemetry keyed on `sqlx.verification_policy_authority_capacity` for oversized policies or manifests should update to `AuthorityInputs { .. }` / `sqlx.verification_policy_authority_inputs`. `count - limit` is the excess observed at the rejecting stage (exact for policy validation and generated-policy preflight, `1` when bounded iteration stops early at `limit + 1`, and declaration or expansion counts for earlier manifest preflights, which can differ from the normalized policy's count). One limit now governs both exact-role manifests and authority policies, raised from 10,000 to 20,000 inputs: on the measured routine-heavy exact-role workload, compile and verification scale linearly here and stay well below the ~55,000-input point where verification's separate 10,000-row per-query catalog bound refuses that shape, though catalog-row-heavy shapes (such as many relation ACLs, columns, or zero-argument `PUBLIC` routines) can still hit `VerificationError::CatalogCapacity` even after compiling.
 

@@ -4,6 +4,7 @@ mod decode;
 mod encode;
 
 use decode::{Decoder, decode_descriptor, decode_wrapped_key, validate_body, validate_body_length};
+use encode::MAX_V1_ENVELOPE_BYTES;
 
 use crate::{
     Error, FORMAT_VERSION_V1, FORMAT_VERSION_V2, KEY_COMMITMENT_BYTES, MAX_ENVELOPE_BYTES,
@@ -291,6 +292,9 @@ impl Envelope {
         let mut decoder = Decoder::new(bytes);
         decoder.magic(ENVELOPE_MAGIC)?;
         let descriptor = decoder.decode_length_prefixed_u16(ContentDescriptor::decode)?;
+        if descriptor.format_version() == FormatVersion::V1 && bytes.len() > MAX_V1_ENVELOPE_BYTES {
+            return Err(Error::MalformedEncoding);
+        }
         let wrapped_key = decoder
             .decode_length_prefixed_u16(|bytes| WrappedKey::decode_for(&descriptor, bytes))?;
         decoder.finish()?;

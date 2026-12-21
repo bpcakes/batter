@@ -9,6 +9,7 @@ use crate::{
 
 pub(super) const V1_DESCRIPTOR_BYTES: usize = 2 + NONCE_BYTES;
 pub(super) const V2_DESCRIPTOR_BYTES: usize = 2 + NONCE_BYTES + 1 + KEY_COMMITMENT_BYTES;
+pub(super) const MAX_V1_ENVELOPE_BYTES: usize = 256;
 const V1_WRAPPED_KEY_FIXED_BYTES: usize = 1 + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
 const V2_WRAPPED_KEY_FIXED_BYTES: usize =
     1 + 1 + WRAPPING_SALT_BYTES + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
@@ -23,8 +24,8 @@ pub(super) const MAX_V2_CANONICAL_ENVELOPE_BYTES: usize = ENVELOPE_OUTER_FIXED_B
     + V2_WRAPPED_KEY_FIXED_BYTES
     + MAX_KEY_ID_BYTES;
 const _: () = assert!(
-    MAX_V1_CANONICAL_ENVELOPE_BYTES <= 256
-        && MAX_V1_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES
+    MAX_V1_CANONICAL_ENVELOPE_BYTES <= MAX_V1_ENVELOPE_BYTES
+        && MAX_V1_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES
         && MAX_V2_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
     "the largest canonical v1 and v2 headers must fit their documented envelope limits"
 );
@@ -45,14 +46,14 @@ impl ContentDescriptor {
         encoded
     }
 
-    pub(super) fn encoded_len(&self) -> usize {
+    pub(crate) fn encoded_len(&self) -> usize {
         match self.body {
             DescriptorBody::V1 { .. } => V1_DESCRIPTOR_BYTES,
             DescriptorBody::V2 { .. } => V2_DESCRIPTOR_BYTES,
         }
     }
 
-    pub(super) fn encode_into(&self, encoded: &mut Vec<u8>) {
+    pub(crate) fn encode_into(&self, encoded: &mut Vec<u8>) {
         let start = encoded.len();
         match &self.body {
             DescriptorBody::V1 { payload_nonce } => {

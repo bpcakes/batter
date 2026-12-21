@@ -25,6 +25,11 @@ impl Keyring {
 
     /// Authenticates and opens a borrowed header/body view under `context` and [`FormatPolicy`].
     /// Returns plaintext only after wrapper, v2 key-commitment, and body authentication succeed.
+    ///
+    /// # Errors
+    ///
+    /// Under [`FormatPolicy::V2Only`], v1 headers fail with [`Error::LegacyFormatDisabled`]
+    /// before key lookup or authentication.
     pub fn open(
         &self,
         context: &Context,
@@ -63,7 +68,8 @@ impl Keyring {
 
     /// Authenticates the wrapper (plus v2 key commitment) and returns its descriptor with a
     /// current-key wrapper (or the exact input if current) without reading the body. Persist with
-    /// CAS over the full header/revision while fencing stale policies.
+    /// CAS over the full header/revision while fencing stale policies (and enforcing v1's per-key
+    /// wrapper budget when rewrapping v1).
     ///
     /// # Errors
     ///
@@ -127,6 +133,7 @@ impl Keyring {
 
     /// Low-level compatibility: authenticates a wrapper (plus v2 commitment) and returns only
     /// current-key replacement metadata without reading any body; prefer [`Keyring::rewrap_envelope`].
+    /// Callers must preserve the exact descriptor/body, CAS over the full header, and fence stale policies.
     ///
     /// # Errors
     ///

@@ -135,6 +135,19 @@ fn maximum_valid_key_id_v2_envelope_is_exactly_280_bytes_and_decodes() {
     assert!(encoded.len() <= MAX_ENVELOPE_BYTES);
     assert_eq!(Envelope::decode(&encoded).unwrap(), envelope);
 
+    let mut at_max_limit = encoded.clone();
+    at_max_limit.resize(MAX_ENVELOPE_BYTES, 0);
+    assert_eq!(
+        Envelope::decode(&at_max_limit).unwrap_err(),
+        Error::TrailingData
+    );
+    let mut over_max_limit = encoded;
+    over_max_limit.resize(MAX_ENVELOPE_BYTES + 1, 0);
+    assert_eq!(
+        Envelope::decode(&over_max_limit).unwrap_err(),
+        Error::MalformedEncoding
+    );
+
     let composite = SealedPayload::from_parts(envelope, vec![0_u8; TAG_BYTES])
         .unwrap()
         .encode();

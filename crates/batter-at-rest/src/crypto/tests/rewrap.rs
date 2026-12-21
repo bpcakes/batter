@@ -321,36 +321,36 @@ fn v1_same_key_rewrap_under_phase1_policy_authenticates_before_returning() {
 
 #[test]
 fn later_randomness_failures_and_changed_key_rewrap_return_only_errors() {
-    let old = keyring("old", &[("old", 1)]);
-    let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
-    for available in [
-        0,
-        SECRET_KEY_BYTES,
-        SECRET_KEY_BYTES + NONCE_BYTES,
-        SECRET_KEY_BYTES + NONCE_BYTES + WRAPPING_SALT_BYTES,
-    ] {
+    let v1_old = keyring_with_policy("old", &[("old", 1)], FormatPolicy::MigrateReadV2SealV1);
+    for available in [0, SECRET_KEY_BYTES, SECRET_KEY_BYTES + NONCE_BYTES] {
         let mut random = FixedRandom::new(vec![0x42; available]);
         assert_eq!(
-            old.seal_with_random(&context, b"payload", &mut random)
+            v1_old
+                .seal_with_random(&context, b"payload", &mut random)
                 .unwrap_err(),
             Error::RandomnessUnavailable
         );
         assert!(random.is_exhausted());
     }
-    let sealed = old.seal(&context, b"payload").unwrap();
-    let before = sealed.encode();
-    assert_eq!(
-        rotating
-            .rewrap_envelope_with_random(&context, sealed.envelope(), &mut FailingRandom)
-            .unwrap_err(),
-        Error::RandomnessUnavailable
-    );
-    assert_eq!(sealed.encode(), before);
-    assert_eq!(
-        old.open(&context, sealed.as_ref()).unwrap().as_slice(),
-        b"payload"
-    );
+
+    for (policy, _) in SEALING_POLICIES {
+        let old = keyring_with_policy("old", &[("old", 1)], policy);
+        let rotating = keyring_with_policy("new", &[("old", 1), ("new", 2)], policy);
+        let sealed = old.seal(&context, b"payload").unwrap();
+        let before = sealed.encode();
+        assert_eq!(
+            rotating
+                .rewrap_envelope_with_random(&context, sealed.envelope(), &mut FailingRandom)
+                .unwrap_err(),
+            Error::RandomnessUnavailable
+        );
+        assert_eq!(sealed.encode(), before);
+        assert_eq!(
+            old.open(&context, sealed.as_ref()).unwrap().as_slice(),
+            b"payload"
+        );
+    }
 }
 
 #[test]

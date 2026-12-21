@@ -1,7 +1,7 @@
 use super::{
     encode::{
-        MAX_V1_CANONICAL_ENVELOPE_BYTES, MAX_V2_CANONICAL_ENVELOPE_BYTES, V1_DESCRIPTOR_BYTES,
-        V2_DESCRIPTOR_BYTES,
+        MAX_V1_CANONICAL_ENVELOPE_BYTES, MAX_V1_ENVELOPE_BYTES, MAX_V2_CANONICAL_ENVELOPE_BYTES,
+        V1_DESCRIPTOR_BYTES, V2_DESCRIPTOR_BYTES,
     },
     *,
 };
@@ -167,6 +167,26 @@ fn envelope_codec_round_trips_nested_parts_and_rejects_bad_boundaries() {
     assert_eq!(
         Envelope::decode(&[encoded.as_slice(), &[0]].concat()).unwrap_err(),
         Error::TrailingData
+    );
+    let mut at_v1_limit = encoded.clone();
+    assert!(at_v1_limit.len() < MAX_V1_ENVELOPE_BYTES);
+    at_v1_limit.resize(MAX_V1_ENVELOPE_BYTES, 0);
+    assert_eq!(
+        Envelope::decode(&at_v1_limit).unwrap_err(),
+        Error::TrailingData
+    );
+    let mut over_v1_limit = encoded.clone();
+    over_v1_limit.resize(MAX_V1_ENVELOPE_BYTES + 1, 0);
+    assert_eq!(
+        Envelope::decode(&over_v1_limit).unwrap_err(),
+        Error::MalformedEncoding
+    );
+    let mut over_v1_limit_bad_id = over_v1_limit.clone();
+    let wrapper_id_offset = 4 + 2 + V1_DESCRIPTOR_BYTES + 2 + 1;
+    over_v1_limit_bad_id[wrapper_id_offset] = b'/';
+    assert_eq!(
+        Envelope::decode(&over_v1_limit_bad_id).unwrap_err(),
+        Error::MalformedEncoding
     );
     let mut oversized = encoded.clone();
     assert!(oversized.len() <= MAX_ENVELOPE_BYTES);

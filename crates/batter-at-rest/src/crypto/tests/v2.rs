@@ -220,7 +220,7 @@ fn v2_envelopes_rotate_under_both_migration_policies() {
 }
 
 #[test]
-fn policy_rejection_precedes_key_lookup_and_authentication_on_v1_rewrap() {
+fn policy_rejection_precedes_key_lookup_and_authentication_on_v1_open_and_rewrap() {
     let context = row_context();
     let phase1_old = keyring_with_policy("old", &[("old", 7)], FormatPolicy::MigrateReadV2SealV1);
     let v1_record = phase1_old.seal(&context, b"live v1 secret").unwrap();
@@ -237,6 +237,8 @@ fn policy_rejection_precedes_key_lookup_and_authentication_on_v1_rewrap() {
         .envelope()
         .with_wrapped_key(damaged_v1_wrapper)
         .unwrap();
+    let mut damaged_v1_body = v1_record.ciphertext().to_vec();
+    damaged_v1_body[0] ^= 0x01;
     let wrong_context = Context::for_row(
         "example-service",
         "private-record",
@@ -245,6 +247,41 @@ fn policy_rejection_precedes_key_lookup_and_authentication_on_v1_rewrap() {
         "record-bytes-v1",
     )
     .unwrap();
+
+    let v2_only_missing_key =
+        keyring_with_policy("unrelated", &[("unrelated", 11)], FormatPolicy::V2Only);
+    let v2_only_same_key = keyring_with_policy("old", &[("old", 7)], FormatPolicy::V2Only);
+    assert_eq!(
+        v2_only_missing_key
+            .open(&context, v1_record.as_ref())
+            .unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        v2_only_same_key
+            .open(&wrong_context, v1_record.as_ref())
+            .unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        v2_only_same_key
+            .open(
+                &context,
+                SealedPayloadRef::new(&damaged_v1_envelope, v1_record.ciphertext()).unwrap(),
+            )
+            .unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+    assert_eq!(
+        v2_only_same_key
+            .open(
+                &context,
+                SealedPayloadRef::new(v1_record.envelope(), &damaged_v1_body).unwrap(),
+            )
+            .unwrap_err(),
+        Error::LegacyFormatDisabled
+    );
+
     for (policy, expected_error) in [
         (
             FormatPolicy::MigrateReadV1SealV2,
@@ -370,4 +407,31 @@ fn same_master_key_serves_v1_and_v2_concurrently_with_independent_wrapping_keys(
 
     assert_ne!(&*v1_key, &*v2_key_a);
     assert_ne!(&*v2_key_a, &*v2_key_b);
+}
+
+#[test]
+fn wrapping_hkdf_info_and_v2_aad_reserve_exact_capacity_for_maximum_labels() {
+    let label = "x".repeat(crate::MAX_CONTEXT_LABEL_BYTES);
+    let binding = vec![0x44; crate::MAX_BINDING_COMPONENT_BYTES];
+    let context = Context::for_row(&label, &label, &binding, &binding, &label).unwrap();
+    let max_id = KeyId::new(&"k".repeat(crate::MAX_KEY_ID_BYTES)).unwrap();
+    let descriptor =
+        ContentDescriptor::new_v2([0x11; NONCE_BYTES], [0x22; crate::KEY_COMMITMENT_BYTES]);
+
+    for version in [crate::FORMAT_VERSION_V1, crate::FORMAT_VERSION_V2] {
+        let info = primitives::wrapping_hkdf_info(version, &context);
+        assert_eq!(info.len(), 10 + 2 * crate::MAX_CONTEXT_LABEL_BYTES);
+        assert_eq!(
+            info.capacity(),
+            info.len(),
+            "wrapping HKDF info must reserve exact capacity without reallocation"
+        );
+    }
+
+    let aad = v2_wrapping_aad(&context, &descriptor, &max_id, &[0x33; WRAPPING_SALT_BYTES]);
+    assert_eq!(
+        aad.capacity(),
+        aad.len(),
+        "v2 wrapping AAD must reserve exact capacity without reallocation"
+    );
 }

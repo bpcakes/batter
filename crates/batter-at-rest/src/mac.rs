@@ -53,6 +53,7 @@ macro_rules! define_mac_key {
         hmac_label = $hmac_label:literal,
         hkdf_label = $hkdf_label:literal,
         debug_label = $debug_label:literal,
+        derive_migration = $derive_migration:literal,
     ) => {
         $(#[$type_doc])*
         #[derive(Clone)]
@@ -81,9 +82,9 @@ macro_rules! define_mac_key {
             #[doc = concat!(
                 "Derives a fixed-size HMAC key with ",
                 $hkdf_label,
-                " using `salt` and `info` verbatim. Returns [`Error::InvalidMacKey`] if `input_key_material` is empty; supply high-entropy input and distinct `info` per derived key.\n",
-                "Migration: returns `Result<Self, Error>` instead of `Self`.\n\n",
-                "```rust\n",
+                " using `salt` and `info` verbatim. Returns [`Error::InvalidMacKey`] if `input_key_material` is empty; supply high-entropy input and distinct `info` per derived key.",
+                $derive_migration,
+                "\n\n```rust\n",
                 "use batter_at_rest::{Error, ", stringify!($name), "};\n\n",
                 "let key = ", stringify!($name), "::derive_hkdf(\n",
                 "    b\"example-high-entropy-ikm-bytes!!\",\n",
@@ -220,6 +221,7 @@ define_mac_key! {
     hmac_label = "HMAC-SHA256",
     hkdf_label = "HKDF-SHA256",
     debug_label = "MacKey(<redacted>)",
+    derive_migration = "\nMigration: returns `Result<Self, Error>` instead of `Self`.",
 }
 
 define_mac_key! {
@@ -231,6 +233,7 @@ define_mac_key! {
     hmac_label = "HMAC-SHA384",
     hkdf_label = "HKDF-SHA384",
     debug_label = "MacKeySha384(<redacted>)",
+    derive_migration = "",
 }
 
 define_mac_key! {
@@ -242,6 +245,7 @@ define_mac_key! {
     hmac_label = "HMAC-SHA512",
     hkdf_label = "HKDF-SHA512",
     debug_label = "MacKeySha512(<redacted>)",
+    derive_migration = "",
 }
 
 #[cfg(test)]
