@@ -5,6 +5,7 @@ use runledger_core::jobs::StepKeyName;
 use serde_json::Value as JsonValue;
 use sqlx::types::Uuid;
 
+use crate::jobs::workflow_types::WorkflowRunMutationScope;
 use crate::{DbTx, Error, Result};
 
 use super::locking::{lock_workflow_run_for_update_tx, lock_workflow_steps_for_update_tx};
@@ -13,25 +14,30 @@ mod append;
 mod cancel;
 mod idempotency;
 
+/// Locks one run inside `scope` and its steps, returning the step keys. A run outside `scope`
+/// reports `workflow.run_not_found`.
 pub async fn list_workflow_step_keys_for_update_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
 ) -> Result<Vec<StepKeyName>> {
     let (run_lock, _workflow_run) =
-        lock_workflow_run_for_update_tx(tx, workflow_run_id, organization_id).await?;
-    let locked_steps = lock_workflow_steps_for_update_tx(tx, &run_lock, organization_id).await?;
+        lock_workflow_run_for_update_tx(tx, workflow_run_id, scope).await?;
+    let locked_steps = lock_workflow_steps_for_update_tx(tx, &run_lock, scope).await?;
     Ok(locked_steps.into_iter().map(|step| step.step_key).collect())
 }
 
+/// Replaces the payload of one step and its `PENDING` job inside `scope`, returning `false`
+/// without changes when no such pair matches.
 pub async fn update_workflow_step_and_pending_job_payload_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
     workflow_step_id: Uuid,
     job_id: Uuid,
     payload: &JsonValue,
 ) -> Result<bool> {
+    let (admin, organization_id) = scope.visibility_predicate();
     let updated = sqlx::query_scalar::<_, bool>(
         "WITH locked_job AS (
              SELECT jq.id
@@ -42,7 +48,7 @@ pub async fn update_workflow_step_and_pending_job_payload_tx(
                AND jq.status = 'PENDING'
                AND ws.id = $3
                AND ws.workflow_run_id = $1
-               AND ($2::uuid IS NULL OR wr.organization_id = $2)
+               AND ($6::bool OR wr.organization_id IS NOT DISTINCT FROM $2::uuid)
              FOR UPDATE OF jq
          ),
          updated_step AS (
@@ -54,7 +60,7 @@ pub async fn update_workflow_step_and_pending_job_payload_tx(
                AND ws.workflow_run_id = $1
                AND ws.job_id = $4
                AND wr.id = ws.workflow_run_id
-               AND ($2::uuid IS NULL OR wr.organization_id = $2)
+               AND ($6::bool OR wr.organization_id IS NOT DISTINCT FROM $2::uuid)
                AND EXISTS (SELECT 1 FROM locked_job)
              RETURNING ws.id
          ),
@@ -73,6 +79,7 @@ pub async fn update_workflow_step_and_pending_job_payload_tx(
     .bind(workflow_step_id)
     .bind(job_id)
     .bind(payload)
+    .bind(admin)
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| {

@@ -191,6 +191,7 @@ impl AttemptSubject<'_> {
 
 /// Admission either owns a single-use receipt or explains enforced denial.
 #[derive(Debug)]
+#[must_use = "a denial is `Ok`: verify only when admitted, then complete the receipt"]
 pub enum AttemptAdmission<R> {
     /// One attempt has been reserved until its lease expires.
     Admitted(R),
@@ -282,6 +283,7 @@ impl AttemptCompletion {
 
 /// Acknowledged result from a standalone completion owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "`Stale` is `Ok`: no completion was applied"]
 pub enum AttemptCompletionResult {
     /// State transition committed (or applied atomically in memory).
     Applied(AttemptCompletion),
@@ -291,6 +293,7 @@ pub enum AttemptCompletionResult {
 
 /// Completion may only apply to the still-live reservation that created it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "`Stale` is `Ok`: roll back instead of committing"]
 pub enum StagedAttemptCompletion {
     /// Transition staged; the caller must still commit before publishing it.
     Applied(AttemptCompletion),

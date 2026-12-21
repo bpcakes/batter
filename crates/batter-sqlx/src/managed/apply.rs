@@ -59,23 +59,23 @@ impl AppliedManagedObjects {
     }
 }
 
-/// Failure during migrate-then-apply; every variant retires the leased connection and
-/// authorizes no replay. Native causes are redacted in `Display`/`Debug` (inspect via
-/// [`std::error::Error::source`]); except [`Self::CommitUnconfirmed`], managed DDL rolls back.
+/// Failure during migrate-then-apply; every variant retires the leased connection and redacts
+/// native causes in `Display`/`Debug` (`std::error::Error::source` retains the cause). Except
+/// [`Self::CommitUnconfirmed`], managed DDL rolls back; already-committed migrations never do.
 pub enum ManagedApplyError {
     /// Release ordering or legacy adoption refused this manifest.
     Release(ManagedReleaseError),
-    /// The session lock or the SQLx migrator failed before any managed-object
-    /// statement ran. A migrator error is retained as `sqlx::Error::Migrate`.
+    /// Pre-lock `no_tx` rejection, session lock failure, or SQLx migrator failure before managed
+    /// DDL ran; some or all pending migrations (and executed `no_tx` statements) may be committed.
     Migration(SqlxFailure),
     /// Statement failure in the managed-object transaction (ledger setup/lock, retirement,
     /// object DDL, `PUBLIC` revoke, or ledger write, including blocking dependencies).
     Statement(SqlxFailure),
     /// Existing relation at the ledger name has the wrong kind, columns, RLS, or inheritance;
-    /// nothing was written.
+    /// no managed objects or ledger changes were written.
     LedgerShape,
     /// Ledger/catalog read exceeded capacity bounds, or trigger partition trees kept changing
-    /// across bounded lock rounds; nothing was changed.
+    /// across bounded lock rounds; no managed objects or ledger changes were committed.
     Capacity,
     /// Statement did not affect exactly its declared kind and identity, or a concurrent trigger
     /// replacement bypassed apply's table lock; the managed transaction is rolled back.

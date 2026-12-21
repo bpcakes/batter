@@ -7,9 +7,10 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::Error;
 use runledger_postgres::jobs::{
-    EnqueueActiveWorkflowOutcome, JobDefinitionUpsert, cancel_job, cancel_workflow_run_tx,
-    claim_jobs, complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
-    enqueue_workflow_run_handle, get_job_by_id, reap_expired_leases_with_diagnostics,
+    EnqueueActiveWorkflowOutcome, JobDefinitionUpsert, WorkflowRunMutationScope, cancel_job,
+    cancel_workflow_run_tx, claim_jobs, complete_job_success, enqueue_or_get_active_workflow,
+    enqueue_workflow_run, enqueue_workflow_run_handle, get_job_by_id,
+    reap_expired_leases_with_diagnostics,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
@@ -355,7 +356,7 @@ async fn canceled_live_lease_holds_active_claim_until_reaper_observes_quiescence
     cancel_workflow_run_tx(
         &mut cancel_tx,
         first_run_id,
-        None,
+        WorkflowRunMutationScope::Global,
         Some("test.cancel"),
         None,
         None,

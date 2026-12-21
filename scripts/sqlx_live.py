@@ -122,6 +122,7 @@ TARGETS = {
     # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
     "managed_objects_live": {
         "managed_release_refuses_downgrades_and_revision_conflicts",
+        "managed_release_refusal_keeps_already_committed_migrations",
         "managed_release_waiting_older_writer_cannot_revert_newer_commit",
         "managed_release_legacy_adoption_requires_matching_baseline_and_is_atomic",
         "managed_release_missing_or_invalid_metadata_cannot_reset_the_fence",
@@ -236,6 +237,7 @@ TARGETS = {
         "verification_rejects_row_security_on_the_migration_ledger",
         "verification_preserves_separate_caller_raw_transactions",
         "verification_occupied_pool_acquisition_preserves_caller_transaction",
+        "verification_reports_row_level_security_as_unchecked",
         "verification_normalizes_abandoned_pooled_raw_transactions",
         "verification_ledger_ddl_before_lock_is_observed",
         "verification_ledger_ddl_after_lock_waits_for_snapshot",

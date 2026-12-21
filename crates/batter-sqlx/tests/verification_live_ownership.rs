@@ -9,7 +9,10 @@ use super::{
     AuthorityFixture, Names, VerificationPolicy, names_policy, quote, verify_combined as verify,
 };
 use batter_core::operation::{Interruption, OperationError};
-use batter_sqlx::verification::RolePolicy;
+use batter_sqlx::verification::{
+    AllowedPrivilege, ObjectPrivilege, RequiredSurface, RolePolicy, UnsupportedSurface,
+    VerificationStatus,
+};
 use std::time::Duration;
 
 fn policy(names: &Names) -> Result<VerificationPolicy> {
@@ -169,6 +172,63 @@ async fn verification_normalizes_abandoned_pooled_raw_transactions() -> Result {
                     ).bind(pid).fetch_one(&mut fixture.admin).await?;
                     require!(idle, "verification did not normalize empty or aborted raw transaction state")?;
                 }
+                pool.close().await;
+                Ok(())
+            })
+        })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn verification_reports_row_level_security_as_unchecked() -> Result {
+    AuthorityFixture::create()
+        .await?
+        .run(|fixture| {
+            Box::pin(async move {
+                let names = fixture.names.clone();
+                let public_table = format!("{}.{}", quote(&names.schema_a), quote(&names.table_a));
+                let table = format!("{}.{}", quote(&names.schema_b), quote(&names.table_b));
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "REVOKE SELECT ON {public_table} FROM PUBLIC"
+                )))
+                .execute(&mut fixture.admin)
+                .await?;
+                let pool = fixture.login(&names.login_b).await?;
+                let mut policy = names_policy(
+                    &names,
+                    &names.schema_b,
+                    &names.ledger_b,
+                    &names.table_b,
+                    RolePolicy::default(),
+                    vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)],
+                    ParameterAllowance::Allow,
+                    PublicTableAllowance::Exclude,
+                    SequenceAllowance::Deny,
+                    TableOwnerAllowance::Deny,
+                    RoutineAllowance::Deny,
+                )?;
+                for action in ["ENABLE", "DISABLE"] {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "ALTER TABLE {table} {action} ROW LEVEL SECURITY"
+                    )))
+                    .execute(&mut fixture.admin)
+                    .await?;
+                    let report = super::verify_policy(&pool, &policy).await?;
+                    require!(
+                        report.status() == VerificationStatus::WithinDeclaredPolicy
+                            && report
+                                .unsupported()
+                                .contains(&UnsupportedSurface::RowLevelSecurity),
+                        "a clean verdict did not disclose that row-level security is unchecked",
+                    )?;
+                }
+                policy.authority.required_surfaces = vec![RequiredSurface::RowLevelSecurity];
+                let report = super::verify_policy(&pool, &policy).await?;
+                require!(
+                    report.status() == VerificationStatus::Incomplete,
+                    "required row-level security coverage was reported as complete",
+                )?;
                 pool.close().await;
                 Ok(())
             })

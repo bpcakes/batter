@@ -1,6 +1,6 @@
 use super::*;
 use runledger_postgres::jobs::{
-    claim_prestart_jobs_for_types, reap_expired_leases_with_diagnostics,
+    WorkflowRunMutationScope, claim_prestart_jobs_for_types, reap_expired_leases_with_diagnostics,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -177,7 +177,7 @@ async fn run_mixed_race(pool: &DbPool, url: &str, run_id: Uuid, retry: Uuid) {
                 &pool,
                 &CompleteExternalWorkflowStepInput {
                     workflow_run_id: run_id,
-                    organization_id: None,
+                    scope: WorkflowRunMutationScope::Global,
                     step_key: StepKey::new("external"),
                     outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
                     status_reason: None,

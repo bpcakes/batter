@@ -3,9 +3,9 @@ use runledger_core::jobs::{
     WorkflowStepExecutionKind, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    AppendWorkflowStepsInput, JobDefinitionUpsert, WorkflowStepDbRecord, append_workflow_steps,
-    append_workflow_steps_tx, enqueue_workflow_run, enqueue_workflow_run_tx, list_workflow_steps,
-    upsert_job_definition_tx,
+    AppendWorkflowStepsInput, JobDefinitionUpsert, WorkflowRunMutationScope, WorkflowStepDbRecord,
+    append_workflow_steps, append_workflow_steps_tx, enqueue_workflow_run, enqueue_workflow_run_tx,
+    list_workflow_steps, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -193,7 +193,7 @@ async fn appended_step_insertion_resolves_defaults_preserves_overrides_and_exter
         &pool,
         &AppendWorkflowStepsInput {
             workflow_run_id: run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             mutation_key: "append-defaults",
             mutation_metadata: &mutation_metadata,
             append_window_step_key: StepKey::new("append-window"),
@@ -298,7 +298,7 @@ async fn definition_prevalidation_prevents_partial_initial_and_append_step_rows(
             &mut append_tx,
             &AppendWorkflowStepsInput {
                 workflow_run_id: append_run.id,
-                organization_id: None,
+                scope: WorkflowRunMutationScope::Global,
                 mutation_key: "append-prevalidation",
                 mutation_metadata: &mutation_metadata,
                 append_window_step_key: StepKey::new("append-window"),

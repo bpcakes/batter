@@ -498,3 +498,52 @@ fn routine_matching_preserves_catalog_case_and_true_array_identity() {
         &types,
     ));
 }
+
+#[test]
+fn authority_build_report_emits_row_level_security_and_honors_required_surface() {
+    use super::super::policy::{AuthorityPolicyBuilder, RequiredSurface};
+    use super::super::report::{Finding, FindingKind, UnsupportedSurface, VerificationStatus};
+    use super::required::tests::snapshot;
+    use super::{MigrationCoverage, build_report};
+
+    let clean_policy = AuthorityPolicyBuilder::default().build().unwrap();
+    let clean = build_report(
+        snapshot(),
+        &clean_policy,
+        Vec::new(),
+        MigrationCoverage::Excluded,
+    );
+    assert!(
+        clean
+            .unsupported()
+            .contains(&UnsupportedSurface::RowLevelSecurity)
+    );
+    assert_eq!(clean.status(), VerificationStatus::WithinDeclaredPolicy);
+
+    let require_rls = AuthorityPolicyBuilder {
+        required_surfaces: vec![RequiredSurface::RowLevelSecurity],
+        ..AuthorityPolicyBuilder::default()
+    }
+    .build()
+    .unwrap();
+    let incomplete = build_report(
+        snapshot(),
+        &require_rls,
+        Vec::new(),
+        MigrationCoverage::Excluded,
+    );
+    assert_eq!(incomplete.status(), VerificationStatus::Incomplete);
+
+    let violated = build_report(
+        snapshot(),
+        &require_rls,
+        vec![Finding::new(
+            FindingKind::MissingPrivilege,
+            Some("app.items".to_owned()),
+            Some("role".to_owned()),
+            None,
+        )],
+        MigrationCoverage::Excluded,
+    );
+    assert_eq!(violated.status(), VerificationStatus::Violations);
+}

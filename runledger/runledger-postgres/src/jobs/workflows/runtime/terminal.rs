@@ -12,7 +12,7 @@ use crate::{DbTx, Error, Result};
 use super::super::super::row_decode::{parse_workflow_release_mode, parse_workflow_step_status};
 use super::super::super::rows::WorkflowStepRow;
 use super::super::super::workflow_types::{
-    CompleteExternalWorkflowStepInput, WorkflowStepDbRecord,
+    CompleteExternalWorkflowStepInput, WorkflowRunMutationScope, WorkflowStepDbRecord,
 };
 use super::super::errors::{
     workflow_external_completion_conflict_error,
@@ -161,7 +161,7 @@ async fn process_linked_workflow_step_terminal_by_job_id_read_committed_tx(
         .await?
         .ok_or_else(lost_relationship)?;
     lock_workflow_run_release_shared_tx(tx, workflow_run_id).await?;
-    let run_lock = lock_workflow_run_row_tx(tx, workflow_run_id, None)
+    let run_lock = lock_workflow_run_row_tx(tx, workflow_run_id, WorkflowRunMutationScope::Admin)
         .await?
         .ok_or_else(lost_relationship)?;
     let Some(step) =
@@ -409,10 +409,11 @@ async fn lock_external_workflow_step_for_completion_tx(
     input: &CompleteExternalWorkflowStepInput<'_>,
 ) -> Result<(WorkflowRunRowLock, WorkflowStepDbRecord, Option<Value>)> {
     // Run row before step rows (see WorkflowRunRowLock).
-    let run_lock = lock_workflow_run_row_tx(tx, input.workflow_run_id, input.organization_id)
+    let run_lock = lock_workflow_run_row_tx(tx, input.workflow_run_id, input.scope)
         .await?
         .ok_or_else(workflow_external_step_not_found_error)?;
-    lock_workflow_step_rows_for_update_tx(tx, &run_lock, input.organization_id).await?;
+    lock_workflow_step_rows_for_update_tx(tx, &run_lock, input.scope).await?;
+    let (admin, organization_id) = input.scope.visibility_predicate();
     let row = sqlx::query_as!(
         WorkflowStepRow,
         "SELECT
@@ -447,11 +448,12 @@ async fn lock_external_workflow_step_for_completion_tx(
          JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
          WHERE ws.workflow_run_id = $1
            AND ws.step_key = $2
-           AND ($3::uuid IS NULL OR wr.organization_id = $3)
+           AND ($3::bool OR wr.organization_id IS NOT DISTINCT FROM $4::uuid)
          FOR UPDATE",
         input.workflow_run_id,
         input.step_key.as_str(),
-        input.organization_id,
+        admin,
+        organization_id,
     )
     .fetch_optional(&mut **tx)
     .await

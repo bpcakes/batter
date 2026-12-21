@@ -2,6 +2,17 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Breaking:** `batter_sqlx::verification::UnsupportedSurface` and
+`RequiredSurface` (also via `batter::sqlx::verification`) gain
+`RowLevelSecurity`. Every completed authority report now lists it in
+`VerificationReport::unsupported()`, because authority verification never reads
+row-level security enablement, `FORCE` or policies. Verdicts are unchanged unless
+a policy adds `RequiredSurface::RowLevelSecurity` to `required_surfaces`, which
+makes an otherwise clean report `Incomplete` (reports with findings remain
+`Violations`). Add the variant to exhaustive matches and to any exact
+`unsupported()` comparison, and check row-level security separately where tenant
+isolation depends on it.
+
 **Breaking:** `batter_at_rest::Keyring::new` (also via `batter::at_rest`) now
 requires an explicit `FormatPolicy` argument (`FormatPolicy::V2Only` for new
 stores; `MigrateReadV2SealV1`, then `MigrateReadV1SealV2`, then `V2Only` when
@@ -44,6 +55,11 @@ Add `AbandonedObjects` to exhaustive matches.
 **Added:** `batter_sqlx::PgProfiledPool` (also via `batter::sqlx`) now provides inherent profile-preserving atomic methods (`run_atomic`, `run_atomic_in`, `run_atomic_with`, `run_atomic_with_in`, `run_atomic_fail_fast_with`, and `run_atomic_fail_fast_with_in`), mirroring the `&PgProfiledPool` free runners without repeating fresh-connection resets. `PgSessionProfile` adds `for_connect_options` (snapshotting `options.get_username()` as `login_role`) and `with_application_name`, and both `with_application_name` and `with_setting("application_name", ...)` now enforce PostgreSQL's printable-ASCII, 63-byte round-trip limit at construction.
 
 **Breaking:** `batter_core::lifecycle::Supervisor::start_unapproved` (also via `batter::lifecycle`) now returns `Result<UnapprovedSupervisor, EmptySupervisorError>` when no components or process capacity are registered (`EmptySupervisorError` implements `RedactedDiagnostic` with `"shutdown.empty_supervisor"` and exposes `into_supervisor()` / `into_cleanup()` to recover pending finalizers; `Supervisor::is_empty()` is now public). Propagate with `?` after registering a component or process capacity, or use `ShutdownHandle::new_with_readiness_approval()` for standalone readiness; `Supervisor::start` and `Startup` continue reporting `ShutdownCause::EmptySupervisor` after cleanup.
+
+**Changed:** The Runlimit decision and attempt outcome types exposed under
+`batter::runlimit::native` and `batter::runlimit::postgres` are `#[must_use]`,
+so ignoring a denial after `?` is a compiler warning. See
+[the Runlimit changelog](runlimit/CHANGELOG.md).
 
 **Breaking:** `batter_outbound_http` (also via `batter::outbound_http`) splits incomplete responses into `Exchange::PartialResponse(PartialResponse)` and `Handed::PartialResponse(PartialResponse)` with flat `IncompleteBody::{TooLarge, Deadline, Cancelled, Transport}`, removing `Body` and `BodyFailure`. `Response::body()` and `Response::into_parts()` now return redacted `ResponseBody` (use `.as_slice()`, `.as_bytes()`, or `.into_bytes()` for raw bytes), and incomplete-body labels changed from `responded.body_*` / `handed.responded.body_*` to `partial_response.*` / `handed.partial_response.*`. Bare-`Instant` `PreparedRequest::send` and `PreparedRequest::send_decided` moved to `batter_outbound_http::low_level::{send, send_decided}`; use `PreparedRequest::send_in` / `send_decided_in` with an `OperationContext` when `operation` is enabled. See [ADR-015](docs/adr/015-outbound-transport-evidence.md#response-completeness-and-cancellation-boundary-2026-12-16).
 

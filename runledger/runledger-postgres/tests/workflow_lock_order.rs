@@ -9,9 +9,9 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobQueueRecord,
-    WorkflowRunReadScope, claim_jobs_for_types, complete_external_workflow_step,
-    complete_job_success, enqueue_workflow_run, get_workflow_run_by_id_with_scope,
-    list_workflow_steps,
+    WorkflowRunMutationScope, WorkflowRunReadScope, claim_jobs_for_types,
+    complete_external_workflow_step, complete_job_success, enqueue_workflow_run,
+    get_workflow_run_by_id_with_scope, list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -254,7 +254,7 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
             &external_pool,
             &CompleteExternalWorkflowStepInput {
                 workflow_run_id: run.id,
-                organization_id: None,
+                scope: WorkflowRunMutationScope::Global,
                 step_key: StepKey::new("gate"),
                 outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
                 status_reason: None,
