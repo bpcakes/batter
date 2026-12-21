@@ -9,6 +9,9 @@ mod managed_objects_fixture;
 #[path = "managed_objects_live/releases.rs"]
 mod releases;
 
+#[path = "managed_objects_live/abandoned.rs"]
+mod abandoned;
+
 #[path = "managed_objects_live/application_sql.rs"]
 mod application_sql;
 

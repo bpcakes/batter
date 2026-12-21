@@ -1,6 +1,7 @@
 use crate::CompletionStatus;
 use crate::migration::{NoTxMigrationPolicy, validate_migrator};
 
+mod abandoned;
 mod drops;
 mod release;
 
@@ -88,6 +89,13 @@ pub enum ManagedApplyError {
         /// The canonical identity `PUBLIC` can still execute.
         identity: String,
     },
+    /// Objects the ledger records still exist, but the manifest neither declares nor retires them.
+    /// Add a [`super::Retirement`] to drop one, or delete its ledger row in a
+    /// migration to keep it unmanaged.
+    AbandonedObjects {
+        /// The canonical ledger identities concerned, sorted and never empty.
+        identities: Vec<String>,
+    },
     /// `COMMIT` outcome was unconfirmed; objects may or may not be installed and replay is not
     /// authorized. Use read-only verification to inspect current database state.
     CommitUnconfirmed(SqlxFailure),
@@ -111,6 +119,16 @@ impl fmt::Display for ManagedApplyError {
                 formatter,
                 "PUBLIC still holds EXECUTE on a managed routine: {identity}"
             ),
+            Self::AbandonedObjects { identities } => {
+                formatter.write_str(
+                    "managed objects still exist but are neither declared nor retired: ",
+                )?;
+                formatter.write_str(identities.first().map_or("", String::as_str))?;
+                match identities.len() {
+                    0 | 1 => Ok(()),
+                    count => write!(formatter, " and {} more", count - 1),
+                }
+            }
             Self::CommitUnconfirmed(_) => {
                 formatter.write_str("managed object commit was not acknowledged")
             }
@@ -128,6 +146,7 @@ impl fmt::Debug for ManagedApplyError {
             Self::Capacity => "ManagedApplyError::Capacity",
             Self::IdentityMismatch { .. } => "ManagedApplyError::IdentityMismatch",
             Self::PublicExecuteRetained { .. } => "ManagedApplyError::PublicExecuteRetained",
+            Self::AbandonedObjects { .. } => "ManagedApplyError::AbandonedObjects",
             Self::CommitUnconfirmed(_) => "ManagedApplyError::CommitUnconfirmed",
         })
     }
@@ -143,7 +162,8 @@ impl std::error::Error for ManagedApplyError {
             Self::LedgerShape
             | Self::Capacity
             | Self::IdentityMismatch { .. }
-            | Self::PublicExecuteRetained { .. } => None,
+            | Self::PublicExecuteRetained { .. }
+            | Self::AbandonedObjects { .. } => None,
         }
     }
 }
@@ -159,7 +179,8 @@ impl ManagedApplyError {
             | Self::LedgerShape
             | Self::Capacity
             | Self::IdentityMismatch { .. }
-            | Self::PublicExecuteRetained { .. } => None,
+            | Self::PublicExecuteRetained { .. }
+            | Self::AbandonedObjects { .. } => None,
         }
     }
 }
@@ -264,6 +285,7 @@ async fn apply(
         .map(|row| (row.identity.as_str(), row))
         .collect::<HashMap<_, _>>();
     let (pending, retired) = execute_changes(connection, &settings, &authorized, &recorded).await?;
+    abandoned::refuse(connection, manifest, &rows).await?;
     let installed = installed_objects(connection, manifest).await?;
     if manifest.public_execute() == PublicExecute::Revoke {
         revoke_public_execute(connection, &installed).await?;
