@@ -214,7 +214,7 @@ pub enum WorkflowRunMutationScope {
     Global,
     /// Only runs owned by this organization.
     Organization(Uuid),
-    /// Runs of every organization.
+    /// Every run, owned or unowned.
     Admin,
 }
 

@@ -11,9 +11,13 @@ organization. This changes `cancel_workflow_run_tx`,
 `CompleteExternalWorkflowStepInput` and `AppendWorkflowStepsInput` (field
 `organization_id` is now `scope`). Pass `Organization(id)` for a tenant or
 `Global` for unowned runs. `WorkflowRunMutationScope::exact(organization_id)`
-converts a stored owner or `JobContext::organization_id`, with `None` selecting
-only unowned runs. Select `Admin` only for an authorized cross-tenant operation.
-A run outside the scope reports the same not-found error as a missing run.
+converts a stored workflow-run owner (`WorkflowRunDbRecord::organization_id`) or
+authenticated tenant (use `JobContext::organization_id` only when the step does
+not override its run's organization), with `None` selecting only unowned runs.
+Select `Admin` only for an authorized cross-tenant operation. A run outside the
+scope behaves like a missing run: `workflow.run_not_found` for cancel, append,
+and list-locked-keys, `workflow.external_step_not_found` for external completion,
+and `Ok(false)` for `update_workflow_step_and_pending_job_payload_tx`.
 
 **Breaking:** Removed ten deprecated APIs. Update callers as follows.
 

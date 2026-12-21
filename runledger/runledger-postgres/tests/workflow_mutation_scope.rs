@@ -183,19 +183,28 @@ async fn workflow_mutations_reach_only_runs_inside_their_scope() {
 
     let owned = enqueue(&pool, Some(OWNER)).await;
     let global = enqueue(&pool, None).await;
+    assert_eq!(
+        WorkflowRunMutationScope::exact(Some(OWNER)),
+        WorkflowRunMutationScope::Organization(OWNER)
+    );
+    assert_eq!(
+        WorkflowRunMutationScope::exact(None),
+        WorkflowRunMutationScope::Global
+    );
     for scope in [
         WorkflowRunMutationScope::Global,
         WorkflowRunMutationScope::exact(None),
         WorkflowRunMutationScope::Organization(OTHER),
+        WorkflowRunMutationScope::exact(Some(OTHER)),
     ] {
         assert_refused(&pool, &owned, scope).await;
     }
-    assert_refused(
-        &pool,
-        &global,
+    for scope in [
         WorkflowRunMutationScope::Organization(OWNER),
-    )
-    .await;
+        WorkflowRunMutationScope::exact(Some(OWNER)),
+    ] {
+        assert_refused(&pool, &global, scope).await;
+    }
 
     assert_applied(
         &pool,
