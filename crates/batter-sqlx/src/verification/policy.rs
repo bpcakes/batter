@@ -499,7 +499,8 @@ pub enum RequiredSurface {
     EventTriggers,
     /// Procedural-language installation and trust semantics.
     Languages,
-    /// Row-level security enablement, `FORCE` and policy semantics on declared relations.
+    /// Row-level security enablement, `FORCE` and policy semantics on relations inspected by
+    /// authority verification (declared or discovered); ledger RLS is checked separately.
     RowLevelSecurity,
 }
 

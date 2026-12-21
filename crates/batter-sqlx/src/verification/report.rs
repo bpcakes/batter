@@ -226,8 +226,8 @@ pub enum UnsupportedSurface {
     EventTriggers,
     /// Procedural-language installation and trust.
     Languages,
-    /// Row-level security on declared relations: enablement, `FORCE` and policies are not
-    /// inspected, so disabling them leaves an authority verdict unchanged.
+    /// Row-level security on relations inspected by authority verification (declared or
+    /// discovered): enablement, `FORCE` and policies are not checked (ledger RLS is checked separately).
     RowLevelSecurity,
     /// The connected server is outside the PostgreSQL 18 contract.
     PostgresVersion,
@@ -404,7 +404,8 @@ impl VerificationReport {
         &self.current_user
     }
 
-    /// Whether the observed snapshot satisfied the declared policy.
+    /// Whether the observed snapshot satisfied the declared policy; check
+    /// [`Self::unsupported`] for unchecked surfaces such as [`UnsupportedSurface::RowLevelSecurity`].
     pub fn is_within_declared_policy(&self) -> bool {
         self.status == VerificationStatus::WithinDeclaredPolicy
     }
@@ -558,6 +559,20 @@ mod tests {
             };
             assert_eq!(status(&[]), VerificationStatus::WithinDeclaredPolicy);
             assert_eq!(status(&[required]), VerificationStatus::Incomplete);
+            let with_finding = VerificationReport::new(
+                vec![Finding::new(
+                    FindingKind::MissingPrivilege,
+                    Some("app.items".to_owned()),
+                    Some("app_role".to_owned()),
+                    None,
+                )],
+                vec![SupportedSurface::RoleMembership],
+                vec![unsupported],
+                "session".to_owned(),
+                "current".to_owned(),
+                &[required],
+            );
+            assert_eq!(with_finding.status(), VerificationStatus::Violations);
         }
     }
 

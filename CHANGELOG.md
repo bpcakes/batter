@@ -8,9 +8,10 @@ All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished
 `VerificationReport::unsupported()`, because authority verification never reads
 row-level security enablement, `FORCE` or policies. Verdicts are unchanged unless
 a policy adds `RequiredSurface::RowLevelSecurity` to `required_surfaces`, which
-makes the report `Incomplete`. Add the variant to exhaustive matches and to any
-exact `unsupported()` comparison, and check row-level security separately where
-tenant isolation depends on it.
+makes an otherwise clean report `Incomplete` (reports with findings remain
+`Violations`). Add the variant to exhaustive matches and to any exact
+`unsupported()` comparison, and check row-level security separately where tenant
+isolation depends on it.
 
 **Breaking:** `batter_at_rest::Keyring::new` (also via `batter::at_rest`) now
 requires an explicit `FormatPolicy` argument (`FormatPolicy::V2Only` for new
