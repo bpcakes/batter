@@ -16,11 +16,21 @@ pub(super) enum SharedPath {
     Unanalyzed,
 }
 
-pub(super) fn shared_path(first: &str, second: &str) -> SharedPath {
-    let (Some(first), Some(second)) = (parse(first), parse(second)) else {
+pub(super) fn shared_path(first: Option<&[Segment]>, second: Option<&[Segment]>) -> SharedPath {
+    let (Some(first), Some(second)) = (first, second) else {
         return SharedPath::Unanalyzed;
     };
-    match witness(&first, &second).map(String::from_utf8) {
+    // A different literal makes the entire witness impossible. Avoid
+    // building and then discarding the common prefix for disjoint groups.
+    for (a, b) in first.iter().zip(second) {
+        let (Segment::Literal(a), Segment::Literal(b)) = (a, b) else {
+            break;
+        };
+        if a != b {
+            return SharedPath::Disjoint;
+        }
+    }
+    match witness(first, second).map(String::from_utf8) {
         None => SharedPath::Disjoint,
         Some(Ok(path)) => SharedPath::Witness(path),
         Some(Err(_)) => SharedPath::Unanalyzed,
