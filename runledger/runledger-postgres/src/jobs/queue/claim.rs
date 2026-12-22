@@ -490,10 +490,12 @@ pub(super) async fn release_expired_execution_resource_claims_tx(
     tx: &mut DbTx<'_>,
     limit: i64,
 ) -> Result<u64> {
+    // Claims of jobs still LEASED are skipped before LIMIT: a reaper can leave many expired
+    // leases for their owner, and those must not hide a claim that can be released.
     let released = sqlx::query(
         "WITH expired AS MATERIALIZED (
             SELECT resource_key
-            FROM job_execution_resource_claims
+            FROM job_execution_resource_claims held
             WHERE (
                 release_after IS NOT NULL
                 AND release_after <= clock_timestamp()
@@ -501,6 +503,15 @@ pub(super) async fn release_expired_execution_resource_claims_tx(
             OR (
                 release_after IS NULL
                 AND lease_expires_at <= clock_timestamp()
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM job_queue jq
+                    WHERE jq.id = held.job_id
+                      AND jq.run_number = held.run_number
+                      AND jq.attempt = held.attempt
+                      AND jq.worker_id = held.worker_id
+                      AND jq.status = 'LEASED'
+                )
             )
             ORDER BY COALESCE(release_after, lease_expires_at) ASC, resource_key ASC
             FOR UPDATE SKIP LOCKED

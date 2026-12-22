@@ -504,16 +504,17 @@ async fn schedule_upsert_returns_active_state_preserved_on_conflict() {
         &pool,
         &JobScheduleUpsert {
             is_active: false,
+            next_fire_at: fixed_utc("2099-05-26T12:00:00Z"),
             ..schedule(SCHEDULE_NAME, &json!({ "version": 1 }))
         },
     )
     .await
     .expect("insert inactive schedule");
     assert!(!inserted.is_active);
-    let advanced = fixed_utc("2026-05-26T13:00:00Z");
+    let advanced = fixed_utc("2099-05-26T13:00:00Z");
     for (active, version, next_fire_at) in [
         (true, 2, advanced),
-        (false, 3, fixed_utc("2026-05-26T14:00:00Z")),
+        (false, 3, fixed_utc("2099-05-26T14:00:00Z")),
     ] {
         assert!(
             set_job_schedule_active(&pool, SCHEDULE_NAME, active)

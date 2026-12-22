@@ -46,8 +46,9 @@ pub use queue::{
     heartbeat_job_for_lease, insert_job_definition_if_missing_tx, list_job_definitions,
     list_job_enqueue_intents, list_job_enqueue_intents_with_scope, mark_job_running,
     mark_job_running_for_lease, promote_job_enqueue_intents_for_types, reap_expired_leases,
-    reap_expired_leases_with_diagnostics, reap_expired_leases_with_terminal_records,
-    record_job_enqueue_intent, record_job_enqueue_intent_tx, release_unstarted_job_claim,
+    reap_expired_leases_for_types, reap_expired_leases_with_diagnostics,
+    reap_expired_leases_with_terminal_records, record_job_enqueue_intent,
+    record_job_enqueue_intent_tx, release_unstarted_job_claim,
     sync_catalog_job_definitions_exact_tx, sync_catalog_job_definitions_tx, update_job_definition,
     update_job_ordinary_progress, update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
