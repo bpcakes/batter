@@ -110,7 +110,9 @@ impl PgAtomicTransaction {
                 connection: Some(pool.acquire().await?),
             };
             if let Some(profile) = profile {
-                profile.reset_and_apply_raw(lease.connection_mut()).await?;
+                profile
+                    .reset_and_apply_retiring_raw(lease.connection_mut())
+                    .await?;
             } else {
                 normalize(lease.connection_mut()).await?;
             }
@@ -215,7 +217,9 @@ impl PgAtomicTransaction {
             connection: Some(pool.acquire().await?),
         };
         if let Some(profile) = profile {
-            profile.reset_and_apply_raw(lease.connection_mut()).await?;
+            profile
+                .reset_and_apply_retiring_raw(lease.connection_mut())
+                .await?;
         } else {
             normalize(lease.connection_mut()).await?;
         }
