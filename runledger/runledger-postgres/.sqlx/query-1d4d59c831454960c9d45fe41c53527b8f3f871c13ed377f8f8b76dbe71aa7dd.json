@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n            jq.id,\n            jq.run_number,\n            jq.attempt,\n            jq.max_attempts,\n            jq.job_type,\n            jq.organization_id,\n            jq.payload,\n            jq.checkpoint,\n            jq.stage,\n            jq.worker_id,\n            jq.last_heartbeat_at AS \"last_heartbeat_at?\",\n            ja.claim_origin AS \"attempt_claim_origin?\",\n            ja.execution_started_persisted_at AS \"execution_started_persisted_at?\",\n            (\n                SELECT je.occurred_at\n                FROM job_events je\n                WHERE je.job_id = jq.id\n                  AND je.run_number = jq.run_number\n                  AND je.attempt = jq.attempt\n                  AND je.event_type = 'STAGE_CHANGED'\n                  AND je.stage = 'running'\n                ORDER BY je.id ASC\n                LIMIT 1\n            ) AS \"legacy_execution_started_persisted_at?\"\n         FROM job_queue jq\n         LEFT JOIN job_attempts ja\n           ON ja.job_id = jq.id\n          AND ja.run_number = jq.run_number\n          AND ja.attempt = jq.attempt\n         WHERE jq.status = 'LEASED'\n           AND jq.lease_expires_at IS NOT NULL\n           AND jq.lease_expires_at < now()\n         ORDER BY jq.lease_expires_at ASC\n         FOR UPDATE OF jq SKIP LOCKED\n         LIMIT $1",
+  "query": "SELECT\n            jq.id,\n            jq.run_number,\n            jq.attempt,\n            jq.max_attempts,\n            jq.job_type,\n            jq.organization_id,\n            jq.payload,\n            jq.checkpoint,\n            jq.stage,\n            jq.worker_id,\n            jq.last_heartbeat_at AS \"last_heartbeat_at?\",\n            ja.claim_origin AS \"attempt_claim_origin?\",\n            ja.execution_started_persisted_at AS \"execution_started_persisted_at?\",\n            (\n                SELECT je.occurred_at\n                FROM job_events je\n                WHERE je.job_id = jq.id\n                  AND je.run_number = jq.run_number\n                  AND je.attempt = jq.attempt\n                  AND je.event_type = 'STAGE_CHANGED'\n                  AND je.stage = 'running'\n                ORDER BY je.id ASC\n                LIMIT 1\n            ) AS \"legacy_execution_started_persisted_at?\"\n         FROM job_queue jq\n         LEFT JOIN job_attempts ja\n           ON ja.job_id = jq.id\n          AND ja.run_number = jq.run_number\n          AND ja.attempt = jq.attempt\n         WHERE jq.status = 'LEASED'\n           AND jq.lease_expires_at IS NOT NULL\n           AND jq.lease_expires_at < now()\n           AND (\n                $2::text[] IS NULL\n                OR jq.attempt < jq.max_attempts\n                OR jq.job_type = ANY($2::text[])\n                OR jq.lease_expires_at < now() - ($3::bigint * interval '1 millisecond')\n                OR (ja.claim_origin = $4 AND ja.execution_started_persisted_at IS NULL)\n           )\n         ORDER BY jq.lease_expires_at ASC\n         FOR UPDATE OF jq SKIP LOCKED\n         LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -155,7 +155,10 @@
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Int8",
+        "TextArray",
+        "Int8",
+        "Text"
       ]
     },
     "nullable": [
@@ -175,5 +178,5 @@
       null
     ]
   },
-  "hash": "d28edcf2ef4adf7e188d82eb3b0940e128dcdf38106bed97b7eeb4f214e4163e"
+  "hash": "1d4d59c831454960c9d45fe41c53527b8f3f871c13ed377f8f8b76dbe71aa7dd"
 }

@@ -37,6 +37,7 @@ pub trait TypedJobHandler: Send + Sync {
         malformed_job_payload()
     }
 
+    /// Best effort and at most once; see [`JobHandler::on_dead_letter`].
     async fn on_dead_letter(
         &self,
         _context: JobContext,

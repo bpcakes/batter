@@ -41,17 +41,20 @@ pub struct JobScheduleUpsert<'a> {
     pub cron_expr: &'a str,
     /// Whether the runtime scheduler should claim this schedule on first insert.
     pub is_active: bool,
-    /// Initial fire cursor for the scheduler, also used when changing cron syntax.
+    /// Fire cursor of a new schedule. A changed cron moves an existing schedule here if this is in
+    /// the future, else to the new cron's next occurrence (without jitter) unless a run is already
+    /// due, which then fires first.
     pub next_fire_at: DateTime<Utc>,
-    /// Maximum deterministic jitter applied when materializing a due schedule,
-    /// capped at [`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
+    /// Maximum deterministic jitter applied when materializing a due schedule, capped at
+    /// [`JOB_SCHEDULE_MAX_JITTER_SECONDS`]. Keep it below the shortest gap between cron
+    /// occurrences: a larger jitter skips occurrences without a warning.
     pub max_jitter_seconds: i32,
 }
 
 #[derive(Clone, Debug)]
 pub struct JobScheduleCatalogSyncEntry<'a> {
     /// Schedule definition to upsert; unlike plain upserts, catalog sync applies `is_active`
-    /// on both inserts and conflicts.
+    /// on both inserts and conflicts while the job definition is enabled.
     pub upsert: JobScheduleUpsert<'a>,
 }
 
@@ -59,4 +62,6 @@ pub struct JobScheduleCatalogSyncEntry<'a> {
 #[non_exhaustive]
 pub struct JobScheduleCatalogSyncReport {
     pub synced_schedule_names: Vec<String>,
+    /// Entries requested active but stored inactive because their job definition is disabled.
+    pub disabled_definition_schedule_names: Vec<String>,
 }

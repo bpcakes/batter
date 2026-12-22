@@ -1,6 +1,7 @@
 use batter_core::RedactedDiagnostic;
 use runledger_postgres::jobs::ReapedLeaseRecord;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -19,9 +20,13 @@ use crate::observer::JobLifecycleObservers;
 use crate::registry::JobRegistry;
 use crate::shutdown;
 
-/// Reclaims up to [`JobsConfig::claim_batch_size`] expired leases per
-/// [`JobsConfig::reaper_interval`] until shutdown. Shutdown is checked between passes so each
-/// committed batch completes terminal-hook and observer delivery.
+// Covers a restart or deploy of the process that registers the type, whose own reaper can still
+// run the hook. A type that no reaper registers is settled once it has passed.
+const UNHANDLED_DEAD_LETTER_GRACE: Duration = Duration::from_secs(600);
+
+/// Reclaims up to [`JobsConfig::claim_batch_size`] expired leases per pass, running hooks with a
+/// bounded drain on shutdown. Started final attempts of types absent from `registry` stay leased
+/// for 10 minutes before this reaper dead-letters them, leaving time for a reaper with the handler.
 pub async fn run_reaper_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,
@@ -72,6 +77,7 @@ pub(crate) async fn run_reaper_loop_initialized(
     }
 
     let registry = Arc::new(registry);
+    let handled_types = registry.registered_static_types();
     let mut reaped_observer_tasks = ReapedObserverTasks::with_registry(tasks);
 
     crate::startup::acknowledge(&mut startup);
@@ -83,10 +89,12 @@ pub(crate) async fn run_reaper_loop_initialized(
             return reaper_shutdown_complete(&mut reaped_observer_tasks).await;
         }
 
-        let next_pass = match runledger_postgres::jobs::reap_expired_leases_with_diagnostics(
+        let next_pass = match runledger_postgres::jobs::reap_expired_leases_for_types(
             &pool,
             config.claim_batch_size,
             config.reaper_retry_delay_ms,
+            &handled_types,
+            UNHANDLED_DEAD_LETTER_GRACE,
         )
         .await
         {

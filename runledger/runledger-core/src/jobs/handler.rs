@@ -26,6 +26,9 @@ pub trait JobHandler: Send + Sync {
         self.execute(execution.context().clone(), payload).await
     }
 
+    /// Called at most once, best effort, after a job is dead-lettered. A crash, a stop, a panic or
+    /// the runtime's 10-second limit can lose the call, and cancellation never makes it. If state
+    /// must be settled, also look for dead-lettered and canceled jobs.
     async fn on_dead_letter(
         &self,
         _context: JobContext,
@@ -57,6 +60,9 @@ pub trait JobExecutionHandler: Send + Sync {
         payload: Value,
     ) -> Result<JobCompletion, JobFailure>;
 
+    /// Called at most once, best effort, after a job is dead-lettered: a crash, a stop, a panic or
+    /// the 10-second limit can lose it, and cancellation never calls it. See
+    /// [`JobHandler::on_dead_letter`].
     async fn on_dead_letter(
         &self,
         _context: JobContext,

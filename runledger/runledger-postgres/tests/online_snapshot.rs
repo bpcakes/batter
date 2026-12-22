@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::online_support;
 use crate::support;
-use online_support::{Harness, hold_writer_lock, sqlx_history, wait_for};
+use online_support::{Harness, interrupt_build, sqlx_history, wait_for};
 use support::{migrate_profiled, verify_profiled};
 
 const INDEX: &str = "idx_job_queue_scope_created_id";
@@ -145,29 +145,12 @@ async fn interrupted_index(pool: &PgPool) -> i64 {
         .execute(pool)
         .await
         .expect("remove canonical index");
-    let writer = hold_writer_lock(pool).await;
-    let mut builder = pool.acquire().await.expect("builder");
-    builder.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bounded concurrent build");
-    let error = sqlx::raw_sql(
+    interrupt_build(
+        pool,
         "CREATE INDEX CONCURRENTLY idx_job_queue_scope_created_id
          ON job_queue (organization_id, created_at DESC, id DESC)",
     )
-    .execute(&mut *builder)
-    .await
-    .expect_err("interrupted canonical build");
-    assert_eq!(
-        error
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("57014")
-    );
-    builder.close().await.expect("retire interrupted builder");
-    writer.commit().await.expect("release writer");
+    .await;
     let (oid, valid): (i64, bool) = sqlx::query_as(
         "SELECT indexrelid::bigint, indisvalid FROM pg_catalog.pg_index
          WHERE indexrelid = pg_catalog.to_regclass($1)",

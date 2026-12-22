@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use batter_core::RedactedDiagnostic;
@@ -10,11 +11,13 @@ use runledger_postgres::jobs::{
     self, JobCompletionUpdate, JobContinuationUpdate, JobFailureRetry, JobFailureUpdate,
     JobFailureUpdateKind, JobLeaseIdentity,
 };
-use tracing::{error, info, warn};
+use tokio::time::{Instant, sleep};
+use tracing::{debug, error, info, warn};
 
 use super::dead_letter::{notify_handler_of_dead_letter, worker_dead_letter_info};
 use super::execution::{
-    has_query_error_kind, is_lease_owner_mismatch_error, lease_owner_mismatch_failure,
+    LEASE_WRITE_RETRY_DELAY, has_query_error_kind, is_lease_owner_mismatch_error,
+    is_transient_rollback, lease_owner_mismatch_failure,
 };
 use super::observers::{JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks};
 use crate::WorkerError;
@@ -58,6 +61,7 @@ pub(super) struct CompletionContext<'execution, 'context> {
     context: &'context JobContext,
     job: &'execution jobs::JobQueueRecord,
     lease_identity: JobLeaseIdentity<'execution>,
+    lease_end: Instant,
 }
 
 impl<'execution, 'context> CompletionContext<'execution, 'context> {
@@ -67,6 +71,7 @@ impl<'execution, 'context> CompletionContext<'execution, 'context> {
         context: &'context JobContext,
         job: &'execution jobs::JobQueueRecord,
         lease_identity: JobLeaseIdentity<'execution>,
+        lease_end: Instant,
     ) -> Self {
         Self {
             pool,
@@ -74,6 +79,35 @@ impl<'execution, 'context> CompletionContext<'execution, 'context> {
             context,
             job,
             lease_identity,
+            lease_end,
+        }
+    }
+
+    // Repeating a rolled-back completion is safe: each attempt rechecks run, attempt, worker,
+    // status and lease expiry under the row lock.
+    async fn persist<T, F>(&self, write: impl Fn() -> F) -> runledger_postgres::Result<T>
+    where
+        F: Future<Output = runledger_postgres::Result<T>>,
+    {
+        loop {
+            match write().await {
+                Err(error)
+                    if is_transient_rollback(&error, self.pool)
+                        && Instant::now() + LEASE_WRITE_RETRY_DELAY < self.lease_end =>
+                {
+                    debug!(
+                        job_id = %self.job.id,
+                        attempt = self.job.attempt,
+                        error = completion_persist_error_diagnostic(&error),
+                        "job completion rolled back; retrying while the lease can still be held"
+                    );
+                    sleep(LEASE_WRITE_RETRY_DELAY).await;
+                    if Instant::now() >= self.lease_end {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
         }
     }
 }
@@ -116,9 +150,11 @@ fn failure_completion_post_commit_effects(
     failure: &JobFailure,
     duration: Duration,
 ) -> FailureCompletionPostCommitEffects {
+    let mut persisted_failure = failure.clone();
+    persisted_failure.message = Cow::Owned(outcome.failure_message);
     let dead_letter = match &outcome.disposition {
         jobs::JobFailureCompletionDisposition::DeadLettered { reason } => Some(
-            worker_dead_letter_info(failure, *reason, outcome.max_attempts),
+            worker_dead_letter_info(&persisted_failure, *reason, outcome.max_attempts),
         ),
         jobs::JobFailureCompletionDisposition::RetryScheduled { .. }
         | jobs::JobFailureCompletionDisposition::RetryScheduledAt { .. } => None,
@@ -163,7 +199,7 @@ fn failure_completion_post_commit_effects(
                 worker_id: context.worker_id.clone(),
             },
             duration,
-            failure: failure.clone(),
+            failure: persisted_failure,
             disposition,
         },
         dead_letter,
@@ -287,22 +323,24 @@ async fn complete_job_success_after_handler(
         checkpoint: completion.checkpoint_value(),
         output: completion.output(),
     };
-    match jobs::complete_job_success_with_outcome_for_lease(
-        completion_context.pool,
-        completion_context.lease_identity,
-        Some(&completion_update),
-    )
-    .await
+    match completion_context
+        .persist(|| {
+            jobs::complete_job_success_with_outcome_for_lease(
+                completion_context.pool,
+                completion_context.lease_identity,
+                Some(&completion_update),
+            )
+        })
+        .await
     {
         Err(error) => {
-            if let Some(failure) = invalid_completion_progress_failure_from_error(&error, "success")
-            {
+            if let Some(failure) = invalid_completion_failure_from_error(&error, "success") {
                 warn!(
                     job_id = %completion_context.job.id,
                     attempt = completion_context.job.attempt,
                     failure_code = failure.code,
                     failure_message = %failure.message,
-                    "handler returned invalid success completion progress; marking job terminal"
+                    "handler returned an invalid success completion; marking job terminal"
                 );
                 complete_job_failure_after_handler(completion_context, failure, observation).await;
                 return;
@@ -354,12 +392,15 @@ async fn complete_job_continuation_after_handler(
         progress_total: completion.progress_total(),
         checkpoint: completion.checkpoint_value(),
     };
-    match jobs::complete_job_continuation_with_outcome_for_lease(
-        completion_context.pool,
-        completion_context.lease_identity,
-        &continuation,
-    )
-    .await
+    match completion_context
+        .persist(|| {
+            jobs::complete_job_continuation_with_outcome_for_lease(
+                completion_context.pool,
+                completion_context.lease_identity,
+                &continuation,
+            )
+        })
+        .await
     {
         Err(error) => {
             if let Some(failure) = invalid_continuation_failure_from_error(&error) {
@@ -410,12 +451,15 @@ pub(super) async fn complete_job_failure_after_handler(
             &failure,
         ) {
             Ok(update) => {
-                jobs::complete_job_failure_with_outcome_for_lease(
-                    completion_context.pool,
-                    completion_context.lease_identity,
-                    &update,
-                )
-                .await
+                completion_context
+                    .persist(|| {
+                        jobs::complete_job_failure_with_outcome_for_lease(
+                            completion_context.pool,
+                            completion_context.lease_identity,
+                            &update,
+                        )
+                    })
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -492,7 +536,7 @@ pub(super) fn compute_retry_delay_ms(attempt: i32, job_id: uuid::Uuid) -> i32 {
     (capped + jitter).max(1_000) as i32
 }
 
-fn invalid_completion_progress_failure_from_error(
+fn invalid_completion_failure_from_error(
     error: &runledger_postgres::Error,
     completion_kind: &'static str,
 ) -> Option<JobFailure> {
@@ -500,14 +544,17 @@ fn invalid_completion_progress_failure_from_error(
         return None;
     };
 
-    if query_error.kind() != Some(QueryErrorKind::JobInvalidCompletionProgress) {
-        return None;
-    }
+    let invalid_part = match (query_error.kind(), completion_kind) {
+        (Some(QueryErrorKind::JobInvalidCompletionProgress), _) => "progress",
+        (Some(QueryErrorKind::JobInvalidJson), "continuation") => "checkpoint",
+        (Some(QueryErrorKind::JobInvalidJson), _) => "checkpoint or output",
+        _ => return None,
+    };
 
     Some(JobFailure::terminal(
         query_error.code(),
         format!(
-            "Handler returned invalid {completion_kind} progress: {}.",
+            "Handler returned invalid {completion_kind} {invalid_part}: {}.",
             query_error.internal_message()
         ),
     ))
@@ -521,8 +568,8 @@ fn invalid_continuation_failure_from_error(
     };
 
     match query_error.kind() {
-        Some(QueryErrorKind::JobInvalidCompletionProgress) => {
-            invalid_completion_progress_failure_from_error(error, "continuation")
+        Some(QueryErrorKind::JobInvalidCompletionProgress | QueryErrorKind::JobInvalidJson) => {
+            invalid_completion_failure_from_error(error, "continuation")
         }
         Some(QueryErrorKind::JobInvalidContinuationDelay) => Some(JobFailure::terminal(
             query_error.code(),
