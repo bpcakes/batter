@@ -336,6 +336,19 @@ async fn a_heartbeat_outlasts_an_outage_shorter_than_its_budget() {
 #[tokio::test]
 async fn delayed_start_heartbeat_outage_still_aborts_before_lease_expiry() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_delayed_heartbeat_abort", 8).await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION fail_heartbeat() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'injected' USING ERRCODE = '57P01';
+         END $$;
+         CREATE CONSTRAINT TRIGGER fail_heartbeat AFTER INSERT ON job_events
+         NOT DEFERRABLE FOR EACH ROW WHEN (NEW.event_type = 'HEARTBEAT')
+         EXECUTE FUNCTION fail_heartbeat();",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject transient heartbeat rollback");
+
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(database.url())
@@ -374,17 +387,19 @@ async fn delayed_start_heartbeat_outage_still_aborts_before_lease_expiry() {
         .expect("release startup delay lock");
     wait_for_observer_count(|| observer.running().len(), 1, Duration::from_secs(2)).await;
 
-    let outage = Outage::begin(&worker_pool).await;
-    outage
-        .outlast(await_spawned_task(
-            &mut task,
-            Duration::from_secs(5),
-            "delayed-start job should abort before lease expiry",
-            "job task should not panic",
-        ))
-        .await;
+    await_spawned_task(
+        &mut task,
+        Duration::from_secs(5),
+        "delayed-start job should abort before lease expiry",
+        "job task should not panic",
+    )
+    .await;
     let stopped_at = database_now(&pool).await;
     let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(
+        count_events(&pool, job_id, JobEventType::Heartbeat).await,
+        0
+    );
     assert!(
         persisted.lease_expires_at.expect("lease expiry") > stopped_at,
         "handler must stop before durable lease expiry even after delayed startup"
@@ -396,6 +411,165 @@ async fn delayed_start_heartbeat_outage_still_aborts_before_lease_expiry() {
     );
 
     worker_pool.close().await;
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn slow_claim_pool_acquisition_refreshes_lease_instead_of_aborting() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_slow_claim_refresh", 8).await;
+    let (job_id, job) =
+        enqueue_and_claim_job_with_lease_ttl(&pool, JOB, 1, json!({}), WORKER, 6).await;
+
+    let finish = Arc::new(Notify::new());
+    let observer = RecordingObserver::default();
+    let mut registry = JobRegistry::new();
+    registry.register(GatedHandler {
+        finish: finish.clone(),
+        dead_letters: Arc::new(AtomicUsize::new(0)),
+        outcome: Ok(JobCompletion::success()),
+    });
+    let claim_finished_at = Instant::now();
+    let claim_started_at = claim_finished_at - Duration::from_secs(5);
+    let mut task = tokio::spawn(super::super::process_claimed_job_with_lease_bounds(
+        pool.clone(),
+        Arc::new(registry),
+        job,
+        6,
+        claim_started_at,
+        claim_finished_at,
+        observer.lifecycle_observers(),
+        TerminalObserverTasks::detached(),
+    ));
+
+    wait_for_observer_count(|| observer.running().len(), 1, Duration::from_secs(2)).await;
+    sleep(Duration::from_millis(200)).await;
+    finish.notify_one();
+    await_spawned_task(
+        &mut task,
+        Duration::from_secs(5),
+        "slow-claim job should complete instead of aborting",
+        "job task should not panic",
+    )
+    .await;
+
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert!(observer.lease_lost().is_empty());
+    assert!(count_events(&pool, job_id, JobEventType::Heartbeat).await >= 1);
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn completion_keeps_retrying_through_unobserved_in_flight_heartbeat_renewal() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_in_flight_hb_completion", 8).await;
+    let (job_id, job) =
+        enqueue_and_claim_job_with_lease_ttl(&pool, JOB, 2, json!({}), WORKER, 3).await;
+    let initial_expiry = persisted_job(&pool, job_id)
+        .await
+        .lease_expires_at
+        .expect("initial lease expiry");
+    sqlx::query("CREATE TABLE completion_gate (resume_at timestamptz NOT NULL)")
+        .execute(&pool)
+        .await
+        .expect("create completion gate");
+    sqlx::query(
+        "INSERT INTO completion_gate (resume_at) VALUES ($1 + interval '400 milliseconds')",
+    )
+    .bind(initial_expiry)
+    .execute(&pool)
+    .await
+    .expect("set completion gate past initial ttl");
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION hold_heartbeat() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(hashtext('runledger-test-in-flight-hb'));
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER hold_heartbeat AFTER INSERT ON job_events
+         NOT DEFERRABLE FOR EACH ROW WHEN (NEW.event_type = 'HEARTBEAT')
+         EXECUTE FUNCTION hold_heartbeat();
+         CREATE OR REPLACE FUNCTION gate_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF clock_timestamp() < (SELECT resume_at FROM completion_gate) THEN
+                 RAISE EXCEPTION 'injected' USING ERRCODE = '55P03';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER gate_completion AFTER INSERT ON job_events
+         NOT DEFERRABLE FOR EACH ROW WHEN (NEW.event_type = 'SUCCEEDED')
+         EXECUTE FUNCTION gate_completion();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install triggers");
+
+    let mut hb_gate = pool.begin().await.expect("begin heartbeat blocker");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('runledger-test-in-flight-hb'))")
+        .execute(&mut *hb_gate)
+        .await
+        .expect("hold heartbeat advisory lock");
+
+    let finish = Arc::new(Notify::new());
+    let observer = RecordingObserver::default();
+    let mut registry = JobRegistry::new();
+    registry.register(GatedHandler {
+        finish: finish.clone(),
+        dead_letters: Arc::new(AtomicUsize::new(0)),
+        outcome: Ok(JobCompletion::success()),
+    });
+    let mut task = tokio::spawn(process_claimed_job_with_observer(
+        pool.clone(),
+        Arc::new(registry),
+        job,
+        3,
+        observer.lifecycle_observers(),
+    ));
+    wait_for_observer_count(|| observer.running().len(), 1, Duration::from_secs(2)).await;
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let blocked = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*)
+             FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> pg_backend_pid()
+               AND wait_event_type = 'Lock'
+               AND wait_event = 'advisory'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("check blocked heartbeat");
+        if blocked > 0 {
+            break;
+        }
+        assert!(Instant::now() < wait_deadline, "heartbeat never started");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    sleep(Duration::from_millis(400)).await;
+    finish.notify_one();
+    hb_gate.rollback().await.expect("release heartbeat blocker");
+    sqlx::query(
+        "UPDATE job_queue
+         SET lease_expires_at = $2 + interval '1500 milliseconds'
+         WHERE id = $1 AND status = 'LEASED'",
+    )
+    .bind(job_id)
+    .bind(initial_expiry)
+    .execute(&pool)
+    .await
+    .expect("simulate committed renewal before drop");
+
+    await_spawned_task(
+        &mut task,
+        Duration::from_secs(6),
+        "completion should retry past initial ttl while renewed lease is live",
+        "job task should not panic",
+    )
+    .await;
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert!(observer.persist_failed().is_empty());
     teardown_ephemeral_pool(pool, database).await;
 }
 
