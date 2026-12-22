@@ -8,12 +8,15 @@ Drain existing pools before changing PostgreSQL composite layouts in place. SQLx
 
 ## Plans kept between checkouts
 
-The release reset clears session settings, roles, locks, temporary objects and prepared statements. On PostgreSQL 18.6 and later it keeps the plans of statements inside routines. PostgreSQL plans such a statement again when its `search_path`, role, role memberships, `row_security` or an object it uses has changed. Older servers discard the plans on every return.
+The release reset clears session settings, roles, locks, temporary objects and prepared statements. On verified PostgreSQL 18.6–18.x, 19.1+ and 20.0+ releases, `PgProfiledPool` release resets (and direct `PgSessionProfile::reset_and_apply`) keep the plans of statements inside routines. Older servers, PostgreSQL 19.0 (which shares SQLx's `190000` startup version with `19beta*`), prereleases, hardened databases falling back to native `DISCARD ALL` when `pg_advisory_unlock_all()` `EXECUTE` is revoked, initial pool connections, and retiring raw-`PgPool` runners still discard plans.
 
-A kept plan lasts until the connection closes, so set `max_lifetime` and check that no routine relies on being planned again:
+PostgreSQL re-plans a kept routine statement when its `search_path`, `row_security`, referenced objects, or—for row-level security plans on 18.6+—its role, role memberships, role attributes (`BYPASSRLS`/`SUPERUSER`) or database ownership change. Non-RLS cached bindings do not invalidate when schema `USAGE` outside the profile's declared schemas is revoked or when a same-named object is later created earlier in an unchanged `search_path`.
 
-- An `IMMUTABLE` routine must not read a setting, the clock or a table. The planner stores its result in the plan.
-- Do not write `'now'`, `'today'` or a `timestamptz` literal without an offset inside a routine. PostgreSQL converts it once, under the `TimeZone` of the first caller.
+A kept plan lasts until the connection closes, so set `PgPoolOptions::max_lifetime` (via `pool_in` or `low_level::connect_profiled_pool_lazy`) and check that no routine relies on being planned again:
+
+- An `IMMUTABLE` routine must not read a setting, the clock or a table. The planner folds its result into the plan; inside a row-level security policy (such as an `IMMUTABLE` tenant accessor), that leaks another tenant's rows across checkouts.
+- Avoid parse-time GUC-dependent literals inside routines: `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` and offset-less `timestamptz` literals (`TimeZone`), ambiguous date literals (`DateStyle`), signed intervals (`IntervalStyle`) and `money` literals (`lc_monetary`). PostgreSQL converts them once under the first caller's settings.
+- Do not change planner GUCs (`enable_*`, `work_mem`, `plan_cache_mode`, cost settings) via `SET`/`SET LOCAL` on sessions that call routines. A cached generic plan outlives `RESET ALL` until `ANALYZE` or connection close.
 - Drain pools before changing a column's type. PL/pgSQL expressions on a record field, such as `NEW.amount`, keep the earlier type and fail.
-- A `BEFORE ROW` trigger that a cascading foreign key can fire must not read a table under forced row-level security. The cascade runs as the table owner without that security, and the owner's later calls could reuse the plan.
+- Any routine or expression evaluated synchronously during a foreign-key `CASCADE`, `SET NULL` or `SET DEFAULT` action (`BEFORE STATEMENT`/`BEFORE ROW` triggers, `CHECK` constraints, `DEFAULT`/`GENERATED`/index expressions and routines they call) must not read or write a table under `FORCE ROW LEVEL SECURITY` via static plans. Referential actions run as the table owner with `SECURITY_NOFORCE_RLS`, which PostgreSQL's plan cache does not track; later calls as that owner—or any later caller if the plan lives inside a `SECURITY DEFINER` routine owned by that role—can reuse the unfiltered plan across checkouts.
 - Foreign-key checks and routine statements can keep a generic plan while a table grows. `ANALYZE` causes a new one.
