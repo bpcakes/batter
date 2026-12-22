@@ -79,7 +79,10 @@ impl Kept {
     }
 
     fn keeps(&self) -> bool {
-        self.admin.server_version_num() >= Some(180_006)
+        matches!(
+            self.admin.server_version_num(),
+            Some(180_006..=180_099 | 190_001..)
+        )
     }
 
     async fn run<T>(

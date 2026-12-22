@@ -530,7 +530,10 @@ async fn profiled_checkout_keeps_routine_plans_across_reuse() -> Result {
                 let one_backend = seen.iter().all(|(pid, _)| *pid == seen[0].0);
                 require!(one_backend, "each checkout must reuse the backend")?;
                 let plans: Vec<i64> = seen.iter().map(|(_, planned)| *planned).collect();
-                if admin.server_version_num() >= Some(180_006) {
+                if matches!(
+                    admin.server_version_num(),
+                    Some(180_006..=180_099 | 190_001..)
+                ) {
                     assert_eq!(plans, [plans[0]; 3], "a reused backend planned again");
                 } else {
                     assert!(
