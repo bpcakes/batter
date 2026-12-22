@@ -37,6 +37,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use self::support::*;
 use super::completion::{completion_persist_error_diagnostic, compute_retry_delay_ms};
+use super::execution::is_transient_rollback;
 use super::observers::{
     JobObserverLogContext, JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks,
 };
@@ -59,6 +60,7 @@ mod execution_services;
 mod failure_persistence;
 mod heartbeat_progress;
 mod lease_fencing;
+mod lease_write_replay;
 mod observer_tasks;
 mod prestart_recovery;
 mod support;

@@ -20,12 +20,13 @@ pub enum QueryErrorCategory {
 
 /// Stable semantic error kinds that drive runtime policy.
 /// Unconfirmed commits are [`crate::Error::CommitUnconfirmed`], never a `QueryErrorKind`.
-/// Neither a kind nor its SQLSTATE authorizes replay.
+/// Neither a kind nor its SQLSTATE authorizes replay by itself: repeat only a write that a fence, such as a live job lease, makes safe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryErrorKind {
     JobLeaseOwnerMismatch,
     JobInvalidCompletionProgress,
     JobInvalidContinuationDelay,
+    JobInvalidJson,
     JobInvalidRetryTiming,
     JobUnstartedClaimReleaseNotApplicable,
     JobWorkflowHandlerContinuationNotEnabled,
@@ -49,6 +50,10 @@ impl QueryErrorKind {
             Self::JobInvalidContinuationDelay => QueryErrorSpec::validation(
                 "job.invalid_continuation_delay",
                 "Job continuation delay is too large.",
+            ),
+            Self::JobInvalidJson => QueryErrorSpec::validation(
+                "job.invalid_json",
+                "JSON value cannot be stored: it contains U+0000 or more than 127 nested levels.",
             ),
             Self::JobInvalidRetryTiming => QueryErrorSpec::validation(
                 "job.invalid_retry_timing",

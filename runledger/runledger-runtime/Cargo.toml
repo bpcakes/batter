@@ -49,7 +49,7 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
 serde = { version = "1", features = ["derive"] }
 runledger-postgres = { workspace = true, features = ["test-support"] }
 runledger-test-support = { workspace = true }

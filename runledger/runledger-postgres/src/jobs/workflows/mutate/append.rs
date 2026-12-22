@@ -15,6 +15,7 @@ use crate::jobs::workflow_types::{
 };
 use crate::{DbPool, DbTx, Error, Result};
 
+use super::super::super::stored_json::validate_json;
 use super::super::errors::{
     workflow_append_blank_mutation_key_error, workflow_append_conflicting_retry_error,
     workflow_append_terminal_run_error, workflow_append_window_missing_error,
@@ -99,6 +100,7 @@ async fn append_workflow_steps_read_committed_tx(
         workflow_run.organization_id,
         &input.steps,
     );
+    validate_json(&canonical_request.to_json_value()?)?;
 
     if let Some(existing_request) =
         load_existing_mutation_request_tx(tx, workflow_run.id, input.mutation_key).await?

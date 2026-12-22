@@ -232,6 +232,7 @@ impl JobCompletion {
         }
     }
 
+    /// JSON with U+0000 or over 127 nested levels dead-letters the job with `job.invalid_json`.
     #[must_use]
     pub fn with_output(output: serde_json::Value) -> Self {
         Self {
@@ -280,6 +281,7 @@ impl JobCompletion {
         self.checkpoint.as_ref()
     }
 
+    /// JSON with U+0000 or over 127 nested levels dead-letters the job with `job.invalid_json`.
     #[must_use]
     pub fn checkpoint(mut self, checkpoint: serde_json::Value) -> Self {
         self.checkpoint = Some(checkpoint);

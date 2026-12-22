@@ -7,6 +7,7 @@ use sqlx::types::Uuid;
 use crate::{DbPool, DbTx, Error, PgTransactionalExecutor, QueryError, QueryErrorCategory, Result};
 
 use super::super::row_decode::parse_job_status;
+use super::super::stored_json::validate_json;
 use super::super::transaction_isolation::{ReadCommittedTx, require_read_committed};
 use super::super::types::{JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome};
 use super::events::{EnqueuedEventPayload, EnqueuedJobEvent, insert_enqueued_event_tx};
@@ -240,6 +241,7 @@ async fn enqueue_job_with_existing_lock_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    validate_json(payload.payload)?;
     let prepared = PreparedEnqueue::new(payload, execution_resource_key)?;
     if matches!(prepared, PreparedEnqueue::Keyed(_)) {
         require_read_committed(

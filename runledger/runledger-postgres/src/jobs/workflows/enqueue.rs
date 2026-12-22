@@ -1,5 +1,6 @@
 use runledger_core::jobs::{WorkflowRunEnqueue, validate_workflow_run_enqueue};
 
+use super::super::stored_json::validate_json;
 use super::super::workflow_types::{
     EnqueueActiveWorkflowOutcome, WorkflowRunDbRecord, WorkflowRunMutationScope,
 };
@@ -143,6 +144,7 @@ async fn enqueue_workflow_run_classified_tx_inner(
     payload: &WorkflowRunEnqueue<'_>,
 ) -> Result<EnqueueActiveWorkflowOutcome> {
     let enqueue_request = canonical_workflow_enqueue_request(payload)?;
+    validate_json(&enqueue_request)?;
 
     if let Some(active_key) = payload.active_key() {
         lock_workflow_active_key_tx(tx, payload.organization_id(), active_key).await?;

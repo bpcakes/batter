@@ -11,6 +11,7 @@ use crate::{DbTx, Error, Result};
 
 use super::super::super::row_decode::{parse_workflow_release_mode, parse_workflow_step_status};
 use super::super::super::rows::WorkflowStepRow;
+use super::super::super::stored_json::validate_json;
 use super::super::super::workflow_types::{
     CompleteExternalWorkflowStepInput, WorkflowRunMutationScope, WorkflowStepDbRecord,
 };
@@ -272,6 +273,7 @@ pub async fn complete_external_workflow_step_tx(
     tx: &mut DbTx<'_>,
     input: &CompleteExternalWorkflowStepInput<'_>,
 ) -> Result<WorkflowStepDbRecord> {
+    input.outcome.output().map_or(Ok(()), validate_json)?;
     let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow external step completion",

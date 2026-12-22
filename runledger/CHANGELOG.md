@@ -3,6 +3,25 @@
 Native `runledger-*` packages in this workspace track `0.13.0` alongside the
 Batter workspace ([IMPORT.md](IMPORT.md)).
 
+**Breaking:** `QueryErrorKind` gains `JobInvalidJson` (`job.invalid_json`). Enqueue,
+intent, workflow, checkpoint and output writes reject JSON that contains U+0000 or more
+than 127 nested levels, the most the library can read back. A handler that returns such
+a checkpoint or output dead-letters after one run, and U+0000 in a failure message is
+stored as U+FFFD. Before, U+0000 repeated the handler until its attempts ran out, and
+one deeper row failed every claim or reap that included it. The limit covers a whole
+workflow request, which leaves 124 levels for a step payload. Rows already stored are
+not repaired. `f64::MAX` and `f64::MIN`, which blocked claims the same way, can now be
+read back; this enables the `float_roundtrip` feature of `serde_json`.
+
+Workers repeat a completion or heartbeat that rolled back for a passing cause: no
+connection, a lock, statement, transaction or idle-in-transaction timeout, a deadlock, a
+serialization failure or a terminated session. A completion repeats until its lease can no longer be
+held, a heartbeat within its existing budget of one third of the lease. Before, one such
+error discarded a finished result or aborted a running job. An unconfirmed commit is
+never repeated. `on_job_completion_persist_failed` now fires only when the worker gives
+up, and while the database is unreachable a stopping worker can use its whole graceful
+allowance and report `GracefulTimeout`.
+
 **Breaking:** Workflow mutations take an explicit `WorkflowRunMutationScope`
 instead of `organization_id: Option<Uuid>`, where `None` matched runs of every
 organization. This changes `cancel_workflow_run_tx`,

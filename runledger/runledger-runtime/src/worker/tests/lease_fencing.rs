@@ -401,6 +401,36 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
 }
 
 #[tokio::test]
+async fn process_claimed_job_terminally_fails_unstorable_completion_json_without_replay() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_json", 8).await;
+    let job_type = JobType::new("jobs.test.invalid_json");
+    let outcomes: [fn() -> Result<JobCompletion, JobFailure>; 2] = [
+        || Ok(JobCompletion::with_output(json!({"text": "a\u{0}b"}))),
+        || {
+            Ok(JobCompletion::continue_now()
+                .checkpoint((0..128).fold(json!(1), |inner, _| json!([inner]))))
+        },
+    ];
+
+    for outcome in outcomes {
+        let (job_id, claimed_job) =
+            enqueue_and_claim_job(&pool, job_type, 3, json!({}), "worker-invalid-json").await;
+        let dead_letter =
+            process_and_capture_dead_letter(&pool, job_type, claimed_job, outcome).await;
+        assert_terminal_without_replay(
+            &pool,
+            job_id,
+            &dead_letter,
+            "job.invalid_json",
+            "worker-invalid-json-replay",
+        )
+        .await;
+    }
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
 async fn handler_validation_terminally_fails_invalid_success_progress_without_replay() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_success_progress", 8).await;
 

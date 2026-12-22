@@ -7,11 +7,11 @@ use runledger_core::jobs::{JobCompletion, JobContext, JobExecution, JobFailure, 
 use runledger_postgres::QueryErrorKind;
 use runledger_postgres::jobs::{self, JobLeaseIdentity, JobRunningUpdate};
 use tokio::time::{Duration, Instant, MissedTickBehavior, sleep_until};
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 use super::completion::{
     CompletionContext, CompletionObservation, complete_job_after_handler,
-    complete_job_failure_after_handler,
+    complete_job_failure_after_handler, completion_persist_error_diagnostic,
 };
 use super::execution_services::LeaseExecutionServices;
 use super::invocation::InvocationExit;
@@ -30,7 +30,7 @@ pub(super) const HANDLER_PANIC_MESSAGE: &str = "Job handler panicked.";
 pub(super) const HANDLER_CALLBACK: &str = "job_handler";
 const RUNNING_PROGRESS_PERSIST_FAILED_REASON: &str = "RUNNING_PROGRESS_PERSIST_FAILED";
 const UNSTARTED_CLAIM_RETRY_DELAY_MS: i32 = 1_000;
-const HEARTBEAT_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
+pub(super) const LEASE_WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 enum JobExecutionFailure {
     Handler(JobFailure),
@@ -207,6 +207,8 @@ impl ClaimedJobExecution {
             context,
             &self.job,
             self.lease_identity(),
+            // The last renewal precedes the handler's result, so the lease ends by then.
+            Instant::now() + Duration::from_secs(self.lease_ttl_seconds.max(1) as u64),
         )
     }
 
@@ -536,12 +538,18 @@ async fn heartbeat_within_maintenance_budget(
         .await
         {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) if is_postgres_lock_not_available_error(&error) => {
+            Ok(Err(error)) if is_transient_rollback(&error, pool) => {
+                debug!(
+                    job_id = %identity.job_id,
+                    attempt = identity.attempt,
+                    error = completion_persist_error_diagnostic(&error),
+                    "job heartbeat rolled back; retrying within its budget"
+                );
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(HeartbeatMaintenanceError::DeadlineElapsed);
                 }
-                sleep_until((now + HEARTBEAT_LOCK_RETRY_DELAY).min(deadline)).await;
+                sleep_until((now + LEASE_WRITE_RETRY_DELAY).min(deadline)).await;
                 if Instant::now() >= deadline {
                     return Err(HeartbeatMaintenanceError::DeadlineElapsed);
                 }
@@ -604,8 +612,27 @@ pub(super) fn is_lease_owner_mismatch_error(error: &runledger_postgres::Error) -
     has_query_error_kind(error, QueryErrorKind::JobLeaseOwnerMismatch)
 }
 
-fn is_postgres_lock_not_available_error(error: &runledger_postgres::Error) -> bool {
-    has_query_error_kind(error, QueryErrorKind::PostgresLockNotAvailable)
+// Every error an owned lease-fenced write returns before COMMIT proves it rolled back. Repeat it
+// only when the cause can pass; `CommitUnconfirmed` stays out because that write may have landed.
+pub(super) fn is_transient_rollback(
+    error: &runledger_postgres::Error,
+    pool: &runledger_postgres::DbPool,
+) -> bool {
+    match error {
+        runledger_postgres::Error::ConnectionError(_) => !pool.is_closed(),
+        runledger_postgres::Error::QueryError(error) => match error.sqlstate() {
+            Some(sqlstate) => matches!(
+                sqlstate,
+                // lock timeout, query cancel, serialization failure, deadlock
+                "55P03" | "57014" | "40001" | "40P01"
+                // idle-in-transaction timeout, transaction timeout, administrator shutdown,
+                // crash shutdown
+                    | "25P03" | "25P04" | "57P01" | "57P02"
+            ),
+            None => matches!(error.source_arc().as_deref(), Some(sqlx::Error::Io(_))),
+        },
+        _ => false,
+    }
 }
 
 pub(super) fn is_unstarted_claim_release_not_applicable_error(
