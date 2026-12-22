@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.id AS \"id!\"\n           FROM unnest($1::uuid[]) WITH ORDINALITY AS e(id, ord)\n           WHERE (SELECT 1 FROM workflow_steps ws WHERE ws.job_id = e.id) IS NULL\n              OR EXISTS (\n                  SELECT 1\n                  FROM workflow_steps ws\n                  WHERE ws.job_id = e.id\n                  FOR NO KEY UPDATE SKIP LOCKED\n              )\n           ORDER BY e.ord ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1706a69ee372315262bb430b9846012ca6ef212ab009d552292b8a629899df65"
+}
