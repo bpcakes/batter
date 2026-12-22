@@ -45,6 +45,7 @@ const OBS_COLS: &[(&str, u32, i16)] = &[
 enum Mode {
     Normal,
     ReadOnlyStandby,
+    IdleSessionTimeoutOnce,
     Stall,
     ExtraRow,
     ErrorAfterXid,
@@ -69,15 +70,19 @@ fn frame(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-fn err_frame(out: &mut Vec<u8>, code: &str, message: &str) {
-    let body = [
-        b"SERROR\0C".as_slice(),
-        code.as_bytes(),
-        b"\0M",
-        message.as_bytes(),
-        b"\0\0",
-    ]
-    .concat();
+fn err_frame(out: &mut Vec<u8>, severity: &str, code: &str, message: &str) {
+    let mut body = Vec::new();
+    for (tag, val) in [
+        (b'S', severity),
+        (b'V', severity),
+        (b'C', code),
+        (b'M', message),
+    ] {
+        body.push(tag);
+        body.extend_from_slice(val.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
     frame(out, b'E', &body);
 }
 
@@ -170,29 +175,29 @@ fn obs_bin(out: &mut Vec<u8>) {
     );
 }
 
+fn write_open_prefix(out: &mut Vec<u8>) {
+    frame(out, b'C', b"BEGIN\0");
+    cols_desc(out, &[("pg_current_xact_id", TEXT, -1)], 0);
+    data_row(out, &[Some(b"777")]);
+    frame(out, b'C', b"SELECT 1\0");
+    frame(out, b'C', b"SAVEPOINT\0");
+}
+
 fn write_query_reply(out: &mut Vec<u8>, sql: &str, mode: Mode) {
     let is_open = sql.starts_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;");
     let is_obs = sql.contains("session_user::pg_catalog.text AS login");
     if matches!(mode, Mode::Revoked) && is_obs {
-        err_frame(out, "42501", "permission denied");
+        err_frame(out, "ERROR", "42501", "permission denied");
         frame(out, b'Z', b"I");
     } else if is_open && matches!(mode, Mode::ReadOnlyStandby) {
-        err_frame(out, "25006", "cannot execute BEGIN in read-only");
+        err_frame(out, "ERROR", "0A000", "read-write mode during recovery");
         frame(out, b'Z', b"I");
     } else if is_open && matches!(mode, Mode::ErrorAfterXid) {
-        frame(out, b'C', b"BEGIN\0");
-        cols_desc(out, &[("pg_current_xact_id", TEXT, -1)], 0);
-        data_row(out, &[Some(b"777")]);
-        frame(out, b'C', b"SELECT 1\0");
-        frame(out, b'C', b"SAVEPOINT\0");
-        err_frame(out, "42501", "permission denied");
+        write_open_prefix(out);
+        err_frame(out, "ERROR", "42501", "permission denied");
         frame(out, b'Z', b"E");
     } else if is_open {
-        frame(out, b'C', b"BEGIN\0");
-        cols_desc(out, &[("pg_current_xact_id", TEXT, -1)], 0);
-        data_row(out, &[Some(b"777")]);
-        frame(out, b'C', b"SELECT 1\0");
-        frame(out, b'C', b"SAVEPOINT\0");
+        write_open_prefix(out);
         cols_desc(out, OBS_COLS, 0);
         obs_text(out, Some(b"777"));
         if matches!(mode, Mode::ExtraRow) {
@@ -217,6 +222,38 @@ fn write_query_reply(out: &mut Vec<u8>, sql: &str, mode: Mode) {
     }
 }
 
+fn write_extended_reply(out: &mut Vec<u8>, tag: u8, mode: Mode) {
+    match tag {
+        b'P' => frame(out, b'1', &[]),
+        b'D' => {
+            let mut params = 5_u16.to_be_bytes().to_vec();
+            for _ in 0..5 {
+                params.extend_from_slice(&TEXT_ARRAY.to_be_bytes());
+            }
+            frame(out, b't', &params);
+            cols_desc(out, OBS_COLS, 1);
+        }
+        b'B' => frame(out, b'2', &[]),
+        b'E' if matches!(mode, Mode::Revoked) => err_frame(out, "ERROR", "42501", "denied"),
+        b'E' => {
+            obs_bin(out);
+            frame(out, b'C', b"SELECT 1\0");
+        }
+        b'C' => frame(out, b'3', &[]),
+        b'S' => frame(out, b'Z', b"I"),
+        _ => {}
+    }
+}
+
+async fn read_frame(socket: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) -> Option<u8> {
+    let mut tag = [0_u8; 1];
+    socket.read_exact(&mut tag).await.ok()?;
+    let len = socket.read_i32().await.ok()?;
+    buf.resize(usize::try_from(len - 4).unwrap(), 0);
+    socket.read_exact(buf).await.ok()?;
+    Some(tag[0])
+}
+
 async fn handle_conn(mut socket: tokio::net::TcpStream, state: Arc<MockState>) {
     let Ok(len) = socket.read_i32().await else {
         return;
@@ -233,55 +270,30 @@ async fn handle_conn(mut socket: tokio::net::TcpStream, state: Arc<MockState>) {
     if socket.write_all(&out).await.is_err() {
         return;
     }
-    loop {
-        let mut tag = [0_u8; 1];
-        if socket.read_exact(&mut tag).await.is_err() {
-            break;
-        }
-        let Ok(len) = socket.read_i32().await else {
-            break;
-        };
-        buf.resize(usize::try_from(len - 4).unwrap(), 0);
-        if socket.read_exact(&mut buf).await.is_err() {
-            break;
-        }
+    while let Some(tag) = read_frame(&mut socket, &mut buf).await {
         let mode = *state.mode.lock().unwrap();
         out.clear();
-        match tag[0] {
-            b'Q' => {
-                let sql =
-                    String::from_utf8_lossy(buf.strip_suffix(&[0]).unwrap_or(&buf)).into_owned();
-                state.queries.lock().unwrap().push(sql.clone());
-                if sql.starts_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;")
-                    && matches!(mode, Mode::Stall)
-                {
+        if tag == b'X' {
+            break;
+        }
+        if tag == b'Q' {
+            let sql = String::from_utf8_lossy(buf.strip_suffix(&[0]).unwrap_or(&buf)).into_owned();
+            state.queries.lock().unwrap().push(sql.clone());
+            if sql.starts_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;") {
+                if matches!(mode, Mode::Stall) {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     break;
                 }
-                write_query_reply(&mut out, &sql, mode);
-            }
-            b'P' => frame(&mut out, b'1', &[]),
-            b'D' => {
-                let mut params = 5_u16.to_be_bytes().to_vec();
-                for _ in 0..5 {
-                    params.extend_from_slice(&TEXT_ARRAY.to_be_bytes());
-                }
-                frame(&mut out, b't', &params);
-                cols_desc(&mut out, OBS_COLS, 1);
-            }
-            b'B' => frame(&mut out, b'2', &[]),
-            b'E' => {
-                if matches!(mode, Mode::Revoked) {
-                    err_frame(&mut out, "42501", "permission denied");
-                } else {
-                    obs_bin(&mut out);
-                    frame(&mut out, b'C', b"SELECT 1\0");
+                if matches!(mode, Mode::IdleSessionTimeoutOnce) {
+                    state.set(Mode::Normal);
+                    err_frame(&mut out, "FATAL", "57P05", "idle-session timeout");
+                    let _ = socket.write_all(&out).await;
+                    break;
                 }
             }
-            b'C' => frame(&mut out, b'3', &[]),
-            b'S' => frame(&mut out, b'Z', b"I"),
-            b'X' => break,
-            _ => {}
+            write_query_reply(&mut out, &sql, mode);
+        } else {
+            write_extended_reply(&mut out, tag, mode);
         }
         if !out.is_empty() && socket.write_all(&out).await.is_err() {
             break;
@@ -291,7 +303,12 @@ async fn handle_conn(mut socket: tokio::net::TcpStream, state: Arc<MockState>) {
 
 async fn start_mock(
     options: PgPoolOptions,
-) -> (Arc<MockState>, PgProfiledPool, tokio::task::JoinHandle<()>) {
+) -> (
+    Arc<MockState>,
+    PgProfiledPool,
+    OperationContext,
+    tokio::task::JoinHandle<()>,
+) {
     let state = Arc::new(MockState {
         mode: Mutex::new(Mode::Normal),
         connections: AtomicUsize::new(0),
@@ -321,7 +338,18 @@ async fn start_mock(
     .unwrap();
     let database =
         batter_sqlx::low_level::connect_profiled_pool_lazy(connect, profile, options).unwrap();
-    (state, database, server)
+    let context = OperationOwner::new(Duration::from_secs(5))
+        .unwrap()
+        .into_context();
+    (state, database, context, server)
+}
+
+fn db_code(cause: &SqlxFailure) -> Option<String> {
+    cause
+        .native()
+        .as_database_error()
+        .and_then(|db| db.code())
+        .map(std::borrow::Cow::into_owned)
 }
 
 async fn warm_idle(database: &PgProfiledPool) {
@@ -365,10 +393,8 @@ async fn expect_begin_failure(
 
 #[tokio::test]
 async fn one_scope_idle_checkout_uses_four_wire_messages_and_reuses_backend() {
-    let (state, database, server) = start_mock(PgPoolOptions::new().max_connections(1)).await;
-    let context = OperationOwner::new(Duration::from_secs(5))
-        .unwrap()
-        .into_context();
+    let (state, database, context, server) =
+        start_mock(PgPoolOptions::new().max_connections(1)).await;
     warm_idle(&database).await;
     state.queries.lock().unwrap().clear();
 
@@ -392,16 +418,13 @@ async fn one_scope_idle_checkout_uses_four_wire_messages_and_reuses_backend() {
 
 #[tokio::test]
 async fn one_scope_min_connections_idle_refusal_closes_without_hanging() {
-    let (state, database, server) = start_mock(
+    let (state, database, context, server) = start_mock(
         PgPoolOptions::new()
             .max_connections(1)
             .min_connections(1)
             .acquire_timeout(Duration::from_millis(200)),
     )
     .await;
-    let context = OperationOwner::new(Duration::from_secs(5))
-        .unwrap()
-        .into_context();
     warm_idle(&database).await;
     state.set(Mode::Revoked);
 
@@ -415,22 +438,13 @@ async fn one_scope_min_connections_idle_refusal_closes_without_hanging() {
 
 #[tokio::test]
 async fn one_scope_non_session_error_fails_fast_without_retrying_or_warning() {
-    let (state, database, server) = start_mock(PgPoolOptions::new().max_connections(2)).await;
-    let context = OperationOwner::new(Duration::from_secs(5))
-        .unwrap()
-        .into_context();
+    let (state, database, context, server) =
+        start_mock(PgPoolOptions::new().max_connections(2)).await;
     warm_idle(&database).await;
     state.set(Mode::ReadOnlyStandby);
 
     let (cause, events) = expect_begin_failure(&database, &context, "wire.standby").await;
-    assert_eq!(
-        cause
-            .native()
-            .as_database_error()
-            .and_then(|db| db.code())
-            .as_deref(),
-        Some("25006")
-    );
+    assert_eq!(db_code(&cause).as_deref(), Some("0A000"));
     assert_eq!(state.connections.load(Ordering::SeqCst), 1);
     assert!(
         events
@@ -442,16 +456,45 @@ async fn one_scope_non_session_error_fails_fast_without_retrying_or_warning() {
 }
 
 #[tokio::test]
+async fn one_scope_idle_session_timeout_57p05_replaces_dead_backend_and_warns() {
+    let (state, database, context, server) =
+        start_mock(PgPoolOptions::new().max_connections(1)).await;
+    warm_idle(&database).await;
+    state.set(Mode::IdleSessionTimeoutOnce);
+
+    let events = HookEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+    let mut entered = false;
+    tracing::dispatcher::with_default(&dispatch, || {
+        batter_core::telemetry::with_current_dispatch(database.run_atomic_sql_in(
+            &context,
+            "wire.57p05",
+            async |sql| {
+                entered = true;
+                sqlx::raw_sql("SELECT 1").execute(sql.executor()).await?;
+                Ok::<_, sqlx::Error>(())
+            },
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(entered);
+    assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+    events
+        .assert_hook_redacted("idle PostgreSQL session refused", &[LOGIN, ROLE])
+        .unwrap();
+    database.pool().close().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn one_scope_stalled_idle_opening_times_out_warns_and_retires() {
-    let (state, database, server) = start_mock(
+    let (state, database, context, server) = start_mock(
         PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_millis(120)),
     )
     .await;
-    let context = OperationOwner::new(Duration::from_secs(5))
-        .unwrap()
-        .into_context();
     warm_idle(&database).await;
     state.set(Mode::Stall);
 
@@ -469,10 +512,8 @@ async fn one_scope_stalled_idle_opening_times_out_warns_and_retires() {
 
 #[tokio::test]
 async fn one_scope_rejects_extra_rows_as_protocol_and_error_after_xid_as_begin() {
-    let (state, database, server) = start_mock(PgPoolOptions::new().max_connections(1)).await;
-    let context = OperationOwner::new(Duration::from_secs(5))
-        .unwrap()
-        .into_context();
+    let (state, database, context, server) =
+        start_mock(PgPoolOptions::new().max_connections(1)).await;
 
     state.set(Mode::ExtraRow);
     let (cause, _) = expect_begin_failure(&database, &context, "wire.extra_row").await;
@@ -481,14 +522,7 @@ async fn one_scope_rejects_extra_rows_as_protocol_and_error_after_xid_as_begin()
 
     state.set(Mode::ErrorAfterXid);
     let (cause, _) = expect_begin_failure(&database, &context, "wire.after_xid").await;
-    assert_eq!(
-        cause
-            .native()
-            .as_database_error()
-            .and_then(|db| db.code())
-            .as_deref(),
-        Some("42501")
-    );
+    assert_eq!(db_code(&cause).as_deref(), Some("42501"));
     database.pool().close().await;
     server.abort();
 }
