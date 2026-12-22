@@ -442,16 +442,18 @@ async fn sync_schedules_moves_a_changed_cron_to_its_next_occurrence() {
 #[tokio::test]
 async fn a_changed_cron_keeps_an_owed_run_only_of_an_active_schedule_without_a_later_start() {
     let (pool, database) = setup_ephemeral_pool("runtime_catalog_sync_owed_run", 4).await;
-    let catalog = test_catalog();
+    let catalog = test_catalog().handler(handler(CATALOG_OTHER_JOB));
     sync_definitions(&pool, &catalog).await;
     let overdue = fixed_utc("2026-01-01T00:00:00Z");
     let later = fixed_utc("2099-06-01T00:00:00Z");
-    for (name, active, requested_start, expected) in [
-        ("owed", true, None, overdue),
-        ("owed-with-later-start", true, Some(later), later),
-        ("paused", false, None, fixed_utc("2099-01-02T00:00:00Z")),
+    let next = fixed_utc("2099-01-02T00:00:00Z");
+    for (name, stored_active, requested_active, requested_start, expected) in [
+        ("owed", true, true, None, overdue),
+        ("owed-with-later-start", true, true, Some(later), later),
+        ("deactivated", true, false, None, next),
+        ("paused", false, true, None, next),
     ] {
-        let mut spec = catalog_schedule_spec(name, active);
+        let mut spec = catalog_schedule_spec(name, stored_active);
         catalog
             .sync_schedules_with(&pool, std::slice::from_ref(&spec))
             .await
@@ -462,17 +464,58 @@ async fn a_changed_cron_keeps_an_owed_run_only_of_an_active_schedule_without_a_l
 
         spec.cron_expr = "0 0 0 2 1 * 2099";
         spec.next_fire_at = requested_start;
-        spec.is_active = true;
+        spec.is_active = requested_active;
         catalog
             .sync_schedules_with(&pool, std::slice::from_ref(&spec))
             .await
             .expect("sync changed cron");
         assert_eq!(
             read_schedule_state(&pool, name).await,
-            (true, expected),
+            (requested_active, expected),
             "{name}"
         );
     }
+
+    let mut reactivate = catalog_schedule_spec("deactivated", true);
+    reactivate.cron_expr = "0 0 0 2 1 * 2099";
+    catalog
+        .sync_schedules_with(&pool, std::slice::from_ref(&reactivate))
+        .await
+        .expect("reactivate schedule");
+    assert_eq!(
+        read_schedule_state(&pool, "deactivated").await,
+        (true, next)
+    );
+
+    let mut disabled_spec = CatalogJobScheduleSpec {
+        job_type: CATALOG_OTHER_JOB,
+        ..catalog_schedule_spec("disabled-definition-owed", true)
+    };
+    catalog
+        .sync_schedules_with(&pool, std::slice::from_ref(&disabled_spec))
+        .await
+        .expect("insert schedule for disabled definition");
+    set_job_schedule_next_fire_at(&pool, disabled_spec.name, overdue)
+        .await
+        .expect("make disabled-definition schedule overdue");
+    sqlx::query("UPDATE job_definitions SET is_enabled = false WHERE job_type = $1")
+        .bind(CATALOG_OTHER_JOB)
+        .execute(&pool)
+        .await
+        .expect("disable definition");
+    disabled_spec.cron_expr = "0 0 0 2 1 * 2099";
+    let report = catalog
+        .sync_schedules_with(&pool, std::slice::from_ref(&disabled_spec))
+        .await
+        .expect("sync changed cron for disabled definition");
+    assert_eq!(
+        report.disabled_definition_schedule_names,
+        [disabled_spec.name]
+    );
+    assert_eq!(
+        read_schedule_state(&pool, disabled_spec.name).await,
+        (false, next)
+    );
     teardown_ephemeral_pool(pool, database).await;
 }
 
@@ -493,30 +536,32 @@ async fn a_run_that_falls_due_while_schedule_sync_waits_for_its_lock_is_kept() {
         .execute(&mut *blocker)
         .await
         .expect("block schedule sync");
-    let due = Utc::now().trunc_subsecs(0) + chrono::Duration::seconds(2);
-    sqlx::query("UPDATE job_schedules SET next_fire_at = $1")
+    spec.cron_expr = "0 0 0 2 1 * 2099";
+    let sync_pool = pool.clone();
+    let sync_catalog = catalog.clone();
+    let mut sync_task = tokio::spawn(async move {
+        sync_catalog
+            .sync_schedules_with(&sync_pool, std::slice::from_ref(&spec))
+            .await
+    });
+    assert_waits_for_lock(&mut blocker, &mut sync_task).await;
+
+    let due = Utc::now().trunc_subsecs(6) + chrono::Duration::milliseconds(500);
+    sqlx::query("UPDATE job_schedules SET next_fire_at = $1 WHERE name = $2")
         .bind(due)
+        .bind(name)
         .execute(&mut *blocker)
         .await
         .expect("schedule a run inside the wait");
-    spec.cron_expr = "0 0 0 2 1 * 2099";
-    let sync = catalog.sync_schedules_with(&pool, std::slice::from_ref(&spec));
-    let release = async {
-        while Utc::now() <= due {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
-             AND relation = 'job_schedules'::regclass)",
-        )
-        .fetch_one(&pool)
+    while Utc::now().trunc_subsecs(6) <= due {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    blocker.commit().await.expect("release schedule sync");
+    timeout(Duration::from_secs(5), sync_task)
         .await
-        .expect("read lock waits");
-        assert!(waiting, "schedule sync must be waiting for its lock");
-        blocker.commit().await.expect("release schedule sync");
-    };
-    let (synced, ()) = tokio::join!(sync, release);
-    synced.expect("sync changed cron");
+        .expect("schedule sync should finish after lock release")
+        .expect("schedule sync task should not panic")
+        .expect("sync changed cron");
 
     assert_eq!(read_schedule_state(&pool, name).await, (true, due));
     teardown_ephemeral_pool(pool, database).await;

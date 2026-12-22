@@ -97,8 +97,10 @@ pub(super) async fn write_definition_tx(
 
     // DO UPDATE locks the conflicting row even when its own WHERE rejects the change, and
     // that lock blocks enqueues, so an identical row must not reach the conflict clause.
+    // Keep the conflict WHERE so concurrent writers passing NOT EXISTS do not overwrite a
+    // matching committed row with an earlier transaction-start updated_at.
     macro_rules! upsert {
-        ($enabled:literal $(, $same_enabled:literal)?) => {
+        ($enabled:literal $(, $same_enabled:literal, $distinct_enabled:literal)?) => {
             insert!(
                 "SELECT $1, $2, $3, $4, $5, $6
          WHERE NOT EXISTS (
@@ -118,14 +120,23 @@ pub(super) async fn write_definition_tx(
                 default_timeout_seconds = EXCLUDED.default_timeout_seconds,
                 default_priority = EXCLUDED.default_priority,
                 is_enabled = " + $enabled + ",
-                updated_at = now()"
+                updated_at = now()
+          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version
+             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts
+             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds
+             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority"
+                $(+ $distinct_enabled)?
             )
         };
     }
 
     let (query, context) = match write {
         DefinitionWrite::ApplyEnabled => (
-            upsert!("EXCLUDED.is_enabled", "\n              AND is_enabled = $6"),
+            upsert!(
+                "EXCLUDED.is_enabled",
+                "\n              AND is_enabled = $6",
+                "\n             OR job_definitions.is_enabled IS DISTINCT FROM EXCLUDED.is_enabled"
+            ),
             "upsert job definition",
         ),
         DefinitionWrite::PreserveEnabled => (

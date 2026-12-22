@@ -36,8 +36,8 @@ impl JobCatalog {
     }
 
     /// Idempotently upserts [`Self::schedule`] specs after [`Self::sync_definitions`], keeping
-    /// `organization_id` and unchanged `next_fire_at` while overwriting `is_active`. A schedule whose
-    /// stored job definition is disabled is kept inactive, reported and logged.
+    /// `organization_id` and unchanged `next_fire_at` while overwriting `is_active`. An active
+    /// schedule whose stored job definition is disabled is kept inactive, reported and logged.
     ///
     /// # Errors
     /// Invalid specs, job types unknown to or disabled in the catalog, missing stored definitions,
