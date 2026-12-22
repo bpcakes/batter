@@ -308,8 +308,8 @@ impl PgSessionProfile {
     }
 
     /// Keep SQLx's prepared statements when [`crate::PgProfiledPool`] takes a connection back, so a
-    /// repeated query costs one round trip instead of two. PostgreSQL 18.6 or later; older servers
-    /// still clear them. Read "Prepared statements kept between checkouts" in the crate README first.
+    /// repeated query costs one round trip instead of two. PostgreSQL 18.6 or later, except 19.0;
+    /// other servers still clear them. Read "Prepared statements kept between checkouts" in the crate README first.
     #[must_use]
     pub const fn with_kept_prepared_statements(mut self) -> Self {
         self.keeps_prepared_statements = true;
