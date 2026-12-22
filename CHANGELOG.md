@@ -2,6 +2,8 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Added:** `batter_sqlx::PgSessionProfile::with_kept_prepared_statements` (also via `batter::sqlx`) opts a `PgProfiledPool` into keeping SQLx's prepared statements when a connection is returned, on PostgreSQL 18.6 and later, so a repeated query costs one round trip instead of two. Profiles without it still clear them. Read [Prepared statements kept between checkouts](crates/batter-sqlx/README.md#prepared-statements-kept-between-checkouts) before you turn it on.
+
 **Added:** `batter_sqlx::PgProfiledPool::run_atomic_sql_in` (also via `batter::sqlx`) runs one SQL scope as a whole atomic workflow. It keeps the checks and outcomes of `run_atomic_in`, but one message verifies an idle session, begins the transaction and opens the scope, so an idle checkout takes two round trips fewer. A refused idle session is logged as a warning under `batter_sqlx::pool`, because SQLx's `before_acquire` hook does not run. Use it where a workflow calls `scope.application` once.
 
 **Changed:** on PostgreSQL 18.6 and later, `batter_sqlx` session resets (also via `batter::sqlx`) no longer run `DISCARD PLANS`, so statements inside PL/pgSQL and SQL routines keep their plans when a `PgProfiledPool` connection is reused. Older servers still discard them, because PostgreSQL before 18.6 kept applying row-level security policies to a role that had lost them (CVE-2026-14666). Client and server prepared statements are still cleared. Read [Plans kept between checkouts](crates/batter-sqlx/README.md#plans-kept-between-checkouts) before you upgrade.

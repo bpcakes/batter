@@ -296,3 +296,18 @@ fn plans_are_kept_only_where_postgresql_follows_role_changes() {
         assert_eq!(validation::reset_statements(Some(version)), keeping);
     }
 }
+
+#[test]
+fn kept_statements_skip_only_deallocate_and_need_the_same_servers() {
+    for version in [None, Some(180_005), Some(180_300), Some(190_000)] {
+        assert_eq!(validation::reset_keeping_statements(version), None);
+    }
+    for version in [180_006, 190_001] {
+        let clearing = validation::reset_statements(Some(version));
+        assert_eq!(clearing.matches("DEALLOCATE ALL; ").count(), 1);
+        assert_eq!(
+            validation::reset_keeping_statements(Some(version)),
+            Some(clearing.replace("DEALLOCATE ALL; ", "").as_str())
+        );
+    }
+}

@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, pin::pin};
 // after RESET ALL clears inherited dirty default_transaction_* and active
 // transaction_timeout timers before any snapshot-taking statement runs.
 macro_rules! reset_statements {
-    ($plans:literal) => {
+    ($statements:literal, $plans:literal) => {
         concat!(
             "ROLLBACK; ",
             "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
@@ -19,7 +19,7 @@ macro_rules! reset_statements {
             "COMMIT; ",
             "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
             "SET LOCAL transaction_timeout = 0; ",
-            "DEALLOCATE ALL; ",
+            $statements,
             "UNLISTEN *; ",
             "WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) ",
             "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c ",
@@ -40,10 +40,23 @@ macro_rules! reset_statements {
 // reads as 190000 like 19.0, and a three-part 18.3.0 as 180300. Both discard.
 pub(crate) const fn reset_statements(server_version: Option<u32>) -> &'static str {
     match server_version {
-        Some(180_006..=180_099 | 190_001..) => reset_statements!(""),
-        _ => reset_statements!("DISCARD PLANS; "),
+        Some(180_006..=180_099 | 190_001..) => reset_statements!("DEALLOCATE ALL; ", ""),
+        _ => reset_statements!("DEALLOCATE ALL; ", "DISCARD PLANS; "),
     }
 }
+
+// A kept statement holds a plan, so it needs the same servers.
+pub(crate) const fn reset_keeping_statements(server_version: Option<u32>) -> Option<&'static str> {
+    match server_version {
+        Some(180_006..=180_099 | 190_001..) => Some(reset_statements!("", "")),
+        _ => None,
+    }
+}
+
+pub(crate) const COUNT_STATEMENTS: &str = "\
+SELECT pg_catalog.count(*) FILTER (WHERE s.from_sql) AS from_sql, \
+pg_catalog.count(*) FILTER (WHERE NOT s.from_sql) AS from_driver \
+FROM pg_catalog.pg_prepared_statements AS s";
 
 const POLICY_DEFAULTS: [(&str, &str); 4] = [
     ("default_transaction_isolation", "read committed"),
