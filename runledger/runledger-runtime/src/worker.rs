@@ -180,14 +180,18 @@ impl WorkerLoop {
         let claim_limit = min(available, self.config.claim_batch_size as usize);
         let Some(claimed) = self.claim(claim_limit).await else {
             // Job exits must not turn a refusing database into a retry burst.
-            self.wait_for_shutdown_or_poll_interval().await;
+            if self.wait_for_shutdown_or_poll_interval().await {
+                return WorkerLoopControl::Drain;
+            }
             return WorkerLoopControl::Continue;
         };
 
         if claimed.is_empty() {
             // A finished job can make another claimable: its execution resource,
             // its continuation, or a workflow successor.
-            self.wait_for_shutdown_job_exit_or_poll_interval().await;
+            if self.wait_for_shutdown_job_exit_or_poll_interval().await {
+                return WorkerLoopControl::Drain;
+            }
             return WorkerLoopControl::Continue;
         }
 

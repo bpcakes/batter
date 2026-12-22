@@ -689,9 +689,22 @@ async fn failed_queue_calls_log_the_sqlstate_without_server_text() {
     assert!(worker.claim(1).await.is_none());
 
     let text = log.text();
-    for (message, sqlstate) in [
-        ("failed to mark job success", "42703"),
-        ("worker claim failed", "42703"),
+    for (message, sqlstate, forbidden) in [
+        (
+            "failed to mark job success",
+            "42703",
+            ["private", "finished_at", "job_attempts", "does not exist"],
+        ),
+        (
+            "worker claim failed",
+            "42703",
+            [
+                "private",
+                "execution_resource_key",
+                "job_queue",
+                "does not exist",
+            ],
+        ),
     ] {
         let event = text
             .lines()
@@ -700,8 +713,9 @@ async fn failed_queue_calls_log_the_sqlstate_without_server_text() {
         let cause =
             format!("cause=db.query_failed: Database operation failed. (sqlstate={sqlstate})");
         assert!(event.contains(&cause), "{event}");
-        assert!(!event.contains("private"), "{event}");
-        assert!(!event.contains("execution_resource_key"), "{event}");
+        for leaked in forbidden {
+            assert!(!event.contains(leaked), "{leaked:?} leaked in {event}");
+        }
     }
     wait_for_observer_count(
         || observer.persist_failed().len(),

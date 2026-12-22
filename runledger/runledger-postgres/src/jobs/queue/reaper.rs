@@ -641,6 +641,7 @@ async fn reap_expired_lease_row_tx(
 mod tests {
     use super::ReapExpiredLeaseCleanupOutcome;
     use crate::Error;
+    use crate::diagnostic::tests::db_error;
 
     #[test]
     fn a_cleanup_error_carries_the_redacted_cause() {
@@ -648,9 +649,17 @@ mod tests {
         outcome.record_workflow_active_claim_cleanup(Err(Error::ConnectionError(
             "private-host refused".to_owned(),
         )));
+        outcome.record_execution_resource_claim_cleanup(Err(Error::from_query_sqlx_with_context(
+            "release expired execution resource claims",
+            db_error(Some("42703")),
+        )));
         assert_eq!(
             outcome.cleanup_errors[0].error,
             "runledger.connection_error: Runledger PostgreSQL connection failed"
+        );
+        assert_eq!(
+            outcome.cleanup_errors[1].error,
+            "db.query_failed: Database operation failed. (sqlstate=42703)"
         );
     }
 }
