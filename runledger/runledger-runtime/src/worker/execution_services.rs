@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use batter_core::RedactedDiagnostic;
 use runledger_core::jobs::{
     JobCallbackInterruption, JobExecutionError, JobExecutionServices, JobExecutionUpdate,
     JobInvocation,
@@ -130,6 +131,7 @@ impl JobExecutionServices for LeaseExecutionServices<'_> {
                     run_number = self.identity.run_number,
                     attempt = self.identity.attempt,
                     %error,
+                    cause = %error.diagnostic_cause(),
                     "handler progress persistence failed"
                 );
                 Err(JobExecutionError::PersistenceFailed)

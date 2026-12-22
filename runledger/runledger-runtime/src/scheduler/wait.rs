@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use batter_core::RedactedDiagnostic;
 use chrono::{DateTime, Utc};
 use runledger_postgres::jobs;
 use tracing::warn;
@@ -23,7 +24,7 @@ pub(super) async fn until_next_due_fire(
     match jobs::earliest_active_schedule_fire_at(pool).await {
         Ok(earliest) => idle_wait(earliest, Utc::now(), poll_interval),
         Err(error) => {
-            warn!(%error, "earliest schedule fire read failed; waiting the poll interval");
+            warn!(%error, cause = %error.diagnostic_cause(), "earliest schedule fire read failed; waiting the poll interval");
             poll_interval
         }
     }

@@ -126,6 +126,7 @@ TARGETS = {
     # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
     "managed_objects_live": {
         "managed_release_refuses_downgrades_and_revision_conflicts",
+        "managed_release_refusal_keeps_already_committed_migrations",
         "managed_release_waiting_older_writer_cannot_revert_newer_commit",
         "managed_release_legacy_adoption_requires_matching_baseline_and_is_atomic",
         "managed_release_missing_or_invalid_metadata_cannot_reset_the_fence",
@@ -137,6 +138,9 @@ TARGETS = {
         "managed_objects_apply_after_migrations_and_verify_within_policy",
         "managed_objects_reapply_is_idempotent_and_executes_no_ddl",
         "managed_objects_retire_signatures_with_dependent_triggers",
+        "managed_objects_refuse_to_forget_objects_that_still_exist",
+        "managed_objects_forget_objects_a_migration_dropped_or_released",
+        "managed_objects_promote_partition_trigger_and_survive_fresh_release_migration",
         "managed_objects_retirement_blocked_by_a_declared_trigger_changes_nothing",
         "managed_objects_public_execute_policy_is_applied_and_verified",
         "managed_objects_out_of_band_drift_is_reported_and_repaired",
@@ -237,6 +241,7 @@ TARGETS = {
         "verification_rejects_row_security_on_the_migration_ledger",
         "verification_preserves_separate_caller_raw_transactions",
         "verification_occupied_pool_acquisition_preserves_caller_transaction",
+        "verification_reports_row_level_security_as_unchecked",
         "verification_normalizes_abandoned_pooled_raw_transactions",
         "verification_ledger_ddl_before_lock_is_observed",
         "verification_ledger_ddl_after_lock_waits_for_snapshot",

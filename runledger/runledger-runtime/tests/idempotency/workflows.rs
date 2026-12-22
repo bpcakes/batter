@@ -1,4 +1,5 @@
 use super::*;
+use runledger_postgres::jobs::WorkflowRunMutationScope;
 
 #[tokio::test]
 async fn workflow_idempotency_lookup_keeps_global_and_org_scopes_separate() {
@@ -437,7 +438,7 @@ async fn workflow_enqueue_idempotency_survives_pending_step_payload_mutation() {
     let updated = update_workflow_step_and_pending_job_payload_tx(
         &mut tx,
         first.id,
-        None,
+        WorkflowRunMutationScope::Global,
         step.id,
         job_id,
         &changed_payload,

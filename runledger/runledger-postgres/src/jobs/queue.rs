@@ -45,7 +45,7 @@ pub use self::lifecycle::{
     update_job_ordinary_progress_for_lease,
 };
 pub use self::reaper::{
-    reap_expired_leases, reap_expired_leases_with_diagnostics,
+    reap_expired_leases, reap_expired_leases_for_types, reap_expired_leases_with_diagnostics,
     reap_expired_leases_with_terminal_records,
 };
 pub use self::release::release_unstarted_job_claim;

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_definitions (\n            job_type,\n            version,\n            max_attempts,\n            default_timeout_seconds,\n            default_priority,\n            is_enabled\n         )\n         SELECT $1, $2, $3, $4, $5, $6\n         WHERE NOT EXISTS (\n            SELECT 1\n            FROM job_definitions\n            WHERE job_type = $1\n              AND version = $2\n              AND max_attempts = $3\n              AND default_timeout_seconds = $4\n              AND default_priority = $5\n              AND is_enabled = $6\n         )\n         ON CONFLICT (job_type)\n         DO UPDATE\n            SET version = EXCLUDED.version,\n                max_attempts = EXCLUDED.max_attempts,\n                default_timeout_seconds = EXCLUDED.default_timeout_seconds,\n                default_priority = EXCLUDED.default_priority,\n                is_enabled = EXCLUDED.is_enabled,\n                updated_at = now()\n          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version\n             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts\n             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds\n             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority\n             OR job_definitions.is_enabled IS DISTINCT FROM EXCLUDED.is_enabled",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "231a67923dbf04ad44f299cdb934b16b6ea07946414f18e59ce19fb044b1b11a"
+}

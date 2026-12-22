@@ -234,8 +234,13 @@ fn commit_consumes_the_preflighted_owner_and_tokens_are_single_use() {
     let fw_shards = BoundedShards::<<FixedWindowAlgorithm as QuotaAlgorithm>::Entry>::new(config);
     let fw_policy = fixed_window("token.fw", "client", 1, Duration::from_secs(60));
     let fw_check = Check::new(subject(1).bind(&fw_policy));
-    execute_check::<FixedWindowAlgorithm, _>(&fw_shards, &ManualClock::default(), None, &fw_check)
-        .unwrap();
+    let first = execute_check::<FixedWindowAlgorithm, _>(
+        &fw_shards,
+        &ManualClock::default(),
+        None,
+        &fw_check,
+    );
+    assert!(first.unwrap().permits_request());
     let fw_guard = fw_shards.shard(0).lock().unwrap();
     assert!(matches!(
         FixedWindowAlgorithm::evaluate(&fw_guard, &fw_check, 0),
