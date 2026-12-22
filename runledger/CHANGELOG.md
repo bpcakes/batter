@@ -164,4 +164,23 @@ enqueue and then append can no longer deadlock, and an open duplicate enqueue
 does not delay completion of the run's jobs. The returned run is a snapshot: its
 status can change before your transaction commits.
 
+**Changed:** Workers no longer sleep out `poll_interval` while follow-on work is
+due. A worker claims again right after a non-empty claim, and a finished job ends
+the wait after an empty one. `continue_now` slices, jobs that share an execution
+resource and workflow successors now run as fast as they finish instead of about
+once per poll interval. Use `continue_after(delay)` where that pause was intended.
+A worker makes at most two claims per claimed job task plus one per poll interval.
+A failed claim still waits the whole interval. A worker with a backlog on one
+execution resource now takes the key again as soon as its job exits, so another
+worker may wait until that backlog drains. Register job types that share a key in
+the same worker, where priority decides.
+
+**Changed:** Worker, reaper, scheduler and intent-promoter failure logs have a
+`cause` field with the redacted error code and SQLSTATE (`release_cause` for a
+claim release that also failed; reaper deferred-row warnings already emit
+`error_code` and `error_sqlstate`). `JobCompletionPersistFailedEvent::error` ends
+in `; sqlstate=XXXXX` when PostgreSQL reported one, and
+`ReapExpiredLeaseCleanupError::error` holds the redacted cause instead of the
+error text.
+
 Pre-import release history is available at the [original revision](IMPORT.md).

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use batter_core::RedactedDiagnostic;
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobFailure, JobType};
 use serde_json::Value;
@@ -407,7 +408,7 @@ impl ReapExpiredLeaseCleanupOutcome {
             Err(error) => {
                 self.cleanup_errors.push(ReapExpiredLeaseCleanupError {
                     operation,
-                    error: error.to_string(),
+                    error: error.diagnostic_cause().to_string(),
                 });
                 0
             }
@@ -697,7 +698,29 @@ async fn reap_expired_lease_row_tx(
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_UNHANDLED_GRACE_MS, unhandled_grace_ms};
+    use super::{MAX_UNHANDLED_GRACE_MS, ReapExpiredLeaseCleanupOutcome, unhandled_grace_ms};
+    use crate::Error;
+    use crate::diagnostic::tests::db_error;
+
+    #[test]
+    fn a_cleanup_error_carries_the_redacted_cause() {
+        let mut outcome = ReapExpiredLeaseCleanupOutcome::default();
+        outcome.record_workflow_active_claim_cleanup(Err(Error::ConnectionError(
+            "private-host refused".to_owned(),
+        )));
+        outcome.record_execution_resource_claim_cleanup(Err(Error::from_query_sqlx_with_context(
+            "release expired execution resource claims",
+            db_error(Some("42703")),
+        )));
+        assert_eq!(
+            outcome.cleanup_errors[0].error,
+            "runledger.connection_error: Runledger PostgreSQL connection failed"
+        );
+        assert_eq!(
+            outcome.cleanup_errors[1].error,
+            "db.query_failed: Database operation failed. (sqlstate=42703)"
+        );
+    }
 
     #[test]
     fn unhandled_grace_ms_rounds_up_submillisecond_remainders_and_clamps() {

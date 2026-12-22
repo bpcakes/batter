@@ -149,6 +149,7 @@ where
 
 /// Enqueues a job requiring exclusive ownership of one global execution resource key.
 /// Key must be non-blank, at most 512 bytes, and part of the canonical idempotency request.
+/// Register job types that share a key in the same worker so priority orders them.
 pub async fn enqueue_job_with_execution_resource_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,

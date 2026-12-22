@@ -9,6 +9,14 @@ use runledger_postgres::jobs::{self, JobLeaseIdentity, JobRunningUpdate};
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::{Instrument, debug, info, info_span, warn};
 
+mod logging;
+
+use self::logging::{
+    log_heartbeat_budget_exceeded, log_heartbeat_lost_lease, log_heartbeat_persist_abort,
+    log_running_progress_lease_lost, log_unstarted_claim_left_for_reaper,
+    log_unstarted_claim_release_not_applicable, log_unstarted_claim_released,
+};
+
 use super::completion::{
     CompletionContext, CompletionObservation, complete_job_after_handler,
     complete_job_failure_after_handler, completion_persist_error_diagnostic,
@@ -561,73 +569,6 @@ fn map_handler_join(
             panic_payload,
         ))),
     }
-}
-
-fn log_running_progress_lease_lost(error: &WorkerError, job: &jobs::JobQueueRecord) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        attempt = job.attempt,
-        "aborting job before execution because lease ownership was already lost"
-    );
-}
-
-fn log_unstarted_claim_released(error: &WorkerError, job: &jobs::JobQueueRecord) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        attempt = job.attempt,
-        "running progress could not be persisted; released unstarted claim back to pending"
-    );
-}
-
-fn log_unstarted_claim_release_not_applicable(
-    error: &WorkerError,
-    release_error: &WorkerError,
-    job: &jobs::JobQueueRecord,
-) {
-    warn!(
-        %error,
-        %release_error,
-        job_id = %job.id,
-        attempt = job.attempt,
-        "running progress could not be persisted; unstarted release no longer applies because the claimed attempt no longer holds an unstarted lease"
-    );
-}
-
-fn log_unstarted_claim_left_for_reaper(
-    error: &WorkerError,
-    release_error: &WorkerError,
-    job: &jobs::JobQueueRecord,
-) {
-    warn!(
-        %error,
-        %release_error,
-        job_id = %job.id,
-        attempt = job.attempt,
-        "running progress could not be persisted; leaving claim for reaper recovery"
-    );
-}
-
-fn log_heartbeat_budget_exceeded(job: &jobs::JobQueueRecord, heartbeat_budget: Duration) {
-    warn!(
-        job_id = %job.id,
-        attempt = job.attempt,
-        heartbeat_budget_ms = heartbeat_budget.as_millis(),
-        "aborting job because lease heartbeat exceeded its maintenance budget"
-    );
-}
-
-fn log_heartbeat_lost_lease(error: &WorkerError, job: &jobs::JobQueueRecord) {
-    warn!(%error, job_id = %job.id, "job heartbeat lost lease ownership");
-}
-
-fn log_heartbeat_persist_abort(error: &WorkerError, job: &jobs::JobQueueRecord) {
-    warn!(
-        %error,
-        job_id = %job.id,
-        "aborting job because lease heartbeat could not be persisted"
-    );
 }
 
 async fn heartbeat_within_maintenance_budget(

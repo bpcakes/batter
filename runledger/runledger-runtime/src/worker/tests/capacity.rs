@@ -17,12 +17,13 @@ use super::{
 };
 use crate::config::JobsConfig;
 use crate::observer::JobLifecycleObservers;
-use crate::registry::JobRegistry;
+use crate::registry::{JobHandler, JobRegistry};
 use crate::settlement::TaskRegistry;
 use crate::shutdown::{self, ShutdownSignal};
 use crate::{RuntimeLoopExit, RuntimeShutdownCause};
-use runledger_core::jobs::JobStatus;
+use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobStatus, JobType};
 use runledger_postgres::jobs::enqueue_job;
+use serde_json::Value;
 
 mod overtaken_claims;
 
@@ -166,6 +167,78 @@ async fn job_exit_at_capacity_wakes_worker_before_poll_interval() {
     assert_eq!(worker.available_capacity(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn spare_capacity_waits_the_poll_interval_without_a_job_exit() {
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut worker = WorkerLoop::new(
+        lazy_pool(),
+        JobRegistry::new(),
+        capacity_config(3, Duration::from_secs(60)),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+    for running in 0..2 {
+        assert!(worker.available_capacity() > 0);
+        let waiting = Instant::now();
+        assert!(!worker.wait_for_shutdown_job_exit_or_poll_interval().await);
+        assert!(
+            waiting.elapsed() >= worker.config.poll_interval,
+            "{running} running jobs and no exit must not cause an early claim"
+        );
+        if running == 0 {
+            worker.join_set.spawn(pending());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_claim_waits_the_poll_interval_despite_a_job_exit() {
+    let pool = lazy_pool();
+    pool.close().await;
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(PRE_RUN_JOB, Arc::default()));
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut worker = WorkerLoop::new(
+        pool,
+        registry,
+        capacity_config(2, Duration::from_secs(60)),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+    worker.join_set.spawn(sleep(Duration::from_secs(1)));
+
+    let waiting = Instant::now();
+    assert!(matches!(
+        worker.iteration().await,
+        WorkerLoopControl::Continue
+    ));
+    assert!(waiting.elapsed() >= worker.config.poll_interval);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_refused_claim_wait_returns_drain() {
+    let pool = lazy_pool();
+    pool.close().await;
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(PRE_RUN_JOB, Arc::default()));
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let mut worker = WorkerLoop::new(
+        pool,
+        registry,
+        capacity_config(2, Duration::from_secs(60)),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(1)).await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let waiting = Instant::now();
+    assert!(matches!(worker.iteration().await, WorkerLoopControl::Drain));
+    assert!(waiting.elapsed() < worker.config.poll_interval);
+}
+
 #[tokio::test]
 async fn crashed_job_exit_at_capacity_stops_admission_through_supervised_failure() {
     let (signal, shutdown) = ShutdownSignal::channel();
@@ -256,5 +329,132 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
         assert_eq!(persisted.status, JobStatus::Succeeded);
     }
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+struct GatedResourceHandler {
+    started: Arc<Notify>,
+    release: watch::Receiver<bool>,
+}
+
+#[async_trait::async_trait]
+impl JobHandler for GatedResourceHandler {
+    fn job_type(&self) -> JobType<'static> {
+        PRE_RUN_JOB
+    }
+
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        self.started.notify_one();
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|&go| go).await;
+        Ok(JobCompletion::success())
+    }
+}
+
+#[tokio::test]
+async fn job_exit_releases_the_next_job_of_its_resource_without_poll_delay() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_resource_chain", 8).await;
+    let job_ids = enqueue_refill_jobs(&pool, 2).await;
+    sqlx::query("UPDATE job_queue SET execution_resource_key = 'refill-chain'")
+        .execute(&pool)
+        .await
+        .expect("serialize jobs on one execution resource");
+
+    let started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = watch::channel(false);
+    let mut registry = JobRegistry::new();
+    registry.register(GatedResourceHandler {
+        started: Arc::clone(&started),
+        release: release_rx,
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut worker = WorkerLoop::new(
+        pool.clone(),
+        registry,
+        capacity_config(4, Duration::from_secs(60)),
+        shutdown_rx,
+        JobLifecycleObservers::empty(),
+    );
+
+    assert!(matches!(
+        worker.iteration().await,
+        WorkerLoopControl::Continue
+    ));
+    assert_eq!(worker.available_capacity(), 3);
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("first resource job enters handler");
+
+    let mut empty_claim_wait = Box::pin(worker.iteration());
+    assert!(
+        timeout(Duration::from_millis(200), &mut empty_claim_wait)
+            .await
+            .is_err(),
+        "empty follow-up claim with spare capacity must wait while the resource is held"
+    );
+
+    release_tx
+        .send(true)
+        .expect("release gated resource handlers");
+    assert!(matches!(
+        timeout(Duration::from_secs(10), &mut empty_claim_wait)
+            .await
+            .expect("job exit must wake the empty-claim wait before poll_interval"),
+        WorkerLoopControl::Continue
+    ));
+    drop(empty_claim_wait);
+
+    assert!(matches!(
+        worker.iteration().await,
+        WorkerLoopControl::Continue
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(10), worker.join_set.join_next())
+            .await
+            .expect("second resource job task finishes"),
+        Some(Ok(()))
+    ));
+    assert!(worker.join_set.is_empty());
+    for job_id in job_ids {
+        assert_eq!(
+            persisted_job(&pool, job_id).await.status,
+            JobStatus::Succeeded
+        );
+    }
+
+    let hold_exit = Arc::new(Notify::new());
+    let hold_task = Arc::clone(&hold_exit);
+    worker.join_set.spawn(async move {
+        hold_task.notified().await;
+    });
+    let mut stop_wait = Box::pin(worker.iteration());
+    assert!(
+        timeout(Duration::from_millis(200), &mut stop_wait)
+            .await
+            .is_err(),
+        "empty claim wait stays parked until stop or job exit"
+    );
+    shutdown_tx
+        .send(true)
+        .expect("worker receives the stop request");
+    assert!(matches!(
+        timeout(Duration::from_secs(5), &mut stop_wait)
+            .await
+            .expect("shutdown during empty-claim wait must return Drain"),
+        WorkerLoopControl::Drain
+    ));
+    drop(stop_wait);
+    assert_eq!(worker.join_set.len(), 1);
+    hold_exit.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), worker.drain())
+            .await
+            .expect("worker drains after releasing held task"),
+        RuntimeLoopExit::Shutdown
+    );
     teardown_ephemeral_pool(pool, database).await;
 }

@@ -1,3 +1,4 @@
+use batter_core::RedactedDiagnostic;
 use runledger_postgres::jobs::ReapedLeaseRecord;
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,7 +182,7 @@ fn log_reap_iteration_failure(
         retry_delay_ms,
         source,
     };
-    warn!(%error, "reaper iteration failed");
+    warn!(%error, cause = %error.diagnostic_cause(), "reaper iteration failed");
 }
 
 async fn notify_reaped_lease_side_effects(

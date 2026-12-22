@@ -287,10 +287,22 @@ async fn late_start_is_refused_after_the_same_worker_claims_the_job_again() {
         JobLifecycleObservers::empty(),
     );
 
-    let late = worker.claim(1).await.0.pop().expect("first claim");
+    let late = worker
+        .claim(1)
+        .await
+        .expect("first claim")
+        .0
+        .pop()
+        .expect("first claim");
     expire_job_lease(&pool, job_id).await;
     assert_eq!(reap_expired_leases(&pool, 1, 1_000).await.expect("reap"), 1);
-    let current = worker.claim(1).await.0.pop().expect("second claim");
+    let current = worker
+        .claim(1)
+        .await
+        .expect("second claim")
+        .0
+        .pop()
+        .expect("second claim");
     assert_eq!(
         (late.id, late.run_number, late.attempt),
         (current.id, current.run_number, current.attempt),
@@ -402,12 +414,12 @@ async fn claim_failure_logs_the_generated_per_claim_owner() {
     );
 
     let logs = crate::test_logs::LogBuffer::default();
-    let (claimed, _, _) = worker
+    let claimed = worker
         .claim(1)
         .with_subscriber(logs.dispatch(tracing::Level::WARN))
         .await;
 
-    assert!(claimed.is_empty());
+    assert!(claimed.is_none());
     let logs = logs.text();
     assert!(logs.contains("worker claim failed"), "{logs}");
     let after_prefix = logs
