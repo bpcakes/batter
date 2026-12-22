@@ -241,7 +241,7 @@ impl ClaimedJobExecution {
     async fn refresh_stale_unstarted_lease(&self, lease_clock: &mut LeaseClock) -> bool {
         let heartbeat_budget = heartbeat_maintenance_budget(self.lease_ttl_seconds);
         let now = Instant::now();
-        if now < lease_clock.safe_abort_deadline(heartbeat_budget) {
+        if !lease_clock.needs_pre_execution_refresh(now, heartbeat_budget) {
             return true;
         }
         // Pool acquisition during claim precedes PostgreSQL's BEGIN, so refresh the
@@ -378,7 +378,7 @@ impl ClaimedJobExecution {
     ) -> Result<JobCompletion, JobExecutionFailure> {
         let heartbeat_budget = heartbeat_maintenance_budget(self.lease_ttl_seconds);
         let now = Instant::now();
-        if now >= lease_clock.safe_abort_deadline(heartbeat_budget) {
+        if lease_clock.needs_pre_execution_refresh(now, heartbeat_budget) {
             let deadline = lease_clock.pre_execution_renewal_deadline(now, heartbeat_budget);
             match heartbeat_within_maintenance_budget(
                 &self.pool,

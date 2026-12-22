@@ -31,6 +31,10 @@ impl LeaseClock {
         self.floor_at + budget
     }
 
+    pub(super) fn needs_pre_execution_refresh(self, now: Instant, budget: Duration) -> bool {
+        now.saturating_duration_since(self.floor_at) >= budget
+    }
+
     pub(super) fn safe_abort_deadline(self, budget: Duration) -> Instant {
         self.floor_at + self.ttl.saturating_sub(budget)
     }
@@ -103,10 +107,28 @@ mod tests {
         let claim_finished = claim_started + Duration::from_secs(9);
         let budget = heartbeat_maintenance_budget(12);
         let clock = LeaseClock::new(12, claim_started, claim_finished);
-        assert!(claim_finished >= clock.safe_abort_deadline(budget));
+        assert!(clock.needs_pre_execution_refresh(claim_finished, budget));
         assert_eq!(
             clock.pre_execution_renewal_deadline(claim_finished, budget),
             claim_finished + Duration::from_secs(4)
+        );
+
+        let budget_6s = heartbeat_maintenance_budget(6);
+        let clock_6s = LeaseClock::new(6, claim_started, claim_started);
+        assert!(
+            !clock_6s.needs_pre_execution_refresh(
+                claim_started + Duration::from_millis(1_999),
+                budget_6s
+            )
+        );
+        assert!(
+            clock_6s.needs_pre_execution_refresh(claim_started + Duration::from_secs(2), budget_6s)
+        );
+        assert!(
+            clock_6s.needs_pre_execution_refresh(
+                claim_started + Duration::from_millis(3_950),
+                budget_6s
+            )
         );
 
         let mut in_flight = LeaseClock::new(6, claim_started, claim_started);

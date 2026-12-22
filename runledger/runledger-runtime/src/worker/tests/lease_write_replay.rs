@@ -460,6 +460,67 @@ async fn slow_claim_pool_acquisition_refreshes_lease_instead_of_aborting() {
 }
 
 #[tokio::test]
+async fn slow_claim_in_truncated_heartbeat_window_refreshes_instead_of_aborting() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_truncated_hb_refresh", 8).await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION slow_heartbeat() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep(0.15);
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER slow_heartbeat AFTER INSERT ON job_events
+         NOT DEFERRABLE FOR EACH ROW WHEN (NEW.event_type = 'HEARTBEAT')
+         EXECUTE FUNCTION slow_heartbeat();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install heartbeat latency trigger");
+
+    let (job_id, job) =
+        enqueue_and_claim_job_with_lease_ttl(&pool, JOB, 1, json!({}), WORKER, 6).await;
+
+    let finish = Arc::new(Notify::new());
+    let observer = RecordingObserver::default();
+    let mut registry = JobRegistry::new();
+    registry.register(GatedHandler {
+        finish: finish.clone(),
+        dead_letters: Arc::new(AtomicUsize::new(0)),
+        outcome: Ok(JobCompletion::success()),
+    });
+    let claim_finished_at = Instant::now();
+    // 3.95s is inside [ttl/3, 2*ttl/3) for a 6s lease; without pre-start refresh the
+    // first in-loop heartbeat would get <=50ms and time out on the 150ms trigger.
+    let claim_started_at = claim_finished_at - Duration::from_millis(3_950);
+    let mut task = tokio::spawn(super::super::process_claimed_job_with_lease_bounds(
+        pool.clone(),
+        Arc::new(registry),
+        job,
+        6,
+        claim_started_at,
+        claim_finished_at,
+        observer.lifecycle_observers(),
+        TerminalObserverTasks::detached(),
+    ));
+
+    wait_for_observer_count(|| observer.running().len(), 1, Duration::from_secs(2)).await;
+    sleep(Duration::from_millis(200)).await;
+    finish.notify_one();
+    await_spawned_task(
+        &mut task,
+        Duration::from_secs(5),
+        "claim delayed inside [ttl/3, 2*ttl/3) should refresh and succeed",
+        "job task should not panic",
+    )
+    .await;
+
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert!(observer.lease_lost().is_empty());
+    assert!(count_events(&pool, job_id, JobEventType::Heartbeat).await >= 1);
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
 async fn completion_keeps_retrying_through_unobserved_in_flight_heartbeat_renewal() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_in_flight_hb_completion", 8).await;
     let (job_id, job) =
