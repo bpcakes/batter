@@ -11,6 +11,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{WorkerLoop, WorkerLoopControl, run_worker_loop};
+use super::support::wait_for_status;
 use super::{
     FixedHandler, PRE_RUN_JOB, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool,
     worker_config,
@@ -166,6 +167,45 @@ async fn job_exit_at_capacity_wakes_worker_before_poll_interval() {
     assert_eq!(worker.available_capacity(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn spare_capacity_waits_the_poll_interval_without_a_job_exit() {
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut worker = saturated_worker(shutdown, TaskRegistry::default());
+    for running in 0..2 {
+        let waiting = Instant::now();
+        assert!(!worker.wait_for_shutdown_job_exit_or_poll_interval().await);
+        assert!(
+            waiting.elapsed() >= worker.config.poll_interval,
+            "{running} running jobs and no exit must not cause an early claim"
+        );
+        worker.join_set.spawn(pending());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_claim_waits_the_poll_interval_despite_a_job_exit() {
+    let pool = lazy_pool();
+    pool.close().await;
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(PRE_RUN_JOB, Arc::default()));
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let mut worker = WorkerLoop::new(
+        pool,
+        registry,
+        capacity_config(2, Duration::from_secs(60)),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+    worker.join_set.spawn(sleep(Duration::from_secs(1)));
+
+    let waiting = Instant::now();
+    assert!(matches!(
+        worker.iteration().await,
+        WorkerLoopControl::Continue
+    ));
+    assert!(waiting.elapsed() >= worker.config.poll_interval);
+}
+
 #[tokio::test]
 async fn crashed_job_exit_at_capacity_stops_admission_through_supervised_failure() {
     let (signal, shutdown) = ShutdownSignal::channel();
@@ -256,5 +296,37 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
         assert_eq!(persisted.status, JobStatus::Succeeded);
     }
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn job_exit_releases_the_next_job_of_its_resource_without_poll_delay() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_resource_chain", 8).await;
+    let job_ids = enqueue_refill_jobs(&pool, 4).await;
+    sqlx::query("UPDATE job_queue SET execution_resource_key = 'refill-chain'")
+        .execute(&pool)
+        .await
+        .expect("serialize jobs on one execution resource");
+
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(PRE_RUN_JOB, Arc::default()));
+    let config = capacity_config(4, Duration::from_secs(60));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
+
+    for job_id in job_ids {
+        wait_for_status(&pool, job_id, JobStatus::Succeeded, Duration::from_secs(20)).await;
+    }
+
+    shutdown_tx
+        .send(true)
+        .expect("worker receives the stop request");
+    assert_eq!(
+        timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker exits promptly after shutdown")
+            .expect("worker join succeeds"),
+        RuntimeLoopExit::Shutdown
+    );
     teardown_ephemeral_pool(pool, database).await;
 }

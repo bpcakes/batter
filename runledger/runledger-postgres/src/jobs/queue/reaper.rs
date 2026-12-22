@@ -1,3 +1,4 @@
+use batter_core::RedactedDiagnostic;
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobFailure;
 use serde_json::Value;
@@ -350,7 +351,7 @@ impl ReapExpiredLeaseCleanupOutcome {
             Err(error) => {
                 self.cleanup_errors.push(ReapExpiredLeaseCleanupError {
                     operation,
-                    error: error.to_string(),
+                    error: error.diagnostic_cause().to_string(),
                 });
                 0
             }
@@ -634,4 +635,22 @@ async fn reap_expired_lease_row_tx(
         retry_delay_ms: default_retry_delay_ms,
         next_run_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReapExpiredLeaseCleanupOutcome;
+    use crate::Error;
+
+    #[test]
+    fn a_cleanup_error_carries_the_redacted_cause() {
+        let mut outcome = ReapExpiredLeaseCleanupOutcome::default();
+        outcome.record_workflow_active_claim_cleanup(Err(Error::ConnectionError(
+            "private-host refused".to_owned(),
+        )));
+        assert_eq!(
+            outcome.cleanup_errors[0].error,
+            "runledger.connection_error: Runledger PostgreSQL connection failed"
+        );
+    }
 }

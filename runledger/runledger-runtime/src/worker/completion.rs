@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use batter_core::RedactedDiagnostic;
 use runledger_core::jobs::{
     JobCompletion, JobCompletionDisposition, JobContext, JobDeadLetterInfo, JobFailure,
     JobFailureKind,
@@ -474,11 +475,12 @@ pub(super) fn completion_persist_error_diagnostic(error: &runledger_postgres::Er
         }
     };
 
-    [
-        format!("client_message={client_message:?}"),
-        format!("code={code}"),
-    ]
-    .join("; ")
+    let mut diagnostic = format!("client_message={client_message:?}; code={code}");
+    if let Some(sqlstate) = error.diagnostic_cause().sqlstate {
+        diagnostic.push_str("; sqlstate=");
+        diagnostic.push_str(sqlstate.as_str());
+    }
+    diagnostic
 }
 
 pub(super) fn compute_retry_delay_ms(attempt: i32, job_id: uuid::Uuid) -> i32 {
@@ -616,10 +618,10 @@ fn log_completion_persist_error(
             "job {kind} completion conflicted with workflow cancellation; leaving lease for reaper recovery"
         )
     } else {
-        error!(%error, %job_id, "failed to mark job {kind}");
+        error!(%error, cause = %error.diagnostic_cause(), %job_id, "failed to mark job {kind}");
         return;
     };
-    warn!(%error, %job_id, "{warning}");
+    warn!(%error, cause = %error.diagnostic_cause(), %job_id, "{warning}");
 }
 
 fn log_invalid_continuation(job: &jobs::JobQueueRecord, failure: &JobFailure) {
@@ -645,6 +647,7 @@ fn log_continuation_persist_error(
     if lease_owner_mismatch {
         warn!(
             %error,
+            cause = %error.diagnostic_cause(),
             job_id = %job.id,
             run_number = job.run_number,
             attempt = job.attempt,
@@ -653,6 +656,7 @@ fn log_continuation_persist_error(
     } else {
         error!(
             %error,
+            cause = %error.diagnostic_cause(),
             job_id = %job.id,
             run_number = job.run_number,
             attempt = job.attempt,

@@ -2,6 +2,7 @@ use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use batter_core::RedactedDiagnostic;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use runledger_core::jobs::{JobCompletion, JobContext, JobExecution, JobFailure, JobInvocation};
 use runledger_postgres::QueryErrorKind;
@@ -456,6 +457,7 @@ fn map_handler_join(
 fn log_running_progress_lease_lost(error: &WorkerError, job: &jobs::JobQueueRecord) {
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         job_id = %job.id,
         attempt = job.attempt,
         "aborting job before execution because lease ownership was already lost"
@@ -465,6 +467,7 @@ fn log_running_progress_lease_lost(error: &WorkerError, job: &jobs::JobQueueReco
 fn log_unstarted_claim_released(error: &WorkerError, job: &jobs::JobQueueRecord) {
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         job_id = %job.id,
         attempt = job.attempt,
         "running progress could not be persisted; released unstarted claim back to pending"
@@ -478,7 +481,9 @@ fn log_unstarted_claim_release_not_applicable(
 ) {
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         %release_error,
+        release_cause = %release_error.diagnostic_cause(),
         job_id = %job.id,
         attempt = job.attempt,
         "running progress could not be persisted; unstarted release no longer applies and the job will continue under the current lease owner"
@@ -492,7 +497,9 @@ fn log_unstarted_claim_left_for_reaper(
 ) {
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         %release_error,
+        release_cause = %release_error.diagnostic_cause(),
         job_id = %job.id,
         attempt = job.attempt,
         "running progress could not be persisted; leaving claim for reaper recovery"
@@ -509,12 +516,18 @@ fn log_heartbeat_budget_exceeded(job: &jobs::JobQueueRecord, heartbeat_budget: D
 }
 
 fn log_heartbeat_lost_lease(error: &WorkerError, job: &jobs::JobQueueRecord) {
-    warn!(%error, job_id = %job.id, "job heartbeat lost lease ownership");
+    warn!(
+        %error,
+        cause = %error.diagnostic_cause(),
+        job_id = %job.id,
+        "job heartbeat lost lease ownership"
+    );
 }
 
 fn log_heartbeat_persist_abort(error: &WorkerError, job: &jobs::JobQueueRecord) {
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         job_id = %job.id,
         "aborting job because lease heartbeat could not be persisted"
     );

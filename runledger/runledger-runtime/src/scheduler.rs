@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use batter_core::RedactedDiagnostic;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use cron::Schedule;
 use runledger_postgres::jobs::{self, JobEnqueue};
@@ -78,7 +79,7 @@ async fn materialize_pass(
             wait::until_next_due_fire(pool, config.schedule_poll_interval).await,
         ),
         Err(error) => {
-            warn!(%error, "schedule materialization failed");
+            warn!(%error, cause = %error.diagnostic_cause(), "schedule materialization failed");
             wait::NextPass::After(config.schedule_poll_interval)
         }
     }
@@ -229,6 +230,7 @@ async fn materialize_claimed_schedules_tx(
             Err(error) => {
                 warn!(
                     %error,
+                    cause = %error.diagnostic_cause(),
                     schedule_id=%schedule.id,
                     schedule_name=%schedule.name,
                     "schedule materialization failed; skipping"
