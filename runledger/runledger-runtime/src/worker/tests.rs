@@ -41,7 +41,7 @@ use super::observers::{
     JobObserverLogContext, JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks,
 };
 use super::{
-    process_claimed_job, process_claimed_job_with_observer, run_worker_loop,
+    WorkerLoop, process_claimed_job, process_claimed_job_with_observer, run_worker_loop,
     run_worker_loop_with_observer,
 };
 use crate::RuntimeLoopExit;

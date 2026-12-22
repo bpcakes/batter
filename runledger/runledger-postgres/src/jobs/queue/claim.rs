@@ -71,6 +71,9 @@ pub async fn claim_jobs_for_types(
     .await
 }
 
+/// Claims jobs whose attempt is only spent once `mark_job_running` stores the start.
+/// Use a new `worker_id` for every call: releasing an unstarted claim lets a later claim
+/// reuse its attempt number, and only the owner then tells the two apart.
 pub async fn claim_prestart_jobs(
     pool: &DbPool,
     worker_id: &str,
@@ -88,6 +91,7 @@ pub async fn claim_prestart_jobs(
     .await
 }
 
+/// Like [`claim_prestart_jobs`], for the given job types only.
 pub async fn claim_prestart_jobs_for_types(
     pool: &DbPool,
     worker_id: &str,

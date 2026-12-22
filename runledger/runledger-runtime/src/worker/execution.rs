@@ -273,7 +273,7 @@ impl ClaimedJobExecution {
         error: &WorkerError,
         release_error: runledger_postgres::Error,
     ) {
-        let no_longer_releasable = is_unstarted_claim_release_not_applicable_error(&release_error);
+        let no_longer_releasable = super::overtaken_claim_release_no_longer_applies(&release_error);
         let release_error = WorkerError::ReleaseUnstartedClaim {
             job_id: self.job.id,
             attempt: self.job.attempt,

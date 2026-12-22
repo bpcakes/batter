@@ -204,9 +204,16 @@ impl WorkerLoop {
     }
 
     async fn claim(&self, claim_limit: usize) -> Vec<jobs::JobQueueRecord> {
+        // Releasing an unstarted claim frees its attempt number, so only a new
+        // owner per claim tells a late start from the job's current claim.
+        let owner = format!(
+            "{}/{}",
+            self.config.worker_id,
+            uuid::Uuid::now_v7().simple()
+        );
         match jobs::claim_prestart_jobs_for_types(
             &self.pool,
-            &self.config.worker_id,
+            &owner,
             self.config.lease_ttl_seconds,
             claim_limit as i64,
             &self.claimable_job_types,
@@ -232,7 +239,7 @@ impl WorkerLoop {
                 job.id,
                 job.run_number,
                 job.attempt,
-                &self.config.worker_id,
+                job.worker_id.as_deref().unwrap_or_default(),
             );
             match jobs::release_unstarted_job_claim(
                 &self.pool,

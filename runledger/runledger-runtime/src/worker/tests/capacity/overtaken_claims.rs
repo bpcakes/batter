@@ -160,7 +160,6 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
     );
     let failed = &left_leased[0];
     assert_eq!(failed.attempt, 1);
-    assert_eq!(failed.worker_id.as_deref(), Some("worker-capacity-test"));
     assert!(released.iter().all(|job| job.attempt == 0));
     assert_eq!(
         count_stopped_before_start_requeues(&pool).await,
@@ -177,11 +176,15 @@ async fn assert_release_misses_are_classified_apart_from_failures(
     failed: &JobQueueRecord,
     released: &JobQueueRecord,
 ) {
-    let release = |job: &JobQueueRecord, attempt, worker_id: &'static str| {
+    let owner = failed
+        .worker_id
+        .as_deref()
+        .expect("leased job has an owner");
+    let release = |job: &JobQueueRecord, attempt, worker_id| {
         let identity = JobLeaseIdentity::new(job.id, job.run_number, attempt, worker_id);
         release_unstarted_job_claim(pool, identity, "TEST_CLASSIFICATION", 0)
     };
-    let requeued = release(released, 1, "worker-capacity-test")
+    let requeued = release(released, 1, owner)
         .await
         .expect_err("a requeued attempt no longer holds its lease");
     let reassigned = release(failed, failed.attempt, "worker-other")
@@ -191,7 +194,7 @@ async fn assert_release_misses_are_classified_apart_from_failures(
         .execute(pool)
         .await
         .expect("rearm release failure");
-    let injected = release(failed, failed.attempt, "worker-capacity-test")
+    let injected = release(failed, failed.attempt, owner)
         .await
         .expect_err("the rearmed release fails");
 
