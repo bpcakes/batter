@@ -1,4 +1,5 @@
 use super::*;
+use tracing::instrument::WithSubscriber;
 
 const PERSISTENCE_JOB: JobType<'static> = JobType::new("jobs.test.persistence_failure");
 
@@ -265,6 +266,162 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
     );
 
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn late_start_is_refused_after_the_same_worker_claims_the_job_again() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_late_start", 8).await;
+    register_jobs(&pool, &[PRE_RUN_JOB], 3, 30).await;
+    let job_id = enqueue_job(&pool, &queued_job(PRE_RUN_JOB, &json!({})))
+        .await
+        .expect("enqueue job");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(PRE_RUN_JOB, runs.clone()));
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let worker = WorkerLoop::new(
+        pool.clone(),
+        registry,
+        worker_config("worker-late-start"),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+
+    let late = worker.claim(1).await.pop().expect("first claim");
+    expire_job_lease(&pool, job_id).await;
+    assert_eq!(reap_expired_leases(&pool, 1, 1_000).await.expect("reap"), 1);
+    let current = worker.claim(1).await.pop().expect("second claim");
+    assert_eq!(
+        (late.id, late.run_number, late.attempt),
+        (current.id, current.run_number, current.attempt),
+        "releasing an unstarted claim makes its attempt number available again"
+    );
+
+    process_claimed_job(pool.clone(), worker.registry.clone(), late, 30).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the late start must not run"
+    );
+    let leased = persisted_job(&pool, job_id).await;
+    assert_eq!(leased.status, JobStatus::Leased);
+    assert_eq!(leased.worker_id, current.worker_id);
+    let suffix = leased
+        .worker_id
+        .as_deref()
+        .and_then(|owner| owner.strip_prefix("worker-late-start/"))
+        .expect("the configured ID prefixes the stored owner");
+    assert_eq!(suffix.len(), 32);
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+
+    process_claimed_job(pool.clone(), worker.registry.clone(), current, 30).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        persisted_job(&pool, job_id).await.status,
+        JobStatus::Succeeded
+    );
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn failed_start_of_a_reclaimed_job_is_not_logged_as_left_for_the_reaper() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_reclaimed_release", 8).await;
+    let (job_id, late) =
+        enqueue_and_claim_job(&pool, PERSISTENCE_JOB, 3, json!({}), "worker-late").await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_start() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected start failure'; END $$;
+         CREATE TRIGGER fail_start BEFORE UPDATE OF stage ON job_queue
+         FOR EACH ROW EXECUTE FUNCTION fail_start();",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject start failure");
+    // The only connection reassigns the lease when the failed start returns it,
+    // so the claim release always runs after the reassignment.
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_release(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("UPDATE job_queue SET worker_id = 'worker-current'")
+                    .execute(connection)
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect_lazy(database.url())
+        .expect("construct worker pool");
+
+    let logs = crate::test_logs::LogBuffer::default();
+    process_claimed_job(worker_pool.clone(), Arc::new(JobRegistry::new()), late, 30)
+        .with_subscriber(logs.dispatch(tracing::Level::WARN))
+        .await;
+
+    let logs = logs.text();
+    assert!(
+        logs.contains("unstarted release no longer applies"),
+        "{logs}"
+    );
+    assert!(!logs.contains("reaper recovery"), "{logs}");
+    assert!(
+        !logs.contains("will continue under the current lease owner"),
+        "{logs}"
+    );
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::Leased);
+    assert_eq!(persisted.worker_id.as_deref(), Some("worker-current"));
+
+    worker_pool.close().await;
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn claim_failure_logs_the_generated_per_claim_owner() {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+        .expect("construct lazy pool");
+    pool.close().await;
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(
+        PRE_RUN_JOB,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let worker = WorkerLoop::new(
+        pool,
+        registry,
+        worker_config("worker-claim-failure"),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+
+    let logs = crate::test_logs::LogBuffer::default();
+    let claimed = worker
+        .claim(1)
+        .with_subscriber(logs.dispatch(tracing::Level::WARN))
+        .await;
+
+    assert!(claimed.is_empty());
+    let logs = logs.text();
+    assert!(logs.contains("worker claim failed"), "{logs}");
+    let after_prefix = logs
+        .split_once("worker-claim-failure/")
+        .map(|(_, rest)| rest)
+        .expect("claim failure log must include the generated per-claim owner");
+    let suffix: String = after_prefix.chars().take(32).collect();
+    assert_eq!(suffix.len(), 32, "{logs}");
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{logs}"
+    );
 }
 
 #[tokio::test]

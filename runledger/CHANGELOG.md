@@ -3,6 +3,23 @@
 Native `runledger-*` packages in this workspace track `0.13.0` alongside the
 Batter workspace ([IMPORT.md](IMPORT.md)).
 
+**Breaking:** The worker now stores a fresh lease owner for every claim call:
+`<worker_id>/<32 hex digits>`, where `<worker_id>` is `JobsConfig::worker_id` (no API
+signature or schema migration changes). A late start or late unstarted-claim release
+that arrives after its claim was released and the job was claimed again can no longer
+run the handler, release the newer claim, or settle the job. The value, 33 characters
+longer than the configured ID, appears in `JobContext::worker_id`, observer events,
+worker and reaper logs/spans, `job_events` payloads, and the `worker_id` columns of
+`job_queue`, `job_attempts`, and `job_execution_resource_claims`. Code or SQL that
+attributes leases to a configured worker must strip a trailing `/<32 hex digits>`
+suffix (for example, `rsplit_once('/')` with a 32-lowercase-hex check in Rust, or
+`regexp_replace(worker_id, '/[0-9a-f]{32}$', '')` in PostgreSQL) rather than comparing
+with the configured ID or using an unescaped SQL `LIKE` prefix; lease fences should
+continue comparing the full stored owner. Do not use the raw per-claim `worker_id` as
+a bounded metric label or indexed telemetry tag. Code that calls `claim_prestart_jobs`
+or `claim_prestart_jobs_for_types` itself should pass a fresh `worker_id` for every
+call.
+
 **Breaking:** Workflow mutations take an explicit `WorkflowRunMutationScope`
 instead of `organization_id: Option<Uuid>`, where `None` matched runs of every
 organization. This changes `cancel_workflow_run_tx`,
