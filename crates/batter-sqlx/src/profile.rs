@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 pub(crate) mod validation;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Row};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use validation::{
-    PlanAction, PlanCache, ProfileSql, RESET_COMMIT_DISCARD, RESET_COMMIT_KEEP,
+    COUNT_STATEMENTS, PlanAction, PlanCache, ProfileSql, RESET_COMMIT_DISCARD, RESET_COMMIT_KEEP,
     StatementPersistence, is_insufficient_privilege,
 };
 
@@ -154,6 +154,7 @@ pub struct PgSessionProfile {
     search_path: String,
     timeouts: PgSessionTimeouts,
     settings: BTreeMap<String, String>,
+    keeps_prepared_statements: bool,
     sql: Arc<OnceLock<ProfileSql>>,
 }
 
@@ -249,6 +250,7 @@ impl PgSessionProfile {
             search_path,
             timeouts,
             settings,
+            keeps_prepared_statements: false,
             sql: Arc::new(OnceLock::new()),
         })
     }
@@ -306,6 +308,15 @@ impl PgSessionProfile {
         Ok(self)
     }
 
+    /// Keep SQLx's prepared statements when [`crate::PgProfiledPool`] takes a connection back, so a
+    /// repeated query costs one round trip instead of two. Needs a server that also keeps routine plans;
+    /// others still clear them. Read "Prepared statements kept between checkouts" in the crate README first.
+    #[must_use]
+    pub const fn with_kept_prepared_statements(mut self) -> Self {
+        self.keeps_prepared_statements = true;
+        self
+    }
+
     pub(crate) fn sql(&self) -> &ProfileSql {
         self.sql.get_or_init(|| {
             ProfileSql::build(
@@ -344,6 +355,66 @@ impl PgSessionProfile {
         )
         .await
         .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    pub(crate) async fn reset_for_reuse(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        if self.keeps_prepared_statements {
+            match self.reset_keeping_statements(connection).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) if is_insufficient_privilege(&error) => {}
+                Err(error) => {
+                    return Err(sqlx::Error::Configuration(Box::new(
+                        crate::SqlxFailure::from(error),
+                    )));
+                }
+            }
+        }
+        self.reset_and_apply(connection).await
+    }
+
+    // Returns false when the statements must be cleared after all: on a server
+    // that must also discard plans, and when the server's statements are not
+    // exactly those SQLx has cached. SQL PREPARE leaves one that SQLx does not
+    // know; DEALLOCATE or DISCARD ALL removes ones it would still execute.
+    async fn reset_keeping_statements(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        let sql = self.sql();
+        if PlanCache::KeepIfSafe.resolve(connection.server_version_num()) == PlanAction::Discard {
+            return Ok(false);
+        }
+        let (server_keeps_plans, counts) = if let Some(batch) = &sql.reset_apply_verify_sql {
+            let batch = format!("{}; {COUNT_STATEMENTS}", batch.keep_prepared);
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
+                .fetch_all(&mut *connection)
+                .await?;
+            let Ok([observed, counts]) = <[_; 2]>::try_from(rows) else {
+                return Err(sqlx::Error::RowNotFound);
+            };
+            (self.check_row(&observed)?.server_keeps_plans, counts)
+        } else if let Some(reset_role) = &sql.reset_role_sql {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(Arc::clone(&reset_role.keep_prepared)))
+                .execute(&mut *connection)
+                .await?;
+            let server_keeps_plans = self
+                .apply_and_verify_parameterized(connection, StatementPersistence::Ephemeral)
+                .await?;
+            let counts = sqlx::raw_sql(COUNT_STATEMENTS)
+                .fetch_one(&mut *connection)
+                .await?;
+            (server_keeps_plans, counts)
+        } else {
+            return Ok(false);
+        };
+        let cached = i64::try_from(connection.cached_statements_size()).unwrap_or(i64::MAX);
+        Ok(server_keeps_plans
+            && counts.try_get::<i64, _>("from_sql")? == 0
+            && counts.try_get::<i64, _>("from_driver")? == cached)
     }
 
     pub(crate) async fn reset_and_apply_discarding(

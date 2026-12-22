@@ -348,3 +348,17 @@ fn plans_are_kept_only_where_postgresql_follows_role_changes() {
         );
     }
 }
+
+#[test]
+fn kept_statements_skip_only_deallocate() {
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP
+            .matches("DEALLOCATE ALL; ")
+            .count(),
+        1
+    );
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP.replace("DEALLOCATE ALL; ", ""),
+        validation::RESET_STATEMENTS_KEEP_PREPARED
+    );
+}

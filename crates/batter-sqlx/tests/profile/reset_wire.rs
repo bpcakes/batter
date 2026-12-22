@@ -1,7 +1,7 @@
-use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
+use batter_sqlx::{PgSessionProfile, PgSessionTimeouts, low_level};
 use sqlx::{
     Connection, PgConnection,
-    postgres::{PgConnectOptions, PgSslMode},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -91,8 +91,14 @@ fn bin_array(element: u32, items: &[Option<Vec<u8>>]) -> Vec<u8> {
     body
 }
 
-fn observation_row_text(out: &mut Vec<u8>, observed_num: &str, observed_version: &str) {
+fn observation_row_text(
+    out: &mut Vec<u8>,
+    extra_setting: Option<&str>,
+    observed_num: &str,
+    observed_version: &str,
+) {
     let text = |s: &str| Some(s.as_bytes().to_vec());
+    let extra = extra_setting.map_or_else(String::new, |value| format!(",{value}"));
     data_row(
         out,
         &[
@@ -102,7 +108,7 @@ fn observation_row_text(out: &mut Vec<u8>, observed_num: &str, observed_version:
             text(SEARCH_PATH),
             text("{t}"),
             text("{0,0,0,0}"),
-            text("{\"read committed\",off,off,on}"),
+            text(&format!("{{\"read committed\",off,off,on{extra}}}")),
             None,
             text("read committed"),
             text("off"),
@@ -143,13 +149,36 @@ fn observation_row_binary(
     );
 }
 
-async fn run_mock_reset(
+// The one statement a connection has prepared when it is first released.
+fn statement_counts(out: &mut Vec<u8>) {
+    let mut body = 2_i16.to_be_bytes().to_vec();
+    for name in ["from_sql", "from_driver"] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0_u32.to_be_bytes());
+        body.extend_from_slice(&0_i16.to_be_bytes());
+        body.extend_from_slice(&INT8.to_be_bytes());
+        body.extend_from_slice(&8_i16.to_be_bytes());
+        body.extend_from_slice(&(-1_i32).to_be_bytes());
+        body.extend_from_slice(&0_i16.to_be_bytes());
+    }
+    frame(out, b'T', &body);
+    data_row(out, &[Some(b"0".to_vec()), Some(b"1".to_vec())]);
+    frame(out, b'C', b"SELECT 1\0");
+}
+
+type MockServer = (
+    PgConnectOptions,
+    Arc<Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+);
+
+async fn mock_server(
     startup_version: &'static str,
     observed_num: &'static str,
     observed_version: &'static str,
-    profile: PgSessionProfile,
     extra_setting: Option<&'static str>,
-) -> Vec<String> {
+) -> MockServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let queries = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -181,12 +210,22 @@ async fn run_mock_reset(
                     let sql = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
                         .into_owned();
                     let is_obs = sql.contains("session_user::pg_catalog.text AS login");
+                    let counts = sql.contains("pg_prepared_statements");
                     recorded.lock().unwrap().push(sql);
                     if is_obs {
                         row_description(&mut out, 0);
-                        observation_row_text(&mut out, observed_num, observed_version);
+                        observation_row_text(
+                            &mut out,
+                            extra_setting,
+                            observed_num,
+                            observed_version,
+                        );
                         frame(&mut out, b'C', b"SELECT 1\0");
-                    } else {
+                    }
+                    if counts {
+                        statement_counts(&mut out);
+                    }
+                    if !is_obs && !counts {
                         frame(&mut out, b'C', b"OK\0");
                     }
                     frame(&mut out, b'Z', b"I");
@@ -234,6 +273,23 @@ async fn run_mock_reset(
         .username(LOGIN)
         .database("db")
         .ssl_mode(PgSslMode::Disable);
+    (options, queries, server)
+}
+
+async fn run_mock_reset(
+    startup_version: &'static str,
+    observed_num: &'static str,
+    observed_version: &'static str,
+    profile: PgSessionProfile,
+    extra_setting: Option<&'static str>,
+) -> Vec<String> {
+    let (options, queries, server) = mock_server(
+        startup_version,
+        observed_num,
+        observed_version,
+        extra_setting,
+    )
+    .await;
     let mut connection = PgConnection::connect_with(&options).await.unwrap();
     profile.reset_and_apply(&mut connection).await.unwrap();
     connection.close().await.unwrap();
@@ -276,6 +332,60 @@ async fn reset_and_apply_discards_plans_when_observed_server_version_is_ineligib
                 followup_discard,
                 "{label} ({startup} -> {observed_num}/{observed_ver}): {queries:?}"
             );
+        }
+    }
+}
+
+// Fails when a release trusts the startup version alone: a kept statement
+// holds a plan, which an ineligible server would go on using.
+#[tokio::test]
+async fn a_release_keeps_statements_only_when_the_observed_server_version_is_eligible() {
+    let inline = PgSessionProfile::new(
+        LOGIN,
+        ROLE,
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .unwrap()
+    .with_kept_prepared_statements();
+    let parameterized = inline.clone().with_setting("app.tenant", "alpha").unwrap();
+
+    for (startup, observed_num, observed_ver, kept) in [
+        ("18.7", "180007", "18.7 (Homebrew)", true),
+        ("20.0", "200000", "20.0", true),
+        ("18.0.6", "180000", "18.0.6", false),
+        ("18.7", "180005", "18.5", false),
+        ("20devel", "200000", "20devel", false),
+        ("18.5", "180005", "18.5", false),
+        ("19.0", "190000", "19.0", false),
+    ] {
+        for (profile, extra, label) in [
+            (inline.clone(), None, "inline"),
+            (parameterized.clone(), Some("alpha"), "parameterized"),
+        ] {
+            let (options, queries, server) =
+                mock_server(startup, observed_num, observed_ver, extra).await;
+            let database = low_level::connect_profiled_pool_lazy(
+                options,
+                profile,
+                PgPoolOptions::new().max_connections(1),
+            )
+            .unwrap();
+            let opened = database.pool().acquire().await.unwrap();
+            queries.lock().unwrap().clear();
+            drop(opened);
+            // The only connection can be taken again once its reset has run.
+            drop(database.pool().acquire().await.unwrap().detach());
+            server.await.unwrap();
+            let sent = queries.lock().unwrap().join("; ");
+            assert!(sent.contains("RESET ALL"), "{label} {startup}: {sent}");
+            for clearing in ["DEALLOCATE ALL", "DISCARD PLANS"] {
+                assert_eq!(
+                    !sent.contains(clearing),
+                    kept,
+                    "{label} ({startup} -> {observed_num}/{observed_ver}) {clearing}: {sent}"
+                );
+            }
         }
     }
 }

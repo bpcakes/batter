@@ -4,11 +4,11 @@ use sqlx::{Either, PgConnection, Row, postgres::PgRow};
 use std::{collections::BTreeMap, pin::pin, sync::Arc};
 
 // Pure-ASCII single-round-trip reset in exact PostgreSQL DiscardAll() order,
-// optionally omitting DISCARD PLANS. Ending the first explicit transaction
+// optionally omitting DISCARD PLANS, or that and DEALLOCATE ALL. Ending the first explicit transaction
 // right after RESET ALL clears inherited dirty default_transaction_* and active
 // transaction_timeout timers before any snapshot-taking statement runs.
 macro_rules! reset_statements {
-    ($plans:literal) => {
+    ($statements:literal, $plans:literal) => {
         concat!(
             "ROLLBACK; ",
             "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
@@ -19,7 +19,7 @@ macro_rules! reset_statements {
             "COMMIT; ",
             "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
             "SET LOCAL transaction_timeout = 0; ",
-            "DEALLOCATE ALL; ",
+            $statements,
             "UNLISTEN *; ",
             "WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) ",
             "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c ",
@@ -31,11 +31,22 @@ macro_rules! reset_statements {
     };
 }
 
-pub(crate) const RESET_STATEMENTS_DISCARD: &str = reset_statements!("DISCARD PLANS; ");
-pub(crate) const RESET_STATEMENTS_KEEP: &str = reset_statements!("");
-pub(crate) const RESET_COMMIT_DISCARD: &str =
-    concat!(reset_statements!("DISCARD PLANS; "), "; COMMIT");
-pub(crate) const RESET_COMMIT_KEEP: &str = concat!(reset_statements!(""), "; COMMIT");
+pub(crate) const RESET_STATEMENTS_DISCARD: &str =
+    reset_statements!("DEALLOCATE ALL; ", "DISCARD PLANS; ");
+pub(crate) const RESET_STATEMENTS_KEEP: &str = reset_statements!("DEALLOCATE ALL; ", "");
+// A prepared statement holds a plan, so this needs the servers that keep plans.
+pub(crate) const RESET_STATEMENTS_KEEP_PREPARED: &str = reset_statements!("", "");
+pub(crate) const RESET_COMMIT_DISCARD: &str = concat!(
+    reset_statements!("DEALLOCATE ALL; ", "DISCARD PLANS; "),
+    "; COMMIT"
+);
+pub(crate) const RESET_COMMIT_KEEP: &str =
+    concat!(reset_statements!("DEALLOCATE ALL; ", ""), "; COMMIT");
+
+pub(crate) const COUNT_STATEMENTS: &str = "\
+SELECT pg_catalog.count(*) FILTER (WHERE s.from_sql) AS from_sql, \
+pg_catalog.count(*) FILTER (WHERE NOT s.from_sql) AS from_driver \
+FROM pg_catalog.pg_prepared_statements AS s";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PlanCache {
@@ -104,6 +115,7 @@ const POLICY_DEFAULTS: [(&str, &str); 4] = [
 pub(crate) struct ResetSql {
     pub(crate) discard: Arc<str>,
     pub(crate) keep: Arc<str>,
+    pub(crate) keep_prepared: Arc<str>,
 }
 
 impl ResetSql {
@@ -111,6 +123,7 @@ impl ResetSql {
         Self {
             discard: format!("{RESET_STATEMENTS_DISCARD}{suffix}").into(),
             keep: format!("{RESET_STATEMENTS_KEEP}{suffix}").into(),
+            keep_prepared: format!("{RESET_STATEMENTS_KEEP_PREPARED}{suffix}").into(),
         }
     }
 
