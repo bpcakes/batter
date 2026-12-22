@@ -345,10 +345,11 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
     let subject = key(97);
     let normal = PostgresLimiter::new(tested_pool.clone(), fixture.limiter_schema())
         .with_config(test_config());
-    normal
+    let seeded = normal
         .check(&Check::new(subject.bind(&policy)))
         .await
         .expect("seed row");
+    assert!(seeded.permits_request());
     let backend = support::backend_pid(&tested_pool).await;
     let logical = lock_key(&blockers, &Check::new(subject.bind(&policy))).await;
     let row = lock_counter(&blockers, &policy, subject).await;

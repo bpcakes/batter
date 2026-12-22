@@ -5,6 +5,7 @@ use crate::jobs::admin::cancel_job_with_scope_tx;
 use crate::jobs::types::JobCancellationScope;
 use crate::jobs::workflow_types::{
     CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, WorkflowRunDbRecord,
+    WorkflowRunMutationScope,
 };
 use crate::{DbTx, Error, Result};
 
@@ -30,14 +31,17 @@ struct CancellationMetadata<'a> {
 struct WorkflowCancellationSweep<'a> {
     run_lock: WorkflowRunRowLock,
     workflow_run: WorkflowRunDbRecord,
-    scope_organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
     metadata: CancellationMetadata<'a>,
 }
 
+/// Cancels one nonterminal run inside `scope` with its unfinished steps and jobs, returning a
+/// terminal run unchanged. A run outside `scope` reports `workflow.run_not_found`. Call it before
+/// any other lock on the run in this transaction, or it can deadlock with a completing job.
 pub async fn cancel_workflow_run_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
     reason: Option<&str>,
     last_error_code: Option<&str>,
     last_error_message: Option<&str>,
@@ -47,15 +51,14 @@ pub async fn cancel_workflow_run_tx(
         last_error_code,
         last_error_message,
     };
-    let lock_phase =
-        acquire_cancel_workflow_lock_phase_tx(tx, workflow_run_id, organization_id).await?;
+    let lock_phase = acquire_cancel_workflow_lock_phase_tx(tx, workflow_run_id, scope).await?;
 
-    cancel_workflow_run_after_lock_phase_tx(lock_phase, organization_id, metadata).await
+    cancel_workflow_run_after_lock_phase_tx(lock_phase, scope, metadata).await
 }
 
 async fn cancel_workflow_run_after_lock_phase_tx(
     lock_phase: CancelWorkflowLockPhase<'_, '_>,
-    organization_id: Option<Uuid>,
+    scope: WorkflowRunMutationScope,
     metadata: CancellationMetadata<'_>,
 ) -> Result<WorkflowRunDbRecord> {
     let (mut read_committed_tx, locked_steps, run_lock, workflow_run) = lock_phase.into_parts();
@@ -87,8 +90,7 @@ async fn cancel_workflow_run_after_lock_phase_tx(
     .map_err(|error| Error::from_query_sqlx_with_context("mark workflow run canceled", error))?;
     notify_workflow_run_terminal_tx(tx, workflow_run.id, WorkflowRunStatus::Canceled).await?;
 
-    let mut sweep =
-        WorkflowCancellationSweep::new(run_lock, workflow_run, organization_id, metadata);
+    let mut sweep = WorkflowCancellationSweep::new(run_lock, workflow_run, scope, metadata);
     sweep.sweep_tx(tx, locked_steps).await?;
 
     recompute_workflow_run_status_tx(tx, &sweep.run_lock).await?;
@@ -108,13 +110,13 @@ impl<'a> WorkflowCancellationSweep<'a> {
     fn new(
         run_lock: WorkflowRunRowLock,
         workflow_run: WorkflowRunDbRecord,
-        scope_organization_id: Option<Uuid>,
+        scope: WorkflowRunMutationScope,
         metadata: CancellationMetadata<'a>,
     ) -> Self {
         Self {
             run_lock,
             workflow_run,
-            scope_organization_id,
+            scope,
             metadata,
         }
     }
@@ -169,6 +171,7 @@ impl<'a> WorkflowCancellationSweep<'a> {
         &self,
         tx: &mut DbTx<'_>,
     ) -> Result<Vec<LockedWorkflowStepState>> {
+        let (admin, organization_id) = self.scope.visibility_predicate();
         let rows = sqlx::query!(
             "SELECT
             ws.id,
@@ -180,7 +183,7 @@ impl<'a> WorkflowCancellationSweep<'a> {
          FROM workflow_steps ws
          JOIN workflow_runs wr ON wr.id = ws.workflow_run_id
          WHERE ws.workflow_run_id = $1
-           AND ($2::uuid IS NULL OR wr.organization_id = $2)
+           AND ($2::bool OR wr.organization_id IS NOT DISTINCT FROM $3::uuid)
            AND ws.status IN (
                'BLOCKED'::workflow_step_status,
                'ENQUEUED'::workflow_step_status,
@@ -190,7 +193,8 @@ impl<'a> WorkflowCancellationSweep<'a> {
          ORDER BY ws.id ASC
          FOR UPDATE OF ws",
             self.workflow_run.id,
-            self.scope_organization_id,
+            admin,
+            organization_id,
         )
         .fetch_all(&mut **tx)
         .await
@@ -247,7 +251,7 @@ impl<'a> WorkflowCancellationSweep<'a> {
                     tx,
                     &CompleteExternalWorkflowStepInput {
                         workflow_run_id: self.workflow_run.id,
-                        organization_id: self.workflow_run.organization_id,
+                        scope: self.scope,
                         step_key: step.step_key.as_borrowed(),
                         outcome: ExternalWorkflowStepTerminalOutcome::Canceled,
                         status_reason: self.metadata.reason,

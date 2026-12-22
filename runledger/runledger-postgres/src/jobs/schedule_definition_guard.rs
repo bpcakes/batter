@@ -135,15 +135,18 @@ pub(in crate::jobs) async fn reject_unavailable_definition_for_active_schedule_t
     tx: &mut DbTx<'_>,
     job_type: &str,
 ) -> Result<()> {
-    if enabled_job_definition_exists_tx(tx, job_type).await? {
+    if existing_job_definition_is_enabled_tx(tx, job_type).await? {
         return Ok(());
     }
 
     Err(active_schedule_definition_unavailable_error(job_type))
 }
 
-async fn enabled_job_definition_exists_tx(tx: &mut DbTx<'_>, job_type: &str) -> Result<bool> {
-    let is_enabled = sqlx::query_scalar::<_, bool>(
+pub(in crate::jobs) async fn existing_job_definition_is_enabled_tx(
+    tx: &mut DbTx<'_>,
+    job_type: &str,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
         "SELECT is_enabled
          FROM job_definitions
          WHERE job_type = $1",
@@ -156,9 +159,8 @@ async fn enabled_job_definition_exists_tx(tx: &mut DbTx<'_>, job_type: &str) -> 
             "check job definition before active schedule write",
             error,
         )
-    })?;
-
-    Ok(is_enabled == Some(true))
+    })?
+    .ok_or_else(|| active_schedule_definition_unavailable_error(job_type))
 }
 
 pub(in crate::jobs) async fn find_active_schedule_for_job_type_tx(

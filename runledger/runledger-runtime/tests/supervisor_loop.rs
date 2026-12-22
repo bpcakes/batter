@@ -2,9 +2,7 @@ use crate::counting::CountingHandler;
 
 use crate::supervisor_fixture::{assert_processed_once, supervisor_config};
 
-#[path = "support/jobs.rs"]
-mod test_jobs;
-use test_jobs::{queued_job, register_jobs};
+use crate::test_jobs::{queued_job, register_jobs};
 
 use std::sync::Arc;
 use std::time::Duration;

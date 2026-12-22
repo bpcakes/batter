@@ -28,6 +28,8 @@ pub struct ObservedJob {
     pub run_number: i32,
     pub attempt: i32,
     pub max_attempts: i32,
+    /// Per-claim lease owner (`<worker_id>/<32 lowercase hex digits>` for runtime workers).
+    /// Strip the claim suffix before using this value as a bounded metric label or indexed tag.
     pub worker_id: String,
 }
 

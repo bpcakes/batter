@@ -8,10 +8,11 @@ use runledger_postgres::DbTx;
 use runledger_postgres::jobs::test_support::workflow_run_release_lock_key;
 use runledger_postgres::jobs::{
     JobContinuationUpdate, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
-    JobLeaseIdentity, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
-    cancel_workflow_run_tx, claim_jobs_for_types, complete_external_workflow_step_tx,
-    complete_job_continuation_with_outcome, complete_job_failure_with_outcome_for_lease,
-    complete_job_success, enqueue_workflow_run, get_job_by_id, list_workflow_steps,
+    JobLeaseIdentity, JobQueueRecord, WorkflowRunDbRecord, WorkflowRunMutationScope,
+    WorkflowStepDbRecord, cancel_workflow_run_tx, claim_jobs_for_types,
+    complete_external_workflow_step_tx, complete_job_continuation_with_outcome,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_workflow_run,
+    get_job_by_id, list_workflow_steps,
 };
 use serde_json::json;
 use sqlx::types::Uuid;
@@ -155,9 +156,16 @@ async fn cancel_workflow_run_rejects_non_read_committed_transaction() {
     let run = case.enqueue(&pool, [case.root()]).await;
 
     let mut tx = repeatable_read(&pool).await;
-    let error = cancel_workflow_run_tx(&mut tx, run.id, None, Some("test.cancel"), None, None)
-        .await
-        .expect_err("cancel should reject non-read-committed isolation");
+    let error = cancel_workflow_run_tx(
+        &mut tx,
+        run.id,
+        WorkflowRunMutationScope::Global,
+        Some("test.cancel"),
+        None,
+        None,
+    )
+    .await
+    .expect_err("cancel should reject non-read-committed isolation");
     assert_eq!(
         query_error_code(&error),
         Some("workflow.cancel_unsupported_isolation")
@@ -509,9 +517,16 @@ async fn cancel_workflow_run_does_not_release_blocked_on_terminal_dependents() {
         .await;
 
     let mut tx = pool.begin().await.expect("begin cancel tx");
-    cancel_workflow_run_tx(&mut tx, run.id, None, Some("test.cancel"), None, None)
-        .await
-        .expect("cancel workflow run");
+    cancel_workflow_run_tx(
+        &mut tx,
+        run.id,
+        WorkflowRunMutationScope::Global,
+        Some("test.cancel"),
+        None,
+        None,
+    )
+    .await
+    .expect("cancel workflow run");
     tx.commit().await.expect("commit cancel tx");
 
     let job_count = sqlx::query_scalar!(

@@ -281,7 +281,7 @@ impl<'a> SupervisorBuilder<'a> {
     }
 
     /// Disables worker job claiming, execution, and durable intent promotion
-    /// for this supervisor.
+    /// for this supervisor. Its reaper still needs every handler to run `on_dead_letter`.
     #[must_use = "builder methods return an updated builder value"]
     pub fn disable_worker(mut self) -> Self {
         self.worker_enabled = false;
@@ -311,6 +311,9 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
+    /// Disables expired-lease recovery here. Keep a reaper in some supervisor that registers these
+    /// job types: any other one waits 10 minutes before it dead-letters their final attempts, and
+    /// cannot run `on_dead_letter`.
     #[must_use = "builder methods return an updated builder value"]
     pub fn disable_reaper(mut self) -> Self {
         self.reaper_enabled = false;

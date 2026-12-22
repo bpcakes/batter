@@ -4,6 +4,7 @@ use sqlx::types::Uuid;
 
 use super::super::errors::validate_page_limit;
 use super::super::rows::JobEnqueueIntentOutcomeRow;
+use super::super::stored_json::validate_json;
 use super::super::transaction_isolation::{
     ReadCommittedExecutor, ReadCommittedTx, begin_owned_read_committed_tx,
     ensure_read_committed_executor, finish_owned_transaction,
@@ -447,6 +448,7 @@ fn prepare_intent<'a>(intent: &'a JobEnqueueIntent<'_>) -> Result<PreparedIntent
     if enqueue.timeout_seconds.is_some_and(|value| value <= 0) {
         return Err(invalid_intent_timeout_error());
     }
+    validate_json(enqueue.payload)?;
     let execution_resource_key = intent.execution_resource_key();
     let keyed = PreparedKeyedEnqueue::new(enqueue, idempotency_key, execution_resource_key)?;
     Ok(PreparedIntent {

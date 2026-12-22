@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 
 use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, AppendWorkflowStepsOutcome, WorkflowRunDbRecord,
-    append_workflow_steps, append_workflow_steps_tx, complete_external_workflow_step,
+    WorkflowRunMutationScope, append_workflow_steps, append_workflow_steps_tx,
+    complete_external_workflow_step,
 };
 
 static MUTATION_METADATA: LazyLock<Value> = LazyLock::new(|| json!({}));
@@ -26,7 +27,7 @@ fn append_input<'a>(
 ) -> AppendWorkflowStepsInput<'a> {
     AppendWorkflowStepsInput {
         workflow_run_id: run.id,
-        organization_id: run.organization_id,
+        scope: WorkflowRunMutationScope::exact(run.organization_id),
         mutation_key: key,
         mutation_metadata: &MUTATION_METADATA,
         append_window_step_key: StepKey::new("gate"),

@@ -245,6 +245,8 @@ pub async fn complete_job_failure_with_outcome_for_lease(
     identity: JobLeaseIdentity<'_>,
     failure: &JobFailureUpdate<'_>,
 ) -> Result<JobFailureCompletionOutcome> {
+    // PostgreSQL text cannot hold U+0000, and losing the message must not lose the failure.
+    let message = failure.message.replace('\0', "\u{fffd}");
     let mut tx = pool
         .begin()
         .await
@@ -257,7 +259,7 @@ pub async fn complete_job_failure_with_outcome_for_lease(
     let (kind, retry) = failure.kind.classify();
     let transition = HandlerFailureTransition::new(
         identity,
-        FailureDetails::new(kind.as_db_value(), failure.code, failure.message),
+        FailureDetails::new(kind.as_db_value(), failure.code, &message),
         DeadLetterSnapshot::new(
             &lookup.job_type,
             lookup.organization_id,
@@ -304,7 +306,7 @@ pub async fn complete_job_failure_with_outcome_for_lease(
         max_attempts: lookup.max_attempts,
         failure_kind: kind,
         failure_code: failure.code.to_owned(),
-        failure_message: failure.message.to_owned(),
+        failure_message: message,
         checkpoint: lookup.checkpoint_snapshot,
         disposition,
     })

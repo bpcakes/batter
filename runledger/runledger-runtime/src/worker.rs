@@ -3,9 +3,11 @@ use std::sync::Arc;
 
 use crate::join_error::log_join_error;
 use crate::settlement::TaskSet;
+use batter_core::RedactedDiagnostic;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 mod completion;
@@ -13,12 +15,10 @@ mod dead_letter;
 mod execution;
 mod execution_services;
 mod invocation;
+mod lease_clock;
 mod observers;
 
-use self::execution::{
-    ClaimedJobExecution, is_lease_owner_mismatch_error,
-    is_unstarted_claim_release_not_applicable_error,
-};
+use self::execution::{ClaimedJobExecution, unstarted_claim_release_no_longer_applies};
 use self::observers::TerminalObserverTasks;
 use crate::RuntimeLoopExit;
 use crate::WorkerError;
@@ -177,10 +177,21 @@ impl WorkerLoop {
         }
 
         let claim_limit = min(available, self.config.claim_batch_size as usize);
-        let claimed = self.claim(claim_limit).await;
+        let Some((claimed, claim_started_at, claim_finished_at)) = self.claim(claim_limit).await
+        else {
+            // Job exits must not turn a refusing database into a retry burst.
+            if self.wait_for_shutdown_or_poll_interval().await {
+                return WorkerLoopControl::Drain;
+            }
+            return WorkerLoopControl::Continue;
+        };
 
         if claimed.is_empty() {
-            self.wait_for_shutdown_or_poll_interval().await;
+            // A finished job can make another claimable: its execution resource,
+            // its continuation, or a workflow successor.
+            if self.wait_for_shutdown_job_exit_or_poll_interval().await {
+                return WorkerLoopControl::Drain;
+            }
             return WorkerLoopControl::Continue;
         }
 
@@ -189,38 +200,47 @@ impl WorkerLoop {
             return WorkerLoopControl::Drain;
         }
 
-        let claimed_len = claimed.len();
-        self.spawn_claimed_jobs(claimed);
+        self.spawn_claimed_jobs(claimed, claim_started_at, claim_finished_at);
 
-        if claimed_len == claim_limit {
-            return WorkerLoopControl::Continue;
-        }
-
-        if self.wait_for_shutdown_or_poll_interval().await {
-            return WorkerLoopControl::Drain;
-        }
-
+        // Claim again even after a short batch: a burst for one resource key can
+        // hide other keys until that key is claimed.
         WorkerLoopControl::Continue
     }
 
-    async fn claim(&self, claim_limit: usize) -> Vec<jobs::JobQueueRecord> {
+    async fn claim(
+        &self,
+        claim_limit: usize,
+    ) -> Option<(Vec<jobs::JobQueueRecord>, Instant, Instant)> {
+        // Releasing an unstarted claim frees its attempt number, so only a new
+        // owner per claim tells a late start from the job's current claim.
+        let owner = format!(
+            "{}/{}",
+            self.config.worker_id,
+            uuid::Uuid::now_v7().simple()
+        );
+        let claim_started_at = Instant::now();
         match jobs::claim_prestart_jobs_for_types(
             &self.pool,
-            &self.config.worker_id,
+            &owner,
             self.config.lease_ttl_seconds,
             claim_limit as i64,
             &self.claimable_job_types,
         )
         .await
         {
-            Ok(claimed) => claimed,
+            Ok(claimed) => Some((claimed, claim_started_at, Instant::now())),
             Err(error) => {
                 let error = WorkerError::ClaimJobs {
-                    worker_id: self.config.worker_id.clone(),
+                    worker_id: owner.clone(),
                     source: error,
                 };
-                warn!(%error, "worker claim failed");
-                Vec::new()
+                warn!(
+                    %error,
+                    cause = %error.diagnostic_cause(),
+                    worker_id = %owner,
+                    "worker claim failed"
+                );
+                None
             }
         }
     }
@@ -232,7 +252,7 @@ impl WorkerLoop {
                 job.id,
                 job.run_number,
                 job.attempt,
-                &self.config.worker_id,
+                job.worker_id.as_deref().unwrap_or_default(),
             );
             match jobs::release_unstarted_job_claim(
                 &self.pool,
@@ -258,7 +278,12 @@ impl WorkerLoop {
             .saturating_sub(self.join_set.len())
     }
 
-    fn spawn_claimed_jobs(&mut self, claimed: Vec<jobs::JobQueueRecord>) {
+    fn spawn_claimed_jobs(
+        &mut self,
+        claimed: Vec<jobs::JobQueueRecord>,
+        claim_started_at: Instant,
+        claim_finished_at: Instant,
+    ) {
         debug_assert!(claimed.len() <= self.available_capacity());
         for job in claimed {
             let pool_clone = self.pool.clone();
@@ -267,11 +292,13 @@ impl WorkerLoop {
             let observers = self.observers.clone();
             let terminal_observer_tasks = self.terminal_observer_tasks.clone();
             self.join_set.spawn(async move {
-                process_claimed_job_with_terminal_observers(
+                process_claimed_job_with_lease_bounds(
                     pool_clone,
                     registry_clone,
                     job,
                     lease_ttl_seconds,
+                    claim_started_at,
+                    claim_finished_at,
                     observers,
                     terminal_observer_tasks,
                 )
@@ -320,7 +347,7 @@ fn log_overtaken_claim_release_failure(
     job: &jobs::JobQueueRecord,
     source: runledger_postgres::Error,
 ) {
-    let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
+    let no_longer_applies = unstarted_claim_release_no_longer_applies(&source);
     let error = WorkerError::ReleaseUnstartedClaim {
         job_id: job.id,
         attempt: job.attempt,
@@ -329,6 +356,7 @@ fn log_overtaken_claim_release_failure(
     if no_longer_applies {
         warn!(
             %error,
+            cause = %error.diagnostic_cause(),
             job_id = %job.id,
             attempt = job.attempt,
             "stop request overtook a claim; the claimed attempt no longer holds its lease, so unstarted release does not apply"
@@ -337,14 +365,11 @@ fn log_overtaken_claim_release_failure(
     }
     warn!(
         %error,
+        cause = %error.diagnostic_cause(),
         job_id = %job.id,
         attempt = job.attempt,
         "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
     );
-}
-
-fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
-    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
 fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
@@ -399,6 +424,7 @@ async fn process_claimed_job_with_observer(
     .await;
 }
 
+#[cfg(test)]
 async fn process_claimed_job_with_terminal_observers(
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
@@ -407,11 +433,41 @@ async fn process_claimed_job_with_terminal_observers(
     observers: JobLifecycleObservers,
     terminal_observer_tasks: TerminalObserverTasks,
 ) {
+    let now = Instant::now();
+    process_claimed_job_with_lease_bounds(
+        pool,
+        registry,
+        job,
+        lease_ttl_seconds,
+        now,
+        now,
+        observers,
+        terminal_observer_tasks,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal worker job launcher threads lease timing bounds alongside task handles"
+)]
+async fn process_claimed_job_with_lease_bounds(
+    pool: runledger_postgres::DbPool,
+    registry: Arc<JobRegistry>,
+    job: jobs::JobQueueRecord,
+    lease_ttl_seconds: i32,
+    claim_started_at: Instant,
+    claim_finished_at: Instant,
+    observers: JobLifecycleObservers,
+    terminal_observer_tasks: TerminalObserverTasks,
+) {
     let Some(execution) = ClaimedJobExecution::new(
         pool,
         registry,
         job,
         lease_ttl_seconds,
+        claim_started_at,
+        claim_finished_at,
         observers,
         terminal_observer_tasks,
     ) else {

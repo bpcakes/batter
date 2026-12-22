@@ -132,6 +132,16 @@ fn managed_and_verification_errors_implement_redacted_diagnostic() {
     );
     assert_redacted(apply_with.diagnostic_cause());
 
+    let abandoned = ManagedApplyError::AbandonedObjects {
+        identities: vec![format!("obj_{SECRET}")],
+    };
+    assert_eq!(
+        abandoned.diagnostic_cause().code,
+        "sqlx.managed_apply_abandoned_objects",
+        "abandoned objects"
+    );
+    assert_redacted(abandoned.diagnostic_cause());
+
     assert_eq!(
         PolicyError::InvalidIdentifier.diagnostic_cause().code,
         "sqlx.verification_policy_invalid_identifier",

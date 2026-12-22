@@ -5,7 +5,9 @@ use runledger_core::jobs::{
     WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::DbPool;
-use runledger_postgres::jobs::{WorkflowRunDbRecord, cancel_workflow_run_tx, enqueue_workflow_run};
+use runledger_postgres::jobs::{
+    WorkflowRunDbRecord, WorkflowRunMutationScope, cancel_workflow_run_tx, enqueue_workflow_run,
+};
 use runledger_test_support::{
     EphemeralDatabase, setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
 };
@@ -85,8 +87,15 @@ pub(super) fn spawn_cancel(
     let pool = pool.clone();
     tokio::spawn(async move {
         let mut tx = pool.begin().await.expect("begin cancel tx");
-        let result =
-            cancel_workflow_run_tx(&mut tx, run_id, None, Some("test.cancel"), None, None).await;
+        let result = cancel_workflow_run_tx(
+            &mut tx,
+            run_id,
+            WorkflowRunMutationScope::Global,
+            Some("test.cancel"),
+            None,
+            None,
+        )
+        .await;
         if result.is_ok() {
             tx.commit().await.expect("commit cancel tx");
         } else {

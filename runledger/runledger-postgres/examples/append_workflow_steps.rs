@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &pool,
         &CompleteExternalWorkflowStepInput {
             workflow_run_id: workflow_run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             step_key: StepKey::new("seed"),
             outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
             status_reason: Some("seed accepted"),
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &pool,
         &AppendWorkflowStepsInput {
             workflow_run_id: workflow_run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             mutation_key: "append:profile-enrichment:v1",
             mutation_metadata: &mutation_metadata,
             append_window_step_key: StepKey::new("append_window"),

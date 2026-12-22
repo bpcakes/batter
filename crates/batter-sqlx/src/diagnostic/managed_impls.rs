@@ -98,6 +98,10 @@ impl RedactedDiagnostic for ManagedApplyError {
                 "sqlx.managed_apply_public_execute_retained",
                 "PUBLIC execute privilege remained on a managed routine",
             ),
+            Self::AbandonedObjects { .. } => DiagnosticCause::new(
+                "sqlx.managed_apply_abandoned_objects",
+                "managed objects still exist but are neither declared nor retired",
+            ),
             Self::CommitUnconfirmed(error) => {
                 let inner = error.diagnostic_cause();
                 DiagnosticCause::new(
