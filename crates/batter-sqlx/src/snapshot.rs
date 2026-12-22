@@ -102,7 +102,9 @@ impl PgReadOnlySnapshot {
         };
         let setup = async {
             if let Some(profile) = profile {
-                profile.reset_and_apply_raw(lease.connection_mut()).await?;
+                profile
+                    .reset_and_apply_retiring_raw(lease.connection_mut())
+                    .await?;
             } else {
                 normalize(lease.connection_mut()).await?;
             }
@@ -176,8 +178,8 @@ fn check_snapshot_row(
     profile: Option<&PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
     let (isolation, read_only) = if let Some(profile) = profile {
-        let (_, isolation, read_only) = profile.check_row(row)?;
-        (isolation, read_only)
+        let verified = profile.check_row(row)?;
+        (verified.isolation, verified.read_only)
     } else {
         (row.try_get(0)?, row.try_get(1)?)
     };

@@ -24,5 +24,7 @@ SELECT session_user::pg_catalog.text AS login, current_user::pg_catalog.text AS 
              ORDER BY declared.position) AS settings,
        pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text AS xid,
        pg_catalog.current_setting('transaction_isolation') AS isolation,
-       pg_catalog.current_setting('transaction_read_only') AS read_only
+       pg_catalog.current_setting('transaction_read_only') AS read_only,
+       pg_catalog.current_setting('server_version_num') AS server_version_num,
+       pg_catalog.current_setting('server_version') AS server_version
 FROM (SELECT pg_catalog.count(*) AS n FROM applied) AS _applied

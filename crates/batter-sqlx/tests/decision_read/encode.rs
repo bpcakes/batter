@@ -43,6 +43,8 @@ pub fn verification_row(out: &mut Vec<u8>) {
         None,
         text("read committed"),
         text("off"),
+        text("180007"),
+        text("18.7"),
     ];
     data_row(out, &columns);
 }
@@ -60,6 +62,8 @@ pub fn verification_row_text(out: &mut Vec<u8>) {
         None,
         text("read committed"),
         text("off"),
+        text("180007"),
+        text("18.7"),
     ];
     data_row(out, &columns);
 }
