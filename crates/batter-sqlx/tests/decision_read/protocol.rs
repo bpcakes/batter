@@ -395,6 +395,8 @@ fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
             ("xid", TEXT, -1),
             ("isolation", TEXT, -1),
             ("read_only", TEXT, -1),
+            ("server_version_num", TEXT, -1),
+            ("server_version", TEXT, -1),
         ],
         Kind::Decision if matches!(script, Script::Empty | Script::CommandDone) => &[],
         Kind::Decision => match script {

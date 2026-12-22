@@ -1,11 +1,11 @@
 use super::{PgSessionProfile, PgSessionTimeouts, mismatch, quote};
 use futures_util::TryStreamExt;
 use sqlx::{Either, PgConnection, Row, postgres::PgRow};
-use std::{collections::BTreeMap, pin::pin};
+use std::{collections::BTreeMap, pin::pin, sync::Arc};
 
-// Pure-ASCII single-round-trip equivalent of ROLLBACK + DISCARD ALL in exact
-// PostgreSQL DiscardAll() order. Ending the first explicit transaction right
-// after RESET ALL clears inherited dirty default_transaction_* and active
+// Pure-ASCII single-round-trip reset in exact PostgreSQL DiscardAll() order,
+// optionally omitting DISCARD PLANS. Ending the first explicit transaction
+// right after RESET ALL clears inherited dirty default_transaction_* and active
 // transaction_timeout timers before any snapshot-taking statement runs.
 macro_rules! reset_statements {
     ($plans:literal) => {
@@ -31,18 +31,67 @@ macro_rules! reset_statements {
     };
 }
 
-// Discarding plans makes every checkout analyze and plan again each statement
-// inside the routines it calls. A kept plan is re-planned when its search_path,
-// role, row_security or an object it uses has changed. Before 18.6 PostgreSQL
-// missed a role that lost a membership or BYPASSRLS and went on applying its
-// earlier row-level security policies (CVE-2026-14666), so there each return
-// still discards. SQLx parses the version text: 19beta1, which lacks the fix,
-// reads as 190000 like 19.0, and a three-part 18.3.0 as 180300. Both discard.
-pub(crate) const fn reset_statements(server_version: Option<u32>) -> &'static str {
-    match server_version {
-        Some(180_006..=180_099 | 190_001..) => reset_statements!(""),
-        _ => reset_statements!("DISCARD PLANS; "),
+pub(crate) const RESET_STATEMENTS_DISCARD: &str = reset_statements!("DISCARD PLANS; ");
+pub(crate) const RESET_STATEMENTS_KEEP: &str = reset_statements!("");
+pub(crate) const RESET_COMMIT_DISCARD: &str =
+    concat!(reset_statements!("DISCARD PLANS; "), "; COMMIT");
+pub(crate) const RESET_COMMIT_KEEP: &str = concat!(reset_statements!(""), "; COMMIT");
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PlanCache {
+    Discard,
+    KeepIfSafe,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PlanAction {
+    Discard,
+    Keep,
+}
+
+impl PlanCache {
+    pub(crate) const fn resolve(self, server_version: Option<u32>) -> PlanAction {
+        match self {
+            Self::KeepIfSafe if startup_version_keeps_plans(server_version) => PlanAction::Keep,
+            Self::Discard | Self::KeepIfSafe => PlanAction::Discard,
+        }
     }
+}
+
+// Discarding plans makes every checkout analyze and plan again each statement
+// inside the routines it calls. Before 18.6 PostgreSQL missed role membership,
+// role attribute (e.g. BYPASSRLS), and database ownership changes in cached
+// RLS plans (CVE-2026-14666), so older servers still discard. SQLx parses the
+// startup version text: 19beta1 and 19.0 both read as 190000 and discard
+// proactively, while three-part 18.0.6 (180006), 20devel (200000), and stale
+// pooler banners are caught by authoritative_version_keeps_plans on the row.
+pub(crate) const fn startup_version_keeps_plans(server_version: Option<u32>) -> bool {
+    matches!(server_version, Some(180_006..=180_099 | 190_001..))
+}
+
+pub(crate) fn authoritative_version_keeps_plans(
+    server_version_num: &str,
+    server_version: &str,
+) -> bool {
+    let Ok(num) = server_version_num.parse::<u32>() else {
+        return false;
+    };
+    match num {
+        180_006..190_000 => true,
+        190_001.. if num % 10_000 != 0 => true,
+        190_000.. if num % 10_000 == 0 => is_release_zero(num / 10_000, server_version),
+        _ => false,
+    }
+}
+
+fn is_release_zero(major: u32, server_version: &str) -> bool {
+    let prefix = format!("{major}.0");
+    let Some(rest) = server_version.strip_prefix(&prefix) else {
+        return false;
+    };
+    rest.as_bytes()
+        .first()
+        .is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
 const POLICY_DEFAULTS: [(&str, &str); 4] = [
@@ -52,13 +101,33 @@ const POLICY_DEFAULTS: [(&str, &str); 4] = [
     ("row_security", "on"),
 ];
 
+pub(crate) struct ResetSql {
+    pub(crate) discard: Arc<str>,
+    pub(crate) keep: Arc<str>,
+}
+
+impl ResetSql {
+    fn from_suffix(suffix: &str) -> Self {
+        Self {
+            discard: format!("{RESET_STATEMENTS_DISCARD}{suffix}").into(),
+            keep: format!("{RESET_STATEMENTS_KEEP}{suffix}").into(),
+        }
+    }
+
+    pub(crate) fn select(&self, action: PlanAction) -> Arc<str> {
+        Arc::clone(match action {
+            PlanAction::Keep => &self.keep,
+            PlanAction::Discard => &self.discard,
+        })
+    }
+}
+
 pub(crate) struct ProfileSql {
     pub(crate) verify_sql: String,
-    pub(crate) verify_idle_sql: String,
-    pub(crate) set_role_sql: String,
-    // Both follow `reset_statements` in one message.
-    pub(crate) reset_role_sql: Option<String>,
-    pub(crate) reset_apply_verify_sql: Option<String>,
+    pub(crate) verify_idle_sql: Arc<str>,
+    pub(crate) set_role_sql: Arc<str>,
+    pub(crate) reset_role_sql: Option<ResetSql>,
+    pub(crate) reset_apply_verify_sql: Option<ResetSql>,
 }
 
 impl ProfileSql {
@@ -84,8 +153,8 @@ impl ProfileSql {
             &setting_names_array,
             None,
         );
-        let verify_idle_sql = if settings.is_empty() {
-            verify_sql.clone()
+        let verify_idle_sql: Arc<str> = if settings.is_empty() {
+            verify_sql.as_str().into()
         } else {
             let revalidate_array = text_array_literal(settings.keys().map(String::as_str));
             let select = select_observation(
@@ -101,15 +170,18 @@ impl ProfileSql {
                     ORDER BY setting.position\
                 ) {select} FROM (SELECT pg_catalog.count(*) AS n FROM revalidated) AS _revalidated"
             )
+            .into()
         };
         let role = quote(effective_role);
-        let set_role_sql = format!("SET ROLE {role}; SET search_path = pg_catalog");
+        let set_role_sql: Arc<str> =
+            format!("SET ROLE {role}; SET search_path = pg_catalog").into();
         // Keep the combined reset message pure ASCII so a dirty client_encoding
         // from a prior checkout cannot garble non-ASCII UTF-8 identifiers before
         // RESET ALL executes.
         let ascii_identifiers =
             effective_role.is_ascii() && schemas.iter().all(|schema| schema.is_ascii());
-        let reset_role_sql = ascii_identifiers.then(|| format!("; {set_role_sql}; COMMIT"));
+        let reset_role_sql =
+            ascii_identifiers.then(|| ResetSql::from_suffix(&format!("; {set_role_sql}; COMMIT")));
         // Only timezone and custom dotted settings can carry sensitive values;
         // keep them out of SQL text via bound parameters in apply_and_verify.sql.
         let has_sensitive = settings.keys().any(|name| name != "application_name");
@@ -125,7 +197,7 @@ impl ProfileSql {
                 &setting_names_array,
                 Some("_applied.n OPERATOR(pg_catalog.>=) 0"),
             );
-            Some(format!(
+            let suffix = format!(
                 "; {set_role_sql}; \
                 WITH applied AS MATERIALIZED (\
                     SELECT pg_catalog.set_config(setting.name, setting.value, false) \
@@ -134,7 +206,8 @@ impl ProfileSql {
                     ORDER BY setting.position\
                 ) {select} \
                 FROM (SELECT pg_catalog.count(*) AS n FROM applied) AS _applied; COMMIT"
-            ))
+            );
+            Some(ResetSql::from_suffix(&suffix))
         };
         Self {
             verify_sql,
@@ -221,7 +294,9 @@ fn select_observation(
          {settings} AS settings, \
          pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text AS xid, \
          pg_catalog.current_setting('transaction_isolation') AS isolation, \
-         pg_catalog.current_setting('transaction_read_only') AS read_only"
+         pg_catalog.current_setting('transaction_read_only') AS read_only, \
+         pg_catalog.current_setting('server_version_num') AS server_version_num, \
+         pg_catalog.current_setting('server_version') AS server_version"
     )
 }
 
@@ -266,6 +341,15 @@ struct Observation {
     xid: Option<String>,
     isolation: String,
     read_only: String,
+    server_version_num: String,
+    server_version: String,
+}
+
+pub(crate) struct VerifiedRow {
+    pub(crate) xid: Option<String>,
+    pub(crate) isolation: String,
+    pub(crate) read_only: String,
+    pub(crate) server_keeps_plans: bool,
 }
 
 impl sqlx::FromRow<'_, PgRow> for Observation {
@@ -281,6 +365,8 @@ impl sqlx::FromRow<'_, PgRow> for Observation {
             xid: row.try_get("xid")?,
             isolation: row.try_get("isolation")?,
             read_only: row.try_get("read_only")?,
+            server_version_num: row.try_get("server_version_num")?,
+            server_version: row.try_get("server_version")?,
         })
     }
 }
@@ -303,11 +389,10 @@ impl PgSessionProfile {
     pub(crate) async fn fetch_single_observation(
         &self,
         connection: &mut PgConnection,
-        sql: &str,
-    ) -> Result<(), sqlx::Error> {
+        sql: Arc<str>,
+    ) -> Result<bool, sqlx::Error> {
         let mut observed = None;
-        let mut stream =
-            pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch_many(connection));
+        let mut stream = pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(connection));
         while let Some(item) = stream.try_next().await? {
             if let Either::Right(row) = item {
                 if observed.is_some() {
@@ -319,13 +404,10 @@ impl PgSessionProfile {
             }
         }
         let row = observed.ok_or(sqlx::Error::RowNotFound)?;
-        self.check_row(&row).map(|_| ())
+        self.check_row(&row).map(|row| row.server_keeps_plans)
     }
 
-    pub(crate) fn check_row(
-        &self,
-        row: &PgRow,
-    ) -> Result<(Option<String>, String, String), sqlx::Error> {
+    pub(crate) fn check_row(&self, row: &PgRow) -> Result<VerifiedRow, sqlx::Error> {
         let observed = <Observation as sqlx::FromRow<'_, PgRow>>::from_row(row)?;
         let timeout_values = self.timeouts.as_pairs().map(|(_, value)| value);
         let expected_settings: Vec<&str> = POLICY_DEFAULTS
@@ -360,14 +442,23 @@ impl PgSessionProfile {
         {
             return Err(mismatch());
         }
-        Ok((observed.xid, observed.isolation, observed.read_only))
+        let server_keeps_plans = authoritative_version_keeps_plans(
+            &observed.server_version_num,
+            &observed.server_version,
+        );
+        Ok(VerifiedRow {
+            xid: observed.xid,
+            isolation: observed.isolation,
+            read_only: observed.read_only,
+            server_keeps_plans,
+        })
     }
 
     pub(crate) async fn apply_and_verify_parameterized(
         &self,
         connection: &mut PgConnection,
         persistence: StatementPersistence,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let (names, values) = assignment_pairs(&self.search_path, self.timeouts, &self.settings);
         self.run_apply_and_verify(connection, names, values, persistence)
             .await
@@ -384,6 +475,7 @@ impl PgSessionProfile {
             StatementPersistence::Persistent,
         )
         .await
+        .map(|_| ())
     }
 
     async fn run_apply_and_verify(
@@ -392,7 +484,7 @@ impl PgSessionProfile {
         names: Vec<&str>,
         values: Vec<String>,
         persistence: StatementPersistence,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let timeout_names: Vec<&str> = self
             .timeouts
             .as_pairs()
@@ -413,6 +505,6 @@ impl PgSessionProfile {
             .bind(setting_names)
             .fetch_one(connection)
             .await?;
-        self.check_row(&row).map(|_| ())
+        self.check_row(&row).map(|row| row.server_keeps_plans)
     }
 }
