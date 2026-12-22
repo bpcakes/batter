@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                id,\n                workflow_type,\n                organization_id,\n                status::text AS \"status!\",\n                idempotency_key,\n                result_step_key,\n                metadata,\n                enqueue_request = $4::jsonb AS \"enqueue_request_matches?\",\n                started_at,\n                finished_at,\n                created_at,\n                updated_at\n             FROM workflow_runs\n             WHERE workflow_type = $1\n               AND organization_id = $2\n               AND idempotency_key = $3\n             LIMIT 1\n             FOR SHARE",
+  "query": "SELECT\n                id,\n                workflow_type,\n                organization_id,\n                status::text AS \"status!\",\n                idempotency_key,\n                result_step_key,\n                metadata,\n                enqueue_request = $3::jsonb AS \"enqueue_request_matches?\",\n                started_at,\n                finished_at,\n                created_at,\n                updated_at\n             FROM workflow_runs\n             WHERE workflow_type = $1\n               AND organization_id IS NULL\n               AND idempotency_key = $2\n             LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -129,7 +129,6 @@
     "parameters": {
       "Left": [
         "Text",
-        "Uuid",
         "Text",
         "Jsonb"
       ]
@@ -149,5 +148,5 @@
       false
     ]
   },
-  "hash": "3d97cee83b646fa927eb4628b0b2d2a36b691e60163fac76f155028f72b8fa54"
+  "hash": "e2c214b3fccdb1f0920170a152d435d8f9b3b37d1972bfffb5e39cb45767c92b"
 }

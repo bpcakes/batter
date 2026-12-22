@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM job_execution_resource_claims\n                 WHERE job_id = ANY($1::uuid[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a09b7a059d6645aff6dddf18e9fa419a535f42505bf19b7f3d2db27481355040"
+}

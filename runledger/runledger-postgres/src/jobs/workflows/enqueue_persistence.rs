@@ -96,6 +96,8 @@ async fn load_existing_idempotent_workflow_run_tx(
         })
 }
 
+// Read without a row lock: the caller's transaction may stay open or go on to
+// lock the run FOR UPDATE, so a lock here would stall completions or deadlock.
 pub(super) async fn try_load_existing_idempotent_workflow_run_tx(
     tx: &mut DbTx<'_>,
     payload: &WorkflowRunEnqueue<'_>,
@@ -122,8 +124,7 @@ pub(super) async fn try_load_existing_idempotent_workflow_run_tx(
              WHERE workflow_type = $1
                AND organization_id = $2
                AND idempotency_key = $3
-             LIMIT 1
-             FOR SHARE"#,
+             LIMIT 1"#,
             payload.workflow_type() as _,
             organization_id,
             idempotency_key,
@@ -151,8 +152,7 @@ pub(super) async fn try_load_existing_idempotent_workflow_run_tx(
              WHERE workflow_type = $1
                AND organization_id IS NULL
                AND idempotency_key = $2
-             LIMIT 1
-             FOR SHARE"#,
+             LIMIT 1"#,
             payload.workflow_type() as _,
             idempotency_key,
             enqueue_request,

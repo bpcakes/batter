@@ -106,4 +106,22 @@ still-leased jobs before its batch limit. The new `reap_expired_leases_for_types
 takes the handled types and the waiting time.
 `on_dead_letter` is now documented as best effort and at most once.
 
+Job claims no longer wait for a workflow run that another transaction holds, such
+as an open append, external completion or cancellation. They pass over that run's
+due jobs and claim other work instead, even at a lower priority, so a long
+transaction cannot stall a worker or deadlock with its claim. Skipping a job does
+not change its state or charge an attempt; if it is still `PENDING` when the
+holding transaction ends, a later claim picks it up. Keyed jobs that need an
+execution resource can still be deferred without blocking the claim: one sharing
+its key with a higher-ranked passed-over job eligible for the same worker stays
+behind that job, and held runs filling the resource-head window (at least 1,024
+due keyed jobs across held runs) can defer other keyed jobs until those
+transactions end.
+
+Enqueuing a workflow whose idempotency key already exists no longer locks the
+existing run or waits behind open updates to it. Two transactions that both
+enqueue and then append can no longer deadlock, and an open duplicate enqueue
+does not delay completion of the run's jobs. The returned run is a snapshot: its
+status can change before your transaction commits.
+
 Pre-import release history is available at the [original revision](IMPORT.md).

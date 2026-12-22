@@ -5,7 +5,7 @@ use serde_json::Value;
 use sqlx::{Acquire, PgConnection, PgPool};
 
 const UNIFIED_SQL: &str = include_str!("../src/jobs/queue/claim_ids.sql");
-const NULLABLE_FILTER: &str = "($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))";
+const NULLABLE_FILTER: &str = "($2::text[] IS NULL OR jq.job_type = ANY($2::text[]))";
 const ITERATIONS: usize = 60;
 const JOB_TYPES: [&str; 16] = [
     "jobs.test.claim_parity.0",
@@ -61,7 +61,7 @@ fn baseline_sql(filtered: bool) -> String {
     UNIFIED_SQL.replace(
         NULLABLE_FILTER,
         if filtered {
-            "jq.job_type = ANY($4::text[])"
+            "jq.job_type = ANY($2::text[])"
         } else {
             "TRUE"
         },
@@ -155,7 +155,7 @@ async fn prepare_statements(conn: &mut PgConnection, mode: PlanMode, filtered: b
         ("unified_claim", UNIFIED_SQL.to_owned()),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PREPARE {name}(bigint, text, integer, text[], bigint) AS {sql}"
+            "PREPARE {name}(bigint, text[], bigint) AS {sql}"
         )))
         .execute(&mut *conn)
         .await
@@ -165,14 +165,14 @@ async fn prepare_statements(conn: &mut PgConnection, mode: PlanMode, filtered: b
 
 fn execute_arguments(allowed_types: &[&str]) -> String {
     if allowed_types.is_empty() {
-        "16, 'claim-parity-worker', 30, NULL::text[], 128".to_owned()
+        "16, NULL::text[], 128".to_owned()
     } else {
         let values = allowed_types
             .iter()
             .map(|job_type| format!("'{job_type}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("16, 'claim-parity-worker', 30, ARRAY[{values}]::text[], 128")
+        format!("16, ARRAY[{values}]::text[], 128")
     }
 }
 
@@ -225,11 +225,12 @@ async fn execute_statement(
     let sql = format!("EXECUTE {statement}({arguments})");
     let mut tx = conn.begin().await.expect("begin claim parity sample");
     let started = Instant::now();
-    let ids = sqlx::query_scalar::<_, sqlx::types::Uuid>(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, (sqlx::types::Uuid, bool)>(sqlx::AssertSqlSafe(sql))
         .fetch_all(&mut *tx)
         .await
         .unwrap_or_else(|error| panic!("execute {statement}: {error}"));
     let elapsed = started.elapsed();
+    let ids = rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
     assert!(!ids.is_empty(), "{statement} must find claim candidates");
     tx.rollback().await.expect("rollback claim parity sample");
     (elapsed, ids)

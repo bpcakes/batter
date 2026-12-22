@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH eligible_resource_jobs AS MATERIALIZED (\n    SELECT\n        jq.id,\n        jq.execution_resource_key,\n        jq.priority,\n        jq.next_run_at,\n        jq.created_at\n    FROM job_queue jq\n    WHERE jq.status = 'PENDING'\n      AND jq.next_run_at <= now()\n      AND ($2::text[] IS NULL OR jq.job_type = ANY($2::text[]))\n      AND jq.execution_resource_key IS NOT NULL\n      AND NOT EXISTS (\n          SELECT 1\n          FROM job_execution_resource_claims rc\n          WHERE rc.resource_key = jq.execution_resource_key\n      )\n    ORDER BY\n        jq.priority DESC,\n        jq.next_run_at ASC,\n        jq.created_at ASC,\n        jq.id ASC\n    LIMIT $3\n),\nresource_heads AS MATERIALIZED (\n    SELECT DISTINCT ON (eligible.execution_resource_key)\n        eligible.id\n    FROM eligible_resource_jobs eligible\n    ORDER BY\n        eligible.execution_resource_key,\n        eligible.priority DESC,\n        eligible.next_run_at ASC,\n        eligible.created_at ASC,\n        eligible.id ASC\n),\ncandidates AS MATERIALIZED (\n    -- Pass over jobs whose step is locked: a claim that waited for the step would stall,\n    -- or deadlock, behind the transaction holding the run. The step lookup is a scalar\n    -- subquery because PostgreSQL hashes the whole table for NOT EXISTS here.\n    -- Keep resource-claim inserts out of this query so claims never wait on\n    -- job_execution_resource_claims while holding workflow_steps locks.\n    SELECT due.*\n    FROM (\n        SELECT\n            jq.id,\n            jq.execution_resource_key,\n            jq.priority,\n            jq.next_run_at,\n            jq.created_at\n        FROM job_queue jq\n        WHERE jq.status = 'PENDING'\n          AND jq.next_run_at <= now()\n          AND ($2::text[] IS NULL OR jq.job_type = ANY($2::text[]))\n          AND (\n              jq.execution_resource_key IS NULL\n              OR (\n                  NOT EXISTS (\n                      SELECT 1\n                      FROM job_execution_resource_claims rc\n                      WHERE rc.resource_key = jq.execution_resource_key\n                  )\n                  AND jq.id IN (SELECT id FROM resource_heads)\n              )\n          )\n        ORDER BY\n            jq.priority DESC,\n            jq.next_run_at ASC,\n            jq.created_at ASC,\n            jq.id ASC\n        FOR UPDATE OF jq SKIP LOCKED\n    ) due\n    WHERE (SELECT 1 FROM workflow_steps ws WHERE ws.job_id = due.id) IS NULL\n       OR EXISTS (\n           SELECT 1\n           FROM workflow_steps ws\n           WHERE ws.job_id = due.id\n           FOR NO KEY UPDATE SKIP LOCKED\n       )\n    LIMIT $1\n)\nSELECT\n    c.id AS \"id!\",\n    (c.execution_resource_key IS NOT NULL) AS \"has_execution_resource_key!\"\nFROM candidates c\nORDER BY\n    c.priority DESC,\n    c.next_run_at ASC,\n    c.created_at ASC,\n    c.id ASC\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "has_execution_resource_key!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "d6ed17efa8a08751a7c78a89be5a5191eed01d438d12d4f4906b272bd4711c5d"
+}
