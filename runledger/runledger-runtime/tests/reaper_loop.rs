@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use runledger_core::jobs::{JobDeadLetterOrigin, JobDeadLetterReason, JobStatus, JobType};
 use runledger_postgres::jobs::{
-    JobQueueRecord, JobRunningUpdate, claim_jobs_for_types, enqueue_job, mark_job_running,
+    JobQueueRecord, JobRunningUpdate, claim_jobs_for_types, claim_prestart_jobs_for_types,
+    enqueue_job, mark_job_running,
 };
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::observer::{
@@ -269,10 +270,46 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
     teardown_ephemeral_pool(pool, database).await;
 }
 
+async fn expire_running_prestart_job(
+    pool: &sqlx::PgPool,
+    lease_owner: &str,
+    kind: &str,
+) -> JobQueueRecord {
+    let job_type = JobType::new(HOOK_JOB_TYPE);
+    register_jobs(pool, &[job_type], 1, 30).await;
+    let job_id = enqueue_job(pool, &queued_job(job_type, &json!({ "kind": kind })))
+        .await
+        .expect("enqueue hook job");
+    let mut claimed = claim_prestart_jobs_for_types(pool, lease_owner, 60, 1, &[job_type])
+        .await
+        .expect("claim prestart hook job");
+    assert_eq!(claimed.len(), 1);
+    let job = claimed.pop().expect("claimed job");
+    assert_eq!(job.id, job_id);
+
+    mark_job_running(
+        pool,
+        job.id,
+        job.run_number,
+        job.attempt,
+        lease_owner,
+        &JobRunningUpdate {
+            progress_done: None,
+            progress_total: None,
+            checkpoint: None,
+        },
+    )
+    .await
+    .expect("persist running stage before expiring lease");
+
+    expire_job_lease(pool, job_id).await;
+    job
+}
+
 #[tokio::test]
 async fn a_final_attempt_waits_for_the_reaper_that_can_run_its_hook() {
     let (pool, database) = setup_ephemeral_pool("runtime_reaper_foreign_type", 8).await;
-    let owned = expire_running_job(&pool, "crashed-owner", "foreign-type").await;
+    let owned = expire_running_prestart_job(&pool, "crashed-owner", "foreign-type").await;
     let abandoned_type = JobType::new("jobs.test.reaper.abandoned");
     register_jobs(&pool, &[abandoned_type], 1, 30).await;
     let abandoned_id = enqueue_job(&pool, &queued_job(abandoned_type, &json!({})))

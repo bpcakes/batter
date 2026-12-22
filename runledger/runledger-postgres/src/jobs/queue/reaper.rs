@@ -55,8 +55,8 @@ pub async fn reap_expired_leases_with_diagnostics(
 }
 
 /// Like [`reap_expired_leases_with_diagnostics`], but dead-letters a job of a type outside
-/// `handled_types` only once its lease has been expired for `unhandled_grace`. Until then it stays
-/// leased, so that a reaper with the handler can settle it and run `on_dead_letter`.
+/// `handled_types` only once its lease has been expired for `unhandled_grace` (rounded up to
+/// whole milliseconds and clamped safely). Until then it stays leased for a reaper with the handler.
 pub async fn reap_expired_leases_for_types(
     pool: &DbPool,
     limit: i64,
@@ -66,15 +66,22 @@ pub async fn reap_expired_leases_for_types(
 ) -> Result<ReapExpiredLeasesDetailedResult> {
     let handled = HandledTypes {
         names: job_type_strings(handled_types),
-        grace_ms: i64::try_from(unhandled_grace.as_millis())
-            .unwrap_or(MAX_UNHANDLED_GRACE_MS)
-            .min(MAX_UNHANDLED_GRACE_MS),
+        grace_ms: unhandled_grace_ms(unhandled_grace),
     };
     reap_expired_leases_inner(pool, limit, default_retry_delay_ms, Some(&handled)).await
 }
 
-// About 1,000 years: now() minus a longer grace falls outside PostgreSQL's timestamp range.
+// Conservative 1,000-year cap: well inside PostgreSQL's timestamptz range and exact under float8 interval scaling.
 const MAX_UNHANDLED_GRACE_MS: i64 = 1_000 * 365 * 86_400_000;
+
+fn unhandled_grace_ms(unhandled_grace: Duration) -> i64 {
+    let rounded_ms = unhandled_grace.as_millis().saturating_add(u128::from(
+        !unhandled_grace.subsec_nanos().is_multiple_of(1_000_000),
+    ));
+    i64::try_from(rounded_ms)
+        .unwrap_or(MAX_UNHANDLED_GRACE_MS)
+        .min(MAX_UNHANDLED_GRACE_MS)
+}
 
 struct HandledTypes {
     names: Vec<String>,
@@ -684,4 +691,31 @@ async fn reap_expired_lease_row_tx(
         retry_delay_ms: default_retry_delay_ms,
         next_run_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{MAX_UNHANDLED_GRACE_MS, unhandled_grace_ms};
+
+    #[test]
+    fn unhandled_grace_ms_rounds_up_submillisecond_remainders_and_clamps() {
+        assert_eq!(unhandled_grace_ms(Duration::ZERO), 0);
+        assert_eq!(unhandled_grace_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_micros(500)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_nanos(999_999)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_millis(1)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_micros(1_500)), 2);
+        assert_eq!(unhandled_grace_ms(Duration::from_secs(600)), 600_000);
+        assert_eq!(
+            unhandled_grace_ms(Duration::from_millis(MAX_UNHANDLED_GRACE_MS as u64)),
+            MAX_UNHANDLED_GRACE_MS
+        );
+        assert_eq!(
+            unhandled_grace_ms(Duration::from_millis(MAX_UNHANDLED_GRACE_MS as u64 + 1)),
+            MAX_UNHANDLED_GRACE_MS
+        );
+        assert_eq!(unhandled_grace_ms(Duration::MAX), MAX_UNHANDLED_GRACE_MS);
+    }
 }

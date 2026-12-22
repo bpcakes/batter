@@ -23,9 +23,9 @@ use crate::shutdown;
 // run the hook. A type that no reaper registers is settled once it has passed.
 const UNHANDLED_DEAD_LETTER_GRACE: Duration = Duration::from_secs(600);
 
-/// Reclaims up to [`JobsConfig::claim_batch_size`] expired leases per
-/// [`JobsConfig::reaper_interval`], checking for shutdown only between batches and their hooks. A
-/// type without a handler in `registry` is dead-lettered 10 minutes after its lease expires.
+/// Reclaims up to [`JobsConfig::claim_batch_size`] expired leases per pass, running hooks with a
+/// bounded drain on shutdown. Started final attempts of types absent from `registry` stay leased
+/// for 10 minutes before this reaper dead-letters them, leaving time for a reaper with the handler.
 pub async fn run_reaper_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,
