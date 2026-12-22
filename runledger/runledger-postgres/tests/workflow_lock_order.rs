@@ -24,6 +24,10 @@ use support::{register_test_job_definition, test_job};
 
 const DEADLOCK_DETECTED: &str = "40P01";
 
+#[path = "workflow_lock_order/claim.rs"]
+mod claim;
+#[path = "workflow_lock_order/idempotent_enqueue.rs"]
+mod idempotent_enqueue;
 #[path = "workflow_lock_order/preparation.rs"]
 mod preparation;
 #[path = "workflow_lock_order/reaper.rs"]

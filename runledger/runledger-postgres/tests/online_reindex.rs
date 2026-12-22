@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use crate::online_support;
 use crate::support;
 use online_support::{
-    Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, raw_apply_through, sqlx_history,
+    Harness, LAST_VERSION_BEFORE_CUTOVER, interrupt_build, raw_apply_through, sqlx_history,
     wait_for,
 };
 use support::{migrate_profiled, profiled_database, verify_profiled};
@@ -33,31 +33,12 @@ async fn identity(pool: &PgPool, index: &str) -> (i64, bool) {
     .expect("index identity")
 }
 
-async fn interrupt_build(pool: &PgPool, index: &str, statement: &'static str) {
+async fn replace_with_interrupted_build(pool: &PgPool, index: &str, statement: &str) {
     sqlx::raw_sql(AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
         .execute(pool)
         .await
         .expect("remove existing index");
-    let writer = hold_writer_lock(pool).await;
-    let mut builder = pool.acquire().await.expect("builder");
-    builder.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound interrupted build");
-    let error = sqlx::raw_sql(statement)
-        .execute(&mut *builder)
-        .await
-        .expect_err("writer prevents concurrent build completion");
-    assert_eq!(
-        error
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("57014")
-    );
-    builder.close().await.expect("retire interrupted builder");
-    writer.rollback().await.expect("release writer");
+    interrupt_build(pool, statement).await;
     assert!(!identity(pool, index).await.1);
 }
 
@@ -165,7 +146,7 @@ impl Entry {
                 (CREATED, CREATED_SQL)
             }
         };
-        interrupt_build(pool, index, statement).await;
+        replace_with_interrupted_build(pool, index, statement).await;
         index
     }
 
@@ -248,7 +229,7 @@ async fn visible_reindex_of_another_index_on_the_same_table_is_not_evidence() {
     migrate_profiled(&harness.pool)
         .await
         .expect("canonical schema");
-    interrupt_build(&harness.pool, CREATED, CREATED_SQL).await;
+    replace_with_interrupted_build(&harness.pool, CREATED, CREATED_SQL).await;
     sqlx::raw_sql("CREATE INDEX unrelated_index ON job_queue (id)")
         .execute(&harness.pool)
         .await
@@ -270,7 +251,7 @@ async fn visible_reindex_of_a_foreign_definition_remains_foreign() {
     migrate_profiled(&harness.pool)
         .await
         .expect("canonical schema");
-    interrupt_build(
+    replace_with_interrupted_build(
         &harness.pool,
         CREATED,
         "CREATE INDEX CONCURRENTLY idx_job_queue_created_id ON job_queue (id)",

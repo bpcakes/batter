@@ -17,6 +17,9 @@ use runledger_test_support::{
 use sqlx::migrate::Migrate;
 use sqlx::{Connection, PgPool, Row};
 
+mod interrupt;
+pub use interrupt::interrupt_build;
+
 pub const LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS: i64 = 202604100001;
 pub const LAST_VERSION_BEFORE_CUTOVER: i64 = 202605180001;
 pub const LAST_VERSION_BEFORE_SUMMARY_PAGINATION: i64 = 202608240002;

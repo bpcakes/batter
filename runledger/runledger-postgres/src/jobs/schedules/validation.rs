@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use cron::Schedule;
 use std::str::FromStr;
 
@@ -49,6 +50,10 @@ pub(super) fn validate_job_schedule_upsert(payload: &JobScheduleUpsert<'_>) -> R
     }
 
     Ok(())
+}
+
+pub(super) fn next_cron_occurrence(cron_expr: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    Schedule::from_str(cron_expr).ok()?.after(&after).next()
 }
 
 pub(super) fn validate_job_schedule_name(name: &str) -> Result<()> {

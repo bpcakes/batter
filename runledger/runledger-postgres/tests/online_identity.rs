@@ -6,7 +6,8 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, postgres::PgPoolOpti
 use crate::online_support;
 use crate::support;
 use online_support::{
-    Harness, assert_index_problem, hold_writer_lock, index_catalog, sqlx_history, wait_for,
+    Harness, assert_index_problem, hold_writer_lock, index_catalog, interrupt_build, sqlx_history,
+    wait_for,
 };
 use support::{migrate_profiled, verify_profiled};
 
@@ -98,26 +99,6 @@ async fn foreign_predicate_literals_are_refused_and_preserved_valid_or_invalid()
         assert_eq!(sqlx_history(&harness.pool).await, history);
         harness.teardown().await;
     }
-}
-
-async fn interrupt_build(pool: &PgPool, statement: &str) {
-    let writer = hold_writer_lock(pool).await;
-    let mut builder = pool.acquire().await.expect("builder");
-    builder.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bounded build");
-    let error = sqlx::raw_sql(AssertSqlSafe(statement.to_owned()))
-        .execute(&mut *builder)
-        .await
-        .expect_err("interrupt while waiting for writer");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("57014")
-    );
-    drop(builder);
-    writer.rollback().await.expect("release writer");
 }
 
 #[tokio::test]

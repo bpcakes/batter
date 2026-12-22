@@ -4,7 +4,7 @@ use crate::online_support;
 use crate::support;
 use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, build_waits_for_writers,
-    hold_writer_lock, index_catalog, raw_apply_through, sqlx_history, wait_for,
+    hold_writer_lock, index_catalog, interrupt_build, raw_apply_through, sqlx_history, wait_for,
 };
 use runledger_postgres::{
     OnlineIndexPhase, OnlineIndexProblem, SchemaCompatibilityError,
@@ -86,21 +86,12 @@ async fn preparation_refuses_a_failed_recorded_migration() {
 #[tokio::test]
 async fn preparation_rebuilds_an_invalid_adoptable_leftover() {
     let harness = Harness::through("online_prep_invalid", LAST_VERSION_BEFORE_CUTOVER).await;
-    let holder = hold_writer_lock(&harness.pool).await;
-    let mut builder = harness.pool.acquire().await.expect("builder connection");
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound the build");
-    sqlx::raw_sql(
+    interrupt_build(
+        &harness.pool,
         "CREATE INDEX CONCURRENTLY idx_job_queue_missing_enqueue_request_snapshot
          ON job_queue (id) WHERE idempotency_key IS NOT NULL AND enqueue_request IS NULL",
     )
-    .execute(&mut *builder)
-    .await
-    .expect_err("the build is cancelled by statement_timeout");
-    drop(builder);
-    holder.rollback().await.expect("release writer lock");
+    .await;
     assert!(
         matches!(
             index_catalog(&harness.pool).await.get(DECLARED_INDEXES[0]),
@@ -258,23 +249,8 @@ async fn preparation_refuses_nonadoptable_occupied_names_without_mutation() {
         (foreign, true, OnlineIndexProblem::DefinitionMismatch),
     ] {
         if invalid {
-            let writer = hold_writer_lock(&harness.pool).await;
-            let mut builder = harness.pool.acquire().await.expect("builder");
-            builder.close_on_drop();
-            sqlx::raw_sql("SET statement_timeout='200ms'")
-                .execute(&mut *builder)
-                .await
-                .expect("bound build");
-            sqlx::raw_sql(AssertSqlSafe(statement.replacen(
-                "CREATE INDEX",
-                "CREATE INDEX CONCURRENTLY",
-                1,
-            )))
-            .execute(&mut *builder)
-            .await
-            .expect_err("interrupted build");
-            builder.close().await.expect("retire builder");
-            writer.rollback().await.expect("release writer");
+            let concurrent = statement.replacen("CREATE INDEX", "CREATE INDEX CONCURRENTLY", 1);
+            interrupt_build(&harness.pool, &concurrent).await;
         } else {
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&harness.pool)

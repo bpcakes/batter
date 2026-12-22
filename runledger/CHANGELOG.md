@@ -67,4 +67,78 @@ at runtime or `JobFailureRetry::checked_new(delay_ms, hint).expect("positive del
 in a `const` or `static`. `Terminal` and `Panicked` take no timing. The database
 still decides whether an attempt has retries left.
 
+Catalog sync and operator pauses:
+
+- `JobCatalog::sync_definitions` and `sync_definitions_exact` no longer lock
+  definitions that already match. A starting process does not wait for an open
+  transaction that has enqueued a job, and does not hold up other enqueues behind
+  it. A changed definition still waits.
+- An active catalog schedule whose stored job definition is disabled is stored
+  inactive instead of failing `sync_schedules`. Deactivating every active
+  schedule for a definition and then disabling that definition is now a pause
+  that survives restarts, except with `sync_definitions_exact`, which re-enables
+  the definition. To resume, re-enable the definition, then sync again or call
+  `set_job_schedule_active` (an overdue paused schedule fires once on resume;
+  call `set_job_schedule_next_fire_at` first to skip it). Each sync logs one
+  warning per active schedule kept inactive this way and lists it in
+  `disabled_definition_schedule_names`. Direct callers of
+  `sync_catalog_job_schedules_tx` get the list but no warning.
+- Changing the cron of an existing schedule (via catalog sync or
+  `upsert_job_schedule` / `upsert_job_schedule_tx`) no longer fires it at once.
+  A `next_fire_at` still in the future is applied; otherwise the schedule moves
+  to the next occurrence of the new cron. Without such a `next_fire_at`, a run
+  of an active schedule that remains active and is already due still fires once,
+  but one still waiting out its jitter is replaced. To run it at once, call
+  `set_job_schedule_next_fire_at` after the change. New schedules are unaffected.
+
+**Changed:** A reaper no longer dead-letters a final attempt of a job type it has
+no handler for as soon as the lease expires. That dropped the owner's
+`on_dead_letter` without a log line. The job now stays `LEASED`, so a reaper that
+has the handler can settle it and run the hook. Once the lease has been expired
+for 10 minutes, any reaper becomes eligible to settle it; a reaper without the
+handler logs that the hook will not run, while a reaper with the handler still
+runs it. If settling fails, for example because another transaction holds the
+workflow run, the 10 minutes start again.
+Expired leases with attempts left, and claims that never started, are still
+released by any reaper at once.
+
+- One registry in every process: nothing changes, except while a deploy adds or
+  removes a type.
+- Several registries: each reaper settles the final attempts of its own types.
+  Reapers of an older release keep dropping hooks until they are gone.
+- Reaper-only supervisor: register every handler, even with `disable_worker()`.
+  With an empty registry each final attempt settles 10 minutes late, without a hook.
+- `disable_reaper()`: keep a reaper in another supervisor that registers the same
+  types, or they get the same delay and no hook.
+- A waiting job also keeps its execution resource and its workflow step, so work
+  that needs either waits with it.
+- A test that runs a reaper with an empty registry on a recently expired final
+  attempt no longer sees `DEAD_LETTERED`. Register the handler, or expire the lease
+  by more than 10 minutes.
+
+`reap_expired_leases`, `reap_expired_leases_with_terminal_records` and
+`reap_expired_leases_with_diagnostics` keep the same unfiltered lease selection,
+while sharing the expired execution-resource cleanup change that skips
+still-leased jobs before its batch limit. The new `reap_expired_leases_for_types`
+takes the handled types and the waiting time.
+`on_dead_letter` is now documented as best effort and at most once.
+
+Job claims no longer wait for a workflow run that another transaction holds, such
+as an open append, external completion or cancellation. They pass over that run's
+due jobs and claim other work instead, even at a lower priority, so a long
+transaction cannot stall a worker or deadlock with its claim. Skipping a job does
+not change its state or charge an attempt; if it is still `PENDING` when the
+holding transaction ends, a later claim picks it up. Keyed jobs that need an
+execution resource can still be deferred without blocking the claim: one sharing
+its key with a higher-ranked passed-over job eligible for the same worker stays
+behind that job, and held runs filling the resource-head window (at least 1,024
+due keyed jobs across held runs) can defer other keyed jobs until those
+transactions end.
+
+Enqueuing a workflow whose idempotency key already exists no longer locks the
+existing run or waits behind open updates to it. Two transactions that both
+enqueue and then append can no longer deadlock, and an open duplicate enqueue
+does not delay completion of the run's jobs. The returned run is a snapshot: its
+status can change before your transaction commits.
+
 Pre-import release history is available at the [original revision](IMPORT.md).
