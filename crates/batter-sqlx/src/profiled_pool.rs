@@ -35,7 +35,7 @@ impl PgProfiledPool {
     ) -> Result<Self, sqlx::Error> {
         validate_capacity(max_connections)?;
         let mut probe = options.connect().await?;
-        profile.reset_and_apply(&mut probe).await?;
+        profile.reset_and_apply_discarding(&mut probe).await?;
         drop(probe);
         let database = Self::connect_lazy(
             options,
