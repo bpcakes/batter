@@ -165,6 +165,9 @@ pub struct JobCatalogScheduleSyncReport {
     /// Sorted names of scoped schedules deactivated because they were absent from the synced set.
     /// Always empty for additive syncs.
     pub deactivated_absent_schedule_names: Vec<String>,
+    /// Active catalog schedules stored inactive because their stored job definition is disabled.
+    /// To resume, re-enable the definition, then sync again or call `set_job_schedule_active`.
+    pub disabled_definition_schedule_names: Vec<String>,
 }
 
 impl JobCatalogScheduleSyncScope {

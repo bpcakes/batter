@@ -1,7 +1,10 @@
+use chrono::{DateTime, Utc};
+
 use crate::{DbTx, Error, Result};
 
 use super::super::types::{JobScheduleRecord, JobScheduleUpsert};
 use super::row::{JobScheduleRow, job_schedule_from_row};
+use super::validation::next_cron_occurrence;
 
 #[derive(Clone, Copy)]
 pub(super) enum ScheduleActiveStatePolicy {
@@ -46,7 +49,12 @@ pub(super) async fn persist_job_schedule_tx(
                 payload_template = EXCLUDED.payload_template,
                 next_fire_at = CASE
                     WHEN job_schedules.cron_expr IS DISTINCT FROM EXCLUDED.cron_expr
-                    THEN EXCLUDED.next_fire_at
+                     AND NOT (
+                         job_schedules.is_active
+                         AND job_schedules.next_fire_at <= $10
+                         AND EXCLUDED.next_fire_at <= $10
+                     )
+                    THEN $9
                     ELSE job_schedules.next_fire_at
                 END,
                 cron_expr = EXCLUDED.cron_expr,
@@ -67,6 +75,9 @@ pub(super) async fn persist_job_schedule_tx(
         active_state_policy.conflict_set_clause(),
     );
 
+    // One reading decides both what is due and what comes next, and the scheduler claims by the
+    // same clock. SQL now() is the transaction start, so a run that fell due since would be lost.
+    let now = Utc::now();
     let row = sqlx::query_as::<_, JobScheduleRow>(sqlx::AssertSqlSafe(sql))
         .bind(payload.name)
         .bind(payload.job_type.as_str())
@@ -76,9 +87,22 @@ pub(super) async fn persist_job_schedule_tx(
         .bind(payload.is_active)
         .bind(payload.next_fire_at)
         .bind(payload.max_jitter_seconds)
+        .bind(cursor_after_cron_change(payload, now))
+        .bind(now)
         .fetch_one(&mut **tx)
         .await
         .map_err(|error| Error::from_query_sqlx_with_context(error_context, error))?;
 
     job_schedule_from_row(row)
+}
+
+// Callers pass the current time as the initial cursor on every start; applying it to a stored
+// schedule would fire it off its cron on each change, and on each flip between versions.
+// The upsert keeps the cursor of an active schedule that is already due, so its owed run still
+// fires, unless the caller asks for a later start.
+fn cursor_after_cron_change(payload: &JobScheduleUpsert<'_>, now: DateTime<Utc>) -> DateTime<Utc> {
+    if payload.next_fire_at > now {
+        return payload.next_fire_at;
+    }
+    next_cron_occurrence(payload.cron_expr, now).unwrap_or(payload.next_fire_at)
 }

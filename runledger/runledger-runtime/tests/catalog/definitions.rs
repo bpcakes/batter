@@ -1,4 +1,7 @@
 use super::*;
+use crate::test_jobs::queued_job;
+use runledger_postgres::jobs::enqueue_job_tx;
+use runledger_runtime::catalog::JobCatalogSyncScope;
 
 #[tokio::test]
 async fn sync_definitions_creates_readable_job_definition_with_defaults() {
@@ -423,4 +426,35 @@ async fn sync_definitions_rejects_zero_max_attempts_before_database_write() {
         "max_attempts",
     )
     .await;
+}
+
+#[tokio::test]
+async fn unchanged_definition_syncs_do_not_wait_for_an_open_enqueue() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_noop_sync_lock", 4).await;
+    let catalog = test_catalog();
+    let scope = JobCatalogSyncScope::job_type(CATALOG_TEST_JOB).expect("definition scope");
+    sync_definitions(&pool, &catalog).await;
+
+    let payload = json!({});
+    let job = queued_job(JobType::new(CATALOG_TEST_JOB), &payload);
+    let mut producer = pool.begin().await.expect("begin producer transaction");
+    enqueue_job_tx(&mut producer, &job)
+        .await
+        .expect("enqueue without committing");
+
+    timeout(Duration::from_secs(5), async {
+        sync_definitions(&pool, &catalog).await;
+        catalog
+            .sync_definitions_exact(&pool, &scope)
+            .await
+            .expect("exact sync");
+    })
+    .await
+    .expect("an unchanged definition must not wait for a producer transaction");
+
+    let changed = test_catalog().defaults(JobCatalogDefaults::new().max_attempts(9));
+    assert_waits_for_lock(&mut producer, changed.sync_definitions(&pool)).await;
+
+    producer.rollback().await.expect("release producer");
+    teardown_ephemeral_pool(pool, database).await;
 }

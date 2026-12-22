@@ -36,16 +36,18 @@ pub struct CatalogJobScheduleSpec<'a> {
     /// Must be registered and effectively enabled in [`super::JobCatalog`].
     pub job_type: &'a str,
     /// UTC cron expression without surrounding whitespace.
-    /// Changing this expression resets the stored `next_fire_at` cursor on sync.
+    /// Changing this expression moves the stored cursor on sync; see [`Self::next_fire_at`].
     pub cron_expr: &'a str,
     pub payload_template: &'a Value,
     pub is_active: bool,
     pub organization_id: Option<Uuid>,
     /// Maximum deterministic jitter, in seconds, applied to future fire times.
-    /// Must be between `0` and [`JOB_SCHEDULE_MAX_JITTER_SECONDS`], inclusive.
+    /// Must be between `0` and [`JOB_SCHEDULE_MAX_JITTER_SECONDS`], inclusive. Keep it below the
+    /// shortest gap between cron occurrences: a larger jitter skips occurrences without a warning.
     pub max_jitter_seconds: i32,
-    /// Next UTC fire instant (defaults to `Utc::now()` when `None`).
-    /// Applied on insert or when `cron_expr` changes; unchanged schedules keep their cursor.
+    /// First UTC fire of a new schedule (`None` fires at once). A changed `cron_expr` moves an
+    /// existing schedule here if this is in the future, else to the new cron's next occurrence
+    /// unless a run is already due, which then fires first; an unchanged one keeps its cursor.
     pub next_fire_at: Option<DateTime<Utc>>,
 }
 

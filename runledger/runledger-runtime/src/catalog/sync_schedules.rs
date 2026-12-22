@@ -4,6 +4,7 @@ use runledger_postgres::jobs::{
     JobScheduleCatalogSyncEntry, JobScheduleUpsert, deactivate_schedules_absent_from_names_tx,
     prepare_schedule_exact_sync_critical_section_tx, sync_catalog_job_schedules_tx,
 };
+use tracing::warn;
 
 use super::schedule_spec::CatalogJobScheduleSpec;
 use super::{CatalogError, JobCatalog, JobCatalogScheduleSyncReport, JobCatalogScheduleSyncScope};
@@ -13,6 +14,16 @@ enum ScheduleSyncMode<'a> {
     Exact {
         scope: &'a JobCatalogScheduleSyncScope,
     },
+}
+
+fn warn_disabled_definitions(schedules: &[&JobScheduleUpsert<'_>]) {
+    for schedule in schedules {
+        warn!(
+            schedule_name = schedule.name,
+            job_type = %schedule.job_type,
+            "schedule stored inactive because its job definition is disabled"
+        );
+    }
 }
 
 impl JobCatalog {
@@ -25,8 +36,12 @@ impl JobCatalog {
     }
 
     /// Idempotently upserts [`Self::schedule`] specs after [`Self::sync_definitions`], keeping
-    /// `organization_id` and unchanged `next_fire_at` while overwriting `is_active`.
-    /// Errors on invalid specs, unknown/disabled job types, or persistence failures.
+    /// `organization_id` and unchanged `next_fire_at` while overwriting `is_active`. A schedule whose
+    /// stored job definition is disabled is kept inactive, reported and logged.
+    ///
+    /// # Errors
+    /// Invalid specs, job types unknown to or disabled in the catalog, missing stored definitions,
+    /// or persistence failures.
     pub async fn sync_schedules(
         &self,
         pool: &DbPool,
@@ -40,9 +55,8 @@ impl JobCatalog {
             .await
     }
 
-    /// Upserts caller-provided `specs` (ignoring [`Self::schedule`]), preserving `organization_id`
-    /// and unchanged `next_fire_at` while overwriting `is_active`.
-    /// Errors on invalid specs, duplicate names, unknown/disabled job types, or persistence failure.
+    /// Upserts caller-provided `specs` (ignoring [`Self::schedule`]) like [`Self::sync_schedules`].
+    /// Also errors on duplicate names.
     pub async fn sync_schedules_with<'a>(
         &self,
         pool: &DbPool,
@@ -53,8 +67,8 @@ impl JobCatalog {
     }
 
     /// Upserts [`Self::schedule`] specs and deactivates absent enabled schedules inside `scope`
-    /// under a bounded table lock (overwriting `is_active` for present rows).
-    /// Fails on out-of-scope schedules, invalid specs, unknown/disabled jobs, lock, or DB errors.
+    /// under a bounded table lock. Present rows are written like [`Self::sync_schedules`].
+    /// Also fails on out-of-scope schedules or lock errors.
     pub async fn sync_schedules_exact(
         &self,
         pool: &DbPool,
@@ -70,8 +84,8 @@ impl JobCatalog {
     }
 
     /// Upserts `specs` (ignoring [`Self::schedule`]) and deactivates absent enabled schedules in
-    /// `scope` under a bounded table lock (empty `specs` deactivates all in `scope`).
-    /// Fails on out-of-scope/duplicate/invalid specs, disabled jobs, lock, or persistence errors.
+    /// `scope` under a bounded table lock (empty `specs` deactivates all in `scope`). Present rows
+    /// are written like [`Self::sync_schedules`]. Also fails on out-of-scope or duplicate specs.
     pub async fn sync_schedules_exact_with<'a>(
         &self,
         pool: &DbPool,
@@ -97,6 +111,7 @@ impl JobCatalog {
             return Ok(JobCatalogScheduleSyncReport {
                 synced_schedule_names: Vec::new(),
                 deactivated_absent_schedule_names: Vec::new(),
+                disabled_definition_schedule_names: Vec::new(),
             });
         }
 
@@ -118,6 +133,7 @@ impl JobCatalog {
         }
 
         let mut synced_schedule_names = Vec::with_capacity(entries.len());
+        let mut disabled_definition_schedules = Vec::new();
         for entry in &entries {
             // Keep per-entry upserts so persistence failures can name the
             // schedule that failed. Catalog schedule sets are expected to stay
@@ -129,6 +145,9 @@ impl JobCatalog {
                     source: Box::new(error),
                 })?;
             synced_schedule_names.extend(report.synced_schedule_names);
+            if !report.disabled_definition_schedule_names.is_empty() {
+                disabled_definition_schedules.push(&entry.upsert);
+            }
         }
 
         let deactivated_absent_schedule_names = match mode {
@@ -151,9 +170,15 @@ impl JobCatalog {
             ))
         })?;
 
+        warn_disabled_definitions(&disabled_definition_schedules);
+
         Ok(JobCatalogScheduleSyncReport {
             synced_schedule_names,
             deactivated_absent_schedule_names,
+            disabled_definition_schedule_names: disabled_definition_schedules
+                .into_iter()
+                .map(|schedule| schedule.name.to_owned())
+                .collect(),
         })
     }
 

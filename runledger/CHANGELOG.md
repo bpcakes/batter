@@ -50,4 +50,25 @@ at runtime or `JobFailureRetry::checked_new(delay_ms, hint).expect("positive del
 in a `const` or `static`. `Terminal` and `Panicked` take no timing. The database
 still decides whether an attempt has retries left.
 
+Catalog sync and operator pauses:
+
+- `JobCatalog::sync_definitions` and `sync_definitions_exact` no longer lock
+  definitions that already match. A starting process does not wait for an open
+  transaction that has enqueued a job, and does not hold up other enqueues behind
+  it. A changed definition still waits.
+- A catalog schedule whose stored job definition is disabled is stored inactive
+  instead of failing `sync_schedules`. Deactivating a schedule and then disabling
+  its definition is now a pause that survives restarts, except with
+  `sync_definitions_exact`, which re-enables the definition. To resume, re-enable
+  the definition, then sync again or call `set_job_schedule_active`. Each sync logs
+  one warning per such schedule and lists it in
+  `disabled_definition_schedule_names`. Direct callers of
+  `sync_catalog_job_schedules_tx` get the list but no warning.
+- Changing the cron of an existing schedule no longer fires it at once. A
+  `next_fire_at` still in the future is applied; otherwise the schedule moves to
+  the next occurrence of the new cron. Without such a `next_fire_at`, a run of an
+  active schedule that is already due still fires once, but one still waiting out
+  its jitter is replaced. To run it at once, call
+  `set_job_schedule_next_fire_at` after the change. New schedules are unaffected.
+
 Pre-import release history is available at the [original revision](IMPORT.md).

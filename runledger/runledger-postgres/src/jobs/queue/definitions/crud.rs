@@ -74,7 +74,7 @@ pub(super) async fn write_definition_tx(
     write: DefinitionWrite,
 ) -> Result<()> {
     macro_rules! insert {
-        ($first:literal $(+ $rest:literal)*) => {
+        ($rows:literal $(+ $rest:literal)*) => {
             sqlx::query!(
                 "INSERT INTO job_definitions (
             job_type,
@@ -84,9 +84,7 @@ pub(super) async fn write_definition_tx(
             default_priority,
             is_enabled
          )
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (job_type)
-         " + $first $(+ $rest)*,
+         " + $rows $(+ $rest)*,
                 payload.job_type as _,
                 payload.version,
                 payload.max_attempts,
@@ -97,40 +95,51 @@ pub(super) async fn write_definition_tx(
         };
     }
 
+    // DO UPDATE locks the conflicting row even when its own WHERE rejects the change, and
+    // that lock blocks enqueues, so an identical row must not reach the conflict clause.
     macro_rules! upsert {
-        ($enabled:literal $(, $enabled_changed:literal)?) => {
+        ($enabled:literal $(, $same_enabled:literal)?) => {
             insert!(
-                "DO UPDATE
+                "SELECT $1, $2, $3, $4, $5, $6
+         WHERE NOT EXISTS (
+            SELECT 1
+            FROM job_definitions
+            WHERE job_type = $1
+              AND version = $2
+              AND max_attempts = $3
+              AND default_timeout_seconds = $4
+              AND default_priority = $5"
+                $(+ $same_enabled)? + "
+         )
+         ON CONFLICT (job_type)
+         DO UPDATE
             SET version = EXCLUDED.version,
                 max_attempts = EXCLUDED.max_attempts,
                 default_timeout_seconds = EXCLUDED.default_timeout_seconds,
                 default_priority = EXCLUDED.default_priority,
                 is_enabled = " + $enabled + ",
-                updated_at = now()
-          WHERE job_definitions.version IS DISTINCT FROM EXCLUDED.version
-             OR job_definitions.max_attempts IS DISTINCT FROM EXCLUDED.max_attempts
-             OR job_definitions.default_timeout_seconds IS DISTINCT FROM EXCLUDED.default_timeout_seconds
-             OR job_definitions.default_priority IS DISTINCT FROM EXCLUDED.default_priority"
-                $(+ $enabled_changed)?
+                updated_at = now()"
             )
         };
     }
 
     let (query, context) = match write {
         DefinitionWrite::ApplyEnabled => (
-            upsert!(
-                "EXCLUDED.is_enabled",
-                "\n             OR job_definitions.is_enabled IS DISTINCT FROM EXCLUDED.is_enabled"
-            ),
+            upsert!("EXCLUDED.is_enabled", "\n              AND is_enabled = $6"),
             "upsert job definition",
         ),
         DefinitionWrite::PreserveEnabled => (
             upsert!("job_definitions.is_enabled"),
             "upsert job definition preserving enabled",
         ),
-        DefinitionWrite::InsertIfMissing => {
-            (insert!("DO NOTHING"), "insert job definition if missing")
-        }
+        DefinitionWrite::InsertIfMissing => (
+            insert!(
+                "VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (job_type)
+         DO NOTHING"
+            ),
+            "insert job definition if missing",
+        ),
     };
 
     query
@@ -236,7 +245,11 @@ pub async fn get_job_definition_by_type(
     row.map(JobDefinitionRow::into_record).transpose()
 }
 
-/// Updates mutable operator-owned fields on a job definition, returning `None` if absent.
+/// Updates a job definition, returning `None` if absent. Disabling rejects new enqueues; queued jobs
+/// and remaining steps of accepted workflows still run. A later catalog sync restores its attempts,
+/// timeout and priority; an additive sync keeps the disabled state, an exact one re-enables it.
+///
+/// # Errors
 /// Fails if disabling the definition leaves an active schedule referencing this job type.
 pub async fn update_job_definition(
     pool: &DbPool,

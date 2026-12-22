@@ -7,21 +7,27 @@ use super::super::types::{
 use super::persistence::{ScheduleActiveStatePolicy, persist_job_schedule_tx};
 use super::validation::validate_job_schedule_upsert;
 
-/// Upserts catalog-owned schedules one by one inside an existing transaction.
-/// Unlike [`crate::jobs::upsert_job_schedule_tx`], applies `is_active` on conflict while
-/// preserving `organization_id` and unchanged cron cursors.
+/// Upserts catalog-owned schedules one by one inside an existing transaction, preserving
+/// `organization_id` and unchanged cron cursors. Unlike [`crate::jobs::upsert_job_schedule_tx`],
+/// applies `is_active` on conflict; if the job definition is disabled, stores and reports the
+/// schedule as inactive.
 pub async fn sync_catalog_job_schedules_tx(
     tx: &mut DbTx<'_>,
     entries: &[JobScheduleCatalogSyncEntry<'_>],
 ) -> Result<JobScheduleCatalogSyncReport> {
     let mut synced_schedule_names = Vec::with_capacity(entries.len());
+    let mut disabled_definition_schedule_names = Vec::new();
     for entry in entries {
         let schedule = upsert_catalog_job_schedule_tx(tx, &entry.upsert).await?;
+        if entry.upsert.is_active && !schedule.is_active {
+            disabled_definition_schedule_names.push(schedule.name.clone());
+        }
         synced_schedule_names.push(schedule.name);
     }
 
     Ok(JobScheduleCatalogSyncReport {
         synced_schedule_names,
+        disabled_definition_schedule_names,
     })
 }
 
@@ -31,6 +37,7 @@ async fn upsert_catalog_job_schedule_tx(
 ) -> Result<JobScheduleRecord> {
     validate_job_schedule_upsert(payload)?;
 
+    let mut payload = payload.clone();
     if payload.is_active {
         schedule_definition_guard::lock_schedules_then_definitions_tx(
             tx,
@@ -38,7 +45,7 @@ async fn upsert_catalog_job_schedule_tx(
         )
         .await
         .map_err(schedule_definition_guard::ScheduleDefinitionLockError::into_error)?;
-        schedule_definition_guard::reject_unavailable_definition_for_active_schedule_tx(
+        payload.is_active = schedule_definition_guard::existing_job_definition_is_enabled_tx(
             tx,
             payload.job_type.as_str(),
         )
@@ -47,7 +54,7 @@ async fn upsert_catalog_job_schedule_tx(
 
     persist_job_schedule_tx(
         tx,
-        payload,
+        &payload,
         ScheduleActiveStatePolicy::ApplyRequested,
         "sync catalog job schedule",
     )

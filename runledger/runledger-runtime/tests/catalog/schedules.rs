@@ -1,7 +1,11 @@
 use super::*;
-use chrono::DateTime;
-use runledger_postgres::jobs::get_job_schedule_by_name;
-use runledger_runtime::catalog::{CatalogJobScheduleSpec, JobCatalogScheduleSyncScope};
+use chrono::{DateTime, SubsecRound as _};
+use runledger_postgres::jobs::{
+    get_job_schedule_by_name, set_job_schedule_active, set_job_schedule_next_fire_at,
+};
+use runledger_runtime::catalog::{
+    CatalogJobScheduleSpec, JobCatalogScheduleSyncScope, JobCatalogSyncScope,
+};
 use std::sync::LazyLock;
 
 static CATALOG_SYNC_PAYLOAD: LazyLock<Value> =
@@ -348,8 +352,16 @@ async fn sync_schedules_reports_failing_schedule_name() {
         .expect_err("missing database definition");
 
     match error {
-        CatalogError::ScheduleSyncEntryFailure { name, .. } => {
+        CatalogError::ScheduleSyncEntryFailure { name, source } => {
             assert_eq!(name, "catalog-missing-definition-schedule");
+            assert!(
+                matches!(
+                    source.as_ref(),
+                    runledger_postgres::Error::QueryError(error)
+                        if error.code() == "job_schedule.definition_not_found_or_disabled"
+                ),
+                "{source:?}"
+            );
         }
         other => panic!("expected schedule entry sync failure, got {other:?}"),
     }
@@ -366,31 +378,147 @@ async fn sync_schedules_preserves_next_fire_at_when_cron_is_unchanged() {
     sync_definitions(&pool, &catalog).await;
 
     let mut spec = catalog_schedule_spec("catalog-cursor-schedule", true);
-    spec.next_fire_at = Some(fixed_utc("2026-05-26T12:00:00Z"));
+    spec.next_fire_at = Some(fixed_utc("2099-05-26T12:00:00Z"));
     catalog
         .sync_schedules_with(&pool, std::slice::from_ref(&spec))
         .await
         .expect("first schedule sync");
 
-    spec.next_fire_at = Some(fixed_utc("2026-05-26T13:00:00Z"));
+    spec.next_fire_at = Some(fixed_utc("2099-05-26T14:00:00Z"));
     catalog
         .sync_schedules_with(&pool, std::slice::from_ref(&spec))
         .await
         .expect("second schedule sync");
 
     let (_, next_fire_at) = read_schedule_state(&pool, "catalog-cursor-schedule").await;
-    assert_eq!(next_fire_at, fixed_utc("2026-05-26T12:00:00Z"));
+    assert_eq!(next_fire_at, fixed_utc("2099-05-26T12:00:00Z"));
 
     spec.cron_expr = "0 30 * * * *";
-    spec.next_fire_at = Some(fixed_utc("2026-05-26T13:00:00Z"));
+    spec.next_fire_at = Some(fixed_utc("2099-05-26T13:00:00Z"));
     catalog
         .sync_schedules_with(&pool, std::slice::from_ref(&spec))
         .await
         .expect("third schedule sync");
 
     let (_, next_fire_at) = read_schedule_state(&pool, "catalog-cursor-schedule").await;
-    assert_eq!(next_fire_at, fixed_utc("2026-05-26T13:00:00Z"));
+    assert_eq!(next_fire_at, fixed_utc("2099-05-26T13:00:00Z"));
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn sync_schedules_moves_a_changed_cron_to_its_next_occurrence() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_sync_changed_cron", 4).await;
+    let name = "catalog-changed-cron-schedule";
+    let catalog = test_catalog();
+    sync_definitions(&pool, &catalog).await;
+    let mut spec = catalog_schedule_spec(name, true);
+    catalog
+        .sync_schedules_with(&pool, std::slice::from_ref(&spec))
+        .await
+        .expect("insert schedule");
+    assert!(read_schedule_state(&pool, name).await.1 <= Utc::now());
+    set_job_schedule_next_fire_at(&pool, name, fixed_utc("2099-01-03T00:00:00Z"))
+        .await
+        .expect("move past the first fire");
+
+    let old = ("0 0 0 1 1 * 2099", "2099-01-01T00:00:00Z");
+    let new = ("0 0 0 2 1 * 2099", "2099-01-02T00:00:00Z");
+    for (cron_expr, next_occurrence) in [old, new, old] {
+        spec.cron_expr = cron_expr;
+        catalog
+            .sync_schedules_with(&pool, std::slice::from_ref(&spec))
+            .await
+            .expect("sync changed cron");
+        assert_eq!(
+            read_schedule_state(&pool, name).await.1,
+            fixed_utc(next_occurrence)
+        );
+    }
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn a_changed_cron_keeps_an_owed_run_only_of_an_active_schedule_without_a_later_start() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_sync_owed_run", 4).await;
+    let catalog = test_catalog();
+    sync_definitions(&pool, &catalog).await;
+    let overdue = fixed_utc("2026-01-01T00:00:00Z");
+    let later = fixed_utc("2099-06-01T00:00:00Z");
+    for (name, active, requested_start, expected) in [
+        ("owed", true, None, overdue),
+        ("owed-with-later-start", true, Some(later), later),
+        ("paused", false, None, fixed_utc("2099-01-02T00:00:00Z")),
+    ] {
+        let mut spec = catalog_schedule_spec(name, active);
+        catalog
+            .sync_schedules_with(&pool, std::slice::from_ref(&spec))
+            .await
+            .expect("insert schedule");
+        set_job_schedule_next_fire_at(&pool, name, overdue)
+            .await
+            .expect("make the schedule overdue");
+
+        spec.cron_expr = "0 0 0 2 1 * 2099";
+        spec.next_fire_at = requested_start;
+        spec.is_active = true;
+        catalog
+            .sync_schedules_with(&pool, std::slice::from_ref(&spec))
+            .await
+            .expect("sync changed cron");
+        assert_eq!(
+            read_schedule_state(&pool, name).await,
+            (true, expected),
+            "{name}"
+        );
+    }
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn a_run_that_falls_due_while_schedule_sync_waits_for_its_lock_is_kept() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_sync_due_in_wait", 4).await;
+    let name = "catalog-due-in-wait-schedule";
+    let catalog = test_catalog();
+    sync_definitions(&pool, &catalog).await;
+    let mut spec = catalog_schedule_spec(name, true);
+    catalog
+        .sync_schedules_with(&pool, std::slice::from_ref(&spec))
+        .await
+        .expect("insert schedule");
+
+    let mut blocker = pool.begin().await.expect("begin blocker");
+    sqlx::query("LOCK TABLE job_schedules IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .expect("block schedule sync");
+    let due = Utc::now().trunc_subsecs(0) + chrono::Duration::seconds(2);
+    sqlx::query("UPDATE job_schedules SET next_fire_at = $1")
+        .bind(due)
+        .execute(&mut *blocker)
+        .await
+        .expect("schedule a run inside the wait");
+    spec.cron_expr = "0 0 0 2 1 * 2099";
+    let sync = catalog.sync_schedules_with(&pool, std::slice::from_ref(&spec));
+    let release = async {
+        while Utc::now() <= due {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+             AND relation = 'job_schedules'::regclass)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read lock waits");
+        assert!(waiting, "schedule sync must be waiting for its lock");
+        blocker.commit().await.expect("release schedule sync");
+    };
+    let (synced, ()) = tokio::join!(sync, release);
+    synced.expect("sync changed cron");
+
+    assert_eq!(read_schedule_state(&pool, name).await, (true, due));
     teardown_ephemeral_pool(pool, database).await;
 }
 
@@ -439,6 +567,52 @@ async fn sync_schedules_with_applies_is_active_false() {
 
     let (is_active, _) = read_schedule_state(&pool, "catalog-flagged-schedule").await;
     assert!(!is_active);
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn sync_schedules_keeps_a_schedule_of_an_operator_disabled_job_inactive() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_sync_paused_job", 4).await;
+    let paused = "catalog-paused-schedule";
+    let running = "catalog-running-schedule";
+    let catalog = test_catalog()
+        .handler(handler(CATALOG_OTHER_JOB))
+        .schedule(catalog_schedule_spec(paused, true))
+        .schedule(CatalogJobScheduleSpec {
+            job_type: CATALOG_OTHER_JOB,
+            ..catalog_schedule_spec(running, true)
+        });
+    sync_definitions(&pool, &catalog).await;
+    catalog.sync_schedules(&pool).await.expect("first start");
+    set_job_schedule_active(&pool, paused, false)
+        .await
+        .expect("operator pause");
+    disable_definition(&pool, CATALOG_TEST_JOB).await;
+
+    sync_definitions(&pool, &catalog).await;
+    let scope = catalog.schedule_sync_scope().expect("schedule scope");
+    for report in [
+        catalog.sync_schedules(&pool).await,
+        catalog.sync_schedules_exact(&pool, &scope).await,
+    ] {
+        let report = report.expect("next start");
+        assert_eq!(report.synced_schedule_names, [paused, running]);
+        assert_eq!(report.disabled_definition_schedule_names, [paused]);
+        assert!(report.deactivated_absent_schedule_names.is_empty());
+    }
+    assert!(!read_schedule_state(&pool, paused).await.0);
+    assert!(read_schedule_state(&pool, running).await.0);
+
+    let scope = JobCatalogSyncScope::job_types([CATALOG_TEST_JOB, CATALOG_OTHER_JOB])
+        .expect("definition scope");
+    catalog
+        .sync_definitions_exact(&pool, &scope)
+        .await
+        .expect("re-enable the definition");
+    let report = catalog.sync_schedules(&pool).await.expect("resumed start");
+    assert!(report.disabled_definition_schedule_names.is_empty());
+    assert!(read_schedule_state(&pool, paused).await.0);
 
     teardown_ephemeral_pool(pool, database).await;
 }
