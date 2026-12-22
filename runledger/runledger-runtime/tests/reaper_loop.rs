@@ -268,3 +268,69 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
 
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn a_final_attempt_waits_for_the_reaper_that_can_run_its_hook() {
+    let (pool, database) = setup_ephemeral_pool("runtime_reaper_foreign_type", 8).await;
+    let owned = expire_running_job(&pool, "crashed-owner", "foreign-type").await;
+    let abandoned_type = JobType::new("jobs.test.reaper.abandoned");
+    register_jobs(&pool, &[abandoned_type], 1, 30).await;
+    let abandoned_id = enqueue_job(&pool, &queued_job(abandoned_type, &json!({})))
+        .await
+        .expect("enqueue abandoned job");
+    let claimed = claim_jobs_for_types(&pool, "retired-owner", 60, 1, &[abandoned_type])
+        .await
+        .expect("claim abandoned job");
+    assert_eq!(claimed.len(), 1);
+    sqlx::query(
+        "UPDATE job_queue
+         SET lease_expires_at = now() - CASE id
+             WHEN $1 THEN interval '9 minutes'
+             ELSE interval '11 minutes'
+         END",
+    )
+    .bind(owned.id)
+    .execute(&pool)
+    .await
+    .expect("age both leases");
+
+    // One pass sees both leases, so it has passed over the owned one once the other settles.
+    let config = JobsConfig {
+        claim_batch_size: 2,
+        ..reaper_config(Duration::from_secs(30))
+    };
+    let (stop_foreign, shutdown_rx) = watch::channel(false);
+    let foreign = tokio::spawn(run_reaper_loop(
+        pool.clone(),
+        JobRegistry::new(),
+        config.clone(),
+        shutdown_rx,
+    ));
+    wait_for_status(
+        &pool,
+        abandoned_id,
+        JobStatus::DeadLettered,
+        Duration::from_secs(3),
+    )
+    .await;
+    stop_foreign.send(true).expect("foreign reaper is running");
+    foreign.await.expect("foreign reaper joins");
+    assert_eq!(
+        persisted_job(&pool, owned.id).await.status,
+        JobStatus::Leased
+    );
+
+    let (registry, mut deliveries) = recording_registry();
+    let (stop_owner, shutdown_rx) = watch::channel(false);
+    let owner = tokio::spawn(run_reaper_loop(pool.clone(), registry, config, shutdown_rx));
+    let (context, _) = timeout(Duration::from_secs(3), deliveries.recv())
+        .await
+        .expect("timed out waiting for the owner's dead-letter hook")
+        .expect("handler stopped before delivering the reaped lease");
+    assert_eq!(context.job_id, owned.id);
+    stop_owner.send(true).expect("owner reaper is running");
+    owner.await.expect("owner reaper joins");
+    assert!(deliveries.try_recv().is_err(), "the hook runs once");
+
+    teardown_ephemeral_pool(pool, database).await;
+}
