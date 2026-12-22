@@ -266,7 +266,7 @@ fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
         "profiles without extra settings reuse verify_sql on idle acquire"
     );
     assert!(
-        !validation::RESET_STATEMENTS.contains("READ WRITE"),
+        !validation::reset_statements(None).contains("READ WRITE"),
         "reset transactions must stay standby-compatible without explicit READ WRITE"
     );
     let parameterized_sql = include_str!("apply_and_verify.sql");
@@ -281,5 +281,18 @@ fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
             parameterized_sql.contains(fragment) && inline.contains(fragment),
             "qualified SQL fragment missing from parameterized or inline SQL: {fragment}"
         );
+    }
+}
+
+#[test]
+fn plans_are_kept_only_where_postgresql_follows_role_changes() {
+    let discarding = validation::reset_statements(None);
+    assert!(discarding.contains("; DISCARD PLANS; DISCARD TEMP; "));
+    for version in [180_000, 180_005, 180_100, 180_300, 190_000] {
+        assert_eq!(validation::reset_statements(Some(version)), discarding);
+    }
+    let keeping = discarding.replace("DISCARD PLANS; ", "");
+    for version in [180_006, 180_010, 190_001, 200_000] {
+        assert_eq!(validation::reset_statements(Some(version)), keeping);
     }
 }

@@ -63,7 +63,8 @@ pub(crate) async fn command(
 // Any failure leaves the owning lease armed for retirement.
 pub(crate) async fn normalize(connection: &mut PgConnection) -> Result<(), PgTransactionError> {
     connection.clear_cached_statements().await?;
-    let sql = format!("{}; COMMIT", crate::profile::validation::RESET_STATEMENTS);
+    let reset = crate::profile::validation::reset_statements(connection.server_version_num());
+    let sql = format!("{reset}; COMMIT");
     match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await

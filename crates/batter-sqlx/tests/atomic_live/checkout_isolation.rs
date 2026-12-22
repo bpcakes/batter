@@ -67,7 +67,25 @@ impl IsolationFixture {
              INSERT INTO {shadow}.items VALUES ('shadow'); \
              GRANT SELECT ON {trusted}.items, {shadow}.items TO {eff}, {other}; \
              CREATE SEQUENCE {trusted}.iso_seq; \
-             GRANT USAGE ON SEQUENCE {trusted}.iso_seq TO {eff}, {other}"
+             GRANT USAGE ON SEQUENCE {trusted}.iso_seq TO {eff}, {other}; \
+             CREATE FUNCTION {trusted}.item_origin() RETURNS text LANGUAGE plpgsql AS \
+                 'BEGIN RETURN (SELECT origin FROM items); END'; \
+             CREATE TABLE {trusted}.guarded (tenant text NOT NULL); \
+             INSERT INTO {trusted}.guarded VALUES ('expected-tenant'), ('spoofed'); \
+             ALTER TABLE {trusted}.guarded ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY own_tenant ON {trusted}.guarded TO {eff} \
+                 USING (tenant = current_setting('app.tenant', true)); \
+             CREATE POLICY every_tenant ON {trusted}.guarded TO {other} USING (true); \
+             GRANT SELECT ON {trusted}.guarded TO {eff}, {other}; \
+             CREATE FUNCTION {trusted}.visible_tenants() RETURNS text[] LANGUAGE plpgsql AS \
+                 'BEGIN RETURN ARRAY(SELECT tenant FROM {trusted}.guarded ORDER BY tenant); END'; \
+             CREATE SEQUENCE {trusted}.planned; \
+             GRANT USAGE ON SEQUENCE {trusted}.planned TO {eff}; \
+             CREATE FUNCTION {trusted}.count_planning() RETURNS bigint IMMUTABLE LANGUAGE plpgsql AS \
+                 'BEGIN RETURN nextval(''{trusted}.planned''); END'; \
+             CREATE FUNCTION {trusted}.planned_read() RETURNS bigint LANGUAGE plpgsql AS \
+                 'BEGIN RETURN (SELECT count(*) FROM {trusted}.items \
+                                 WHERE {trusted}.count_planning() > 0); END'"
         )))
         .execute(admin)
         .await?;
@@ -133,6 +151,14 @@ async fn contaminate_checkout(
         shadowed == "shadow",
         "shadowed query did not resolve to shadow schema"
     )?;
+    let item_origin = format!("SELECT {}.item_origin()", iso.trusted_schema);
+    let shadowed: String = sqlx::query_scalar(sqlx::AssertSqlSafe(item_origin))
+        .fetch_one(&mut *connection)
+        .await?;
+    require!(
+        shadowed == "shadow",
+        "routine plan did not resolve to shadow schema"
+    )?;
 
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET search_path = {}, {}, pg_temp; \
@@ -184,6 +210,7 @@ async fn contaminate_checkout(
         spoofed_role, iso.other,
         "spoofed role was not established before release"
     );
+    plan_for_another_role_and_tenant(connection, iso).await?;
 
     match exit {
         DirtyExit::Idle => {}
@@ -204,6 +231,42 @@ async fn contaminate_checkout(
         }
     }
     Ok(pid)
+}
+
+// Plans the routine for a role whose policy shows every tenant, then for the
+// profile's role under another tenant, and leaves the other role behind.
+// Neither role may read the table while row_security is off.
+async fn plan_for_another_role_and_tenant(
+    connection: &mut PgConnection,
+    iso: &IsolationFixture,
+) -> Result {
+    sqlx::raw_sql("SET row_security = on")
+        .execute(&mut *connection)
+        .await?;
+    let every_tenant = visible_tenants(&mut *connection, iso).await?;
+    assert_eq!(every_tenant, ["expected-tenant", "spoofed"]);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {}", iso.effective)))
+        .execute(&mut *connection)
+        .await?;
+    let another_tenant = visible_tenants(&mut *connection, iso).await?;
+    assert_eq!(another_tenant, ["spoofed"]);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET ROLE {}; SET row_security = off",
+        iso.other
+    )))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn visible_tenants(
+    executor: impl sqlx::PgExecutor<'_>,
+    iso: &IsolationFixture,
+) -> std::result::Result<Vec<String>, sqlx::Error> {
+    let sql = format!("SELECT {}.visible_tenants()", iso.trusted_schema);
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(executor)
+        .await
 }
 
 async fn assert_clean_atomic_state(
@@ -273,6 +336,23 @@ async fn assert_clean_atomic_state(
             "custom session settings drifted across checkout"
         );
     }
+    let own_tenant: &[&str] = match mode {
+        ProfileMode::InlineAppName => &[],
+        ProfileMode::ParameterizedCustom => &["expected-tenant"],
+    };
+    assert_eq!(
+        visible_tenants(sql.executor(), iso).await?,
+        own_tenant,
+        "a plan kept its earlier role or tenant across checkout"
+    );
+    let item_origin = format!("SELECT {}.item_origin()", iso.trusted_schema);
+    let planned_origin: String = sqlx::query_scalar(sqlx::AssertSqlSafe(item_origin))
+        .fetch_one(sql.executor())
+        .await?;
+    assert_eq!(
+        planned_origin, "trusted",
+        "a plan kept its earlier search_path across checkout"
+    );
     // Must match the exact SQL text cached under shadow_schema in contaminate_checkout.
     let origin: String = sqlx::query_scalar("SELECT origin FROM items")
         .fetch_one(sql.executor())
@@ -388,6 +468,147 @@ async fn profiled_checkout_clears_every_session_resource_and_role_across_reuse()
             combine(check, bounded(database.pool().close()).await)?;
         }
         Ok(())
+    }
+    .await;
+    let cleanup = iso.cleanup(&mut admin).await;
+    let close = bounded(admin.close())
+        .await
+        .and_then(|result| result.map_err(Into::into));
+    fixture.finish(combine(body, combine(cleanup, close))).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn profiled_checkout_keeps_routine_plans_across_reuse() -> Result {
+    let fixture = fixture().await?;
+    let options: PgConnectOptions = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
+    let mut admin = bounded(PgConnection::connect_with(&options)).await??;
+    let iso = IsolationFixture::new(&uuid::Uuid::new_v4().simple().to_string());
+    let body = async {
+        iso.setup(&mut admin).await?;
+        let read = format!(
+            "SELECT pg_backend_pid(), {}.planned_read()",
+            iso.trusted_schema
+        );
+        // The planner folds the immutable call, so the sequence counts plans.
+        let plans = format!("SELECT last_value FROM {}.planned", iso.trusted_schema);
+        for mode in [ProfileMode::InlineAppName, ProfileMode::ParameterizedCustom] {
+            let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+                options
+                    .clone()
+                    .username(&iso.login)
+                    .password("iso-test-password"),
+                iso.profile(mode)?,
+                PgPoolOptions::new().max_connections(1),
+            )?;
+            let check = async {
+                let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    let (pid, rows): (i32, i64) = database
+                        .run_atomic_in(&context, "iso.planned", async |scope| {
+                            scope
+                                .application(async |sql| {
+                                    sqlx::query_as(sqlx::AssertSqlSafe(read.clone()))
+                                        .fetch_one(sql.executor())
+                                        .await
+                                })
+                                .await
+                        })
+                        .await?;
+                    assert_eq!(rows, 1, "the planned read must return the trusted row");
+                    wait_for_idle(&database).await?;
+                    let planned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(plans.clone()))
+                        .fetch_one(&mut admin)
+                        .await?;
+                    seen.push((pid, planned));
+                }
+                let one_backend = seen.iter().all(|(pid, _)| *pid == seen[0].0);
+                require!(one_backend, "each checkout must reuse the backend")?;
+                let plans: Vec<i64> = seen.iter().map(|(_, planned)| *planned).collect();
+                if admin.server_version_num() >= Some(180_006) {
+                    assert_eq!(plans, [plans[0]; 3], "a reused backend planned again");
+                } else {
+                    assert!(
+                        plans.is_sorted_by(|a, b| a < b),
+                        "a plan was kept: {plans:?}"
+                    );
+                }
+                Ok(())
+            }
+            .await;
+            combine(check, bounded(database.pool().close()).await)?;
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = iso.cleanup(&mut admin).await;
+    let close = bounded(admin.close())
+        .await
+        .and_then(|result| result.map_err(Into::into));
+    fixture.finish(combine(body, combine(cleanup, close))).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn profiled_checkout_applies_a_lost_membership_to_a_planned_routine() -> Result {
+    let fixture = fixture().await?;
+    let options: PgConnectOptions = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
+    let mut admin = bounded(PgConnection::connect_with(&options)).await??;
+    let iso = IsolationFixture::new(&uuid::Uuid::new_v4().simple().to_string());
+    let body = async {
+        iso.setup(&mut admin).await?;
+        let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+            options.username(&iso.login).password("iso-test-password"),
+            iso.profile(ProfileMode::InlineAppName)?,
+            PgPoolOptions::new().max_connections(1),
+        )?;
+        let check = async {
+            let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+            let mut seen = Vec::new();
+            for change in ["GRANT {other} TO {eff}", "REVOKE {other} FROM {eff}"] {
+                let change = change
+                    .replace("{other}", &iso.other)
+                    .replace("{eff}", &iso.effective);
+                sqlx::raw_sql(sqlx::AssertSqlSafe(change))
+                    .execute(&mut admin)
+                    .await?;
+                let read = database
+                    .run_atomic_in(&context, "iso.membership", async |scope| {
+                        scope
+                            .application(async |sql| {
+                                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                                    .fetch_one(sql.executor())
+                                    .await?;
+                                Ok::<_, sqlx::Error>((
+                                    pid,
+                                    visible_tenants(sql.executor(), &iso).await?,
+                                ))
+                            })
+                            .await
+                    })
+                    .await?;
+                seen.push(read);
+                wait_for_idle(&database).await?;
+            }
+            let [(member, all), (former, own)] = &seen[..] else {
+                unreachable!("one read per change");
+            };
+            require!(member == former, "both reads must use one backend")?;
+            assert_eq!(all, &["expected-tenant", "spoofed"]);
+            assert_eq!(own, &[""; 0], "a plan kept a policy its role had lost");
+            Ok(())
+        }
+        .await;
+        combine(check, bounded(database.pool().close()).await)
     }
     .await;
     let cleanup = iso.cleanup(&mut admin).await;

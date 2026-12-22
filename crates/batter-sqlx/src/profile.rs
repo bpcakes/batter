@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use validation::{ProfileSql, RESET_STATEMENTS, StatementPersistence, is_insufficient_privilege};
+use validation::{ProfileSql, StatementPersistence, is_insufficient_privilege, reset_statements};
 
 /// Validated PostgreSQL session timeouts (`0..=i32::MAX` whole milliseconds; `0` explicitly
 /// disables). Construct via [`Self::new`] or [`Self::disabled`] (no `Default`;
@@ -367,10 +367,12 @@ impl PgSessionProfile {
         let sql = self.sql();
         // Clear the driver's statement cache before server-side DEALLOCATE ALL.
         connection.clear_cached_statements().await?;
+        let reset_sql = reset_statements(connection.server_version_num());
         if persistence == StatementPersistence::Ephemeral
             && let Some(batch) = &sql.reset_apply_verify_sql
         {
-            match self.fetch_single_observation(connection, batch).await {
+            let batch = format!("{reset_sql}{batch}");
+            match self.fetch_single_observation(connection, &batch).await {
                 Ok(()) => return Ok(()),
                 Err(error) if is_insufficient_privilege(&error) => {
                     return self
@@ -382,11 +384,11 @@ impl PgSessionProfile {
         }
         let reset = async {
             if let Some(reset_role) = &sql.reset_role_sql {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(reset_role.clone()))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{reset_sql}{reset_role}")))
                     .execute(&mut *connection)
                     .await?;
             } else {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{RESET_STATEMENTS}; COMMIT")))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{reset_sql}; COMMIT")))
                     .execute(&mut *connection)
                     .await?;
                 sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))

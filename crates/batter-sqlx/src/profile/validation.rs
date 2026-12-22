@@ -7,24 +7,43 @@ use std::{collections::BTreeMap, pin::pin};
 // PostgreSQL DiscardAll() order. Ending the first explicit transaction right
 // after RESET ALL clears inherited dirty default_transaction_* and active
 // transaction_timeout timers before any snapshot-taking statement runs.
-pub(crate) const RESET_STATEMENTS: &str = "\
-ROLLBACK; \
-BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; \
-SET LOCAL transaction_timeout = 0; \
-CLOSE ALL; \
-SET SESSION AUTHORIZATION DEFAULT; \
-RESET ALL; \
-COMMIT; \
-BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; \
-SET LOCAL transaction_timeout = 0; \
-DEALLOCATE ALL; \
-UNLISTEN *; \
-WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) \
-SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
-WHERE _c.n OPERATOR(pg_catalog.<) 0; \
-DISCARD PLANS; \
-DISCARD TEMP; \
-DISCARD SEQUENCES";
+macro_rules! reset_statements {
+    ($plans:literal) => {
+        concat!(
+            "ROLLBACK; ",
+            "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
+            "SET LOCAL transaction_timeout = 0; ",
+            "CLOSE ALL; ",
+            "SET SESSION AUTHORIZATION DEFAULT; ",
+            "RESET ALL; ",
+            "COMMIT; ",
+            "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
+            "SET LOCAL transaction_timeout = 0; ",
+            "DEALLOCATE ALL; ",
+            "UNLISTEN *; ",
+            "WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) ",
+            "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c ",
+            "WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+            $plans,
+            "DISCARD TEMP; ",
+            "DISCARD SEQUENCES"
+        )
+    };
+}
+
+// Discarding plans makes every checkout analyze and plan again each statement
+// inside the routines it calls. A kept plan is re-planned when its search_path,
+// role, row_security or an object it uses has changed. Before 18.6 PostgreSQL
+// missed a role that lost a membership or BYPASSRLS and went on applying its
+// earlier row-level security policies (CVE-2026-14666), so there each return
+// still discards. SQLx parses the version text: 19beta1, which lacks the fix,
+// reads as 190000 like 19.0, and a three-part 18.3.0 as 180300. Both discard.
+pub(crate) const fn reset_statements(server_version: Option<u32>) -> &'static str {
+    match server_version {
+        Some(180_006..=180_099 | 190_001..) => reset_statements!(""),
+        _ => reset_statements!("DISCARD PLANS; "),
+    }
+}
 
 const POLICY_DEFAULTS: [(&str, &str); 4] = [
     ("default_transaction_isolation", "read committed"),
@@ -37,6 +56,7 @@ pub(crate) struct ProfileSql {
     pub(crate) verify_sql: String,
     pub(crate) verify_idle_sql: String,
     pub(crate) set_role_sql: String,
+    // Both follow `reset_statements` in one message.
     pub(crate) reset_role_sql: Option<String>,
     pub(crate) reset_apply_verify_sql: Option<String>,
 }
@@ -89,8 +109,7 @@ impl ProfileSql {
         // RESET ALL executes.
         let ascii_identifiers =
             effective_role.is_ascii() && schemas.iter().all(|schema| schema.is_ascii());
-        let reset_role_sql =
-            ascii_identifiers.then(|| format!("{RESET_STATEMENTS}; {set_role_sql}; COMMIT"));
+        let reset_role_sql = ascii_identifiers.then(|| format!("; {set_role_sql}; COMMIT"));
         // Only timezone and custom dotted settings can carry sensitive values;
         // keep them out of SQL text via bound parameters in apply_and_verify.sql.
         let has_sensitive = settings.keys().any(|name| name != "application_name");
@@ -107,7 +126,7 @@ impl ProfileSql {
                 Some("_applied.n OPERATOR(pg_catalog.>=) 0"),
             );
             Some(format!(
-                "{RESET_STATEMENTS}; {set_role_sql}; \
+                "; {set_role_sql}; \
                 WITH applied AS MATERIALIZED (\
                     SELECT pg_catalog.set_config(setting.name, setting.value, false) \
                     FROM ROWS FROM (pg_catalog.unnest({names_array}), pg_catalog.unnest({values_array})) \
