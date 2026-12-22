@@ -67,6 +67,8 @@ pub async fn append_workflow_steps(
     Ok(result)
 }
 
+/// Appends steps in the caller's `READ COMMITTED` transaction. The run stays locked until that
+/// transaction ends, which holds back claims and completions of its jobs, so commit promptly.
 pub async fn append_workflow_steps_tx(
     tx: &mut DbTx<'_>,
     input: &AppendWorkflowStepsInputRecord<'_>,

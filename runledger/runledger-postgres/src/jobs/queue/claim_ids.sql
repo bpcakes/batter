@@ -34,35 +34,48 @@ resource_heads AS MATERIALIZED (
         eligible.id ASC
 ),
 candidates AS MATERIALIZED (
-    SELECT
-        jq.id,
-        jq.execution_resource_key,
-        jq.run_number,
-        jq.attempt,
-        jq.priority,
-        jq.next_run_at,
-        jq.created_at
-    FROM job_queue jq
-    WHERE jq.status = 'PENDING'
-      AND jq.next_run_at <= now()
-      AND ($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))
-      AND (
-          jq.execution_resource_key IS NULL
-          OR (
-              NOT EXISTS (
-                  SELECT 1
-                  FROM job_execution_resource_claims rc
-                  WHERE rc.resource_key = jq.execution_resource_key
+    -- Pass over jobs whose step is locked: a claim that waited for the step would stall,
+    -- or deadlock, behind the transaction holding the run. The step lookup is a scalar
+    -- subquery because PostgreSQL hashes the whole table for NOT EXISTS here.
+    SELECT due.*
+    FROM (
+        SELECT
+            jq.id,
+            jq.execution_resource_key,
+            jq.run_number,
+            jq.attempt,
+            jq.priority,
+            jq.next_run_at,
+            jq.created_at
+        FROM job_queue jq
+        WHERE jq.status = 'PENDING'
+          AND jq.next_run_at <= now()
+          AND ($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))
+          AND (
+              jq.execution_resource_key IS NULL
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM job_execution_resource_claims rc
+                      WHERE rc.resource_key = jq.execution_resource_key
+                  )
+                  AND jq.id IN (SELECT id FROM resource_heads)
               )
-              AND jq.id IN (SELECT id FROM resource_heads)
           )
-      )
-    ORDER BY
-        jq.priority DESC,
-        jq.next_run_at ASC,
-        jq.created_at ASC,
-        jq.id ASC
-    FOR UPDATE OF jq SKIP LOCKED
+        ORDER BY
+            jq.priority DESC,
+            jq.next_run_at ASC,
+            jq.created_at ASC,
+            jq.id ASC
+        FOR UPDATE OF jq SKIP LOCKED
+    ) due
+    WHERE (SELECT ws.id FROM workflow_steps ws WHERE ws.job_id = due.id) IS NULL
+       OR EXISTS (
+           SELECT 1
+           FROM workflow_steps ws
+           WHERE ws.job_id = due.id
+           FOR NO KEY UPDATE SKIP LOCKED
+       )
     LIMIT $1
 ),
 acquired AS (
@@ -89,8 +102,7 @@ acquired AS (
 )
 SELECT c.id AS "id!"
 FROM candidates c
-LEFT JOIN acquired a ON a.job_id = c.id
-WHERE c.execution_resource_key IS NULL OR a.job_id IS NOT NULL
+WHERE c.execution_resource_key IS NULL OR c.id IN (SELECT job_id FROM acquired)
 ORDER BY
     c.priority DESC,
     c.next_run_at ASC,

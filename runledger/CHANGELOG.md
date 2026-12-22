@@ -50,4 +50,18 @@ at runtime or `JobFailureRetry::checked_new(delay_ms, hint).expect("positive del
 in a `const` or `static`. `Terminal` and `Panicked` take no timing. The database
 still decides whether an attempt has retries left.
 
+Job claims no longer wait for a workflow run that another transaction holds, such
+as an open append, external completion or cancellation. They pass over that run's
+due jobs and claim other work instead, even at a lower priority, so a long
+transaction cannot stall a worker or deadlock with its claim. The passed-over jobs
+stay `PENDING` with no attempt charged until a claim after that transaction ends.
+Jobs that need an execution resource can still wait: one that shares its key with a
+passed-over job stays behind that job, and a run with 1,024 or more due keyed jobs can
+hold back other keyed jobs until the transaction ends.
+
+Enqueuing a workflow whose idempotency key already exists no longer locks the
+existing run. Two transactions that both enqueue and then append can no longer
+deadlock, and an open one does not delay completion of the run's jobs. The
+returned run is a snapshot: its status can change before your transaction commits.
+
 Pre-import release history is available at the [original revision](IMPORT.md).
