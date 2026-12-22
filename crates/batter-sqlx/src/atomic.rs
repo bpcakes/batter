@@ -8,7 +8,10 @@ use scope::{ScopeSavepoint, command, normalize};
 
 use crate::{FailureClass, PgLease, PgSessionProfile};
 use futures_util::TryStreamExt;
-use sqlx::{Either, PgPool, Row};
+use sqlx::{
+    Either, PgPool, Row,
+    postgres::{PgDatabaseError, PgSeverity},
+};
 use std::{pin::pin, sync::Arc};
 
 const BEGIN_XID_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
@@ -472,17 +475,15 @@ fn is_replaceable_idle_error(error: &PgTransactionError) -> bool {
             {
                 return true;
             }
-            failure
-                .native()
-                .as_database_error()
-                .and_then(|database| database.code())
-                .is_some_and(|code| {
+            failure.native().as_database_error().is_some_and(|db| {
+                db.try_downcast_ref::<PgDatabaseError>().is_some_and(|pg| {
+                    matches!(pg.severity(), PgSeverity::Fatal | PgSeverity::Panic)
+                }) || db.code().is_some_and(|code| {
                     code.starts_with("08")
-                        || matches!(
-                            code.as_ref(),
-                            "42501" | "42704" | "22023" | "25P02" | "57P01" | "57P02" | "57P03"
-                        )
+                        || code.starts_with("57P")
+                        || matches!(code.as_ref(), "42501" | "42704" | "22023" | "25P02")
                 })
+            })
         }
     }
 }
