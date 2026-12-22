@@ -12,7 +12,8 @@ use crate::online_wire;
 use crate::support;
 
 use online_support::{
-    Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, raw_apply_through, sqlx_history,
+    Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, interrupt_build, raw_apply_through,
+    sqlx_history,
 };
 use online_wire::{Fault, Relay};
 use support::{migrate_profiled, profiled_database};
@@ -45,26 +46,6 @@ async fn invalid_index(pool: &PgPool, prepare: bool) -> &'static str {
     };
     interrupt_build(pool, canonical_build(prepare)).await;
     index
-}
-
-async fn interrupt_build(pool: &PgPool, sql: &'static str) {
-    let writer = hold_writer_lock(pool).await;
-    let mut builder = pool.acquire().await.expect("builder");
-    builder.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout='200ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound interrupted build");
-    let error = sqlx::raw_sql(AssertSqlSafe(sql))
-        .execute(&mut *builder)
-        .await
-        .expect_err("writer interrupts build");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("57014")
-    );
-    builder.close().await.expect("retire builder");
-    writer.rollback().await.expect("release writer");
 }
 
 fn relayed_database(pool: &PgPool, relay: &Relay) -> RunledgerDatabase {
