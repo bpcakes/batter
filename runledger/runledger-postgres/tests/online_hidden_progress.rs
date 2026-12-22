@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::online_support;
 use online_support::{
-    Harness, LAST_VERSION_BEFORE_CUTOVER, assert_index_problem, hold_writer_lock,
+    Harness, LAST_VERSION_BEFORE_CUTOVER, assert_index_problem, hold_writer_lock, interrupt_build,
     raw_apply_through, wait_for,
 };
 
@@ -248,28 +248,7 @@ async fn interrupt_target(fixture: &RestrictedOwner) -> (i64, bool) {
     .execute(fixture.database.pool())
     .await
     .expect("prepare independent relations");
-    let writer = hold_writer_lock(&fixture.harness.pool).await;
-    let mut interrupted = fixture
-        .harness
-        .pool
-        .acquire()
-        .await
-        .expect("interrupted builder");
-    interrupted.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout = '250ms'")
-        .execute(&mut *interrupted)
-        .await
-        .expect("bounded interruption");
-    let error = sqlx::raw_sql(CREATED_SQL)
-        .execute(&mut *interrupted)
-        .await
-        .expect_err("leave actual INVALID index");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("57014")
-    );
-    drop(interrupted);
-    writer.rollback().await.expect("release target writer");
+    interrupt_build(&fixture.harness.pool, CREATED_SQL).await;
     let before = identity(&fixture.harness.pool, CREATED_INDEX).await;
     assert!(!before.1);
     before

@@ -15,7 +15,7 @@ use runledger_test_support::{
     teardown_ephemeral_pool,
 };
 use sqlx::migrate::Migrate;
-use sqlx::{Connection, PgPool, Row};
+use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
 
 pub const LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS: i64 = 202604100001;
 pub const LAST_VERSION_BEFORE_CUTOVER: i64 = 202605180001;
@@ -250,6 +250,45 @@ pub async fn assert_lock_wait_expires<F, Fut>(
 
     holder.unlock().await.expect("release SQLx lock");
     holder.close().await.expect("close holder");
+}
+
+pub async fn interrupt_build(pool: &PgPool, statement: &str) {
+    let writer = hold_writer_lock(pool).await;
+    let mut builder = pool.acquire().await.expect("builder connection");
+    builder.close_on_drop();
+    let backend: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&mut *builder)
+        .await
+        .expect("builder backend");
+    let statement = AssertSqlSafe(statement.to_owned());
+    let build = tokio::spawn(async move {
+        let result = sqlx::raw_sql(statement).execute(&mut *builder).await;
+        builder.close().await.expect("retire interrupted builder");
+        result
+    });
+    // PostgreSQL commits the INVALID index before it waits for writers, so
+    // canceling during that wait always leaves the index behind.
+    wait_for("the build to wait for its writer", || {
+        build_waits_for_writers(pool)
+    })
+    .await;
+    sqlx::query("SELECT pg_catalog.pg_cancel_backend($1)")
+        .bind(backend)
+        .execute(pool)
+        .await
+        .expect("cancel build");
+    let error = build
+        .await
+        .expect("join build")
+        .expect_err("the canceled build must fail");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("57014")
+    );
+    writer.rollback().await.expect("release writer");
 }
 
 pub async fn build_waits_for_writers(pool: &PgPool) -> bool {
