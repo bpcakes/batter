@@ -9,4 +9,5 @@ mod queue_reaper_errors;
 mod queue_reaper_unhandled_types;
 mod queue_retry_delay_validation;
 mod queue_running_progress;
+mod stored_json;
 mod support;

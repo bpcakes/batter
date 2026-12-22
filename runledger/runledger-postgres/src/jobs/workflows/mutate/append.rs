@@ -15,6 +15,7 @@ use crate::jobs::workflow_types::{
 };
 use crate::{DbPool, DbTx, Error, Result};
 
+use super::super::super::stored_json::validate_workflow_step_append_json;
 use super::super::errors::{
     workflow_append_blank_mutation_key_error, workflow_append_conflicting_retry_error,
     workflow_append_terminal_run_error, workflow_append_window_missing_error,
@@ -56,6 +57,10 @@ pub async fn append_workflow_steps(
     pool: &DbPool,
     input: &AppendWorkflowStepsInputRecord<'_>,
 ) -> Result<AppendResult> {
+    if input.mutation_key.trim().is_empty() {
+        return Err(workflow_append_blank_mutation_key_error());
+    }
+    validate_workflow_step_append_json(input)?;
     let mut tx = pool
         .begin()
         .await
@@ -76,6 +81,7 @@ pub async fn append_workflow_steps_tx(
     if input.mutation_key.trim().is_empty() {
         return Err(workflow_append_blank_mutation_key_error());
     }
+    validate_workflow_step_append_json(input)?;
     let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow append mutation",

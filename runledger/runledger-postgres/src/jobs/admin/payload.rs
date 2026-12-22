@@ -1,5 +1,4 @@
 use runledger_core::jobs::{JobStatus, JobType};
-use serde_json::Value;
 use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
@@ -37,7 +36,7 @@ struct JobPayloadUuidArrayFieldUpdateCandidate {
     lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     workflow_managed: bool,
     idempotency_key: Option<String>,
-    enqueue_request: Option<Value>,
+    has_enqueue_request: bool,
 }
 
 /// Updates one UUID-array payload field on an unclaimed pending direct job.
@@ -128,7 +127,7 @@ async fn lock_job_payload_uuid_array_field_update_candidate_tx(
                  WHERE ws.job_id = job_queue.id
              ) AS workflow_managed,
              idempotency_key,
-             enqueue_request
+             enqueue_request IS NOT NULL AS has_enqueue_request
            FROM job_queue
            WHERE id = $1
              AND organization_id = $2
@@ -163,7 +162,7 @@ fn job_payload_uuid_array_field_update_rejection(
 ) -> Option<JobPayloadUuidArrayFieldUpdateRejection> {
     if row.workflow_managed {
         Some(JobPayloadUuidArrayFieldUpdateRejection::WorkflowManaged)
-    } else if row.idempotency_key.is_some() || row.enqueue_request.is_some() {
+    } else if row.idempotency_key.is_some() || row.has_enqueue_request {
         Some(JobPayloadUuidArrayFieldUpdateRejection::IdempotentRequestSnapshot)
     } else if row.status != JobStatus::Pending.as_db_value()
         || row.worker_id.is_some()

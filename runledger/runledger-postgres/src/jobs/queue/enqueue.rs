@@ -7,6 +7,7 @@ use sqlx::types::Uuid;
 use crate::{DbPool, DbTx, Error, PgTransactionalExecutor, QueryError, QueryErrorCategory, Result};
 
 use super::super::row_decode::parse_job_status;
+use super::super::stored_json::validate_json;
 use super::super::transaction_isolation::{ReadCommittedTx, require_read_committed};
 use super::super::types::{JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome};
 use super::events::{EnqueuedEventPayload, EnqueuedJobEvent, insert_enqueued_event_tx};
@@ -240,6 +241,7 @@ async fn enqueue_job_with_existing_lock_tx<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    validate_json(payload.payload)?;
     let prepared = PreparedEnqueue::new(payload, execution_resource_key)?;
     if matches!(prepared, PreparedEnqueue::Keyed(_)) {
         require_read_committed(
@@ -595,6 +597,7 @@ fn legacy_job_idempotency_snapshot_missing_error(job_type: &str, job_id: Uuid) -
 /// Enqueues a job in its own transaction, reusing existing IDs on matching keyed retries.
 /// Use workflow DAG APIs instead of polling or child-job enqueueing for dependent work.
 pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await
@@ -612,6 +615,7 @@ pub async fn enqueue_job_with_outcome(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,
 ) -> Result<JobEnqueueOutcome> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await
@@ -628,6 +632,7 @@ pub async fn enqueue_job_with_execution_resource(
     payload: &JobEnqueue<'_>,
     execution_resource_key: &str,
 ) -> Result<JobEnqueueOutcome> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await

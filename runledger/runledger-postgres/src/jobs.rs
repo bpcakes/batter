@@ -13,6 +13,7 @@ mod runtime_configs;
 mod schedule_definition_guard;
 mod schedules;
 mod scoped_read;
+mod stored_json;
 mod transaction_isolation;
 mod transaction_settings;
 mod types;

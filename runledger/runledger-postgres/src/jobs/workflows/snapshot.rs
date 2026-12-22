@@ -643,4 +643,95 @@ mod tests {
             "recovery must reject unknown snapshot fields"
         );
     }
+
+    #[test]
+    fn borrowed_workflow_json_validation_matches_canonical_snapshot_limits() {
+        use crate::jobs::stored_json::{
+            MAX_DEPTH, WORKFLOW_METADATA_MAX_DEPTH, WORKFLOW_STEP_PAYLOAD_MAX_DEPTH, validate_json,
+            validate_workflow_run_enqueue_json, validate_workflow_step_append_json,
+        };
+        use crate::jobs::workflow_types::{AppendWorkflowStepsInput, WorkflowRunMutationScope};
+
+        let nested = |depth: usize| (0..depth).fold(json!(1), |inner, _| json!([inner]));
+        let valid_meta = nested(WORKFLOW_METADATA_MAX_DEPTH);
+        let deep_meta = nested(WORKFLOW_METADATA_MAX_DEPTH + 1);
+        let valid_step = nested(WORKFLOW_STEP_PAYLOAD_MAX_DEPTH);
+        let deep_step = nested(WORKFLOW_STEP_PAYLOAD_MAX_DEPTH + 1);
+        fn build_run<'a>(
+            metadata: &'a serde_json::Value,
+            payload: &'a serde_json::Value,
+        ) -> runledger_core::jobs::WorkflowRunEnqueue<'a> {
+            let step = WorkflowStepEnqueueBuilder::new(
+                StepKey::new("s"),
+                JobType::new("jobs.test.depth"),
+                payload,
+            )
+            .try_build()
+            .expect("build step");
+            WorkflowRunEnqueueBuilder::new(WorkflowType::new("workflow.test.depth"), metadata)
+                .step(step)
+                .try_build()
+                .expect("build run")
+        }
+
+        for (r, ok) in [
+            (build_run(&valid_meta, &valid_step), true),
+            (build_run(&deep_meta, &valid_step), false),
+            (build_run(&valid_meta, &deep_step), false),
+        ] {
+            let snap = canonical_workflow_enqueue_request(&r).expect("canonicalize run");
+            assert_eq!(validate_workflow_run_enqueue_json(&r).is_ok(), ok);
+            assert_eq!(validate_json(&snap).is_ok(), ok);
+        }
+
+        let valid_append_step =
+            WorkflowStepEnqueueBuilder::new_external(StepKey::new("late"), &valid_step)
+                .try_build()
+                .expect("build valid append step");
+        let deep_append_step =
+            WorkflowStepEnqueueBuilder::new_external(StepKey::new("late"), &deep_step)
+                .try_build()
+                .expect("build deep append step");
+        let valid_mutation_meta = nested(MAX_DEPTH);
+        let deep_mutation_meta = nested(MAX_DEPTH + 1);
+        let valid_input = AppendWorkflowStepsInput {
+            workflow_run_id: Uuid::nil(),
+            scope: WorkflowRunMutationScope::Global,
+            mutation_key: "append",
+            mutation_metadata: &valid_mutation_meta,
+            append_window_step_key: StepKey::new("gate"),
+            steps: vec![valid_append_step.clone()],
+        };
+        assert!(validate_workflow_step_append_json(&valid_input).is_ok());
+        assert!(
+            validate_json(
+                &canonical_append_request(StepKey::new("gate"), None, &valid_input.steps)
+                    .to_json_value()
+                    .expect("canonicalize valid append")
+            )
+            .is_ok()
+        );
+        let deep_step_input = AppendWorkflowStepsInput {
+            steps: vec![deep_append_step],
+            ..valid_input
+        };
+        assert!(validate_workflow_step_append_json(&deep_step_input).is_err());
+        assert!(
+            validate_json(
+                &canonical_append_request(StepKey::new("gate"), None, &deep_step_input.steps)
+                    .to_json_value()
+                    .expect("canonicalize deep append")
+            )
+            .is_err()
+        );
+        let deep_meta_input = AppendWorkflowStepsInput {
+            workflow_run_id: Uuid::nil(),
+            scope: WorkflowRunMutationScope::Global,
+            mutation_key: "append",
+            mutation_metadata: &deep_mutation_meta,
+            append_window_step_key: StepKey::new("gate"),
+            steps: vec![valid_append_step],
+        };
+        assert!(validate_workflow_step_append_json(&deep_meta_input).is_err());
+    }
 }

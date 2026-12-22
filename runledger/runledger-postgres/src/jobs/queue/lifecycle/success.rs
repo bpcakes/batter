@@ -8,6 +8,7 @@ use super::super::super::errors::{
     ensure_rejection_rollback_succeeded, validate_completion_progress,
 };
 use super::super::super::row_decode::parse_job_type_name;
+use super::super::super::stored_json::validate_json;
 use super::super::super::types::{
     JobCompletionUpdate, JobLeaseIdentity, JobSuccessCompletionOutcome,
 };
@@ -31,13 +32,19 @@ fn success_progress_update<'a>(
     let progress_done = progress.and_then(|value| value.progress_done);
     let progress_total = progress.and_then(|value| value.progress_total);
     validate_completion_progress(progress_done, progress_total)?;
+    let checkpoint = progress.and_then(|value| value.checkpoint);
+    let output = progress.and_then(|value| value.output);
+    checkpoint
+        .into_iter()
+        .chain(output)
+        .try_for_each(validate_json)?;
 
     Ok(SuccessProgressUpdate {
         stage: JobStage::Completed,
         progress_done,
         progress_total,
-        checkpoint: progress.and_then(|value| value.checkpoint),
-        output: progress.and_then(|value| value.output),
+        checkpoint,
+        output,
     })
 }
 

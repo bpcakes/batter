@@ -1,5 +1,6 @@
 use runledger_core::jobs::{WorkflowRunEnqueue, validate_workflow_run_enqueue};
 
+use super::super::stored_json::validate_workflow_run_enqueue_json;
 use super::super::workflow_types::{
     EnqueueActiveWorkflowOutcome, WorkflowRunDbRecord, WorkflowRunMutationScope,
 };
@@ -38,11 +39,12 @@ pub async fn enqueue_workflow_run(
     if payload.active_key().is_some() {
         return Err(workflow_active_key_api_required_error());
     }
+    validate_workflow_run_enqueue_inputs(payload)?;
     let mut tx = pool
         .begin()
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
-    let outcome = enqueue_workflow_run_classified_tx(&mut tx, payload).await?;
+    let outcome = enqueue_workflow_run_classified_validated_tx(&mut tx, payload).await?;
     let workflow_run = workflow_run_from_classified_outcome(outcome)?;
     tx.commit()
         .await
@@ -63,7 +65,8 @@ pub async fn enqueue_workflow_run_tx(
     if payload.active_key().is_some() {
         return Err(workflow_active_key_api_required_error());
     }
-    let outcome = enqueue_workflow_run_classified_tx(tx, payload).await?;
+    validate_workflow_run_enqueue_inputs(payload)?;
+    let outcome = enqueue_workflow_run_classified_validated_tx(tx, payload).await?;
     workflow_run_from_classified_outcome(outcome)
 }
 
@@ -89,11 +92,12 @@ pub async fn enqueue_or_get_active_workflow(
     if payload.active_key().is_none() {
         return Err(workflow_active_key_required_error());
     }
+    validate_workflow_run_enqueue_inputs(payload)?;
     let mut tx = pool
         .begin()
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
-    let outcome = enqueue_workflow_run_classified_tx(&mut tx, payload).await?;
+    let outcome = enqueue_workflow_run_classified_validated_tx(&mut tx, payload).await?;
     tx.commit().await.map_err(|error| {
         Error::commit_unconfirmed("commit enqueue or get active workflow", error)
     })?;
@@ -110,14 +114,19 @@ pub async fn enqueue_or_get_active_workflow_tx(
     if payload.active_key().is_none() {
         return Err(workflow_active_key_required_error());
     }
-    enqueue_workflow_run_classified_tx(tx, payload).await
+    validate_workflow_run_enqueue_inputs(payload)?;
+    enqueue_workflow_run_classified_validated_tx(tx, payload).await
 }
 
-async fn enqueue_workflow_run_classified_tx(
+fn validate_workflow_run_enqueue_inputs(payload: &WorkflowRunEnqueue<'_>) -> Result<()> {
+    validate_workflow_run_enqueue(payload).map_err(workflow_dag_validation_error)?;
+    validate_workflow_run_enqueue_json(payload)
+}
+
+async fn enqueue_workflow_run_classified_validated_tx(
     tx: &mut DbTx<'_>,
     payload: &WorkflowRunEnqueue<'_>,
 ) -> Result<EnqueueActiveWorkflowOutcome> {
-    validate_workflow_run_enqueue(payload).map_err(workflow_dag_validation_error)?;
     if payload.idempotency_key().is_some() || payload.active_key().is_some() {
         let mut read_committed_tx = ensure_read_committed_executor(
             tx,
