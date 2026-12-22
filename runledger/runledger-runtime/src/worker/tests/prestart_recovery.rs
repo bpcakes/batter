@@ -331,7 +331,7 @@ async fn late_start_is_refused_after_the_same_worker_claims_the_job_again() {
 #[tokio::test]
 async fn failed_start_of_a_reclaimed_job_is_not_logged_as_left_for_the_reaper() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_reclaimed_release", 8).await;
-    let (_, late) =
+    let (job_id, late) =
         enqueue_and_claim_job(&pool, PERSISTENCE_JOB, 3, json!({}), "worker-late").await;
     sqlx::raw_sql(
         "CREATE FUNCTION fail_start() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -358,7 +358,7 @@ async fn failed_start_of_a_reclaimed_job_is_not_logged_as_left_for_the_reaper() 
         .expect("construct worker pool");
 
     let logs = crate::test_logs::LogBuffer::default();
-    process_claimed_job(worker_pool, Arc::new(JobRegistry::new()), late, 30)
+    process_claimed_job(worker_pool.clone(), Arc::new(JobRegistry::new()), late, 30)
         .with_subscriber(logs.dispatch(tracing::Level::WARN))
         .await;
 
@@ -368,8 +368,60 @@ async fn failed_start_of_a_reclaimed_job_is_not_logged_as_left_for_the_reaper() 
         "{logs}"
     );
     assert!(!logs.contains("reaper recovery"), "{logs}");
+    assert!(
+        !logs.contains("will continue under the current lease owner"),
+        "{logs}"
+    );
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::Leased);
+    assert_eq!(persisted.worker_id.as_deref(), Some("worker-current"));
 
+    worker_pool.close().await;
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn claim_failure_logs_the_generated_per_claim_owner() {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+        .expect("construct lazy pool");
+    pool.close().await;
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler::success(
+        PRE_RUN_JOB,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let worker = WorkerLoop::new(
+        pool,
+        registry,
+        worker_config("worker-claim-failure"),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+
+    let logs = crate::test_logs::LogBuffer::default();
+    let claimed = worker
+        .claim(1)
+        .with_subscriber(logs.dispatch(tracing::Level::WARN))
+        .await;
+
+    assert!(claimed.is_empty());
+    let logs = logs.text();
+    assert!(logs.contains("worker claim failed"), "{logs}");
+    let after_prefix = logs
+        .split_once("worker-claim-failure/")
+        .map(|(_, rest)| rest)
+        .expect("claim failure log must include the generated per-claim owner");
+    let suffix: String = after_prefix.chars().take(32).collect();
+    assert_eq!(suffix.len(), 32, "{logs}");
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{logs}"
+    );
 }
 
 #[tokio::test]

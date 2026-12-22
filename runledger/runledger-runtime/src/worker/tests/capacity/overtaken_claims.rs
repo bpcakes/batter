@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-use super::super::super::{overtaken_claim_release_no_longer_applies, run_worker_loop};
+use super::super::super::{run_worker_loop, unstarted_claim_release_no_longer_applies};
 use super::super::{
     FixedHandler, PRE_RUN_JOB, persisted_job, setup_ephemeral_pool, teardown_ephemeral_pool,
 };
@@ -160,6 +160,17 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
     );
     let failed = &left_leased[0];
     assert_eq!(failed.attempt, 1);
+    let failed_suffix = failed
+        .worker_id
+        .as_deref()
+        .and_then(|owner| owner.strip_prefix("worker-capacity-test/"))
+        .expect("leased job owner starts with the configured worker id");
+    assert_eq!(failed_suffix.len(), 32);
+    assert!(
+        failed_suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
     assert!(released.iter().all(|job| job.attempt == 0));
     assert_eq!(
         count_stopped_before_start_requeues(&pool).await,
@@ -198,7 +209,7 @@ async fn assert_release_misses_are_classified_apart_from_failures(
         .await
         .expect_err("the rearmed release fails");
 
-    assert!(overtaken_claim_release_no_longer_applies(&requeued));
-    assert!(overtaken_claim_release_no_longer_applies(&reassigned));
-    assert!(!overtaken_claim_release_no_longer_applies(&injected));
+    assert!(unstarted_claim_release_no_longer_applies(&requeued));
+    assert!(unstarted_claim_release_no_longer_applies(&reassigned));
+    assert!(!unstarted_claim_release_no_longer_applies(&injected));
 }

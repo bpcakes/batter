@@ -9,8 +9,8 @@ pub const JOBS_CLAIM_BATCH_SIZE_MAX: i64 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct JobsConfig {
-    /// Lease owner prefix. Each claim call stores a new owner, `<worker_id>/<32 hex digits>`,
-    /// so match stored owners by the prefix `<worker_id>/`.
+    /// Configured worker identity; each claim stores `<worker_id>/<32 lowercase hex digits>`.
+    /// Strip a trailing `/<32 hex>` suffix for worker attribution, and compare the full owner for lease fencing.
     pub worker_id: String,
     pub poll_interval: Duration,
     pub claim_batch_size: i64,
