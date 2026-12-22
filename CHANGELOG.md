@@ -2,6 +2,8 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Changed:** on verified PostgreSQL 18.6–18.x, 19.1+ and 20.0+ releases, `batter_sqlx` `PgProfiledPool` release resets and `PgSessionProfile::reset_and_apply` (also via `batter::sqlx`) no longer run `DISCARD PLANS`, so statements inside PL/pgSQL and SQL routines keep their plans when a profiled connection is reused. Upgrading PostgreSQL across 18.6 activates plan retention automatically with no code change. Older servers, PostgreSQL 19.0 (which shares SQLx's `190000` startup version with `19beta*`), prereleases, hardened `DISCARD ALL` fallbacks, initial pool connections, and retiring raw-`PgPool` runners still discard plans (before 18.6 PostgreSQL kept applying row-level security policies after role membership, attribute, or database ownership changes — CVE-2026-14666). Client and server prepared statements are still cleared. Read [Plans kept between checkouts](crates/batter-sqlx/README.md#plans-kept-between-checkouts) before you upgrade.
+
 **Breaking:** `batter_sqlx::verification::UnsupportedSurface` and
 `RequiredSurface` (also via `batter::sqlx::verification`) gain
 `RowLevelSecurity`. Every completed authority report now lists it in

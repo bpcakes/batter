@@ -65,6 +65,8 @@ TARGETS = {
         "profiled_pool_atomic_trims_fresh_reset_and_commit_validation",
         "profiled_pool_atomic_keeps_continuity_retirement_and_fail_fast_rollback_check",
         "profiled_checkout_clears_every_session_resource_and_role_across_reuse",
+        "profiled_checkout_keeps_routine_plans_across_reuse",
+        "profiled_checkout_applies_a_lost_membership_to_a_planned_routine",
         "profiled_checkout_clears_session_authorization_and_replaces_dead_idle_backend",
         "profiled_reset_survives_serializable_deferrable_timeout_and_operator_hijack",
         "only_the_owned_pool_reuses_a_commit_after_reset_even_on_fast_acquire",
