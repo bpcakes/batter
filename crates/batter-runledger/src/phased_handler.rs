@@ -118,7 +118,9 @@ pub trait PhasedJobHandler: Send + Sync {
     }
     /// Classify all retained failure evidence into native job policy.
     fn failed(&self, failure: PhasedJobFailure<Self::Output, Self::Error>) -> JobFailure;
-    /// Native dead-letter callback, outside the work/finalization phases.
+    /// Native dead-letter callback, outside the work/finalization phases. Called at most once, best
+    /// effort: a crash, a stop, a panic or the 10-second limit can lose it, and cancellation never
+    /// calls it. See [`JobHandler::on_dead_letter`].
     async fn on_dead_letter(
         &self,
         _context: JobContext,

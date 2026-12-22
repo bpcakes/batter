@@ -15,6 +15,7 @@ use crate::jobs::workflow_types::{
 };
 use crate::{DbPool, DbTx, Error, Result};
 
+use super::super::super::stored_json::validate_workflow_step_append_json;
 use super::super::errors::{
     workflow_append_blank_mutation_key_error, workflow_append_conflicting_retry_error,
     workflow_append_terminal_run_error, workflow_append_window_missing_error,
@@ -56,6 +57,10 @@ pub async fn append_workflow_steps(
     pool: &DbPool,
     input: &AppendWorkflowStepsInputRecord<'_>,
 ) -> Result<AppendResult> {
+    if input.mutation_key.trim().is_empty() {
+        return Err(workflow_append_blank_mutation_key_error());
+    }
+    validate_workflow_step_append_json(input)?;
     let mut tx = pool
         .begin()
         .await
@@ -67,6 +72,8 @@ pub async fn append_workflow_steps(
     Ok(result)
 }
 
+/// Appends steps in the caller's `READ COMMITTED` transaction. The run stays locked until that
+/// transaction ends, which holds back claims and completions of its jobs, so commit promptly.
 pub async fn append_workflow_steps_tx(
     tx: &mut DbTx<'_>,
     input: &AppendWorkflowStepsInputRecord<'_>,
@@ -74,6 +81,7 @@ pub async fn append_workflow_steps_tx(
     if input.mutation_key.trim().is_empty() {
         return Err(workflow_append_blank_mutation_key_error());
     }
+    validate_workflow_step_append_json(input)?;
     let mut read_committed_tx = ensure_read_committed_executor(
         tx,
         "workflow append mutation",
@@ -92,9 +100,8 @@ async fn append_workflow_steps_read_committed_tx(
     let tx = tx.as_tx();
 
     let (run_lock, workflow_run) =
-        lock_workflow_run_for_update_tx(tx, input.workflow_run_id, input.organization_id).await?;
-    let locked_steps =
-        lock_workflow_steps_for_update_tx(tx, &run_lock, input.organization_id).await?;
+        lock_workflow_run_for_update_tx(tx, input.workflow_run_id, input.scope).await?;
+    let locked_steps = lock_workflow_steps_for_update_tx(tx, &run_lock, input.scope).await?;
     let canonical_request = canonical_append_request(
         input.append_window_step_key,
         workflow_run.organization_id,
@@ -536,6 +543,7 @@ async fn load_append_result_tx(
 
 #[cfg(test)]
 mod tests {
+    use crate::jobs::WorkflowRunMutationScope;
     use std::collections::BTreeMap;
 
     use runledger_test_support::{
@@ -715,7 +723,9 @@ mod tests {
             born_unsatisfied,
             ready_first,
         ];
-        let run_lock = lock_workflow_run_row_tx(&mut tx, workflow_run_id, None).await;
+        let run_lock =
+            lock_workflow_run_row_tx(&mut tx, workflow_run_id, WorkflowRunMutationScope::Admin)
+                .await;
         let run_lock = run_lock.expect("lock run").expect("run exists");
 
         let ready_candidates = load_immediately_ready_appended_step_candidates_tx(

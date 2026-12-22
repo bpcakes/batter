@@ -91,7 +91,11 @@ pub async fn get_job_schedule_by_name(
     row.map(job_schedule_from_row).transpose()
 }
 
-/// Activates or deactivates a schedule by name, returning `true` if a row existed.
+/// Activates or deactivates a schedule by name, returning `true` if a row existed. An overdue
+/// schedule fires at once when activated. Catalog sync overwrites this flag: to pause across syncs,
+/// also disable the job definition, or use [`set_job_schedule_next_fire_at`] instead.
+///
+/// # Errors
 /// Fails on blank/padded `name` or when activating a schedule for a disabled definition.
 pub async fn set_job_schedule_active(pool: &DbPool, name: &str, is_active: bool) -> Result<bool> {
     let mut tx = pool
@@ -149,7 +153,8 @@ pub async fn set_job_schedule_active_tx(
     Ok(result.rows_affected() > 0)
 }
 
-/// Updates a schedule's `next_fire_at` cursor in its own transaction (`true` if found).
+/// Updates a schedule's `next_fire_at` cursor in its own transaction (`true` if found). A far-future
+/// cursor pauses only this schedule; upserts and catalog sync keep it until the cron changes.
 /// Fails if `name` is blank or has surrounding whitespace.
 pub async fn set_job_schedule_next_fire_at(
     pool: &DbPool,

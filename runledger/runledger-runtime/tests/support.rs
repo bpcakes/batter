@@ -1,6 +1,7 @@
 use runledger_core::jobs::{JobType, StepKey, WorkflowStepEnqueue, WorkflowStepEnqueueBuilder};
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome,
+    WorkflowRunMutationScope,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -26,7 +27,7 @@ pub fn external_step<'a>(key: &'a str, payload: &'a Value) -> WorkflowStepEnqueu
 pub fn gate_success(run_id: Uuid) -> CompleteExternalWorkflowStepInput<'static> {
     CompleteExternalWorkflowStepInput {
         workflow_run_id: run_id,
-        organization_id: None,
+        scope: WorkflowRunMutationScope::Global,
         step_key: StepKey::new("gate"),
         outcome: ExternalWorkflowStepTerminalOutcome::Succeeded { output: None },
         status_reason: None,

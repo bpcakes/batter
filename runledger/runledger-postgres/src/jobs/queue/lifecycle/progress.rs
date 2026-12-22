@@ -3,6 +3,7 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, QueryError, Result};
 
+use super::super::super::stored_json::validate_json;
 use super::super::super::types::{JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate};
 use super::common::{
     UPDATE_PROGRESS_LEASE_MISMATCH_CONTEXT, cap_bounded_job_lifecycle_timeouts_tx,
@@ -173,6 +174,7 @@ async fn persist_progress_mutation_for_lease(
     identity: JobLeaseIdentity<'_>,
     progress: ProgressMutation<'_>,
 ) -> Result<()> {
+    progress.checkpoint.map_or(Ok(()), validate_json)?;
     let mut tx = pool
         .begin()
         .await

@@ -25,12 +25,17 @@ fn log_coordination_claim_cleanup_errors(
     result: &runledger_postgres::jobs::ReapExpiredLeasesDetailedResult,
 ) {
     for error in &result.cleanup_errors {
-        warn!(
-            operation = error.operation.as_str(),
-            error = %error.error,
-            "reaper coordination-claim cleanup failed after the lease batch committed"
-        );
+        log_coordination_claim_cleanup_error(error.operation.as_str(), &error.error);
     }
+}
+
+fn log_coordination_claim_cleanup_error(operation: &str, cause: &str) {
+    warn!(
+        operation,
+        error = %cause,
+        cause = %cause,
+        "reaper coordination-claim cleanup failed after the lease batch committed"
+    );
 }
 
 fn log_coordination_claim_cleanup_saturation(
@@ -49,5 +54,32 @@ fn log_coordination_claim_cleanup_saturation(
             cleanup_batch_size = batch_size,
             "reaper coordination-claim cleanup saturated its batch limit"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_coordination_claim_cleanup_error;
+    use crate::test_logs::{LogBuffer, capture_logs};
+
+    #[test]
+    fn cleanup_failure_warning_emits_cause_and_error_fields() {
+        let log = LogBuffer::default();
+        let _capture = capture_logs(&log);
+        let cause = "db.query_failed: Database operation failed. (sqlstate=42703)";
+
+        log_coordination_claim_cleanup_error("execution_resource_claims", cause);
+
+        let text = log.text();
+        let event = text
+            .lines()
+            .find(|line| {
+                line.contains(
+                    "reaper coordination-claim cleanup failed after the lease batch committed",
+                )
+            })
+            .unwrap_or_else(|| panic!("missing cleanup warning in {text}"));
+        assert!(event.contains(&format!("cause={cause}")), "{event}");
+        assert!(event.contains(&format!("error={cause}")), "{event}");
     }
 }

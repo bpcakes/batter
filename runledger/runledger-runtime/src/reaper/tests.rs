@@ -20,7 +20,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::observer::{JobLeaseReapedEvent, JobLifecycleObserver, JobLifecycleObservers};
 use crate::registry::{JobHandler, JobRegistry};
-use crate::test_logs::SentinelPayload;
+use crate::test_logs::{LogBuffer, SentinelPayload, capture_logs};
 
 pub(super) use fixtures::{HOOK_JOB_TYPE, recording_registry};
 use fixtures::{HookGate, controlled_registry, pending_observer};
@@ -548,4 +548,30 @@ async fn notify_handlers_reports_lease_expiration_dead_letter_reason() {
         runledger_core::jobs::JobFailureKind::LeaseExpired
     );
     assert_eq!(dead_letter.max_attempts, Some(1));
+}
+
+#[tokio::test]
+async fn a_dead_letter_without_a_handler_is_logged_with_its_job() {
+    let job = terminal_lease("unregistered", None);
+    let log = LogBuffer::default();
+    let _capture = capture_logs(&log);
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let result = notify_handlers_of_terminal_lease_expirations(
+        &JobRegistry::new(),
+        std::slice::from_ref(&job),
+        &mut shutdown_rx,
+    )
+    .await;
+
+    assert_eq!(result, TerminalHookFanoutResult::Completed { started: 0 });
+    let text = log.text();
+    for field in [
+        format!("job_id={}", job.job_id),
+        format!("job_type={HOOK_JOB_TYPE}"),
+        "run_number=1".to_owned(),
+        "attempt=1".to_owned(),
+    ] {
+        assert!(text.contains(&field), "missing {field} in {text}");
+    }
 }

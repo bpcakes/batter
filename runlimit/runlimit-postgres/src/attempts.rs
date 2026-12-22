@@ -55,6 +55,7 @@ impl std::fmt::Debug for PgAttemptClaim {
 }
 /// A claim must succeed before its owner executes application writes.
 #[derive(Debug)]
+#[must_use = "`Stale` is `Ok`: roll back instead of committing"]
 pub enum PgAttemptClaimResult {
     /// This transaction holds the live reservation's row lock.
     Claimed(PgAttemptClaim),

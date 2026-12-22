@@ -6,9 +6,9 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, EnqueueActiveWorkflowOutcome, JobDefinitionUpsert,
     WorkflowRecoveryDisposition, WorkflowRecoveryMode, WorkflowRecoveryRequest,
-    append_workflow_steps, cancel_workflow_run_tx, enqueue_or_get_active_workflow,
-    list_workflow_step_dependencies, list_workflow_steps, recover_workflow_run,
-    recover_workflow_run_tx, update_workflow_step_and_pending_job_payload_tx,
+    WorkflowRunMutationScope, append_workflow_steps, cancel_workflow_run_tx,
+    enqueue_or_get_active_workflow, list_workflow_step_dependencies, list_workflow_steps,
+    recover_workflow_run, recover_workflow_run_tx, update_workflow_step_and_pending_job_payload_tx,
     upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryError, QueryErrorCategory};
@@ -106,7 +106,7 @@ async fn terminal_source_with_append_history(pool: &DbPool) -> (Uuid, Uuid) {
         pool,
         &AppendWorkflowStepsInput {
             workflow_run_id: source.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             mutation_key: "append-b",
             mutation_metadata: &mutation_metadata,
             append_window_step_key: StepKey::new("gate"),
@@ -120,7 +120,7 @@ async fn terminal_source_with_append_history(pool: &DbPool) -> (Uuid, Uuid) {
     cancel_workflow_run_tx(
         &mut tx,
         source.id,
-        None,
+        WorkflowRunMutationScope::Global,
         Some("prepare recovery"),
         None,
         None,
@@ -324,7 +324,7 @@ async fn recovery_uses_the_source_steps_latest_persisted_payload() {
         update_workflow_step_and_pending_job_payload_tx(
             &mut mutation_tx,
             source.id,
-            None,
+            WorkflowRunMutationScope::Global,
             persisted_source_step.id,
             source_job_id,
             &changed_payload,
@@ -338,7 +338,7 @@ async fn recovery_uses_the_source_steps_latest_persisted_payload() {
     cancel_workflow_run_tx(
         &mut cancellation_tx,
         source.id,
-        None,
+        WorkflowRunMutationScope::Global,
         Some("prepare corrected-payload recovery"),
         None,
         None,

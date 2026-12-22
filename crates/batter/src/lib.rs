@@ -74,16 +74,21 @@ pub use batter_core::*;
 ///
 /// ```
 /// use batter::at_rest::{
-///     Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey, constant_time_eq,
+///     Context, Envelope, FormatPolicy, KeyId, Keyring, SealedPayloadRef, SecretKey,
+///     constant_time_eq,
 /// };
 ///
 /// # fn example() -> Result<(), batter::at_rest::Error> {
 /// let old_id = KeyId::new("k1")?;
 /// let new_id = KeyId::new("k2")?;
-/// let keyring = Keyring::new(new_id.clone(), [
-///     (old_id, SecretKey::from_bytes([7_u8; 32])),
-///     (new_id, SecretKey::from_bytes([9_u8; 32])),
-/// ])?;
+/// let keyring = Keyring::new(
+///     new_id.clone(),
+///     [
+///         (old_id, SecretKey::from_bytes([7_u8; 32])),
+///         (new_id, SecretKey::from_bytes([9_u8; 32])),
+///     ],
+///     FormatPolicy::V2Only,
+/// )?;
 /// let ctx = Context::for_row("svc", "record", b"tenant-1", b"rec-1", "v1")?;
 /// let sealed = keyring.seal(&ctx, b"secret")?;
 /// let rotated = Envelope::decode(&keyring.rewrap_envelope(&ctx, sealed.envelope())?.encode())?;

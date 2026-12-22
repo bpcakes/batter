@@ -4,6 +4,18 @@ use zeroize::Zeroizing;
 
 use crate::{Error, MAX_KEY_ID_BYTES, SECRET_KEY_BYTES};
 
+/// Explicit format-version rollout policy for a [`Keyring`].
+/// Only the three valid rollout states are representable (sealing v2 while refusing v2 reads is unrepresentable).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormatPolicy {
+    /// Seal, open, and rewrap v2 only; reject v1 with [`Error::LegacyFormatDisabled`].
+    V2Only,
+    /// Rollout Phase 1: open v1 and v2, seal v1, and preserve each envelope's version on rewrap.
+    MigrateReadV2SealV1,
+    /// Rollout Phase 2: open v1 and v2, seal and rewrap v2, reject v1 rewrap with [`Error::LegacyFormatRequiresReseal`].
+    MigrateReadV1SealV2,
+}
+
 /// An opaque, validated 32-byte master key whose owned bytes are zeroized on drop.
 /// Does not erase copies retained by the caller before construction.
 pub struct SecretKey {
@@ -85,17 +97,19 @@ impl TryFrom<&str> for KeyId {
     }
 }
 
-/// An immutable collection of wrapping master keys with one current key; clones share secret
-/// allocations. Rejects duplicate key IDs during construction.
+/// An immutable collection of wrapping master keys with one current key and [`FormatPolicy`].
+/// Clones share secret allocations; construction rejects duplicate key IDs.
 #[derive(Clone)]
 pub struct Keyring {
     pub(crate) current_id: KeyId,
     pub(crate) keys: Arc<BTreeMap<KeyId, Arc<SecretKey>>>,
+    pub(crate) policy: FormatPolicy,
 }
 
 impl Keyring {
-    /// Builds a keyring and proves that the current ID is present and unique.
-    pub fn new<I>(current_id: KeyId, entries: I) -> Result<Self, Error>
+    /// Builds a keyring with an explicit [`FormatPolicy`], verifying `current_id` is present and unique.
+    /// Migration: now requires `policy` (`V2Only` for new stores, or `MigrateReadV2SealV1` -> `MigrateReadV1SealV2` -> `V2Only`).
+    pub fn new<I>(current_id: KeyId, entries: I, policy: FormatPolicy) -> Result<Self, Error>
     where
         I: IntoIterator<Item = (KeyId, SecretKey)>,
     {
@@ -111,6 +125,7 @@ impl Keyring {
         Ok(Self {
             current_id,
             keys: Arc::new(keys),
+            policy,
         })
     }
 
@@ -120,7 +135,14 @@ impl Keyring {
         &self.current_id
     }
 
-    /// Returns a test keyring with `key_id` as its current key, inserting or replacing its secret.
+    /// Returns the active envelope format policy for this keyring.
+    #[must_use]
+    pub fn format_policy(&self) -> FormatPolicy {
+        self.policy
+    }
+
+    /// Returns a test keyring with `key_id` as its current key, inserting or
+    /// replacing its secret while preserving the active [`FormatPolicy`].
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_current_key_for_test(&self, key_id: KeyId, secret_key: SecretKey) -> Self {
@@ -129,10 +151,14 @@ impl Keyring {
         Self {
             current_id: key_id,
             keys: Arc::new(keys),
+            policy: self.policy,
         }
     }
 
-    /// Returns a test keyring with historical key `key_id` removed if present.
+    /// Returns a test keyring with historical key `key_id` removed while preserving [`FormatPolicy`].
+    ///
+    /// # Panics
+    ///
     /// Panics if `key_id` is the current wrapping key.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
@@ -146,6 +172,7 @@ impl Keyring {
         Self {
             current_id: self.current_id.clone(),
             keys: Arc::new(keys),
+            policy: self.policy,
         }
     }
 
@@ -167,6 +194,7 @@ impl fmt::Debug for Keyring {
             .debug_struct("Keyring")
             .field("current_id", &"<redacted>")
             .field("key_count", &self.keys.len())
+            .field("format_policy", &self.policy)
             .finish()
     }
 }

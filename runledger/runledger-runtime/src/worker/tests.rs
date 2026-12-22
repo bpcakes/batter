@@ -37,11 +37,12 @@ use tokio::time::{Instant, sleep, timeout};
 
 use self::support::*;
 use super::completion::{completion_persist_error_diagnostic, compute_retry_delay_ms};
+use super::execution::is_transient_rollback;
 use super::observers::{
     JobObserverLogContext, JobRunningNotification, TerminalJobObserverEvent, TerminalObserverTasks,
 };
 use super::{
-    process_claimed_job, process_claimed_job_with_observer, run_worker_loop,
+    WorkerLoop, process_claimed_job, process_claimed_job_with_observer, run_worker_loop,
     run_worker_loop_with_observer,
 };
 use crate::RuntimeLoopExit;
@@ -59,6 +60,7 @@ mod execution_services;
 mod failure_persistence;
 mod heartbeat_progress;
 mod lease_fencing;
+mod lease_write_replay;
 mod observer_tasks;
 mod prestart_recovery;
 mod support;

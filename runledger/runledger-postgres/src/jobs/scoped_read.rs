@@ -1,6 +1,6 @@
 use sqlx::types::Uuid;
 
-macro_rules! impl_visibility {
+macro_rules! impl_from_legacy {
     ($scope:ty) => {
         impl $scope {
             pub(in crate::jobs) const fn from_legacy(organization_id: Option<Uuid>) -> Self {
@@ -9,7 +9,13 @@ macro_rules! impl_visibility {
                     None => Self::Admin,
                 }
             }
+        }
+    };
+}
 
+macro_rules! impl_visibility {
+    ($scope:ty) => {
+        impl $scope {
             pub(in crate::jobs) const fn visibility_predicate(self) -> (bool, Option<Uuid>) {
                 match self {
                     Self::Global => (false, None),
@@ -24,6 +30,10 @@ macro_rules! impl_visibility {
 impl_visibility!(super::JobReadScope);
 impl_visibility!(super::WorkflowRunReadScope);
 impl_visibility!(super::JobCancellationScope);
+impl_visibility!(super::WorkflowRunMutationScope);
+impl_from_legacy!(super::JobReadScope);
+impl_from_legacy!(super::WorkflowRunReadScope);
+impl_from_legacy!(super::JobCancellationScope);
 
 // SQLx requires literal SQL for compile-time checking. Keep the projection and
 // filters at each call site, but select the scope predicate here. Separate
