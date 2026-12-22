@@ -270,6 +270,9 @@ pub async fn complete_external_workflow_step(
     Ok(step)
 }
 
+/// Completes an external step in the caller's `READ COMMITTED` transaction. The run stays locked
+/// until that transaction ends, which holds back claims and completions of its jobs, so commit
+/// promptly.
 pub async fn complete_external_workflow_step_tx(
     tx: &mut DbTx<'_>,
     input: &CompleteExternalWorkflowStepInput<'_>,

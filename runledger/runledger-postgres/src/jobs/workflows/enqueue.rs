@@ -52,6 +52,9 @@ pub async fn enqueue_workflow_run(
     Ok(workflow_run)
 }
 
+/// Enqueues a workflow run in the caller's transaction. Idempotent calls require `READ COMMITTED`;
+/// duplicate idempotent lookups do not lock the existing run and return a snapshot whose status can
+/// change before commit.
 #[doc(alias = "dag")]
 #[doc(alias = "orchestration")]
 #[doc(alias = "dependencies")]
@@ -101,8 +104,9 @@ pub async fn enqueue_or_get_active_workflow(
     Ok(outcome)
 }
 
-/// Caller-transaction counterpart to [`enqueue_or_get_active_workflow`].
-/// Requires a `READ COMMITTED` transaction and neither commits nor rolls it back.
+/// Caller-transaction counterpart to [`enqueue_or_get_active_workflow`]. Requires a `READ COMMITTED`
+/// transaction and neither commits nor rolls it back; `ExistingIdempotent` returns an unlocked
+/// snapshot whose status can change before commit.
 pub async fn enqueue_or_get_active_workflow_tx(
     tx: &mut DbTx<'_>,
     payload: &WorkflowRunEnqueue<'_>,
@@ -147,6 +151,22 @@ async fn enqueue_coordinated_workflow_run_read_committed_tx(
     enqueue_workflow_run_classified_tx_inner(tx.as_tx(), payload).await
 }
 
+async fn try_load_validated_existing_idempotent_workflow_run_tx(
+    tx: &mut DbTx<'_>,
+    payload: &WorkflowRunEnqueue<'_>,
+    idempotency_key: &str,
+    enqueue_request: &serde_json::Value,
+) -> Result<Option<WorkflowRunDbRecord>> {
+    let Some(existing) =
+        try_load_existing_idempotent_workflow_run_tx(tx, payload, idempotency_key, enqueue_request)
+            .await?
+    else {
+        return Ok(None);
+    };
+    validate_existing_idempotent_workflow_run(&existing)?;
+    existing.into_record().map(Some)
+}
+
 async fn enqueue_workflow_run_classified_tx_inner(
     tx: &mut DbTx<'_>,
     payload: &WorkflowRunEnqueue<'_>,
@@ -157,7 +177,7 @@ async fn enqueue_workflow_run_classified_tx_inner(
         lock_workflow_active_key_tx(tx, payload.organization_id(), active_key).await?;
 
         if let Some(idempotency_key) = payload.idempotency_key()
-            && let Some(existing) = try_load_existing_idempotent_workflow_run_tx(
+            && let Some(existing) = try_load_validated_existing_idempotent_workflow_run_tx(
                 tx,
                 payload,
                 idempotency_key,
@@ -165,10 +185,7 @@ async fn enqueue_workflow_run_classified_tx_inner(
             )
             .await?
         {
-            validate_existing_idempotent_workflow_run(&existing)?;
-            return Ok(EnqueueActiveWorkflowOutcome::ExistingIdempotent(
-                existing.into_record()?,
-            ));
+            return Ok(EnqueueActiveWorkflowOutcome::ExistingIdempotent(existing));
         }
 
         if let Some(existing) =
@@ -176,6 +193,18 @@ async fn enqueue_workflow_run_classified_tx_inner(
         {
             return Ok(EnqueueActiveWorkflowOutcome::ExistingActive(existing));
         }
+    } else if let Some(idempotency_key) = payload.idempotency_key()
+        && let Some(existing) = try_load_validated_existing_idempotent_workflow_run_tx(
+            tx,
+            payload,
+            idempotency_key,
+            &enqueue_request,
+        )
+        .await?
+    {
+        // Pre-read committed runs without INSERT ... ON CONFLICT so duplicate enqueues
+        // do not wait on an open transaction that already updated workflow_runs.
+        return Ok(EnqueueActiveWorkflowOutcome::ExistingIdempotent(existing));
     }
 
     let workflow_run_insert = insert_workflow_run_record_tx(tx, payload, &enqueue_request).await?;

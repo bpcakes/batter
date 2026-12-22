@@ -36,7 +36,8 @@ struct WorkflowCancellationSweep<'a> {
 }
 
 /// Cancels one nonterminal run inside `scope` with its unfinished steps and jobs, returning a
-/// terminal run unchanged. A run outside `scope` reports `workflow.run_not_found`.
+/// terminal run unchanged. A run outside `scope` reports `workflow.run_not_found`. Call it before
+/// any other lock on the run in this transaction, or it can deadlock with a completing job.
 pub async fn cancel_workflow_run_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,

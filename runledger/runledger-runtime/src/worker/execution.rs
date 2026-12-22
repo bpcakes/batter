@@ -357,7 +357,7 @@ impl ClaimedJobExecution {
         error: &WorkerError,
         release_error: runledger_postgres::Error,
     ) {
-        let no_longer_releasable = is_unstarted_claim_release_not_applicable_error(&release_error);
+        let no_longer_releasable = unstarted_claim_release_no_longer_applies(&release_error);
         let release_error = WorkerError::ReleaseUnstartedClaim {
             job_id: self.job.id,
             attempt: self.job.attempt,
@@ -591,7 +591,7 @@ fn log_unstarted_claim_release_not_applicable(
         %release_error,
         job_id = %job.id,
         attempt = job.attempt,
-        "running progress could not be persisted; unstarted release no longer applies and the job will continue under the current lease owner"
+        "running progress could not be persisted; unstarted release no longer applies because the claimed attempt no longer holds an unstarted lease"
     );
 }
 
@@ -748,12 +748,13 @@ pub(super) fn is_transient_rollback(
     }
 }
 
-pub(super) fn is_unstarted_claim_release_not_applicable_error(
-    error: &runledger_postgres::Error,
-) -> bool {
+fn is_unstarted_claim_release_not_applicable_error(error: &runledger_postgres::Error) -> bool {
     has_query_error_kind(error, QueryErrorKind::JobUnstartedClaimReleaseNotApplicable)
 }
 
+pub(super) fn unstarted_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
+    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
+}
 #[cfg(test)]
 mod deadline_tests {
     use super::*;

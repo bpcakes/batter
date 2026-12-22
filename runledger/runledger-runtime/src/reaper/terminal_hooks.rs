@@ -97,6 +97,7 @@ where
         };
 
         let Some(handler) = registry.get(job.job_type.as_borrowed()) else {
+            warn_unregistered_job_type(job);
             continue;
         };
 
@@ -417,6 +418,16 @@ impl TerminalHookFanout {
             }
         }
     }
+}
+
+fn warn_unregistered_job_type(job: &ReapedLeaseRecord) {
+    warn!(
+        job_id = %job.job_id,
+        job_type = %job.job_type,
+        run_number = job.run_number,
+        attempt = job.attempt,
+        "job dead lettered after its lease expired, but this reaper has no handler for its type; its dead-letter hook will not run"
+    );
 }
 
 fn warn_missing_lease_owner(job: &ReapedLeaseRecord) {

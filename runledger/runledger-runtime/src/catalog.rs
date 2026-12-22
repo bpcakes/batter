@@ -26,9 +26,14 @@ pub use workflow::CatalogWorkflowDagBuilder;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_logs::{LogBuffer, capture_logs};
     use async_trait::async_trait;
     use runledger_core::jobs::{
         JobCompletion, JobContext, JobFailure, JobHandler, JobType, WorkflowBuildError,
+    };
+    use runledger_test_support::{
+        setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool,
+        teardown_ephemeral_pool,
     };
     use serde_json::Value;
     use serde_json::json;
@@ -353,6 +358,51 @@ mod tests {
             JobCatalogScheduleSyncScope::schedule_names(["jobs.test.daily", "jobs.test.hourly"])
                 .expect("expected scope")
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_sync_warns_once_about_a_disabled_job_definition() {
+        let (pool, database) = setup_ephemeral_pool("catalog_disabled_warning", 2).await;
+        let payload = json!({ "note": "private-template" });
+        let spec = |name, job_type| CatalogJobScheduleSpec {
+            name,
+            job_type,
+            cron_expr: "0 0 * * * *",
+            payload_template: &payload,
+            is_active: true,
+            organization_id: None,
+            max_jitter_seconds: 0,
+            next_fire_at: None,
+        };
+        let catalog = JobCatalog::new()
+            .handler(StaticHandler("jobs.paused"))
+            .handler(StaticHandler("jobs.running"))
+            .schedule(spec("paused.hourly", "jobs.paused"))
+            .schedule(spec("running.hourly", "jobs.running"));
+        catalog.sync_definitions(&pool).await.expect("definitions");
+        sqlx::query("UPDATE job_definitions SET is_enabled = false WHERE job_type = 'jobs.paused'")
+            .execute(&pool)
+            .await
+            .expect("disable the definition");
+
+        let log = LogBuffer::default();
+        {
+            let _capture = capture_logs(&log);
+            catalog.sync_schedules(&pool).await.expect("schedules");
+        }
+        let text = log.text();
+        let warnings: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("job definition is disabled"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(warnings[0].contains("WARN"), "{text}");
+        assert!(
+            warnings[0].contains(r#"schedule_name="paused.hourly" job_type=jobs.paused"#),
+            "{text}"
+        );
+        assert!(!text.contains("private-template"), "{text}");
+        teardown_ephemeral_pool(pool, database).await;
     }
 
     #[test]

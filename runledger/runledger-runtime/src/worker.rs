@@ -17,10 +17,7 @@ mod invocation;
 mod lease_clock;
 mod observers;
 
-use self::execution::{
-    ClaimedJobExecution, is_lease_owner_mismatch_error,
-    is_unstarted_claim_release_not_applicable_error,
-};
+use self::execution::{ClaimedJobExecution, unstarted_claim_release_no_longer_applies};
 use self::observers::TerminalObserverTasks;
 use crate::RuntimeLoopExit;
 use crate::WorkerError;
@@ -206,10 +203,17 @@ impl WorkerLoop {
     }
 
     async fn claim(&self, claim_limit: usize) -> (Vec<jobs::JobQueueRecord>, Instant, Instant) {
+        // Releasing an unstarted claim frees its attempt number, so only a new
+        // owner per claim tells a late start from the job's current claim.
+        let owner = format!(
+            "{}/{}",
+            self.config.worker_id,
+            uuid::Uuid::now_v7().simple()
+        );
         let claim_started_at = Instant::now();
         let claimed = match jobs::claim_prestart_jobs_for_types(
             &self.pool,
-            &self.config.worker_id,
+            &owner,
             self.config.lease_ttl_seconds,
             claim_limit as i64,
             &self.claimable_job_types,
@@ -219,10 +223,10 @@ impl WorkerLoop {
             Ok(claimed) => claimed,
             Err(error) => {
                 let error = WorkerError::ClaimJobs {
-                    worker_id: self.config.worker_id.clone(),
+                    worker_id: owner.clone(),
                     source: error,
                 };
-                warn!(%error, "worker claim failed");
+                warn!(%error, worker_id = %owner, "worker claim failed");
                 Vec::new()
             }
         };
@@ -236,7 +240,7 @@ impl WorkerLoop {
                 job.id,
                 job.run_number,
                 job.attempt,
-                &self.config.worker_id,
+                job.worker_id.as_deref().unwrap_or_default(),
             );
             match jobs::release_unstarted_job_claim(
                 &self.pool,
@@ -331,7 +335,7 @@ fn log_overtaken_claim_release_failure(
     job: &jobs::JobQueueRecord,
     source: runledger_postgres::Error,
 ) {
-    let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
+    let no_longer_applies = unstarted_claim_release_no_longer_applies(&source);
     let error = WorkerError::ReleaseUnstartedClaim {
         job_id: job.id,
         attempt: job.attempt,
@@ -352,10 +356,6 @@ fn log_overtaken_claim_release_failure(
         attempt = job.attempt,
         "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
     );
-}
-
-fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
-    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
 fn log_drained_job_task_result(result: Result<(), std::sync::Arc<tokio::task::JoinError>>) {
