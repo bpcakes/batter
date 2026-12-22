@@ -140,6 +140,73 @@ impl PgAtomicTransaction {
         birth.await
     }
 
+    // For a transaction whose only scope follows at once: one message verifies
+    // the session, begins the transaction and opens that scope.
+    pub(crate) async fn begin_with_scope(
+        database: &crate::PgProfiledPool,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let birth: crate::SendFuture<'_, _> = Box::pin(async move {
+            let profile = database.profile_arc();
+            let budget = database.pool().options().get_acquire_timeout();
+            let deadline = tokio::time::Instant::now() + budget;
+            let timed_out = |_| PgTransactionError::from(sqlx::Error::PoolTimedOut);
+            // try_acquire skips before_acquire, so the message makes that hook's
+            // check and this logs what the hook would. A refused or dead session
+            // is retired before any application SQL, and one acquire timeout
+            // covers it and its replacement.
+            if let Some(connection) = database.pool().try_acquire() {
+                let opened = Self::open_with_scope(database, connection, profile.verify_idle_sql());
+                match tokio::time::timeout_at(deadline, opened)
+                    .await
+                    .map_err(timed_out)?
+                {
+                    Ok(opened) => return Ok(opened),
+                    Err(error) => {
+                        let cause = std::error::Error::source(&error).unwrap_or(&error);
+                        tracing::warn!(target: "batter_sqlx::pool", error = %cause, "idle PostgreSQL session refused");
+                    }
+                }
+            }
+            let connection = tokio::time::timeout_at(deadline, database.pool().acquire())
+                .await
+                .map_err(timed_out)??;
+            Self::open_with_scope(database, connection, profile.verify_sql()).await
+        });
+        birth.await
+    }
+
+    async fn open_with_scope(
+        database: &crate::PgProfiledPool,
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        verify_sql: &str,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let mut lease = PgLease {
+            connection: Some(connection),
+        };
+        let (profile, savepoint) = (database.profile_arc(), ScopeSavepoint::fresh());
+        let sql = format!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+             SELECT pg_catalog.pg_current_xact_id()::text; \
+             SAVEPOINT {}; {verify_sql}",
+            savepoint.name()
+        );
+        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .fetch_all(lease.connection_mut())
+            .await?;
+        let [begun, verified] = &rows[..] else {
+            return Err(sqlx::Error::RowNotFound.into());
+        };
+        let xid: String = begun.try_get(0)?;
+        scope::check_transaction_row(verified, &xid, Some(&profile))?;
+        let transaction = Self {
+            lease,
+            xid,
+            profile: Some(profile),
+            release_pool: Some(database.pool().clone()),
+        };
+        Ok((transaction, savepoint))
+    }
+
     async fn birth(
         pool: &PgPool,
         profile: Option<&crate::PgSessionProfile>,
@@ -248,6 +315,28 @@ impl PgAtomicTransaction {
             connection: self.lease.connection_mut(),
         })
         .await;
+        self.close_scope(savepoint, result).await
+    }
+
+    // Awaits `work` itself, as `operation` does: another async layer around it
+    // can exceed rustc's recursion limit where a consumer proves Send.
+    pub(crate) async fn run_opened<T, E>(
+        mut self,
+        savepoint: ScopeSavepoint,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
+        let result = work(&mut PgScopedSql {
+            connection: self.lease.connection_mut(),
+        })
+        .await;
+        self.close_scope(savepoint, result).await
+    }
+
+    async fn close_scope<T, E>(
+        mut self,
+        savepoint: ScopeSavepoint,
+        result: Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
         match result {
             Ok(value) => {
                 // Validate before RELEASE so boundary loss is not masked by

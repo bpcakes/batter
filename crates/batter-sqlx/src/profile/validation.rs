@@ -296,6 +296,10 @@ impl PgSessionProfile {
         &self.sql().verify_sql
     }
 
+    pub(crate) fn verify_idle_sql(&self) -> &str {
+        &self.sql().verify_idle_sql
+    }
+
     pub(crate) async fn fetch_single_observation(
         &self,
         connection: &mut PgConnection,

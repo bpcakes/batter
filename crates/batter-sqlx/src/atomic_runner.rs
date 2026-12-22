@@ -1,5 +1,6 @@
 use crate::{
-    PgScopeError, PgScopeLoss, PgScopedSql, PgTransactionError, atomic::PgAtomicTransaction,
+    PgScopeError, PgScopeFailure, PgScopeLoss, PgScopedSql, PgTransactionError,
+    atomic::PgAtomicTransaction,
 };
 use sqlx::PgPool;
 use std::{error::Error, fmt};
@@ -77,6 +78,20 @@ pub(crate) async fn atomic_profiled_pool<T, E>(
         .await
         .map_err(PgAtomicError::Begin)?;
     run_scope(owner, work).await
+}
+
+pub(crate) async fn atomic_sql<T, E>(
+    database: &crate::PgProfiledPool,
+    work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, PgScopeError<E>>> {
+    let (owner, savepoint) = PgAtomicTransaction::begin_with_scope(database)
+        .await
+        .map_err(PgAtomicError::Begin)?;
+    let mut scope = PgAtomicScope {
+        state: ScopeState::InFlight,
+    };
+    let result = scope.settle(owner.run_opened(savepoint, work).await);
+    scope.finish(result).await
 }
 
 async fn run_scope<T, E>(
@@ -174,7 +189,15 @@ impl PgAtomicScope {
         let owner = self
             .take_owner()
             .map_err(|cause| PgScopeError::Terminal(cause.into()))?;
-        match owner.operation(work).await {
+        let outcome = owner.operation(work).await;
+        self.settle(outcome)
+    }
+
+    fn settle<T, E>(
+        &mut self,
+        outcome: Result<(PgAtomicTransaction, Result<T, E>), PgScopeFailure<E>>,
+    ) -> Result<T, PgScopeError<E>> {
+        match outcome {
             Ok((owner, result)) => {
                 self.restore(owner);
                 result.map_err(PgScopeError::Application)

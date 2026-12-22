@@ -3,7 +3,10 @@ use super::{
     profile_hook_events::HookEvents,
     support::{Result, bounded, combine, require},
 };
-use batter_sqlx::{PgProfiledPool, PgSessionProfile, PgSessionTimeouts};
+use batter_core::operation::{OperationError, OperationOwner};
+use batter_sqlx::{
+    PgAtomicError, PgProfiledPool, PgSessionProfile, PgSessionTimeouts, PgTransactionError,
+};
 use sqlx::{
     Connection, PgConnection,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -14,19 +17,22 @@ use tracing_subscriber::prelude::*;
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiled_pool_rejects_idle_set_role_revocation() -> Result {
-    idle_revocation(Revocation::Role).await
+    idle_revocation(Revocation::Role, Checkout::Pool).await?;
+    idle_revocation(Revocation::Role, Checkout::OneScope).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiled_pool_rejects_idle_schema_usage_revocation() -> Result {
-    idle_revocation(Revocation::Schema).await
+    idle_revocation(Revocation::Schema, Checkout::Pool).await?;
+    idle_revocation(Revocation::Schema, Checkout::OneScope).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiled_pool_rejects_idle_parameter_set_revocation() -> Result {
-    idle_revocation(Revocation::Parameter).await
+    idle_revocation(Revocation::Parameter, Checkout::Pool).await?;
+    idle_revocation(Revocation::Parameter, Checkout::OneScope).await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +42,13 @@ enum Revocation {
     Parameter,
 }
 
-async fn idle_revocation(revocation: Revocation) -> Result {
+#[derive(Clone, Copy, Debug)]
+enum Checkout {
+    Pool,
+    OneScope,
+}
+
+async fn idle_revocation(revocation: Revocation, checkout: Checkout) -> Result {
     let fixture = fixture().await?;
     let login = format!("profile_login_{}", fixture.key);
     let role = format!("profile_role_{}", fixture.key);
@@ -87,7 +99,8 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     )?;
     let body = async {
         setup?;
-        check_revocation(&database, &mut admin, &login, &role, &schema, revocation).await
+        let names = [login.as_str(), role.as_str(), schema.as_str()];
+        check_revocation(&database, &mut admin, names, revocation, checkout).await
     }
     .await;
     let pool_close = bounded(database.pool().close()).await;
@@ -118,10 +131,9 @@ async fn idle_revocation(revocation: Revocation) -> Result {
 async fn check_revocation(
     database: &PgProfiledPool,
     admin: &mut PgConnection,
-    login: &str,
-    role: &str,
-    schema: &str,
+    [login, role, schema]: [&str; 3],
     revocation: Revocation,
+    checkout: Checkout,
 ) -> Result {
     let old_pid = admitted_idle_backend(database, login, role, revocation).await?;
     let revoke = match revocation {
@@ -135,23 +147,10 @@ async fn check_revocation(
         .execute(&mut *admin)
         .await?;
     check_revoked_authority(admin, login, role, schema, revocation).await?;
-    let events = HookEvents::default();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
-    let acquire = tracing::dispatcher::with_default(&dispatch, || {
-        batter_core::telemetry::with_current_dispatch(database.pool().acquire())
-    });
-    let acquired = bounded(acquire).await?;
-    let rejected = matches!(&acquired, Err(sqlx::Error::PoolTimedOut));
-    eprintln!("idle_policy_revocation kind={revocation:?} acquisition_rejected={rejected}");
-    drop(acquired);
-    require!(
-        rejected,
-        "ordinary acquisition handed out a revoked idle session",
-    )?;
-    events.assert_hook_redacted(
-        "error from `before_acquire`",
-        &[login, role, "auto_explain.log_analyze"],
-    )?;
+    match checkout {
+        Checkout::Pool => reject_acquisition(database, login, role, revocation).await?,
+        Checkout::OneScope => reject_one_scope(database, login, role, revocation).await?,
+    }
     bounded(async {
         loop {
             let exists: bool =
@@ -186,6 +185,68 @@ async fn check_revocation(
         "restored authority must acquire a new correctly profiled session",
     )?;
     Ok(())
+}
+
+async fn reject_acquisition(
+    database: &PgProfiledPool,
+    login: &str,
+    role: &str,
+    revocation: Revocation,
+) -> Result {
+    let events = HookEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+    let acquire = tracing::dispatcher::with_default(&dispatch, || {
+        batter_core::telemetry::with_current_dispatch(database.pool().acquire())
+    });
+    let acquired = bounded(acquire).await?;
+    let rejected = matches!(&acquired, Err(sqlx::Error::PoolTimedOut));
+    eprintln!("idle_policy_revocation kind={revocation:?} acquisition_rejected={rejected}");
+    drop(acquired);
+    require!(
+        rejected,
+        "ordinary acquisition handed out a revoked idle session",
+    )?;
+    events.assert_hook_redacted(
+        "error from `before_acquire`",
+        &[login, role, "auto_explain.log_analyze"],
+    )
+}
+
+async fn reject_one_scope(
+    database: &PgProfiledPool,
+    login: &str,
+    role: &str,
+    revocation: Revocation,
+) -> Result {
+    let events = HookEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+    let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+    let mut entered = false;
+    let checkout = tracing::dispatcher::with_default(&dispatch, || {
+        batter_core::telemetry::with_current_dispatch(database.run_atomic_sql_in(
+            &context,
+            "idle.revoked",
+            async |_| {
+                entered = true;
+                Ok::<_, sqlx::Error>(())
+            },
+        ))
+    });
+    let result = bounded(checkout).await?;
+    let refused = matches!(
+        &result,
+        Err(OperationError::Failed(PgAtomicError::Begin(PgTransactionError::Query(cause))))
+            if matches!(cause.native(), sqlx::Error::PoolTimedOut)
+    );
+    require!(
+        refused,
+        format!("{revocation:?} was not refused: {result:?}")
+    )?;
+    require!(!entered, "application SQL ran in a revoked session")?;
+    events.assert_hook_redacted(
+        "idle PostgreSQL session refused",
+        &[login, role, "auto_explain.log_analyze"],
+    )
 }
 
 async fn admitted_idle_backend(

@@ -1,9 +1,9 @@
 use crate::{
-    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeRolledBack,
-    PgSessionProfile,
+    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeError, PgScopeRolledBack,
+    PgScopedSql, PgSessionProfile,
     atomic_context::{retain, retain_with_fallback},
     atomic_policy::{RollbackSlot, fail_fast_profiled_pool, with_profiled_pool},
-    atomic_runner::atomic_profiled_pool,
+    atomic_runner::{atomic_profiled_pool, atomic_sql},
 };
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
@@ -114,6 +114,27 @@ impl PgProfiledPool {
             atomic_profiled_pool(self, work)
         }))
         .await
+    }
+
+    /// Run one SQL scope as a whole atomic workflow under `context`, with the guarantees of
+    /// [`Self::run_atomic_in`]. One message verifies an idle session, begins the transaction and
+    /// opens the scope, which saves two round trips.
+    ///
+    /// ```no_run
+    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
+    /// # context: &batter_core::operation::OperationContext) {
+    /// let _ = database.run_atomic_sql_in(context, "audit.append", async |sql| {
+    ///     sqlx::query("SELECT 1").execute(sql.executor()).await
+    /// }).await;
+    /// # }
+    /// ```
+    pub async fn run_atomic_sql_in<T, E>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<T, OperationError<PgAtomicError<T, PgScopeError<E>>>> {
+        Box::pin(retain(context, operation, || atomic_sql(self, work))).await
     }
 
     /// Policy-bound counterpart of [`Self::run_atomic`] mapping outcomes through
