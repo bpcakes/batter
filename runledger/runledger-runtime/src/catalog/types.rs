@@ -159,12 +159,16 @@ pub struct JobCatalogScheduleSyncScope {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogScheduleSyncReport {
-    /// Schedule names upserted and active state applied during this sync, in the
-    /// order they were supplied by the catalog or caller.
+    /// Schedule names upserted during this sync in input order; requested `is_active` is applied
+    /// unless the schedule is listed in `disabled_definition_schedule_names`.
     pub synced_schedule_names: Vec<String>,
     /// Sorted names of scoped schedules deactivated because they were absent from the synced set.
     /// Always empty for additive syncs.
     pub deactivated_absent_schedule_names: Vec<String>,
+    /// Active catalog schedules stored inactive because their stored job definition is disabled.
+    /// To resume, re-enable the definition, then sync again or call `set_job_schedule_active`;
+    /// an overdue paused schedule fires once on resume unless `set_job_schedule_next_fire_at` runs first.
+    pub disabled_definition_schedule_names: Vec<String>,
 }
 
 impl JobCatalogScheduleSyncScope {

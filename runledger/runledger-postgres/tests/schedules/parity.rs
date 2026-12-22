@@ -63,6 +63,7 @@ async fn schedule_active_state_policy_matrix_preserves_result_and_sql_parity() {
         let seed = JobScheduleUpsert {
             organization_id,
             is_active: stored,
+            next_fire_at: fixed_utc("2099-05-26T12:00:00Z"),
             max_jitter_seconds: 3,
             ..schedule(name, &seed_payload)
         };
@@ -73,7 +74,7 @@ async fn schedule_active_state_policy_matrix_preserves_result_and_sql_parity() {
         let request = JobScheduleUpsert {
             cron_expr: "0 15 * * * *",
             is_active: requested,
-            next_fire_at: fixed_utc("2026-05-26T13:00:00Z"),
+            next_fire_at: fixed_utc("2099-05-26T13:00:00Z"),
             max_jitter_seconds: 17,
             ..schedule(name, &requested_payload)
         };
