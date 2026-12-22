@@ -1,4 +1,8 @@
+use std::borrow::Cow;
+use std::fmt;
+
 use runledger_postgres::Error;
+use sqlx::error::{DatabaseError, ErrorKind};
 use sqlx::postgres::PgConnectOptions;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -301,13 +305,178 @@ async fn completion_replay_ends_once_the_lease_cannot_be_held() {
 async fn a_heartbeat_outlasts_an_outage_shorter_than_its_budget() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_heartbeat_outage", 8).await;
     let mut running = Running::start(&pool, database.url(), 6, Ok(JobCompletion::success())).await;
+    let initial_expiry = persisted_job(&pool, running.job_id)
+        .await
+        .lease_expires_at
+        .expect("initial lease expiry");
     let outage = Outage::begin(&running.worker_pool).await;
     drop(outage.next_attempt().await);
     outage.end_at_next_attempt().await;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while count_events(&pool, running.job_id, JobEventType::Heartbeat).await == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "heartbeat did not commit after outage ended"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+    let renewed_expiry = persisted_job(&pool, running.job_id)
+        .await
+        .lease_expires_at
+        .expect("renewed lease expiry");
+    assert!(renewed_expiry > initial_expiry);
+
     running.finish().await;
     let job = persisted_job(&pool, running.job_id).await;
     assert_eq!(job.status, JobStatus::Succeeded);
     teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn delayed_start_heartbeat_outage_still_aborts_before_lease_expiry() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_delayed_heartbeat_abort", 8).await;
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(database.url())
+        .await
+        .expect("connect worker pool");
+    let (job_id, job) =
+        enqueue_and_claim_job_with_lease_ttl(&pool, JOB, 2, json!({}), WORKER, 6).await;
+
+    let mut lock_tx = pool.begin().await.expect("begin startup delay lock");
+    sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+        .bind(job_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("lock job row during startup");
+
+    let finish = Arc::new(Notify::new());
+    let observer = RecordingObserver::default();
+    let mut registry = JobRegistry::new();
+    registry.register(GatedHandler {
+        finish: finish.clone(),
+        dead_letters: Arc::new(AtomicUsize::new(0)),
+        outcome: Ok(JobCompletion::success()),
+    });
+    let mut task = tokio::spawn(process_claimed_job_with_observer(
+        worker_pool.clone(),
+        Arc::new(registry),
+        job,
+        6,
+        observer.lifecycle_observers(),
+    ));
+
+    sleep(Duration::from_millis(2_500)).await;
+    lock_tx
+        .rollback()
+        .await
+        .expect("release startup delay lock");
+    wait_for_observer_count(|| observer.running().len(), 1, Duration::from_secs(2)).await;
+
+    let outage = Outage::begin(&worker_pool).await;
+    outage
+        .outlast(await_spawned_task(
+            &mut task,
+            Duration::from_secs(5),
+            "delayed-start job should abort before lease expiry",
+            "job task should not panic",
+        ))
+        .await;
+    let stopped_at = database_now(&pool).await;
+    let persisted = persisted_job(&pool, job_id).await;
+    assert!(
+        persisted.lease_expires_at.expect("lease expiry") > stopped_at,
+        "handler must stop before durable lease expiry even after delayed startup"
+    );
+    wait_for_observer_count(|| observer.lease_lost().len(), 1, Duration::from_secs(1)).await;
+    assert_eq!(
+        observer.lease_lost()[0].failure.code,
+        "job.lease_maintenance_failed"
+    );
+
+    worker_pool.close().await;
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn a_completion_replays_after_real_backend_termination() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_completion_terminated", 8).await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE IF NOT EXISTS completion_tries;
+         ALTER SEQUENCE completion_tries RESTART;
+         DROP TRIGGER IF EXISTS fail_completion ON job_events;
+         CREATE OR REPLACE FUNCTION fail_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('completion_tries') = 1 THEN
+                 PERFORM pg_terminate_backend(pg_backend_pid());
+                 PERFORM pg_sleep(0.05);
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER fail_completion AFTER INSERT ON job_events
+         NOT DEFERRABLE FOR EACH ROW WHEN (NEW.event_type = 'SUCCEEDED')
+         EXECUTE FUNCTION fail_completion();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install backend termination trigger");
+
+    let mut running = Running::start(&pool, database.url(), 30, Ok(JobCompletion::success())).await;
+    running.finish().await;
+
+    assert_eq!(completion_tries(&pool).await, 2);
+    assert_eq!(
+        count_events(&pool, running.job_id, JobEventType::Succeeded).await,
+        1
+    );
+    let persisted = persisted_job(&pool, running.job_id).await;
+    assert_eq!(persisted.status, JobStatus::Succeeded);
+    wait_for_observer_count(
+        || running.observer.succeeded().len(),
+        1,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(running.observer.persist_failed().is_empty());
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[derive(Debug)]
+struct FakeSqlStateError(&'static str);
+
+impl fmt::Display for FakeSqlStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FakeSqlStateError {}
+
+impl DatabaseError for FakeSqlStateError {
+    fn message(&self) -> &str {
+        self.0
+    }
+
+    fn code(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(self.0))
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::Other
+    }
 }
 
 #[tokio::test]
@@ -342,17 +511,22 @@ async fn without_a_sqlstate_only_a_lost_connection_on_an_open_pool_is_replayed()
         .await
         .expect_err("output is rejected before any connection");
     assert_eq!(query_error_code(&invalid_json), Some("job.invalid_json"));
-    let reset = sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
+    let reset = Error::from_query_sqlx(sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()));
+    let lock_timeout =
+        Error::from_query_sqlx(sqlx::Error::Database(Box::new(FakeSqlStateError("55P03"))));
 
     for (error, replayed) in [
-        (Error::from_query_sqlx(reset), true),
-        (Error::from_query_sqlx(sqlx::Error::RowNotFound), false),
-        (invalid_json, false),
+        (&reset, true),
+        (&lock_timeout, true),
+        (&Error::from_query_sqlx(sqlx::Error::RowNotFound), false),
+        (&invalid_json, false),
     ] {
-        assert_eq!(is_transient_rollback(&error, &pool), replayed, "{error:?}");
+        assert_eq!(is_transient_rollback(error, &pool), replayed, "{error:?}");
     }
     let no_connection = Error::ConnectionError("refused".to_owned());
     assert!(is_transient_rollback(&no_connection, &pool));
     pool.close().await;
     assert!(!is_transient_rollback(&no_connection, &pool));
+    assert!(!is_transient_rollback(&reset, &pool));
+    assert!(!is_transient_rollback(&lock_timeout, &pool));
 }

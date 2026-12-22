@@ -5,7 +5,7 @@ use runledger_core::jobs::StepKeyName;
 use serde_json::Value as JsonValue;
 use sqlx::types::Uuid;
 
-use crate::jobs::stored_json::validate_json;
+use crate::jobs::stored_json::{WORKFLOW_STEP_PAYLOAD_MAX_DEPTH, validate_json_max_depth};
 use crate::jobs::workflow_types::WorkflowRunMutationScope;
 use crate::{DbTx, Error, Result};
 
@@ -38,7 +38,7 @@ pub async fn update_workflow_step_and_pending_job_payload_tx(
     job_id: Uuid,
     payload: &JsonValue,
 ) -> Result<bool> {
-    validate_json(payload)?;
+    validate_json_max_depth(payload, WORKFLOW_STEP_PAYLOAD_MAX_DEPTH)?;
     let (admin, organization_id) = scope.visibility_predicate();
     let updated = sqlx::query_scalar::<_, bool>(
         "WITH locked_job AS (

@@ -597,6 +597,7 @@ fn legacy_job_idempotency_snapshot_missing_error(job_type: &str, job_id: Uuid) -
 /// Enqueues a job in its own transaction, reusing existing IDs on matching keyed retries.
 /// Use workflow DAG APIs instead of polling or child-job enqueueing for dependent work.
 pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await
@@ -614,6 +615,7 @@ pub async fn enqueue_job_with_outcome(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,
 ) -> Result<JobEnqueueOutcome> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await
@@ -630,6 +632,7 @@ pub async fn enqueue_job_with_execution_resource(
     payload: &JobEnqueue<'_>,
     execution_resource_key: &str,
 ) -> Result<JobEnqueueOutcome> {
+    validate_json(payload.payload)?;
     let mut tx = pool
         .begin()
         .await

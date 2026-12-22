@@ -805,70 +805,84 @@ mod tests {
 
     #[test]
     fn fixed_query_error_kind_metadata_is_exhaustive_and_stable() {
-        let cases = [
-            (
-                QueryErrorKind::JobLeaseOwnerMismatch,
-                QueryErrorCategory::Forbidden,
-                "job.lease_owner_mismatch",
-                "Job lease is not currently held by this worker.",
-            ),
-            (
-                QueryErrorKind::JobInvalidCompletionProgress,
-                QueryErrorCategory::Validation,
-                "job.invalid_completion_progress",
-                "Job completion progress is invalid.",
-            ),
-            (
-                QueryErrorKind::JobInvalidContinuationDelay,
-                QueryErrorCategory::Validation,
-                "job.invalid_continuation_delay",
-                "Job continuation delay is too large.",
-            ),
-            (
-                QueryErrorKind::JobInvalidRetryTiming,
-                QueryErrorCategory::Validation,
-                "job.invalid_retry_timing",
-                "Job retry timing is invalid.",
-            ),
-            (
-                QueryErrorKind::JobUnstartedClaimReleaseNotApplicable,
-                QueryErrorCategory::Validation,
-                "job.unstarted_claim_release_not_applicable",
-                "Job claim cannot be released as unstarted.",
-            ),
-            (
-                QueryErrorKind::JobWorkflowHandlerContinuationNotEnabled,
-                QueryErrorCategory::Validation,
-                "job.workflow_handler_continuation_not_enabled",
-                "Workflow step handler continuation is not enabled.",
-            ),
-            (
-                QueryErrorKind::JobWorkflowRequeueNotSupported,
-                QueryErrorCategory::Validation,
-                "job.workflow_requeue_not_supported",
-                "Workflow-managed jobs cannot be requeued directly.",
-            ),
-            (
-                QueryErrorKind::PostgresLockNotAvailable,
-                QueryErrorCategory::Internal,
-                "db.query_failed",
-                "Database operation failed.",
-            ),
-            (
-                QueryErrorKind::WorkflowReleaseConflict,
-                QueryErrorCategory::Conflict,
-                "workflow.release_conflict",
-                "Workflow step release conflicted with another workflow mutation.",
-            ),
+        use QueryErrorCategory as Cat;
+        use QueryErrorKind as Kind;
+        let all = [
+            Kind::JobLeaseOwnerMismatch,
+            Kind::JobInvalidCompletionProgress,
+            Kind::JobInvalidContinuationDelay,
+            Kind::JobInvalidJson,
+            Kind::JobInvalidRetryTiming,
+            Kind::JobUnstartedClaimReleaseNotApplicable,
+            Kind::JobWorkflowHandlerContinuationNotEnabled,
+            Kind::JobWorkflowRequeueNotSupported,
+            Kind::PostgresLockNotAvailable,
+            Kind::TransactionBeginFailed,
+            Kind::WorkflowReleaseConflict,
         ];
-
-        for (kind, expected_category, expected_code, expected_client_message) in cases {
+        for kind in all {
+            let (category, code, message) = match kind {
+                Kind::JobLeaseOwnerMismatch => (
+                    Cat::Forbidden,
+                    "job.lease_owner_mismatch",
+                    "Job lease is not currently held by this worker.",
+                ),
+                Kind::JobInvalidCompletionProgress => (
+                    Cat::Validation,
+                    "job.invalid_completion_progress",
+                    "Job completion progress is invalid.",
+                ),
+                Kind::JobInvalidContinuationDelay => (
+                    Cat::Validation,
+                    "job.invalid_continuation_delay",
+                    "Job continuation delay is too large.",
+                ),
+                Kind::JobInvalidJson => (
+                    Cat::Validation,
+                    "job.invalid_json",
+                    "JSON value cannot be stored: it contains U+0000 or more than 127 nested levels.",
+                ),
+                Kind::JobInvalidRetryTiming => (
+                    Cat::Validation,
+                    "job.invalid_retry_timing",
+                    "Job retry timing is invalid.",
+                ),
+                Kind::JobUnstartedClaimReleaseNotApplicable => (
+                    Cat::Validation,
+                    "job.unstarted_claim_release_not_applicable",
+                    "Job claim cannot be released as unstarted.",
+                ),
+                Kind::JobWorkflowHandlerContinuationNotEnabled => (
+                    Cat::Validation,
+                    "job.workflow_handler_continuation_not_enabled",
+                    "Workflow step handler continuation is not enabled.",
+                ),
+                Kind::JobWorkflowRequeueNotSupported => (
+                    Cat::Validation,
+                    "job.workflow_requeue_not_supported",
+                    "Workflow-managed jobs cannot be requeued directly.",
+                ),
+                Kind::PostgresLockNotAvailable => (
+                    Cat::Internal,
+                    "db.query_failed",
+                    "Database operation failed.",
+                ),
+                Kind::TransactionBeginFailed => (
+                    Cat::Internal,
+                    "db.transaction_begin_failed",
+                    "Database transaction could not begin.",
+                ),
+                Kind::WorkflowReleaseConflict => (
+                    Cat::Conflict,
+                    "workflow.release_conflict",
+                    "Workflow step release conflicted with another workflow mutation.",
+                ),
+            };
             let error = QueryError::from_kind(kind, "internal detail");
-
             assert_eq!(error.kind(), Some(kind));
-            assert_eq!(error.category(), expected_category);
-            assert_eq!(error.code(), expected_code);
-            assert_eq!(error.client_message(), expected_client_message);
+            assert_eq!(error.category(), category);
+            assert_eq!(error.code(), code);
+            assert_eq!(error.client_message(), message);
         }
     }
 

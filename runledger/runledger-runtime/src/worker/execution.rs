@@ -6,7 +6,7 @@ use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use runledger_core::jobs::{JobCompletion, JobContext, JobExecution, JobFailure, JobInvocation};
 use runledger_postgres::QueryErrorKind;
 use runledger_postgres::jobs::{self, JobLeaseIdentity, JobRunningUpdate};
-use tokio::time::{Duration, Instant, MissedTickBehavior, sleep_until};
+use tokio::time::{Duration, Instant, sleep_until};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use super::completion::{
@@ -42,22 +42,66 @@ enum HeartbeatMaintenanceError {
     Persistence(runledger_postgres::Error),
 }
 
+#[derive(Clone, Copy)]
+struct LeaseClock {
+    ttl: Duration,
+    // Monotonic bracket [floor_at, ceiling_at] around PostgreSQL's last confirmed
+    // claim/renewal timestamp: floor_at + ttl <= lease_expires_at <= ceiling_at + ttl.
+    floor_at: Instant,
+    ceiling_at: Instant,
+}
+
+impl LeaseClock {
+    fn new(lease_ttl_seconds: i32, floor_at: Instant, ceiling_at: Instant) -> Self {
+        Self {
+            ttl: Duration::from_secs(lease_ttl_seconds.max(1) as u64),
+            floor_at,
+            ceiling_at: ceiling_at.max(floor_at),
+        }
+    }
+
+    fn record_renewal(&mut self, attempt_started_at: Instant, confirmed_at: Instant) {
+        self.floor_at = attempt_started_at;
+        self.ceiling_at = confirmed_at.max(attempt_started_at);
+    }
+
+    fn next_heartbeat_at(self, budget: Duration) -> Instant {
+        self.floor_at + budget
+    }
+
+    fn heartbeat_deadline(self, now: Instant, budget: Duration) -> Instant {
+        let safe_cutoff = self.floor_at + self.ttl.saturating_sub(budget);
+        (now + budget).min(safe_cutoff)
+    }
+
+    fn completion_lease_end(self) -> Instant {
+        self.ceiling_at + self.ttl
+    }
+}
+
 pub(super) struct ClaimedJobExecution {
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
     job: jobs::JobQueueRecord,
     lease_ttl_seconds: i32,
+    lease_clock: LeaseClock,
     observers: JobLifecycleObservers,
     terminal_observer_tasks: TerminalObserverTasks,
     worker_id: String,
 }
 
 impl ClaimedJobExecution {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor pairs claimed job state with monotonic lease bounds"
+    )]
     pub(super) fn new(
         pool: runledger_postgres::DbPool,
         registry: Arc<JobRegistry>,
         job: jobs::JobQueueRecord,
         lease_ttl_seconds: i32,
+        claim_started_at: Instant,
+        claim_finished_at: Instant,
         observers: JobLifecycleObservers,
         terminal_observer_tasks: TerminalObserverTasks,
     ) -> Option<Self> {
@@ -76,6 +120,7 @@ impl ClaimedJobExecution {
             registry,
             job,
             lease_ttl_seconds,
+            lease_clock: LeaseClock::new(lease_ttl_seconds, claim_started_at, claim_finished_at),
             observers,
             terminal_observer_tasks,
             worker_id,
@@ -108,10 +153,14 @@ impl ClaimedJobExecution {
                 &self.terminal_observer_tasks.registry(),
             );
 
-            match self.execute_job_handler_with_heartbeats(&context).await {
+            let mut lease_clock = self.lease_clock;
+            match self
+                .execute_job_handler_with_heartbeats(&context, &mut lease_clock)
+                .await
+            {
                 Ok(completion) => {
                     complete_job_after_handler(
-                        self.completion_context(&context),
+                        self.completion_context(&context, lease_clock),
                         completion,
                         CompletionObservation::new(
                             &self.observers,
@@ -125,7 +174,7 @@ impl ClaimedJobExecution {
                 }
                 Err(JobExecutionFailure::Handler(failure)) => {
                     complete_job_failure_after_handler(
-                        self.completion_context(&context),
+                        self.completion_context(&context, lease_clock),
                         failure,
                         CompletionObservation::new(
                             &self.observers,
@@ -200,6 +249,7 @@ impl ClaimedJobExecution {
     fn completion_context<'execution, 'context>(
         &'execution self,
         context: &'context JobContext,
+        lease_clock: LeaseClock,
     ) -> CompletionContext<'execution, 'context> {
         CompletionContext::new(
             &self.pool,
@@ -207,8 +257,7 @@ impl ClaimedJobExecution {
             context,
             &self.job,
             self.lease_identity(),
-            // The last renewal precedes the handler's result, so the lease ends by then.
-            Instant::now() + Duration::from_secs(self.lease_ttl_seconds.max(1) as u64),
+            lease_clock.completion_lease_end(),
         )
     }
 
@@ -292,13 +341,14 @@ impl ClaimedJobExecution {
     async fn execute_job_handler_with_heartbeats(
         &self,
         context: &JobContext,
+        lease_clock: &mut LeaseClock,
     ) -> Result<JobCompletion, JobExecutionFailure> {
         // Task abort drops this owner while the handler is pending. Every
         // returned path drops it below, after the handler future is destroyed
         // and before the caller persists the outcome.
         let invocation = InvocationExit::new(self.terminal_observer_tasks.registry());
         let result = self
-            .drive_handler_with_heartbeats(context, invocation.observe())
+            .drive_handler_with_heartbeats(context, invocation.observe(), lease_clock)
             .await;
         drop(invocation);
         result
@@ -308,6 +358,7 @@ impl ClaimedJobExecution {
         &self,
         context: &JobContext,
         invocation: JobInvocation,
+        lease_clock: &mut LeaseClock,
     ) -> Result<JobCompletion, JobExecutionFailure> {
         let registry = Arc::clone(&self.registry);
         let settlement = self.terminal_observer_tasks.registry();
@@ -331,9 +382,8 @@ impl ClaimedJobExecution {
         let mut timeout = Box::pin(sleep_until(timeout_deadline));
 
         let heartbeat_budget = heartbeat_maintenance_budget(self.lease_ttl_seconds);
-        let mut ticker = tokio::time::interval(heartbeat_budget);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ticker.tick().await;
+        let mut next_heartbeat =
+            Box::pin(sleep_until(lease_clock.next_heartbeat_at(heartbeat_budget)));
         let mut pending_heartbeats = FuturesUnordered::new();
 
         loop {
@@ -366,54 +416,55 @@ impl ClaimedJobExecution {
                     )));
                 }
                 Some(result) = pending_heartbeats.next(), if !pending_heartbeats.is_empty() => {
-                    if let Err(failure) = self.heartbeat_join_to_failure(result, heartbeat_budget) {
-                        settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
-                        return Err(failure);
+                    match result {
+                        Ok(attempt_started_at) => {
+                            lease_clock.record_renewal(attempt_started_at, Instant::now());
+                            next_heartbeat
+                                .as_mut()
+                                .reset(lease_clock.next_heartbeat_at(heartbeat_budget));
+                        }
+                        Err(error) => {
+                            let failure = self.heartbeat_error_to_failure(error, heartbeat_budget);
+                            settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
+                            return Err(failure);
+                        }
                     }
                 }
-                _ = ticker.tick(), if pending_heartbeats.is_empty() => {
+                _ = &mut next_heartbeat, if pending_heartbeats.is_empty() => {
                     // Keep the heartbeat future in the select set instead of
                     // awaiting it inside this branch. A handler can be waiting
                     // to finish and commit a progress transaction that owns the
                     // same job-row lock the heartbeat needs.
                     // Bound the entire attempt, including pool acquisition, to
-                    // one third of the lease. A timed-out SQLx transaction may
-                    // still need asynchronous rollback cleanup, but handler
-                    // polling stops with another third of the lease available.
+                    // one third of the lease and never past the safe cutoff from
+                    // the last confirmed claim or renewal.
+                    let deadline = lease_clock.heartbeat_deadline(Instant::now(), heartbeat_budget);
                     pending_heartbeats.push(heartbeat_within_maintenance_budget(
                         &self.pool,
                         self.lease_identity(),
                         self.lease_ttl_seconds,
-                        heartbeat_budget,
+                        deadline,
                     ));
                 }
             }
         }
     }
 
-    fn heartbeat_join_to_failure(
+    fn heartbeat_error_to_failure(
         &self,
-        result: Result<(), HeartbeatMaintenanceError>,
+        error: HeartbeatMaintenanceError,
         heartbeat_budget: Duration,
-    ) -> Result<(), JobExecutionFailure> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(HeartbeatMaintenanceError::DeadlineElapsed) => {
+    ) -> JobExecutionFailure {
+        match error {
+            HeartbeatMaintenanceError::DeadlineElapsed => {
                 log_heartbeat_budget_exceeded(&self.job, heartbeat_budget);
-                Err(JobExecutionFailure::LeaseMaintenance(
-                    lease_maintenance_failure(),
-                ))
+                JobExecutionFailure::LeaseMaintenance(lease_maintenance_failure())
             }
-            Err(HeartbeatMaintenanceError::Persistence(error)) => {
-                self.heartbeat_persist_failure(error)
-            }
+            HeartbeatMaintenanceError::Persistence(error) => self.heartbeat_persist_failure(error),
         }
     }
 
-    fn heartbeat_persist_failure(
-        &self,
-        error: runledger_postgres::Error,
-    ) -> Result<(), JobExecutionFailure> {
+    fn heartbeat_persist_failure(&self, error: runledger_postgres::Error) -> JobExecutionFailure {
         let lease_owner_mismatch = is_lease_owner_mismatch_error(&error);
         let error = WorkerError::Heartbeat {
             job_id: self.job.id,
@@ -423,15 +474,11 @@ impl ClaimedJobExecution {
 
         if lease_owner_mismatch {
             log_heartbeat_lost_lease(&error, &self.job);
-            return Err(JobExecutionFailure::LeaseMaintenance(
-                lease_owner_mismatch_failure(),
-            ));
+            return JobExecutionFailure::LeaseMaintenance(lease_owner_mismatch_failure());
         }
 
         log_heartbeat_persist_abort(&error, &self.job);
-        Err(JobExecutionFailure::LeaseMaintenance(
-            lease_maintenance_failure(),
-        ))
+        JobExecutionFailure::LeaseMaintenance(lease_maintenance_failure())
     }
 }
 
@@ -526,18 +573,20 @@ async fn heartbeat_within_maintenance_budget(
     pool: &runledger_postgres::DbPool,
     identity: JobLeaseIdentity<'_>,
     lease_ttl_seconds: i32,
-    budget: Duration,
-) -> Result<(), HeartbeatMaintenanceError> {
-    let deadline = Instant::now() + budget;
-
+    deadline: Instant,
+) -> Result<Instant, HeartbeatMaintenanceError> {
     loop {
+        let attempt_started_at = Instant::now();
+        if attempt_started_at >= deadline {
+            return Err(HeartbeatMaintenanceError::DeadlineElapsed);
+        }
         match tokio::time::timeout_at(
             deadline,
             jobs::heartbeat_job_for_lease(pool, identity, lease_ttl_seconds),
         )
         .await
         {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => return Ok(attempt_started_at),
             Ok(Err(error)) if is_transient_rollback(&error, pool) => {
                 debug!(
                     job_id = %identity.job_id,
@@ -618,8 +667,11 @@ pub(super) fn is_transient_rollback(
     error: &runledger_postgres::Error,
     pool: &runledger_postgres::DbPool,
 ) -> bool {
+    if pool.is_closed() {
+        return false;
+    }
     match error {
-        runledger_postgres::Error::ConnectionError(_) => !pool.is_closed(),
+        runledger_postgres::Error::ConnectionError(_) => true,
         runledger_postgres::Error::QueryError(error) => match error.sqlstate() {
             Some(sqlstate) => matches!(
                 sqlstate,
@@ -657,6 +709,37 @@ mod tests {
         assert_eq!(heartbeat_maintenance_budget(1), Duration::from_millis(333));
         assert_eq!(heartbeat_maintenance_budget(2), Duration::from_millis(666));
         assert_eq!(heartbeat_maintenance_budget(60), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn lease_clock_caps_delayed_heartbeats_and_anchors_completion_to_last_renewal() {
+        let claimed = Instant::now();
+        let budget = heartbeat_maintenance_budget(6);
+        let mut clock = LeaseClock::new(6, claimed, claimed + Duration::from_millis(50));
+        assert_eq!(
+            clock.next_heartbeat_at(budget),
+            claimed + Duration::from_secs(2)
+        );
+        assert_eq!(
+            clock.heartbeat_deadline(claimed + Duration::from_millis(3_200), budget),
+            claimed + Duration::from_secs(4)
+        );
+        assert_eq!(
+            clock.completion_lease_end(),
+            claimed + Duration::from_millis(6_050)
+        );
+
+        let renewal_start = claimed + Duration::from_secs(3);
+        let renewal_end = claimed + Duration::from_millis(3_100);
+        clock.record_renewal(renewal_start, renewal_end);
+        assert_eq!(
+            clock.next_heartbeat_at(budget),
+            renewal_start + Duration::from_secs(2)
+        );
+        assert_eq!(
+            clock.completion_lease_end(),
+            renewal_end + Duration::from_secs(6)
+        );
     }
 }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use runledger_core::jobs::{
@@ -100,6 +101,9 @@ impl<'execution, 'context> CompletionContext<'execution, 'context> {
                         "job completion rolled back; retrying while the lease can still be held"
                     );
                     sleep(LEASE_WRITE_RETRY_DELAY).await;
+                    if Instant::now() >= self.lease_end {
+                        return Err(error);
+                    }
                 }
                 result => return result,
             }
@@ -145,9 +149,11 @@ fn failure_completion_post_commit_effects(
     failure: &JobFailure,
     duration: Duration,
 ) -> FailureCompletionPostCommitEffects {
+    let mut persisted_failure = failure.clone();
+    persisted_failure.message = Cow::Owned(outcome.failure_message);
     let dead_letter = match &outcome.disposition {
         jobs::JobFailureCompletionDisposition::DeadLettered { reason } => Some(
-            worker_dead_letter_info(failure, *reason, outcome.max_attempts),
+            worker_dead_letter_info(&persisted_failure, *reason, outcome.max_attempts),
         ),
         jobs::JobFailureCompletionDisposition::RetryScheduled { .. }
         | jobs::JobFailureCompletionDisposition::RetryScheduledAt { .. } => None,
@@ -192,7 +198,7 @@ fn failure_completion_post_commit_effects(
                 worker_id: context.worker_id.clone(),
             },
             duration,
-            failure: failure.clone(),
+            failure: persisted_failure,
             disposition,
         },
         dead_letter,
@@ -536,9 +542,10 @@ fn invalid_completion_failure_from_error(
         return None;
     };
 
-    let invalid_part = match query_error.kind() {
-        Some(QueryErrorKind::JobInvalidCompletionProgress) => "progress",
-        Some(QueryErrorKind::JobInvalidJson) => "checkpoint or output",
+    let invalid_part = match (query_error.kind(), completion_kind) {
+        (Some(QueryErrorKind::JobInvalidCompletionProgress), _) => "progress",
+        (Some(QueryErrorKind::JobInvalidJson), "continuation") => "checkpoint",
+        (Some(QueryErrorKind::JobInvalidJson), _) => "checkpoint or output",
         _ => return None,
     };
 

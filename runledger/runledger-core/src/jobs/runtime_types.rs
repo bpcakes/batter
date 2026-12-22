@@ -544,20 +544,20 @@ pub enum JobRetryTiming {
 }
 
 /// A handler failure with an optional retry lower bound, constructed via [`Self::new`].
-/// Messages are persisted verbatim and never redacted—do not include credentials or raw
-/// error `Display`/`Debug` output.
+/// Messages are never redacted (only U+0000 becomes U+FFFD)—do not include credentials or
+/// raw error `Display`/`Debug` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobFailure {
     pub kind: JobFailureKind,
     pub code: &'static str,
-    /// Persisted verbatim; see the [message policy](Self).
+    /// Never redacted (only U+0000 becomes U+FFFD); see the [message policy](Self).
     pub message: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_timing: Option<JobRetryTiming>,
 }
 
 impl JobFailure {
-    /// Constructs a failure whose `message` is persisted verbatim.
+    /// Constructs a failure whose `message` is persisted unredacted (U+0000 becomes U+FFFD).
     /// Never include credentials or raw error `Display`/`Debug` output.
     #[must_use]
     pub fn new(

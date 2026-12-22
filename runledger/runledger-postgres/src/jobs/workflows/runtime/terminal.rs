@@ -258,6 +258,7 @@ pub async fn complete_external_workflow_step(
     pool: &crate::DbPool,
     input: &CompleteExternalWorkflowStepInput<'_>,
 ) -> Result<WorkflowStepDbRecord> {
+    input.outcome.output().map_or(Ok(()), validate_json)?;
     let mut tx = pool
         .begin()
         .await

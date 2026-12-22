@@ -404,19 +404,31 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
 async fn process_claimed_job_terminally_fails_unstorable_completion_json_without_replay() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_invalid_json", 8).await;
     let job_type = JobType::new("jobs.test.invalid_json");
-    let outcomes: [fn() -> Result<JobCompletion, JobFailure>; 2] = [
-        || Ok(JobCompletion::with_output(json!({"text": "a\u{0}b"}))),
-        || {
-            Ok(JobCompletion::continue_now()
-                .checkpoint((0..128).fold(json!(1), |inner, _| json!([inner]))))
-        },
+    type CompletionOutcome = fn() -> Result<JobCompletion, JobFailure>;
+    let outcomes: [(CompletionOutcome, &str); 2] = [
+        (
+            || Ok(JobCompletion::with_output(json!({"text": "a\u{0}b"}))),
+            "invalid success checkpoint or output:",
+        ),
+        (
+            || {
+                Ok(JobCompletion::continue_now()
+                    .checkpoint((0..128).fold(json!(1), |inner, _| json!([inner]))))
+            },
+            "invalid continuation checkpoint:",
+        ),
     ];
 
-    for outcome in outcomes {
+    for (outcome, expected_message) in outcomes {
         let (job_id, claimed_job) =
             enqueue_and_claim_job(&pool, job_type, 3, json!({}), "worker-invalid-json").await;
         let dead_letter =
             process_and_capture_dead_letter(&pool, job_type, claimed_job, outcome).await;
+        assert!(
+            dead_letter.failure.message.contains(expected_message),
+            "unexpected message: {}",
+            dead_letter.failure.message
+        );
         assert_terminal_without_replay(
             &pool,
             job_id,
@@ -425,6 +437,79 @@ async fn process_claimed_job_terminally_fails_unstorable_completion_json_without
             "worker-invalid-json-replay",
         )
         .await;
+    }
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn handler_failure_message_with_nul_delivers_sanitized_message_to_observers_and_dead_letter()
+{
+    struct NulFailureHandler {
+        job_type: JobType<'static>,
+        dead_letters: Arc<Mutex<Vec<JobDeadLetterInfo>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl JobHandler for NulFailureHandler {
+        fn job_type(&self) -> JobType<'static> {
+            self.job_type
+        }
+
+        async fn execute(&self, _: JobContext, _: Value) -> Result<JobCompletion, JobFailure> {
+            Err(JobFailure::terminal(
+                "jobs.nul_message",
+                "upstream said a\0b",
+            ))
+        }
+
+        async fn on_dead_letter(&self, _: JobContext, _: Value, info: JobDeadLetterInfo) {
+            self.dead_letters
+                .lock()
+                .expect("lock dead letters")
+                .push(info);
+        }
+    }
+
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_nul_failure_message", 8).await;
+    let job_type = JobType::new("jobs.test.nul_failure_message");
+    let (job_id, claimed_job) =
+        enqueue_and_claim_job(&pool, job_type, 3, json!({}), "worker-nul-failure").await;
+
+    let dead_letters = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = JobRegistry::new();
+    registry.register(NulFailureHandler {
+        job_type,
+        dead_letters: Arc::clone(&dead_letters),
+    });
+    let observer = RecordingObserver::default();
+    process_claimed_job_with_observer(
+        pool.clone(),
+        Arc::new(registry),
+        claimed_job,
+        30,
+        observer.lifecycle_observers(),
+    )
+    .await;
+    wait_for_observer_count(|| observer.failed().len(), 1, Duration::from_secs(1)).await;
+
+    let persisted = persisted_job(&pool, job_id).await;
+    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(
+        persisted.last_error_message.as_deref(),
+        Some("upstream said a\u{fffd}b")
+    );
+    assert_eq!(
+        observer.failed()[0].failure.message.as_ref(),
+        "upstream said a\u{fffd}b"
+    );
+    {
+        let dead_letters = dead_letters.lock().expect("lock dead letters");
+        assert_eq!(dead_letters.len(), 1);
+        assert_eq!(
+            dead_letters[0].failure.message.as_ref(),
+            "upstream said a\u{fffd}b"
+        );
     }
 
     teardown_ephemeral_pool(pool, database).await;
