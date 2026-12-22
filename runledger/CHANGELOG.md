@@ -74,4 +74,36 @@ Catalog sync and operator pauses:
   but one still waiting out its jitter is replaced. To run it at once, call
   `set_job_schedule_next_fire_at` after the change. New schedules are unaffected.
 
+**Changed:** A reaper no longer dead-letters a final attempt of a job type it has
+no handler for as soon as the lease expires. That dropped the owner's
+`on_dead_letter` without a log line. The job now stays `LEASED`, so a reaper that
+has the handler can settle it and run the hook. Once the lease has been expired
+for 10 minutes, any reaper becomes eligible to settle it; a reaper without the
+handler logs that the hook will not run, while a reaper with the handler still
+runs it. If settling fails, for example because another transaction holds the
+workflow run, the 10 minutes start again.
+Expired leases with attempts left, and claims that never started, are still
+released by any reaper at once.
+
+- One registry in every process: nothing changes, except while a deploy adds or
+  removes a type.
+- Several registries: each reaper settles the final attempts of its own types.
+  Reapers of an older release keep dropping hooks until they are gone.
+- Reaper-only supervisor: register every handler, even with `disable_worker()`.
+  With an empty registry each final attempt settles 10 minutes late, without a hook.
+- `disable_reaper()`: keep a reaper in another supervisor that registers the same
+  types, or they get the same delay and no hook.
+- A waiting job also keeps its execution resource and its workflow step, so work
+  that needs either waits with it.
+- A test that runs a reaper with an empty registry on a recently expired final
+  attempt no longer sees `DEAD_LETTERED`. Register the handler, or expire the lease
+  by more than 10 minutes.
+
+`reap_expired_leases`, `reap_expired_leases_with_terminal_records` and
+`reap_expired_leases_with_diagnostics` keep the same unfiltered lease selection,
+while sharing the expired execution-resource cleanup change that skips
+still-leased jobs before its batch limit. The new `reap_expired_leases_for_types`
+takes the handled types and the waiting time.
+`on_dead_letter` is now documented as best effort and at most once.
+
 Pre-import release history is available at the [original revision](IMPORT.md).
