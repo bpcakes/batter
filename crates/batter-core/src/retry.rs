@@ -468,7 +468,7 @@ enum AttemptFailure<E> {
 
 enum AttemptCompletion<T, E> {
     Returned(Result<T, E>),
-    Cancelled(Option<E>),
+    Interrupted(Interruption, Option<E>),
 }
 
 fn attempt_outcome<T, E>(
@@ -477,9 +477,10 @@ fn attempt_outcome<T, E>(
     match result {
         Ok(AttemptCompletion::Returned(Ok(_))) => Outcome::Succeeded,
         Ok(AttemptCompletion::Returned(Err(_))) => Outcome::Failed,
-        Ok(AttemptCompletion::Cancelled(_)) => Outcome::Cancelled,
-        Err(OperationError::Interrupted(Interruption::Cancelled)) => Outcome::Cancelled,
-        Err(OperationError::Interrupted(Interruption::DeadlineExceeded)) => {
+        Ok(AttemptCompletion::Interrupted(Interruption::Cancelled, _))
+        | Err(OperationError::Interrupted(Interruption::Cancelled)) => Outcome::Cancelled,
+        Ok(AttemptCompletion::Interrupted(Interruption::DeadlineExceeded, _))
+        | Err(OperationError::Interrupted(Interruption::DeadlineExceeded)) => {
             Outcome::DeadlineExceeded
         }
         Err(OperationError::Failed(never)) => match *never {},
@@ -521,12 +522,10 @@ where
                 });
                 async move {
                     let result = future.await;
-                    let completion =
-                        if matches!(completion_scope.check(), Err(Interruption::Cancelled)) {
-                            AttemptCompletion::Cancelled(result.err())
-                        } else {
-                            AttemptCompletion::Returned(result)
-                        };
+                    let completion = match completion_scope.check() {
+                        Ok(()) => AttemptCompletion::Returned(result),
+                        Err(reason) => AttemptCompletion::Interrupted(reason, result.err()),
+                    };
                     Ok::<_, Infallible>(completion)
                 }
             },
@@ -539,14 +538,17 @@ where
     match result {
         Ok(AttemptCompletion::Returned(Ok(value))) => Ok(value),
         Ok(AttemptCompletion::Returned(Err(error))) => Err(AttemptFailure::Application(error)),
-        Ok(AttemptCompletion::Cancelled(returned_error)) => Err(AttemptFailure::Interrupted {
-            reason: Interruption::Cancelled,
-            returned_error,
-        }),
-        Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
+        Ok(AttemptCompletion::Interrupted(Interruption::DeadlineExceeded, _))
+        | Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
             if attempt_deadline_is_tighter =>
         {
             Err(AttemptFailure::DeadlineExceeded)
+        }
+        Ok(AttemptCompletion::Interrupted(reason, returned_error)) => {
+            Err(AttemptFailure::Interrupted {
+                reason,
+                returned_error,
+            })
         }
         Err(OperationError::Interrupted(reason)) => Err(AttemptFailure::Interrupted {
             reason,

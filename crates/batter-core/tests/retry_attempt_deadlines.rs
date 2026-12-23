@@ -1,6 +1,14 @@
 //! Per-attempt retry deadlines and the legacy retry outcome codes.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+#[cfg(feature = "metrics")]
+#[path = "metrics/capture.rs"]
+mod capture;
+#[path = "retry_attempt_deadlines/completion.rs"]
+mod completion;
+#[cfg(feature = "metrics")]
+use batter_core::telemetry::metrics::catalog;
+
 use batter_core::{
     ConfigurationError,
     operation::Interruption,
