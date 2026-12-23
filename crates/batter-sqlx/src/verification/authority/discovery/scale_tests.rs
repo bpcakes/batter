@@ -1,9 +1,11 @@
 use crate::verification::authority::MigrationCoverage;
 
 use super::super::required::tests::snapshot;
-use super::super::{AclEntry, RoutineObject, TypeObject};
+use super::super::{AclEntry, RoutineObject, TypeName, TypeObject};
 use super::*;
-use crate::verification::report::{FindingKind, VerificationReport, VerificationStatus};
+use crate::verification::report::{
+    FindingKind, VerificationError, VerificationReport, VerificationStatus,
+};
 
 fn report(snapshot: &CatalogSnapshot, policy: &AuthorityPolicy) -> VerificationReport {
     crate::verification::authority::evaluation::tests::run(super::super::evaluate_snapshot(
@@ -77,4 +79,39 @@ fn thousands_of_discovered_public_defaults_keep_complete_verdict_and_detect_one_
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("bounded catalog evaluation exceeded watchdog or worker failed");
     worker.join().unwrap();
+}
+
+#[test]
+fn wide_discovered_routine_signatures_fail_closed_before_unbounded_allocation() {
+    let mut snapshot = snapshot();
+    snapshot.relations.clear();
+    let wide_schema = "s".repeat(63);
+    let wide_type = "t".repeat(63);
+    snapshot.type_names.insert(
+        9_001,
+        TypeName {
+            schema: wide_schema,
+            name: wide_type,
+            array_element: None,
+        },
+    );
+    let argument_types = vec![9_001; 100];
+    for ordinal in 0..40_000 {
+        snapshot.routines.push(RoutineObject {
+            schema: "service".to_owned(),
+            name: format!("wide_{ordinal}"),
+            owner: 99,
+            security_definer: false,
+            argument_types: argument_types.clone(),
+            acl: Vec::new(),
+        });
+    }
+    let policy = AuthorityPolicy {
+        discovery: DiscoveryScope::UserSchemas,
+        ..AuthorityPolicy::default()
+    };
+    let result = crate::verification::authority::evaluation::tests::run(
+        super::super::evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded),
+    );
+    assert!(matches!(result, Err(VerificationError::EvaluationCapacity)));
 }

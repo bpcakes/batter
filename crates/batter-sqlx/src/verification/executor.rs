@@ -291,6 +291,7 @@ async fn inspect_plan(
         report.current_user,
         required,
     );
+    capacity.extend(evaluation.expansion_capacity());
     report.capacity = capacity;
     Ok(report)
 }

@@ -59,7 +59,7 @@ pub(crate) async fn inspect(
             .fetch_all(&mut **transaction)
             .await
             .map_err(|error| VerificationError::Native(error.into()))?;
-    if rows.len() > MAX_CATALOG_ROWS {
+    if overflows_catalog_limit(rows.len()) {
         return Ok(capacity_fragment(
             roles
                 .len()
@@ -90,6 +90,10 @@ pub(crate) async fn inspect(
         .saturating_add(records.len())
         .saturating_add(1);
     Ok(fragment)
+}
+
+fn overflows_catalog_limit(row_count: usize) -> bool {
+    row_count > MAX_CATALOG_ROWS
 }
 
 fn capacity_fragment(evaluated_items: usize) -> InspectionFragment {
@@ -436,13 +440,15 @@ mod tests {
 
     #[test]
     fn ownership_capacity_is_reported_as_incomplete() {
-        let fragment = capacity_fragment(10_042);
+        assert!(!overflows_catalog_limit(MAX_CATALOG_ROWS));
+        assert!(overflows_catalog_limit(MAX_CATALOG_ROWS + 1));
+        let fragment = capacity_fragment(MAX_CATALOG_ROWS + 42);
         assert_eq!(
             fragment.supported,
             [SupportedSurface::CurrentDatabaseOwnership]
         );
         assert_eq!(fragment.unsupported, [UnsupportedSurface::OwnershipCatalog]);
-        assert_eq!(fragment.evaluated_items, 10_042);
+        assert_eq!(fragment.evaluated_items, MAX_CATALOG_ROWS + 42);
     }
 
     #[test]

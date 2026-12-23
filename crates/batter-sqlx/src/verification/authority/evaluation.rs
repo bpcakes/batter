@@ -1,3 +1,4 @@
+use super::super::CapacityUse;
 use super::super::report::{Finding, VerificationError};
 use std::task::Poll;
 
@@ -5,10 +6,14 @@ pub(crate) struct Evaluation {
     visits: usize,
     observed_findings: usize,
     finding_bytes: usize,
+    expansion_bytes: usize,
 }
 
 const MAX_FINDINGS: usize = 100_000;
 const MAX_FINDING_BYTES: usize = 16 * 1024 * 1024;
+// Memory for the signatures of discovered routines. It grows with the catalog,
+// so `Evaluation::expansion_capacity` reports it from half on.
+const MAX_EXPANSION_BYTES: usize = 256 * 1024 * 1024;
 // The operation's deadline bounds the visits: it can interrupt at each yield.
 const VISITS_PER_POLL: usize = 64;
 
@@ -18,7 +23,24 @@ impl Evaluation {
             visits: 0,
             observed_findings: 0,
             finding_bytes: 0,
+            expansion_bytes: 0,
         }
+    }
+
+    pub(crate) fn expansion_capacity(&self) -> Option<CapacityUse> {
+        CapacityUse::at_half(
+            "bytes of discovered routine signatures",
+            self.expansion_bytes,
+            MAX_EXPANSION_BYTES,
+        )
+    }
+
+    pub(super) fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), VerificationError> {
+        self.expansion_bytes = self.expansion_bytes.saturating_add(bytes);
+        if self.expansion_bytes > MAX_EXPANSION_BYTES {
+            return Err(VerificationError::EvaluationCapacity);
+        }
+        Ok(())
     }
 
     pub(super) async fn checkpoint(
