@@ -4,8 +4,7 @@ use super::VerificationError;
 // has read them all, in its one snapshot, so this bounds a result, not a database.
 pub(super) const PORTION: usize = 2_000;
 
-/// Reads a catalog ordered by OID, one [`PORTION`] after the other. PostgreSQL
-/// never assigns OID 0, so the first portion starts after it.
+// PostgreSQL never assigns OID 0, so the first portion starts strictly after it.
 #[derive(Debug, Default)]
 pub(super) struct OidCursor {
     after: i64,
@@ -13,7 +12,6 @@ pub(super) struct OidCursor {
 }
 
 impl OidCursor {
-    /// The OID the next portion starts after, until a portion was empty.
     pub(super) fn next(&self) -> Option<i64> {
         (!self.finished).then_some(self.after)
     }

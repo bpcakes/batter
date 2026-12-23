@@ -62,6 +62,7 @@ impl super::CatalogSnapshot {
         let parameters = load_parameters(
             transaction,
             &selection.parameters,
+            &holders,
             if settings_visible(&roles, &memberships, &current_user) {
                 SettingsVisibility::Visible
             } else {
@@ -92,12 +93,14 @@ pub(super) async fn load_roles(
 ) -> Result<(Vec<RoleInfo>, Vec<Membership>, Option<i64>), VerificationError> {
     let mut roles = Vec::new();
     let mut cursor = OidCursor::default();
+    // Qualify OID in ORDER BY so PostgreSQL resolves it to the native indexed
+    // oid column instead of the `oid::bigint` output expression.
     while let Some(after) = cursor.next() {
         let rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, bool, bool)>(
-            "SELECT oid::bigint, rolname::text, rolsuper,
-                    rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
-             FROM pg_catalog.pg_roles
-             WHERE oid > $1::bigint::oid ORDER BY oid LIMIT $2",
+            "SELECT r.oid::bigint, r.rolname::text, r.rolsuper,
+                    r.rolcreatedb, r.rolcreaterole, r.rolreplication, r.rolbypassrls
+             FROM pg_catalog.pg_roles AS r
+             WHERE r.oid > $1::bigint::oid ORDER BY r.oid LIMIT $2",
         )
         .bind(after)
         .bind(PORTION as i64)
@@ -121,10 +124,10 @@ pub(super) async fn load_roles(
     let mut cursor = OidCursor::default();
     while let Some(after) = cursor.next() {
         let rows = sqlx::query_as::<_, (i64, i64, i64, bool, bool, bool)>(
-            "SELECT oid::bigint, roleid::bigint, member::bigint, admin_option,
-                    inherit_option, set_option
-             FROM pg_catalog.pg_auth_members
-             WHERE oid > $1::bigint::oid ORDER BY oid LIMIT $2",
+            "SELECT m.oid::bigint, m.roleid::bigint, m.member::bigint, m.admin_option,
+                    m.inherit_option, m.set_option
+             FROM pg_catalog.pg_auth_members AS m
+             WHERE m.oid > $1::bigint::oid ORDER BY m.oid LIMIT $2",
         )
         .bind(after)
         .bind(PORTION as i64)
@@ -403,7 +406,6 @@ type TypeIdentity = (i64, String, String, i64, i64, i64);
 #[derive(Clone, Copy)]
 enum TypeSelection<'a> {
     Names(&'a [(String, String)]),
-    /// The row types of these relations.
     Rows(&'a [i64]),
 }
 
@@ -461,7 +463,7 @@ async fn load_type_identities(
         .map_err(|error| VerificationError::Native(error.into()))
 }
 
-/// A row type selected by name and again by its relation is one type.
+// A row type selected by name and again by its relation is deduplicated via `seen`.
 async fn load_types(
     transaction: &mut PgTransaction<'_>,
     mut objects: Vec<TypeIdentity>,

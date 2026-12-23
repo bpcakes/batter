@@ -102,22 +102,28 @@ pub(super) async fn inspect(
         }
     };
     fragment.evaluated_items = fragment.evaluated_items.saturating_add(rows.len());
-    fragment.capacity.extend(history_capacity(rows.len()));
-    if rows.len() > MAX_MIGRATION_LEDGER_ROWS {
-        fragment.findings.push(Finding::new(
-            FindingKind::MigrationLedgerLimit,
-            Some(ledger.quoted()),
-            None::<String>,
-            None,
-        ));
-        return Ok(fragment);
-    }
-    compare_rows(manifest, &rows, &mut fragment.findings);
+    fragment
+        .capacity
+        .extend(CapacityUse::migration_history(rows.len()));
+    compare_or_limit(manifest, &rows, &mut fragment.findings);
     Ok(fragment)
 }
 
-fn history_capacity(rows: usize) -> Option<CapacityUse> {
-    CapacityUse::at_half("migration history rows", rows, MAX_MIGRATION_LEDGER_ROWS)
+fn compare_or_limit(
+    manifest: &SqlxMigrationManifest,
+    rows: &[LedgerRow],
+    findings: &mut Vec<Finding>,
+) {
+    if rows.len() > MAX_MIGRATION_LEDGER_ROWS {
+        findings.push(Finding::new(
+            FindingKind::MigrationLedgerLimit,
+            Some(manifest.ledger().quoted()),
+            None::<String>,
+            None,
+        ));
+    } else {
+        compare_rows(manifest, rows, findings);
+    }
 }
 
 async fn ledger_exists(

@@ -104,13 +104,12 @@ pub(super) async fn inspect_admin_options(
 
 pub(super) async fn inspect_requested_objects(
     evaluation: &mut Evaluation,
-    snapshot: &CatalogSnapshot,
+    index: &CatalogIndex<'_>,
     parameters: &ParameterIndex<'_>,
     policy: &AuthorityPolicy,
     findings: &mut Vec<Finding>,
 ) -> Result<(), VerificationError> {
     let mut missing = HashSet::new();
-    let index = CatalogIndex::new(snapshot);
     for relation in &policy.relations {
         evaluation.checkpoint(findings).await?;
         let Some(object) = index.relation(&relation.relation) else {
@@ -143,7 +142,7 @@ pub(super) async fn inspect_requested_objects(
     }
     inspect_other_requested(
         evaluation,
-        &index,
+        index,
         parameters,
         policy,
         findings,

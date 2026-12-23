@@ -1,9 +1,8 @@
 use super::required::inherited_roles;
 use super::{Membership, RoleGraph, RoleInfo};
 
-/// The role OIDs whose rights can change the verdict: `PUBLIC` (0), every role
-/// the session can reach and every role the current user inherits. The rights
-/// of other logins are left in PostgreSQL, so their number does not add rows.
+// Role OIDs whose rights can change the verdict: PUBLIC (0), every role the
+// session can reach, and every role the current user inherits.
 pub(super) struct RightHolders {
     oids: Vec<i64>,
     active_superuser: bool,
@@ -40,8 +39,11 @@ impl RightHolders {
         &self.oids
     }
 
-    /// A superuser holds every column right without an ACL entry, so a column
-    /// without one is evaluated too.
+    // A superuser holds every column and parameter right without an ACL entry.
+    pub(super) fn has_active_superuser(&self) -> bool {
+        self.active_superuser
+    }
+
     pub(super) fn need_every_column(&self) -> bool {
         self.active_superuser
     }

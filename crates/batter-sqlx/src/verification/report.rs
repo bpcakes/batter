@@ -398,8 +398,9 @@ impl VerificationReport {
         &self.supported
     }
 
-    /// Return the fixed limits this verification used by half or more. Growth past one of
-    /// them makes verification fail closed; catalog size has no such limit.
+    /// Return fixed verification limits used by half or more (compiled authority inputs,
+    /// routine-signature bytes, migration history, definer settings, reachable ownership, and
+    /// managed limits); authority catalog object counts have no fixed row cap.
     pub fn capacity(&self) -> &[CapacityUse] {
         &self.capacity
     }

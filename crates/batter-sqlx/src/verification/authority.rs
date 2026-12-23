@@ -132,6 +132,7 @@ struct ParameterObject {
     exists: bool,
     custom: bool,
     acl: Vec<AclEntry>,
+    has_any_grant: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -484,19 +485,21 @@ pub(crate) async fn inspect_with_evaluation(
 
     let mut findings = Vec::new();
     let includes_migrations = migration.is_some();
+    let mut ledger_capacity = None;
     if let Some((migration_policy, ledger_lock)) = migration {
-        let unprotected =
+        let ledger =
             inspect_ledger(transaction, migration_policy, ledger_lock, &mut findings).await?;
-        if unprotected {
+        if ledger.unprotected {
             return Ok(VerificationReport::incomplete(
                 vec![UnsupportedSurface::UnprotectedMigrationLedger],
                 session_user,
                 current_user,
             ));
         }
+        ledger_capacity = ledger.capacity;
     }
     let snapshot = CatalogSnapshot::load(transaction, policy, session_user, current_user).await?;
-    evaluate_snapshot_with(
+    let mut report = evaluate_snapshot_with(
         snapshot,
         policy,
         findings,
@@ -507,7 +510,9 @@ pub(crate) async fn inspect_with_evaluation(
         },
         evaluation,
     )
-    .await
+    .await?;
+    report.capacity.extend(ledger_capacity);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -529,9 +534,24 @@ async fn evaluate_snapshot_with(
     evaluation: &mut evaluation::Evaluation,
 ) -> Result<VerificationReport, VerificationError> {
     let parameters = index_parameters(&snapshot.parameters);
-    requests::inspect_requested_objects(evaluation, &snapshot, &parameters, policy, &mut findings)
-        .await?;
-    required::inspect(evaluation, &snapshot, &parameters, policy, &mut findings).await?;
+    let catalog_index = index::CatalogIndex::build(evaluation, &snapshot).await?;
+    requests::inspect_requested_objects(
+        evaluation,
+        &catalog_index,
+        &parameters,
+        policy,
+        &mut findings,
+    )
+    .await?;
+    required::inspect(
+        evaluation,
+        &snapshot,
+        &catalog_index,
+        &parameters,
+        policy,
+        &mut findings,
+    )
+    .await?;
     let expanded_authority = discovery::expand(evaluation, &snapshot, policy).await?;
     let Some(root) = snapshot.root else {
         return Err(VerificationError::MissingSessionUser);
@@ -666,7 +686,7 @@ async fn inspect_ledger(
     policy: &MigrationPolicy,
     ledger_lock: migration::LedgerLock,
     findings: &mut Vec<super::report::Finding>,
-) -> Result<bool, VerificationError> {
+) -> Result<migration::LedgerInspection, VerificationError> {
     match ledger_lock {
         migration::LedgerLock::Ready(protected) => {
             return migration::inspect(&mut *transaction, policy, protected, findings).await;
@@ -687,7 +707,7 @@ async fn inspect_ledger(
             unreachable!("unprotected ledgers return before inspection")
         }
     }
-    Ok(false)
+    Ok(migration::LedgerInspection::complete(None))
 }
 
 pub(crate) async fn inspect_migrations(
@@ -697,21 +717,24 @@ pub(crate) async fn inspect_migrations(
 ) -> Result<VerificationReport, VerificationError> {
     let (session_user, current_user) = inspect_identities(transaction).await?;
     let mut findings = Vec::new();
-    if inspect_ledger(transaction, policy, ledger_lock, &mut findings).await? {
+    let ledger = inspect_ledger(transaction, policy, ledger_lock, &mut findings).await?;
+    if ledger.unprotected {
         return Ok(VerificationReport::incomplete(
             vec![UnsupportedSurface::UnprotectedMigrationLedger],
             session_user,
             current_user,
         ));
     }
-    Ok(VerificationReport::new(
+    let mut report = VerificationReport::new(
         findings,
         vec![SupportedSurface::MigrationLedger],
         Vec::new(),
         session_user,
         current_user,
         &[],
-    ))
+    );
+    report.capacity.extend(ledger.capacity);
+    Ok(report)
 }
 
 pub(super) fn supports_postgres_18(server_version_num: i32) -> bool {

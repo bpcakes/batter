@@ -18,6 +18,14 @@ impl CapacityUse {
             limit,
         })
     }
+
+    pub(super) fn migration_history(rows: usize) -> Option<Self> {
+        Self::at_half(
+            "migration history rows",
+            rows,
+            super::policy::MAX_MIGRATION_LEDGER_ROWS,
+        )
+    }
 }
 
 #[cfg(test)]

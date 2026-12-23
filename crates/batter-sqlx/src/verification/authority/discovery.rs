@@ -324,9 +324,11 @@ mod tests {
         .unwrap();
         let parameters = super::super::index_parameters(&snapshot.parameters);
         let mut findings = Vec::new();
+        let index = super::super::index::CatalogIndex::new(snapshot);
         crate::verification::authority::evaluation::tests::run(super::super::required::inspect(
             &mut crate::verification::authority::evaluation::Evaluation::new(),
             snapshot,
+            &index,
             &parameters,
             &expanded,
             &mut findings,

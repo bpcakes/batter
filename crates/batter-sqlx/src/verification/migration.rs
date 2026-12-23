@@ -3,7 +3,7 @@ use super::policy::{
     MigrationExpectation, MigrationPolicy, QualifiedName, quote_identifier,
 };
 use super::report::{Finding, FindingKind};
-use super::{PgTransaction, VerificationError};
+use super::{CapacityUse, PgTransaction, VerificationError};
 use std::collections::{HashMap, HashSet};
 
 mod portal;
@@ -160,12 +160,33 @@ pub(super) async fn lock_before_snapshot(
     }
 }
 
+pub(crate) struct LedgerInspection {
+    pub(crate) unprotected: bool,
+    pub(crate) capacity: Option<CapacityUse>,
+}
+
+impl LedgerInspection {
+    pub(crate) const fn complete(capacity: Option<CapacityUse>) -> Self {
+        Self {
+            unprotected: false,
+            capacity,
+        }
+    }
+
+    const fn unprotected() -> Self {
+        Self {
+            unprotected: true,
+            capacity: None,
+        }
+    }
+}
+
 pub(crate) async fn inspect(
     transaction: &mut PgTransaction<'_>,
     policy: &MigrationPolicy,
     protected: ProtectedLedger,
     findings: &mut Vec<Finding>,
-) -> Result<bool, VerificationError> {
+) -> Result<LedgerInspection, VerificationError> {
     let ledger = policy.ledger.quoted();
     let metadata = sqlx::query_as::<_, (String, bool)>(
         "SELECT c.relkind::text, c.relrowsecurity
@@ -178,7 +199,7 @@ pub(crate) async fn inspect(
     .map_err(|error| VerificationError::Native(error.into()))?;
 
     let Some((relkind, row_security)) = metadata else {
-        return Ok(true);
+        return Ok(LedgerInspection::unprotected());
     };
 
     if relkind != "r" {
@@ -188,7 +209,7 @@ pub(crate) async fn inspect(
             None::<String>,
             None,
         ));
-        return Ok(false);
+        return Ok(LedgerInspection::complete(None));
     }
 
     if row_security {
@@ -198,16 +219,17 @@ pub(crate) async fn inspect(
             None::<String>,
             None,
         ));
-        return Ok(false);
+        return Ok(LedgerInspection::complete(None));
     }
 
     if !ledger_shape_is_valid(transaction, policy, protected.oid(), findings).await? {
-        return Ok(false);
+        return Ok(LedgerInspection::complete(None));
     }
     let rows = match load_protected_rows(transaction, protected).await? {
         ProtectedRows::Rows(rows) => rows,
-        ProtectedRows::Unprotected => return Ok(true),
+        ProtectedRows::Unprotected => return Ok(LedgerInspection::unprotected()),
     };
+    let capacity = CapacityUse::migration_history(rows.len());
 
     if rows.len() > MAX_MIGRATION_LEDGER_ROWS {
         findings.push(Finding::new(
@@ -216,11 +238,11 @@ pub(crate) async fn inspect(
             None::<String>,
             None,
         ));
-        return Ok(false);
+        return Ok(LedgerInspection::complete(capacity));
     }
 
     compare_rows(policy, &rows, findings);
-    Ok(false)
+    Ok(LedgerInspection::complete(capacity))
 }
 
 pub(super) async fn load_protected_rows(

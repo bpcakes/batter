@@ -127,9 +127,11 @@ fn required_privilege_uses_effective_current_role_inheritance_without_set_or_adm
         ..AuthorityPolicy::default()
     };
     let mut findings = Vec::new();
+    let index = CatalogIndex::new(&snapshot);
     crate::verification::authority::evaluation::tests::run(inspect(
         &mut crate::verification::authority::evaluation::Evaluation::new(),
         &snapshot,
+        &index,
         &parameters,
         &policy,
         &mut findings,
@@ -174,6 +176,7 @@ fn unknown_custom_context_cannot_prove_required_authority_even_with_an_acl() {
             } else {
                 Vec::new()
             },
+            has_any_grant: explicit_acl,
         }])
         .unwrap();
         let graph = RoleGraph::new(
@@ -194,9 +197,11 @@ fn unknown_custom_context_cannot_prove_required_authority_even_with_an_acl() {
             &mut findings,
         ))
         .unwrap();
+        let index = CatalogIndex::new(&snapshot);
         crate::verification::authority::evaluation::tests::run(inspect(
             &mut crate::verification::authority::evaluation::Evaluation::new(),
             &snapshot,
+            &index,
             &parameters,
             &policy,
             &mut findings,

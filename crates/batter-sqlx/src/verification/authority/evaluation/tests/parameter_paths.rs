@@ -23,6 +23,7 @@ fn captured_parameters() -> Vec<ParameterObject> {
             exists: true,
             custom: false,
             acl: Vec::new(),
+            has_any_grant: false,
         })
         .collect()
 }

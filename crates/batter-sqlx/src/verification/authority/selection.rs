@@ -1,8 +1,8 @@
 use super::super::policy::{AuthorityPolicy, PublicObject};
 use std::collections::{HashMap, HashSet};
 
-/// The columns the policy names, by relation. Any other column is read only for
-/// a right on it.
+// Columns named in policy by relation; unnamed columns are loaded only when
+// carrying a relevant grant or under an active superuser.
 pub(super) type SelectedColumns = HashMap<(String, String), HashSet<String>>;
 
 #[derive(Debug, Default, Eq, PartialEq)]

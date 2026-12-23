@@ -1,4 +1,6 @@
 use super::super::policy::{Identifier, PublicObject, QualifiedName, RoutineSignature};
+use super::super::report::VerificationError;
+use super::evaluation::Evaluation;
 use super::privileges::routine_signature_matches;
 use super::{
     CatalogSnapshot, ParameterIndex, RelationObject, RoutineObject, SchemaObject, TypeName,
@@ -6,8 +8,6 @@ use super::{
 };
 use std::collections::HashMap;
 
-/// The snapshot's objects by name. Each declared object is looked up here, so
-/// the work grows with the catalog plus the policy, not with their product.
 pub(super) struct CatalogIndex<'a> {
     relations: HashMap<(&'a str, &'a str), &'a RelationObject>,
     schemas: HashMap<&'a str, &'a SchemaObject>,
@@ -17,6 +17,43 @@ pub(super) struct CatalogIndex<'a> {
 }
 
 impl<'a> CatalogIndex<'a> {
+    pub(super) async fn build(
+        evaluation: &mut Evaluation,
+        snapshot: &'a CatalogSnapshot,
+    ) -> Result<Self, VerificationError> {
+        let mut relations = HashMap::with_capacity(snapshot.relations.len());
+        for object in &snapshot.relations {
+            evaluation.checkpoint(&[]).await?;
+            relations.insert((object.schema.as_str(), object.name.as_str()), object);
+        }
+        let mut schemas = HashMap::with_capacity(snapshot.schemas.len());
+        for object in &snapshot.schemas {
+            evaluation.checkpoint(&[]).await?;
+            schemas.insert(object.name.as_str(), object);
+        }
+        let mut types = HashMap::with_capacity(snapshot.types.len());
+        for object in &snapshot.types {
+            evaluation.checkpoint(&[]).await?;
+            types.insert((object.schema.as_str(), object.name.as_str()), object);
+        }
+        let mut routines: HashMap<_, Vec<_>> = HashMap::new();
+        for object in &snapshot.routines {
+            evaluation.checkpoint(&[]).await?;
+            routines
+                .entry((object.schema.as_str(), object.name.as_str()))
+                .or_default()
+                .push(object);
+        }
+        Ok(Self {
+            relations,
+            schemas,
+            types,
+            routines,
+            type_names: &snapshot.type_names,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn new(snapshot: &'a CatalogSnapshot) -> Self {
         let mut routines: HashMap<_, Vec<_>> = HashMap::new();
         for object in &snapshot.routines {

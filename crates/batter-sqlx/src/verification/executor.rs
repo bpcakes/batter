@@ -249,14 +249,11 @@ async fn inspect_plan(
             &[],
         )
     };
-    let mut capacity = Vec::new();
+    let mut capacity = std::mem::take(&mut report.capacity);
     if let Some(policy) = authority_policy {
-        let inputs = policy
-            .authority_inputs()
-            .map_err(VerificationError::CatalogPolicyExpansion)?;
         capacity.extend(CapacityUse::at_half(
             "authority policy inputs",
-            inputs,
+            policy.authority_inputs(),
             MAX_AUTHORITY_INPUTS,
         ));
     }
@@ -294,4 +291,55 @@ async fn inspect_plan(
     capacity.extend(evaluation.expansion_capacity());
     report.capacity = capacity;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_capacity_retains_assembled_entries_across_sources() {
+        let policy = AuthorityPolicyBuilder {
+            parameters: (0..100_000)
+                .map(|ordinal| ParameterPolicy {
+                    parameter: ParameterName::new(format!("p_{ordinal}")).unwrap(),
+                    privileges: Vec::new(),
+                })
+                .collect(),
+            ..AuthorityPolicyBuilder::default()
+        }
+        .build()
+        .unwrap();
+        let mut capacity = Vec::new();
+        capacity.extend(CapacityUse::at_half(
+            "authority policy inputs",
+            policy.authority_inputs(),
+            MAX_AUTHORITY_INPUTS,
+        ));
+        capacity.extend(CapacityUse::migration_history(5_000));
+        let mut report = VerificationReport::new(
+            Vec::new(),
+            vec![SupportedSurface::MigrationLedger],
+            Vec::new(),
+            "session".to_owned(),
+            "current".to_owned(),
+            &[],
+        );
+        report.capacity = capacity;
+        assert_eq!(
+            report.capacity(),
+            [
+                CapacityUse {
+                    resource: "authority policy inputs",
+                    used: 100_000,
+                    limit: MAX_AUTHORITY_INPUTS,
+                },
+                CapacityUse {
+                    resource: "migration history rows",
+                    used: 5_000,
+                    limit: policy::MAX_MIGRATION_LEDGER_ROWS,
+                },
+            ]
+        );
+    }
 }

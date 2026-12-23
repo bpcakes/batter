@@ -171,6 +171,7 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
                 } else {
                     Vec::new()
                 },
+                has_any_grant: ordinal + 2 == POLICY_PARAMETER_COUNT,
             });
         }
     }
@@ -442,6 +443,7 @@ async fn more_than_a_million_evaluation_steps_complete_and_stay_interruptible() 
             exists: true,
             custom: false,
             acl: Vec::new(),
+            has_any_grant: false,
         });
         policy.parameters.push(ParameterPolicy {
             parameter: ParameterName::new(name).unwrap(),
@@ -462,12 +464,20 @@ async fn more_than_a_million_evaluation_steps_complete_and_stay_interruptible() 
     .unwrap();
     assert!(evaluation.visits > 1_000_000, "{}", evaluation.visits);
 
-    let interrupted = tokio::time::timeout(
-        std::time::Duration::from_millis(1),
-        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded),
-    )
-    .await;
-    assert!(interrupted.is_err());
+    tokio::time::pause();
+    let context = batter_core::operation::OperationOwner::new(Duration::from_secs(1))
+        .unwrap()
+        .into_context();
+    let operation = context.run("test.million_steps", |_| {
+        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded)
+    });
+    tokio::pin!(operation);
+    assert!(futures_util::poll!(&mut operation).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        operation.await,
+        Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
+    ));
 }
 
 #[test]

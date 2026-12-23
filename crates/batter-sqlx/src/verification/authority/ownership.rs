@@ -1,6 +1,6 @@
 use super::{RoleGraph, database::load_roles};
 use crate::verification::{
-    InspectionFragment, PgTransaction, VerificationError,
+    CapacityUse, InspectionFragment, PgTransaction, VerificationError,
     catalog_rows::{CATALOG_ROW_SENTINEL, MAX_CATALOG_ROWS},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
 };
@@ -89,6 +89,11 @@ pub(crate) async fn inspect(
         .saturating_add(memberships.len())
         .saturating_add(records.len())
         .saturating_add(1);
+    fragment.capacity.extend(CapacityUse::at_half(
+        "reachable ownership rows",
+        records.len(),
+        MAX_CATALOG_ROWS,
+    ));
     Ok(fragment)
 }
 

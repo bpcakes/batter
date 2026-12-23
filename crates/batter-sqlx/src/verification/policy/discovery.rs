@@ -269,7 +269,7 @@ impl<'a, W: ValidationWork> PolicyIndex<'a, W> {
 }
 
 /// Objects to discover in addition to explicitly declared policy targets.
-/// Discovery is bounded by the verifier's catalog capacity and uses its snapshot.
+/// Discovery reads catalogs in portions within the verification snapshot.
 ///
 /// ```
 /// use batter_sqlx::verification::{AuthorityPolicyBuilder, DiscoveryScope, ObjectDefaults,

@@ -70,6 +70,29 @@ fn catalog(error: managed::CatalogError) -> VerificationError {
     }
 }
 
+fn manifest_capacity(manifest: &ManagedObjectManifest) -> Vec<CapacityUse> {
+    let source_bytes = manifest
+        .objects()
+        .iter()
+        .map(|object| object.source().len())
+        .fold(0usize, usize::saturating_add);
+    [
+        CapacityUse::at_half(
+            "managed objects",
+            manifest.objects().len() + manifest.retirements().len(),
+            managed::MAX_MANAGED_OBJECTS,
+        ),
+        CapacityUse::at_half(
+            "bytes of managed object source",
+            source_bytes,
+            managed::MAX_MANIFEST_SOURCE_BYTES,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 pub(super) async fn inspect(
     transaction: &mut PgTransaction<'_>,
     manifest: &ManagedObjectManifest,
@@ -80,13 +103,7 @@ pub(super) async fn inspect(
     let mut fragment = InspectionFragment {
         supported: vec![SupportedSurface::ManagedObjects],
         evaluated_items: manifest.objects().len() + manifest.retirements().len(),
-        capacity: CapacityUse::at_half(
-            "managed objects",
-            manifest.objects().len() + manifest.retirements().len(),
-            managed::MAX_MANAGED_OBJECTS,
-        )
-        .into_iter()
-        .collect(),
+        capacity: manifest_capacity(manifest),
         ..InspectionFragment::default()
     };
     let ledger_finding = |kind| Finding::new(kind, Some(ledger.quoted()), None::<String>, None);
@@ -158,6 +175,11 @@ pub(super) async fn inspect(
         Err(error) => return Err(catalog(error)),
     };
     fragment.evaluated_items = fragment.evaluated_items.saturating_add(rows.len());
+    fragment.capacity.extend(CapacityUse::at_half(
+        "managed ledger rows",
+        rows.len(),
+        managed::MAX_MANAGED_OBJECTS + 1,
+    ));
     compare_rows(manifest, &rows, &mut fragment.findings);
     inspect_catalog(connection, manifest, &rows, &mut fragment).await?;
     Ok(fragment)

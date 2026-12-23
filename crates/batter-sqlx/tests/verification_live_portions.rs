@@ -6,7 +6,7 @@ use batter_sqlx::verification::{
     VerificationReport,
 };
 use sqlx::{Connection, PgConnection};
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 // The crate reads 2,000 objects per portion. Names are read in name order and
 // discovery in OID order, so tables are created against their name order.
@@ -49,19 +49,103 @@ async fn provision(fixture: &mut AuthorityFixture) -> Result {
     .await
 }
 
-fn objects(report: &VerificationReport, kind: FindingKind) -> BTreeSet<String> {
-    report
+async fn drop_generated(fixture: &mut AuthorityFixture) -> Result {
+    let schema = quote(&fixture.names.schema_b);
+    batch(
+        &mut fixture.admin,
+        format!(
+            "DO $$ BEGIN FOR i IN 0..{last} LOOP
+                 EXECUTE format('DROP TABLE IF EXISTS {schema}.%I', 't' || lpad(i::text, 5, '0'));
+                 EXECUTE format('DROP FUNCTION IF EXISTS {schema}.%I()', 'f' || lpad(i::text, 5, '0'));
+                 IF i % 500 = 0 THEN COMMIT; END IF;
+             END LOOP; END $$",
+            last = TABLES - 1
+        ),
+    )
+    .await
+}
+
+fn findings(
+    report: &VerificationReport,
+    kind: FindingKind,
+) -> Vec<(String, Option<String>, Option<ObjectPrivilege>)> {
+    let mut entries = report
         .findings()
         .iter()
         .filter(|finding| finding.kind == kind)
         .map(|finding| {
-            format!(
-                "{} {:?}",
-                finding.object.as_deref().unwrap_or_default(),
-                finding.privilege
+            (
+                finding.object.clone().unwrap_or_default(),
+                finding.subject.clone(),
+                finding.privilege,
             )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
+type ExpectedFinding = (String, Option<String>, Option<ObjectPrivilege>);
+
+fn expected_border_findings(
+    schema_name: &str,
+    role_name: &str,
+) -> Result<[(FindingKind, Vec<ExpectedFinding>); 3]> {
+    let schema = quote(schema_name);
+    let subject = Some(role_name.to_owned());
+    let mut excess = Vec::new();
+    let mut grantable = Vec::new();
+    let mut missing = Vec::new();
+    for index in BORDER {
+        let relation = format!("{schema}.\"{}\"", table(index));
+        excess.push((
+            relation.clone(),
+            subject.clone(),
+            Some(ObjectPrivilege::Delete),
+        ));
+        excess.push((
+            format!("{relation}.\"note\""),
+            subject.clone(),
+            Some(ObjectPrivilege::Update),
+        ));
+        excess.push((
+            format!("{relation}.\"id\""),
+            subject.clone(),
+            Some(ObjectPrivilege::Insert),
+        ));
+        excess.push((
+            relation.clone(),
+            subject.clone(),
+            Some(ObjectPrivilege::Usage),
+        ));
+        // The array type of a row type follows its rights.
+        excess.push((
+            format!("{schema}.\"_{}\"", table(index)),
+            subject.clone(),
+            Some(ObjectPrivilege::Usage),
+        ));
+        grantable.push((
+            format!("{relation}.\"id\""),
+            subject.clone(),
+            Some(ObjectPrivilege::Insert),
+        ));
+        let routine =
+            RoutineSignature::new(schema_name, format!("f{index:05}"), std::iter::empty())?;
+        grantable.push((
+            routine.as_str().to_owned(),
+            subject.clone(),
+            Some(ObjectPrivilege::Execute),
+        ));
+        missing.push((relation, subject.clone(), Some(ObjectPrivilege::Select)));
+    }
+    excess.sort();
+    grantable.sort();
+    missing.sort();
+    Ok([
+        (FindingKind::Privilege, excess),
+        (FindingKind::GrantOption, grantable),
+        (FindingKind::MissingPrivilege, missing),
+    ])
 }
 
 #[tokio::test]
@@ -108,38 +192,14 @@ async fn verification_checks_rights_on_both_sides_of_a_portion() -> Result {
                     .await?;
                 }
                 let report = inspect(&pool, &policy).await?;
-                let relation = |index: usize| format!("{schema}.\"{}\"", table(index));
-                let mut excess = BTreeSet::new();
-                let mut grantable = BTreeSet::new();
-                let mut missing = BTreeSet::new();
-                for index in BORDER {
-                    let relation = relation(index);
-                    excess.insert(format!("{relation} Some(Delete)"));
-                    excess.insert(format!("{relation}.\"note\" Some(Update)"));
-                    excess.insert(format!("{relation}.\"id\" Some(Insert)"));
-                    excess.insert(format!("{relation} Some(Usage)"));
-                    // The array type of a row type follows its rights.
-                    excess.insert(format!("{schema}.\"_{}\" Some(Usage)", table(index)));
-                    grantable.insert(format!("{relation}.\"id\" Some(Insert)"));
-                    let routine = RoutineSignature::new(
-                        &names.schema_b,
-                        format!("f{index:05}"),
-                        std::iter::empty(),
-                    )?;
-                    grantable.insert(format!("{} Some(Execute)", routine.as_str()));
-                    missing.insert(format!("{relation} Some(Select)"));
-                }
-                for (kind, expected) in [
-                    (FindingKind::Privilege, excess),
-                    (FindingKind::GrantOption, grantable),
-                    (FindingKind::MissingPrivilege, missing),
-                ] {
-                    let reported = objects(&report, kind);
+                for (kind, expected) in expected_border_findings(&names.schema_b, &names.login_b)? {
+                    let reported = findings(&report, kind);
                     require!(
                         reported == expected,
                         format!("{kind:?} at a portion border: {reported:?}, not {expected:?}")
                     )?;
                 }
+                drop_generated(fixture).await?;
                 Ok(())
             })
         })
@@ -166,8 +226,12 @@ async fn verification_reads_all_portions_in_one_snapshot() -> Result {
                 .await?;
                 // Fills the backend's catalog caches, so that only the column
                 // query of the first portion waits for the lock below.
-                let before = objects(&inspect(&pool, &policy).await?, FindingKind::Privilege);
-                let in_first = BTreeSet::from([format!("{schema}.\"{first}\" Some(Delete)")]);
+                let before = findings(&inspect(&pool, &policy).await?, FindingKind::Privilege);
+                let in_first = vec![(
+                    format!("{schema}.\"{first}\""),
+                    Some(names.login_b.clone()),
+                    Some(ObjectPrivilege::Delete),
+                )];
                 require!(before == in_first, "the fixture right was not reported")?;
                 let verifier: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                     .fetch_one(&pool)
@@ -186,6 +250,12 @@ async fn verification_reads_all_portions_in_one_snapshot() -> Result {
                 });
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 loop {
+                    // Clear the transaction-cached stats snapshot so pg_stat_activity
+                    // reflects the verifier's current query without opening another
+                    // session that would block on mover's pg_attribute lock.
+                    sqlx::query("SELECT pg_catalog.pg_stat_clear_snapshot()")
+                        .execute(&mut mover)
+                        .await?;
                     let waiting: bool = sqlx::query_scalar(
                         "SELECT EXISTS (
                              SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
@@ -215,20 +285,26 @@ async fn verification_reads_all_portions_in_one_snapshot() -> Result {
                 )
                 .await?;
                 sqlx::query("COMMIT").execute(&mut mover).await?;
-                let during = objects(&task.await??, FindingKind::Privilege);
+                let during = findings(&task.await??, FindingKind::Privilege);
                 require!(
                     during == in_first,
                     format!("a right moved during the read gave a mixed answer: {during:?}")
                 )?;
-                let after = objects(
+                let after = findings(
                     &inspect(&pool, &clean_policy(&names.schema_b)?).await?,
                     FindingKind::Privilege,
                 );
                 require!(
-                    after == BTreeSet::from([format!("{schema}.\"{last}\" Some(Delete)")]),
+                    after
+                        == vec![(
+                            format!("{schema}.\"{last}\""),
+                            Some(names.login_b.clone()),
+                            Some(ObjectPrivilege::Delete),
+                        )],
                     "the moved right was not reported afterwards"
                 )?;
                 mover.close().await?;
+                drop_generated(fixture).await?;
                 Ok(())
             })
         })

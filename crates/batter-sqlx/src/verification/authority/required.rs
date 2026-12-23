@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(super) async fn inspect(
     evaluation: &mut Evaluation,
     snapshot: &CatalogSnapshot,
+    index: &CatalogIndex<'_>,
     parameters: &ParameterIndex<'_>,
     policy: &AuthorityPolicy,
     findings: &mut Vec<Finding>,
@@ -24,7 +25,6 @@ pub(super) async fn inspect(
         snapshot.database.owner,
         current.oid,
     );
-    let index = CatalogIndex::new(snapshot);
     for required in &policy.required_privileges {
         evaluation.checkpoint(findings).await?;
         if matches!(&required.object, PublicObject::Parameter(name) if parameters.get(name.as_str()).is_some_and(|parameter| !parameter.observable || parameter.custom))
@@ -33,7 +33,7 @@ pub(super) async fn inspect(
         }
         if !has_privilege(
             snapshot,
-            &index,
+            index,
             parameters,
             &inherited,
             if current.superuser {
