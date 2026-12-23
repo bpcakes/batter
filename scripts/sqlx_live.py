@@ -81,6 +81,8 @@ TARGETS = {
         "transaction_profiles_cover_pool_hooks_atomic_and_snapshot_work",
         "batched_profiles_preserve_large_declarations_and_statement_count",
         "profile_timeout_display_units_preserve_exact_milliseconds",
+        "one_scope_transaction_commits_or_acknowledges_its_rollback",
+        "one_scope_transaction_replaces_a_dead_idle_backend",
         "profiled_pool_rejects_idle_set_role_revocation",
         "profiled_pool_rejects_idle_schema_usage_revocation",
         "profiled_pool_rejects_idle_parameter_set_revocation",

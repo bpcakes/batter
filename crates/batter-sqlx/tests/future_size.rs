@@ -246,6 +246,26 @@ async fn atomic_runner_futures_keep_callback_state_behind_one_allocation() {
             Ok::<_, ()>(state[0])
         }),
     );
+    bounded(
+        "PgProfiledPool::run_atomic_sql_in",
+        database.run_atomic_sql_in(context, "size.atomic.sql", async |sql| {
+            query().fetch_one(sql.executor()).await
+        }),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_sql_in with 512 B capture",
+        database.run_atomic_sql_in(context, "size.atomic.sql.capture", async move |_| {
+            Ok::<_, ()>(captured[0])
+        }),
+    );
+    bounded(
+        "PgProfiledPool::run_atomic_sql_in with 16 KiB of callback state",
+        database.run_atomic_sql_in(context, "size.atomic.sql.state", async |_| {
+            let state = [7_u8; 16 * 1024];
+            tokio::task::yield_now().await;
+            Ok::<_, ()>(state[0])
+        }),
+    );
     assert_eq!(pool.size() + database.pool().size(), 0);
 }
 

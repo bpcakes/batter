@@ -29,6 +29,8 @@ mod fail_fast_context;
 mod fail_fast_loss;
 #[path = "atomic_live/fail_fast_profile.rs"]
 mod fail_fast_profile;
+#[path = "atomic_live/one_scope.rs"]
+mod one_scope;
 #[path = "atomic_live/poison.rs"]
 mod poison;
 #[path = "atomic_live/policy.rs"]
