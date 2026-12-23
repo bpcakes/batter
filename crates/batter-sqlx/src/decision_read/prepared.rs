@@ -4,11 +4,16 @@ use super::{
 };
 use futures_util::TryStreamExt;
 use sqlx::{
-    Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
+    Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
     error::BoxDynError,
     postgres::{PgArguments, PgQueryResult, PgRow, PgStatement},
 };
 use std::{fmt, future::Future};
+
+pub(super) enum StatementCache {
+    Enabled,
+    Disabled,
+}
 
 pub(super) struct Prepared<'c> {
     connection: &'c mut PgConnection,
@@ -37,11 +42,11 @@ pub(super) struct ExecuteOutput {
 }
 
 impl<'c> Prepared<'c> {
-    pub(super) fn new(connection: &'c mut PgConnection) -> Option<Self> {
-        // Every physical connection entering Prepared has already executed a
-        // persistent query (in after_connect or during idle decision acquisition),
-        // so cached_statements_size() > 0 proves caching on this exact connection.
-        (connection.cached_statements_size() > 0).then_some(Self { connection })
+    pub(super) fn new(connection: &'c mut PgConnection, cache: StatementCache) -> Option<Self> {
+        match cache {
+            StatementCache::Enabled => Some(Self { connection }),
+            StatementCache::Disabled => None,
+        }
     }
 
     pub(super) async fn fetch_single(

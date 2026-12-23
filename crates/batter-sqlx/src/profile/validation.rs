@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, pin::pin, sync::Arc};
 // right after RESET ALL clears inherited dirty default_transaction_* and active
 // transaction_timeout timers before any snapshot-taking statement runs.
 macro_rules! reset_statements {
-    ($statements:literal, $plans:literal) => {
+    ($statements:literal, $unlock:literal, $plans:literal) => {
         concat!(
             "ROLLBACK; ",
             "BEGIN ISOLATION LEVEL READ COMMITTED NOT DEFERRABLE; ",
@@ -22,8 +22,7 @@ macro_rules! reset_statements {
             $statements,
             "UNLISTEN *; ",
             "WITH _u AS MATERIALIZED (SELECT pg_catalog.pg_advisory_unlock_all()) ",
-            "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c ",
-            "WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+            $unlock,
             $plans,
             "DISCARD TEMP; ",
             "DISCARD SEQUENCES"
@@ -31,19 +30,51 @@ macro_rules! reset_statements {
     };
 }
 
-pub(crate) const RESET_STATEMENTS_DISCARD: &str =
-    reset_statements!("DEALLOCATE ALL; ", "DISCARD PLANS; ");
-pub(crate) const RESET_STATEMENTS_KEEP: &str = reset_statements!("DEALLOCATE ALL; ", "");
+pub(crate) const RESET_STATEMENTS_DISCARD: &str = reset_statements!(
+    "DEALLOCATE ALL; ",
+    "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+     WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+    "DISCARD PLANS; "
+);
+pub(crate) const RESET_STATEMENTS_KEEP: &str = reset_statements!(
+    "DEALLOCATE ALL; ",
+    "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+     WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+    ""
+);
 // A prepared statement holds a plan, so this needs the servers that keep plans.
-pub(crate) const RESET_STATEMENTS_KEEP_PREPARED: &str = reset_statements!("", "");
+// Check for live objects in pg_my_temp_schema() right before DISCARD TEMP drops
+// them (DISCARD TEMP leaves the schema OID itself allocated for the session).
+pub(crate) const RESET_STATEMENTS_KEEP_PREPARED: &str = reset_statements!(
+    "",
+    "SELECT (pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.<>) 0::pg_catalog.oid \
+     AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS _d \
+     WHERE _d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_namespace'::pg_catalog.regclass \
+     AND _d.refobjid OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema())) AS had_temp \
+     FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+     WHERE _c.n OPERATOR(pg_catalog.>=) 0; ",
+    ""
+);
 pub(crate) const RESET_COMMIT_DISCARD: &str = concat!(
-    reset_statements!("DEALLOCATE ALL; ", "DISCARD PLANS; "),
+    reset_statements!(
+        "DEALLOCATE ALL; ",
+        "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+         WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+        "DISCARD PLANS; "
+    ),
     "; COMMIT"
 );
-pub(crate) const RESET_COMMIT_KEEP: &str =
-    concat!(reset_statements!("DEALLOCATE ALL; ", ""), "; COMMIT");
+pub(crate) const RESET_COMMIT_KEEP: &str = concat!(
+    reset_statements!(
+        "DEALLOCATE ALL; ",
+        "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+         WHERE _c.n OPERATOR(pg_catalog.<) 0; ",
+        ""
+    ),
+    "; COMMIT"
+);
 
-pub(crate) const COUNT_STATEMENTS: &str = "\
+const COUNT_STATEMENTS: &str = "\
 SELECT pg_catalog.count(*) FILTER (WHERE s.from_sql) AS from_sql, \
 pg_catalog.count(*) FILTER (WHERE NOT s.from_sql) AS from_driver \
 FROM pg_catalog.pg_prepared_statements AS s";
@@ -123,7 +154,8 @@ impl ResetSql {
         Self {
             discard: format!("{RESET_STATEMENTS_DISCARD}{suffix}").into(),
             keep: format!("{RESET_STATEMENTS_KEEP}{suffix}").into(),
-            keep_prepared: format!("{RESET_STATEMENTS_KEEP_PREPARED}{suffix}").into(),
+            keep_prepared: format!("{RESET_STATEMENTS_KEEP_PREPARED}{suffix}; {COUNT_STATEMENTS}")
+                .into(),
         }
     }
 
@@ -390,6 +422,35 @@ pub(crate) enum StatementPersistence {
     Persistent,
 }
 
+pub(crate) async fn fetch_exact_rows<const N: usize>(
+    connection: &mut PgConnection,
+    sql: Arc<str>,
+) -> Result<[PgRow; N], sqlx::Error> {
+    let mut rows = Vec::with_capacity(N);
+    let mut stream = pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(connection));
+    while let Some(item) = stream.try_next().await? {
+        if let Either::Right(row) = item {
+            if rows.len() == N {
+                return Err(sqlx::Error::Protocol(
+                    "PostgreSQL session profile observation returned unexpected rows".into(),
+                ));
+            }
+            rows.push(row);
+        }
+    }
+    rows.try_into().map_err(|_| sqlx::Error::RowNotFound)
+}
+
+pub(crate) fn kept_statements_clean(
+    temp: &PgRow,
+    counts: &PgRow,
+    cached: i64,
+) -> Result<bool, sqlx::Error> {
+    Ok(!temp.try_get::<bool, _>("had_temp")?
+        && counts.try_get::<i64, _>("from_sql")? == 0
+        && counts.try_get::<i64, _>("from_driver")? == cached)
+}
+
 impl PgSessionProfile {
     pub(crate) fn verify_sql(&self) -> &str {
         &self.sql().verify_sql
@@ -404,19 +465,7 @@ impl PgSessionProfile {
         connection: &mut PgConnection,
         sql: Arc<str>,
     ) -> Result<bool, sqlx::Error> {
-        let mut observed = None;
-        let mut stream = pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(connection));
-        while let Some(item) = stream.try_next().await? {
-            if let Either::Right(row) = item {
-                if observed.is_some() {
-                    return Err(sqlx::Error::Protocol(
-                        "PostgreSQL session profile observation returned multiple rows".into(),
-                    ));
-                }
-                observed = Some(row);
-            }
-        }
-        let row = observed.ok_or(sqlx::Error::RowNotFound)?;
+        let [row] = fetch_exact_rows::<1>(connection, sql).await?;
         self.check_row(&row).map(|row| row.server_keeps_plans)
     }
 

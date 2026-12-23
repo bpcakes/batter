@@ -291,10 +291,12 @@ async fn check_revoked_privileges(
 
         let plain_pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(login_options);
+            .connect_lazy_with(login_options.clone());
         let tx = batter_sqlx::low_level::PgAtomicTransaction::begin(&plain_pool).await?;
         let _ = tx.rollback().await?;
         plain_pool.close().await;
+
+        check_revoked_kept_statements(admin, login_options, login, role, schema).await?;
 
         // Revoking EXECUTE on set_config while an application_name-only
         // connection is idle must reject reuse in before_acquire.
@@ -312,6 +314,77 @@ async fn check_revoked_privileges(
     }
     .await;
     combine(test_body, bounded(database.pool().close()).await)
+}
+
+async fn check_revoked_kept_statements(
+    admin: &mut PgConnection,
+    login_options: sqlx::postgres::PgConnectOptions,
+    login: &str,
+    role: &str,
+    schema: &str,
+) -> Result {
+    let kept_profile = PgSessionProfile::new(
+        login,
+        role,
+        vec![schema.into()],
+        PgSessionTimeouts::disabled(),
+    )?
+    .with_application_name("priv-kept-check")?
+    .with_kept_prepared_statements();
+    let kept_database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+        login_options,
+        kept_profile,
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2)),
+    )?;
+    let kept_result = async {
+        let mut conn = bounded(kept_database.pool().acquire()).await??;
+        let kept_key = 918_274_i64;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(kept_key)
+            .execute(&mut *conn)
+            .await?;
+        require!(
+            conn.cached_statements_size() > 0,
+            "kept checkout should have cached statements before release"
+        )?;
+        drop(conn);
+        bounded(async {
+            while kept_database.pool().num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let lock_free: bool = sqlx::query_scalar(
+            "SELECT CASE WHEN pg_try_advisory_lock($1) \
+             THEN pg_advisory_unlock($1) ELSE false END",
+        )
+        .bind(kept_key)
+        .fetch_one(&mut *admin)
+        .await?;
+        require!(
+            lock_free,
+            "kept-statement DISCARD ALL fallback did not release advisory lock"
+        )?;
+        let mut after = bounded(kept_database.pool().acquire()).await??;
+        require!(
+            after.cached_statements_size() == 0,
+            "kept-statement 42501 fallback must clear client statement cache"
+        )?;
+        let server_stmts: i64 =
+            sqlx::raw_sql("SELECT count(*) FROM pg_catalog.pg_prepared_statements")
+                .fetch_one(&mut *after)
+                .await
+                .map(|row| sqlx::Row::get(&row, 0))?;
+        require!(
+            server_stmts == 0,
+            "kept-statement 42501 fallback must clear server statements"
+        )?;
+        Ok(())
+    }
+    .await;
+    combine(kept_result, bounded(kept_database.pool().close()).await)
 }
 
 #[tokio::test]
