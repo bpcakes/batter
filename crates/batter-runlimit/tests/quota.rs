@@ -267,7 +267,12 @@ async fn native_atomic_batch_denial_does_not_consume_the_other_bucket() {
     let store = memory();
     let first = policy("owner", 1);
     let second = policy("peer", 1);
-    store.check(&Check::new(subject(2).bind(&second))).unwrap();
+    assert!(
+        store
+            .check(&Check::new(subject(2).bind(&second)))
+            .unwrap()
+            .permits_request()
+    );
     let quota = Quota::new(store);
     let both = [
         Check::new(subject(1).bind(&first)),
@@ -567,7 +572,7 @@ fn negative_control_stacked_native_single_checks_partially_charge_a_denied_reque
     let second = policy("peer", 1);
     let owner = Check::new(subject(1).bind(&first));
     let peer = Check::new(subject(2).bind(&second));
-    store.check(&peer).unwrap();
+    assert!(store.check(&peer).unwrap().permits_request());
     assert!(store.check(&owner).unwrap().permits_request());
     assert!(!store.check(&peer).unwrap().permits_request());
     assert!(!store.check(&owner).unwrap().permits_request());

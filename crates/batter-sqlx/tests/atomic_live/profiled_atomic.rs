@@ -363,6 +363,33 @@ async fn check_idle_runner(
             releases: 1,
         },
     );
+    wait_for_idle(database).await?;
+    let (result, queries) =
+        record_queries(
+            database.run_atomic_sql_in(context, "count.idle.sql", async |sql| {
+                sqlx::query_as::<_, (i32, Option<String>)>(
+                    "SELECT pg_backend_pid(), pg_catalog.pg_current_xact_id_if_assigned()::text",
+                )
+                .fetch_one(sql.executor())
+                .await
+            }),
+        )
+        .await;
+    let (one_scope_pid, xid) = result?;
+    assert_eq!(one_scope_pid, idle_pid);
+    assert!(xid.is_some());
+    assert_breakdown(
+        "idle run_atomic_sql_in",
+        &queries,
+        Expected {
+            total: 4,
+            resets: 0,
+            applies: 0,
+            revalidates,
+            validations: 2,
+            releases: 1,
+        },
+    );
     let unlocked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(key)
         .fetch_one(&mut *observer)

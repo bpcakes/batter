@@ -15,7 +15,7 @@ pub trait Limiter: Send + Sync {
     /// batch validation.
     type CheckAllError: Error + Send + Sync + 'static;
 
-    /// Evaluates and, if allowed, consumes one check.
+    /// Evaluates and, if allowed, consumes one check. A denial is `Ok`; enforce the [`Decision`].
     /// Implementations must not evaluate or consume quota before the returned future is polled.
     fn check(
         &self,
@@ -24,6 +24,7 @@ pub trait Limiter: Send + Sync {
 
     /// Atomically evaluates a nonempty batch (rejects empty with [`crate::BatchError::EmptyBatch`]);
     /// consumes quota only if all pass and only once the returned future is polled.
+    /// A denial is `Ok`; inspect the [`BatchDecision`].
     fn check_all(
         &self,
         checks: &[Check<'_, Self::Policy>],

@@ -29,6 +29,7 @@ postgres-test-harness = { version = "0.2.0", git = "https://github.com/bpcakes/p
 batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 batter-core.workspace = true
+tracing.workspace = true
 # Pin the SQLx facade (which in turn pins sqlx-postgres and sqlx-core by exact
 # version) to the wire-tested 0.9.1 driver so the decision read's wire contract
 # (at most one Bind-phase stale-plan reprepare, zero Execute-phase resends)
@@ -36,7 +37,6 @@ batter-core.workspace = true
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
 
 [dev-dependencies]
-tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }

@@ -206,6 +206,30 @@ impl WorkflowRunReadScope {
     }
 }
 
+/// Explicit row scope for workflow cancel, external completion, append and payload updates.
+/// Selects rows only and grants no authorization; callers must authorize `Admin` access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowRunMutationScope {
+    /// Only runs without an organization.
+    Global,
+    /// Only runs owned by this organization.
+    Organization(Uuid),
+    /// Every run, owned or unowned.
+    Admin,
+}
+
+impl WorkflowRunMutationScope {
+    /// Exact scope for a stored owner ID: `None` selects only global runs, never every
+    /// organization.
+    #[must_use]
+    pub const fn exact(organization_id: Option<Uuid>) -> Self {
+        match organization_id {
+            Some(organization_id) => Self::Organization(organization_id),
+            None => Self::Global,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkflowRunReadListFilter<'a> {
     pub scope: WorkflowRunReadScope,
@@ -224,7 +248,7 @@ pub struct WorkflowRunReadCountFilter<'a> {
 
 pub struct CompleteExternalWorkflowStepInput<'a> {
     pub workflow_run_id: Uuid,
-    pub organization_id: Option<Uuid>,
+    pub scope: WorkflowRunMutationScope,
     pub step_key: StepKey<'a>,
     pub outcome: ExternalWorkflowStepTerminalOutcome<'a>,
     pub status_reason: Option<&'a str>,
@@ -259,7 +283,7 @@ impl<'a> ExternalWorkflowStepTerminalOutcome<'a> {
 #[derive(Debug, Clone)]
 pub struct AppendWorkflowStepsInput<'a> {
     pub workflow_run_id: Uuid,
-    pub organization_id: Option<Uuid>,
+    pub scope: WorkflowRunMutationScope,
     pub mutation_key: &'a str,
     pub mutation_metadata: &'a serde_json::Value,
     pub append_window_step_key: StepKey<'a>,

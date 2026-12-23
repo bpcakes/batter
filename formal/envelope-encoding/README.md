@@ -29,7 +29,12 @@ lengths first and append into a single preallocated destination.
   `encode_into`.
 
 The descriptor, nonce, encrypted key and body are opaque bytes. The Lean
-model covers framing and lengths and assumes the existing field validation.
+model covers v1 framing and lengths only and assumes the existing field
+validation. The v2 direct-write branches in
+`crates/batter-at-rest/src/format/encode.rs` are not yet modeled in Lean; they
+are verified by exhaustive Rust tests across all permitted key ID lengths,
+compile-time size assertions, `debug_assert_eq!` reservation checks, and the
+independent Node.js v2 fixture.
 The Rust tests compare all permitted key ID lengths to an independent byte
 layout, assert exact capacities and prefix-preserving non-reallocation, and
 retain the cross-language v1 fixture. `check.py` runs in CI with a SHA-256

@@ -6,7 +6,8 @@ use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS,
     LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, build_waits_for_writers, hold_writer_lock, index_catalog,
-    migrate_with_short_timeouts, raw_apply_through, sqlx_history, wait_for, writer_can_lock,
+    interrupt_build, migrate_with_short_timeouts, raw_apply_through, sqlx_history, wait_for,
+    writer_can_lock,
 };
 use runledger_postgres::{
     MIGRATOR, OnlineIndexProblem, SchemaCompatibilityError,
@@ -139,28 +140,11 @@ async fn protected_runner_repairs_missing_and_invalid_indexes_that_verification_
         .execute(&harness.pool)
         .await
         .expect("simulate an interrupted build window");
-    let holder = hold_writer_lock(&harness.pool).await;
-    let mut builder = harness.pool.acquire().await.expect("builder connection");
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound the build");
-    let cancelled = sqlx::raw_sql(
+    interrupt_build(
+        &harness.pool,
         "CREATE INDEX CONCURRENTLY idx_job_queue_scope_created_id ON job_queue (organization_id, created_at DESC, id DESC)",
     )
-    .execute(&mut *builder)
-    .await
-    .expect_err("the build must be cancelled by statement_timeout");
-    assert_eq!(
-        cancelled
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("57014"),
-        "expected query_canceled, got {cancelled}"
-    );
-    drop(builder);
-    holder.rollback().await.expect("release writer lock");
+    .await;
     let catalog = index_catalog(&harness.pool).await;
     assert!(
         matches!(
@@ -683,18 +667,11 @@ async fn protected_runner_refuses_an_invalid_same_named_index_with_a_different_d
         .execute(&harness.pool)
         .await
         .expect("drop the declared index");
-    let holder = hold_writer_lock(&harness.pool).await;
-    let mut builder = harness.pool.acquire().await.expect("builder connection");
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound the build");
-    sqlx::raw_sql("CREATE INDEX CONCURRENTLY idx_job_queue_created_id ON job_queue (id)")
-        .execute(&mut *builder)
-        .await
-        .expect_err("the foreign build is cancelled by statement_timeout");
-    drop(builder);
-    holder.rollback().await.expect("release writer lock");
+    interrupt_build(
+        &harness.pool,
+        "CREATE INDEX CONCURRENTLY idx_job_queue_created_id ON job_queue (id)",
+    )
+    .await;
     assert!(
         matches!(
             index_catalog(&harness.pool)

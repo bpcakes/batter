@@ -6,9 +6,16 @@ pub use error::{CommitUnconfirmed, PgScopeError, PgScopeFailure, PgScopeLoss, Pg
 pub use scope::PgScopedSql;
 use scope::{ScopeSavepoint, command, normalize};
 
-use crate::{PgLease, PgSessionProfile};
-use sqlx::{PgPool, Row};
-use std::sync::Arc;
+use crate::{FailureClass, PgLease, PgSessionProfile};
+use futures_util::TryStreamExt;
+use sqlx::{
+    Either, PgPool, Row,
+    postgres::{PgDatabaseError, PgSeverity},
+};
+use std::{pin::pin, sync::Arc};
+
+const BEGIN_XID_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
+                             SELECT pg_catalog.pg_current_xact_id()::text";
 
 /// Low-level PostgreSQL 18+ `READ COMMITTED`, `READ WRITE` transaction owner.
 /// Each SQL scope consumes the owner. Cancellation, panic and boundary loss retire
@@ -110,7 +117,9 @@ impl PgAtomicTransaction {
                 connection: Some(pool.acquire().await?),
             };
             if let Some(profile) = profile {
-                profile.reset_and_apply_raw(lease.connection_mut()).await?;
+                profile
+                    .reset_and_apply_retiring_raw(lease.connection_mut())
+                    .await?;
             } else {
                 normalize(lease.connection_mut()).await?;
             }
@@ -140,6 +149,103 @@ impl PgAtomicTransaction {
         birth.await
     }
 
+    pub(crate) async fn begin_with_scope(
+        database: &crate::PgProfiledPool,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let birth: crate::SendFuture<'_, _> = Box::pin(async move {
+            let profile = database.profile_arc();
+            let budget = database.pool().options().get_acquire_timeout();
+            let deadline = tokio::time::Instant::now().checked_add(budget);
+            let timed_out = |_| PgTransactionError::from(sqlx::Error::PoolTimedOut);
+            // Only bypass before_acquire when min_connections == 0: in SQLx 0.9.1,
+            // retiring a checked-out PoolConnection on min_connections > 0 spawns
+            // a 300s maintenance task that pins permits and blocks pool.close().
+            if database.pool().options().get_min_connections() == 0
+                && let Some(connection) = database.pool().try_acquire()
+            {
+                let opened = Self::open_with_scope(
+                    database,
+                    Arc::clone(&profile),
+                    connection,
+                    database.profile().verify_idle_sql(),
+                );
+                match timeout_at_optional(deadline, opened).await {
+                    Ok(Ok(opened)) => return Ok(opened),
+                    Ok(Err(error)) => {
+                        if !is_replaceable_idle_error(&error) {
+                            return Err(error);
+                        }
+                        warn_idle_refused(&error);
+                    }
+                    Err(_) => {
+                        let error = PgTransactionError::from(sqlx::Error::PoolTimedOut);
+                        warn_idle_refused(&error);
+                        return Err(error);
+                    }
+                }
+            }
+            let connection = timeout_at_optional(deadline, database.pool().acquire())
+                .await
+                .map_err(timed_out)??;
+            Self::open_with_scope(
+                database,
+                profile,
+                connection,
+                database.profile().verify_sql(),
+            )
+            .await
+        });
+        birth.await
+    }
+
+    async fn open_with_scope(
+        database: &crate::PgProfiledPool,
+        profile: Arc<PgSessionProfile>,
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        verify_sql: &str,
+    ) -> Result<(Self, ScopeSavepoint), PgTransactionError> {
+        let mut lease = PgLease {
+            connection: Some(connection),
+        };
+        let savepoint = ScopeSavepoint::fresh();
+        let sql = format!(
+            "{BEGIN_XID_SQL}; SAVEPOINT {}; {verify_sql}",
+            savepoint.name()
+        );
+        let (begun, verified) = {
+            let mut rows = [None, None];
+            let mut stream =
+                pin!(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many(lease.connection_mut()));
+            while let Some(item) = stream.try_next().await? {
+                if let Either::Right(row) = item {
+                    if rows[0].is_none() {
+                        rows[0] = Some(row);
+                    } else if rows[1].is_none() {
+                        rows[1] = Some(row);
+                    } else {
+                        return Err(sqlx::Error::Protocol(
+                            "PostgreSQL transaction opening returned too many rows".into(),
+                        )
+                        .into());
+                    }
+                }
+            }
+            let [Some(begun), Some(verified)] = rows else {
+                return Err(sqlx::Error::RowNotFound.into());
+            };
+            (begun, verified)
+        };
+        let xid: String = begun.try_get(0)?;
+        scope::check_transaction_row(&verified, &xid, Some(&profile))?;
+        let transaction = Self {
+            lease,
+            xid,
+            profile: Some(profile),
+            release_pool: Some(database.pool().clone()),
+        };
+        Ok((transaction, savepoint))
+    }
+
     async fn birth(
         pool: &PgPool,
         profile: Option<&crate::PgSessionProfile>,
@@ -148,7 +254,9 @@ impl PgAtomicTransaction {
             connection: Some(pool.acquire().await?),
         };
         if let Some(profile) = profile {
-            profile.reset_and_apply_raw(lease.connection_mut()).await?;
+            profile
+                .reset_and_apply_retiring_raw(lease.connection_mut())
+                .await?;
         } else {
             normalize(lease.connection_mut()).await?;
         }
@@ -175,14 +283,8 @@ impl PgAtomicTransaction {
         guard: Option<&str>,
     ) -> Result<Self, PgTransactionError> {
         let sql = match guard {
-            Some(name) => format!(
-                "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
-                 SELECT pg_catalog.pg_current_xact_id()::text; \
-                 SAVEPOINT {name}"
-            ),
-            None => "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; \
-                     SELECT pg_catalog.pg_current_xact_id()::text"
-                .to_owned(),
+            Some(name) => format!("{BEGIN_XID_SQL}; SAVEPOINT {name}"),
+            None => BEGIN_XID_SQL.to_owned(),
         };
         let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_one(lease.connection_mut())
@@ -248,6 +350,28 @@ impl PgAtomicTransaction {
             connection: self.lease.connection_mut(),
         })
         .await;
+        self.close_scope(savepoint, result).await
+    }
+
+    // Awaits `work` itself, as `operation` does: another async layer around it
+    // can exceed rustc's recursion limit where a consumer proves Send.
+    pub(crate) async fn run_opened<T, E>(
+        mut self,
+        savepoint: ScopeSavepoint,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
+        let result = work(&mut PgScopedSql {
+            connection: self.lease.connection_mut(),
+        })
+        .await;
+        self.close_scope(savepoint, result).await
+    }
+
+    async fn close_scope<T, E>(
+        mut self,
+        savepoint: ScopeSavepoint,
+        result: Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
         match result {
             Ok(value) => {
                 // Validate before RELEASE so boundary loss is not masked by
@@ -325,4 +449,49 @@ impl PgAtomicTransaction {
         )
         .await
     }
+}
+
+async fn timeout_at_optional<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
+        None => Ok(future.await),
+    }
+}
+
+fn is_replaceable_idle_error(error: &PgTransactionError) -> bool {
+    match error {
+        PgTransactionError::TransactionBoundaryLost
+        | PgTransactionError::TransactionIsolationChanged
+        | PgTransactionError::TransactionAccessChanged => true,
+        PgTransactionError::Query(failure) => {
+            if failure.class() == FailureClass::Transport
+                || matches!(
+                    failure.native(),
+                    sqlx::Error::Configuration(_) | sqlx::Error::RowNotFound
+                )
+            {
+                return true;
+            }
+            failure.native().as_database_error().is_some_and(|db| {
+                db.try_downcast_ref::<PgDatabaseError>().is_some_and(|pg| {
+                    matches!(pg.severity(), PgSeverity::Fatal | PgSeverity::Panic)
+                }) || db.code().is_some_and(|code| {
+                    code.starts_with("08")
+                        || code.starts_with("57P")
+                        || matches!(code.as_ref(), "42501" | "42704" | "22023" | "25P02")
+                })
+            })
+        }
+    }
+}
+
+fn warn_idle_refused(error: &PgTransactionError) {
+    let (class, cause): (FailureClass, &dyn std::error::Error) = match error {
+        PgTransactionError::Query(failure) => (failure.class(), failure),
+        _ => (FailureClass::Other, error),
+    };
+    tracing::warn!(target: "batter_sqlx::pool", ?class, error = %cause, "idle PostgreSQL session refused");
 }

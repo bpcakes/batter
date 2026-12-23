@@ -1,3 +1,4 @@
+use batter_core::RedactedDiagnostic;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs;
 use tokio::sync::watch;
@@ -92,7 +93,7 @@ async fn promotion_pass_should_wait(
     match jobs::promote_job_enqueue_intents_for_types(pool, promotable_job_types, limit).await {
         Ok(report) => !report.batch_was_full(),
         Err(error) => {
-            warn!(%error, "job enqueue intent promotion failed");
+            warn!(%error, cause = %error.diagnostic_cause(), "job enqueue intent promotion failed");
             true
         }
     }

@@ -645,3 +645,88 @@ async fn process_claimed_job_dead_letter_hook_is_not_delayed_by_slow_running_obs
 
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn failed_queue_calls_log_the_sqlstate_without_server_text() {
+    let (pool, database) = setup_ephemeral_pool("jobs_worker_redacted_cause", 8).await;
+    let (_, claimed_job) =
+        enqueue_and_claim_job(&pool, PRE_RUN_JOB, 1, json!({}), "worker-redacted-cause").await;
+    let log = crate::test_logs::LogBuffer::default();
+    let _capture = crate::test_logs::capture_logs(&log);
+
+    let observer = RecordingObserver::default();
+    let mut registry = JobRegistry::new();
+    registry.register(FixedHandler {
+        job_type: PRE_RUN_JOB,
+        outcome: Ok(JobCompletion::success()),
+        runs: Arc::default(),
+    });
+    sqlx::query("ALTER TABLE job_attempts RENAME COLUMN finished_at TO private_finished_at")
+        .execute(&pool)
+        .await
+        .expect("break the completion write");
+    process_claimed_job_with_observer(
+        pool.clone(),
+        Arc::new(registry.clone()),
+        claimed_job,
+        30,
+        observer.lifecycle_observers(),
+    )
+    .await;
+
+    sqlx::query("ALTER TABLE job_queue RENAME COLUMN execution_resource_key TO private_column")
+        .execute(&pool)
+        .await
+        .expect("break the claim query");
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let worker = super::super::WorkerLoop::new(
+        pool.clone(),
+        registry,
+        worker_config("worker-redacted-cause"),
+        shutdown,
+        JobLifecycleObservers::empty(),
+    );
+    assert!(worker.claim(1).await.is_none());
+
+    let text = log.text();
+    for (message, sqlstate, forbidden) in [
+        (
+            "failed to mark job success",
+            "42703",
+            ["private", "finished_at", "job_attempts", "does not exist"],
+        ),
+        (
+            "worker claim failed",
+            "42703",
+            [
+                "private",
+                "execution_resource_key",
+                "job_queue",
+                "does not exist",
+            ],
+        ),
+    ] {
+        let event = text
+            .lines()
+            .find(|line| line.contains(message))
+            .unwrap_or_else(|| panic!("missing {message:?} in {text}"));
+        let cause =
+            format!("cause=db.query_failed: Database operation failed. (sqlstate={sqlstate})");
+        assert!(event.contains(&cause), "{event}");
+        for leaked in forbidden {
+            assert!(!event.contains(leaked), "{leaked:?} leaked in {event}");
+        }
+    }
+    wait_for_observer_count(
+        || observer.persist_failed().len(),
+        1,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        observer.persist_failed()[0].error,
+        "client_message=\"Database operation failed.\"; code=db.query_failed; sqlstate=42703"
+    );
+
+    teardown_ephemeral_pool(pool, database).await;
+}

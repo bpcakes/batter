@@ -53,7 +53,7 @@ struct InspectionFragment {
 /// Verify schema, ledger, and authority on a fresh lease in a `REPEATABLE READ` snapshot,
 /// retiring it on error, interruption, or panic; returns redacted [`VerificationError`].
 /// Rejects [`UnsupportedSurface::TemporaryNamespaces`] and
-/// [`UnsupportedSurface::InheritedMigrationLedgers`], and bounds visits at 1M.
+/// [`UnsupportedSurface::InheritedMigrationLedgers`]; inspect [`VerificationReport::unsupported`].
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
@@ -123,6 +123,7 @@ pub async fn verify_migrations(
 
 /// Verify only serving authority using [`verify`] semantics without reading a ledger.
 /// Rejects temporary namespaces; missing privileges report [`FindingKind::MissingPrivilege`].
+/// Completed inspections report [`UnsupportedSurface::RowLevelSecurity`] without checking relation RLS.
 ///
 /// ```no_run
 /// # async fn check(pool: &sqlx::PgPool, context: &batter_core::operation::OperationContext,
@@ -179,6 +180,7 @@ pub async fn verify_managed_objects(
 
 /// Verify a compiled exact role with its ownership safeguard enabled.
 /// Matches [`verify`] with [`VerificationPlan::exact_role`] and returns [`verify`] errors.
+/// Completed inspections report [`UnsupportedSurface::RowLevelSecurity`] without checking relation RLS.
 pub async fn verify_exact_role(
     pool: &PgPool,
     context: &OperationContext,

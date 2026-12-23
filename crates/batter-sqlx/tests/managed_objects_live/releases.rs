@@ -138,6 +138,42 @@ async fn managed_release_refuses_downgrades_and_revision_conflicts() -> Result {
 
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn managed_release_refusal_keeps_already_committed_migrations() -> Result {
+    // Pins the documented two-phase ordering (migrations commit before release
+    // authorization); flip if release fencing is moved ahead of migrations.
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let installed = manifest(fixture, 1, 10)?;
+        let conflict = manifest(fixture, 1, 20)?;
+        let _ = fixture.apply(&pool, &installed).await?;
+        let schema = fixture.schema().to_owned();
+        fixture.add_migration(format!("CREATE TABLE {schema}.new_release(id int)"));
+        require!(
+            matches!(
+                fixture.apply(&pool, &conflict).await,
+                Err(ManagedApplyError::Release(
+                    ManagedReleaseError::RevisionConflict { .. }
+                ))
+            ),
+            "same revision accepted different source"
+        )?;
+        let (migrated, recorded, value): (bool, i64, i32) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT to_regclass('{schema}.new_release') IS NOT NULL, \
+             (SELECT count(*) FROM _sqlx_migrations WHERE success), \
+             {schema}.release_value()"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        require!(
+            migrated && recorded >= 2 && value == 10,
+            "a refused release must keep committed migrations and the installed objects"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_release_waiting_older_writer_cannot_revert_newer_commit() -> Result {
     Fixture::run(async |fixture| {
         let first = fixture.pool(Role::Migrator).await?;

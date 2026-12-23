@@ -45,7 +45,7 @@ fn bind_must_match_the_prepared_parameters_and_served_columns() {
         (APPLY_AND_VERIFY, &[], 4, &[1], Some("08P01")),
         (APPLY_AND_VERIFY, &[], 6, &[1], Some("08P01")),
         (APPLY_AND_VERIFY, &[], 5, &[1], None),
-        (APPLY_AND_VERIFY, &[], 5, &[1; 10], None),
+        (APPLY_AND_VERIFY, &[], 5, &[1; 12], None),
         (APPLY_AND_VERIFY, &[], 5, &[1; 2], Some("08P01")),
         (APPLY_AND_VERIFY, &[], 5, &[], Some("0A000")),
         (APPLY_AND_VERIFY, &[], 5, &[0], Some("0A000")),
@@ -53,7 +53,7 @@ fn bind_must_match_the_prepared_parameters_and_served_columns() {
             APPLY_AND_VERIFY,
             &[],
             5,
-            &[1, 1, 1, 1, 1, 0, 1, 1, 1, 1],
+            &[1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1],
             Some("0A000"),
         ),
     ] {

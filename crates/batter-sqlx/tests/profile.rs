@@ -5,6 +5,10 @@
 mod hook_events;
 #[path = "profile/methods.rs"]
 mod methods;
+#[path = "profile/one_scope_wire.rs"]
+mod one_scope_wire;
+#[path = "profile/reset_wire.rs"]
+mod reset_wire;
 
 use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
 use hook_events::HookEvents;

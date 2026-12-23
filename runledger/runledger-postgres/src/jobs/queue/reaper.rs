@@ -1,5 +1,8 @@
+use std::time::Duration;
+
+use batter_core::RedactedDiagnostic;
 use chrono::{DateTime, Utc};
-use runledger_core::jobs::JobFailure;
+use runledger_core::jobs::{JobFailure, JobType};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -18,6 +21,7 @@ use super::claim::release_expired_execution_resource_claims_tx;
 use super::failure_transition::{
     DeadLetterSnapshot, ExpiredLeaseTransition, FailureIdentity, LEASE_EXPIRED_FAILURE,
 };
+use super::job_type_strings;
 use super::release::{
     TryReleaseUnstartedClaimResult, UnstartedClaimIdentity, try_release_unstarted_job_claim_tx,
 };
@@ -48,9 +52,52 @@ pub async fn reap_expired_leases_with_diagnostics(
     limit: i64,
     default_retry_delay_ms: i32,
 ) -> Result<ReapExpiredLeasesDetailedResult> {
+    reap_expired_leases_inner(pool, limit, default_retry_delay_ms, None).await
+}
+
+/// Like [`reap_expired_leases_with_diagnostics`], but dead-letters a job of a type outside
+/// `handled_types` only once its lease has been expired for `unhandled_grace` (rounded up to
+/// whole milliseconds and clamped safely). Until then it stays leased for a reaper with the handler.
+pub async fn reap_expired_leases_for_types(
+    pool: &DbPool,
+    limit: i64,
+    default_retry_delay_ms: i32,
+    handled_types: &[JobType<'_>],
+    unhandled_grace: Duration,
+) -> Result<ReapExpiredLeasesDetailedResult> {
+    let handled = HandledTypes {
+        names: job_type_strings(handled_types),
+        grace_ms: unhandled_grace_ms(unhandled_grace),
+    };
+    reap_expired_leases_inner(pool, limit, default_retry_delay_ms, Some(&handled)).await
+}
+
+// Conservative 1,000-year cap: well inside PostgreSQL's timestamptz range and exact under float8 interval scaling.
+const MAX_UNHANDLED_GRACE_MS: i64 = 1_000 * 365 * 86_400_000;
+
+fn unhandled_grace_ms(unhandled_grace: Duration) -> i64 {
+    let rounded_ms = unhandled_grace.as_millis().saturating_add(u128::from(
+        !unhandled_grace.subsec_nanos().is_multiple_of(1_000_000),
+    ));
+    i64::try_from(rounded_ms)
+        .unwrap_or(MAX_UNHANDLED_GRACE_MS)
+        .min(MAX_UNHANDLED_GRACE_MS)
+}
+
+struct HandledTypes {
+    names: Vec<String>,
+    grace_ms: i64,
+}
+
+async fn reap_expired_leases_inner(
+    pool: &DbPool,
+    limit: i64,
+    default_retry_delay_ms: i32,
+    handled: Option<&HandledTypes>,
+) -> Result<ReapExpiredLeasesDetailedResult> {
     validate_positive_retry_delay(default_retry_delay_ms)?;
 
-    let batch = reap_expired_lease_batch(pool, limit, default_retry_delay_ms).await?;
+    let batch = reap_expired_lease_batch(pool, limit, default_retry_delay_ms, handled).await?;
     let cleanup = cleanup_reaped_lease_coordination(pool, limit).await;
 
     Ok(batch.into_detailed_result(cleanup))
@@ -60,6 +107,7 @@ async fn reap_expired_lease_batch(
     pool: &DbPool,
     limit: i64,
     default_retry_delay_ms: i32,
+    handled: Option<&HandledTypes>,
 ) -> Result<ReapExpiredLeaseBatchOutcome> {
     let mut tx = pool
         .begin()
@@ -100,10 +148,20 @@ async fn reap_expired_lease_batch(
          WHERE jq.status = 'LEASED'
            AND jq.lease_expires_at IS NOT NULL
            AND jq.lease_expires_at < now()
+           AND (
+                $2::text[] IS NULL
+                OR jq.attempt < jq.max_attempts
+                OR jq.job_type = ANY($2::text[])
+                OR jq.lease_expires_at < now() - ($3::bigint * interval '1 millisecond')
+                OR (ja.claim_origin = $4 AND ja.execution_started_persisted_at IS NULL)
+           )
          ORDER BY jq.lease_expires_at ASC
          FOR UPDATE OF jq SKIP LOCKED
          LIMIT $1",
         limit,
+        handled.map(|handled| handled.names.as_slice()),
+        handled.map(|handled| handled.grace_ms),
+        ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART,
     )
     .fetch_all(&mut *tx)
     .await
@@ -350,7 +408,7 @@ impl ReapExpiredLeaseCleanupOutcome {
             Err(error) => {
                 self.cleanup_errors.push(ReapExpiredLeaseCleanupError {
                     operation,
-                    error: error.to_string(),
+                    error: error.diagnostic_cause().to_string(),
                 });
                 0
             }
@@ -634,4 +692,53 @@ async fn reap_expired_lease_row_tx(
         retry_delay_ms: default_retry_delay_ms,
         next_run_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{MAX_UNHANDLED_GRACE_MS, ReapExpiredLeaseCleanupOutcome, unhandled_grace_ms};
+    use crate::Error;
+    use crate::diagnostic::tests::db_error;
+
+    #[test]
+    fn a_cleanup_error_carries_the_redacted_cause() {
+        let mut outcome = ReapExpiredLeaseCleanupOutcome::default();
+        outcome.record_workflow_active_claim_cleanup(Err(Error::ConnectionError(
+            "private-host refused".to_owned(),
+        )));
+        outcome.record_execution_resource_claim_cleanup(Err(Error::from_query_sqlx_with_context(
+            "release expired execution resource claims",
+            db_error(Some("42703")),
+        )));
+        assert_eq!(
+            outcome.cleanup_errors[0].error,
+            "runledger.connection_error: Runledger PostgreSQL connection failed"
+        );
+        assert_eq!(
+            outcome.cleanup_errors[1].error,
+            "db.query_failed: Database operation failed. (sqlstate=42703)"
+        );
+    }
+
+    #[test]
+    fn unhandled_grace_ms_rounds_up_submillisecond_remainders_and_clamps() {
+        assert_eq!(unhandled_grace_ms(Duration::ZERO), 0);
+        assert_eq!(unhandled_grace_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_micros(500)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_nanos(999_999)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_millis(1)), 1);
+        assert_eq!(unhandled_grace_ms(Duration::from_micros(1_500)), 2);
+        assert_eq!(unhandled_grace_ms(Duration::from_secs(600)), 600_000);
+        assert_eq!(
+            unhandled_grace_ms(Duration::from_millis(MAX_UNHANDLED_GRACE_MS as u64)),
+            MAX_UNHANDLED_GRACE_MS
+        );
+        assert_eq!(
+            unhandled_grace_ms(Duration::from_millis(MAX_UNHANDLED_GRACE_MS as u64 + 1)),
+            MAX_UNHANDLED_GRACE_MS
+        );
+        assert_eq!(unhandled_grace_ms(Duration::MAX), MAX_UNHANDLED_GRACE_MS);
+    }
 }

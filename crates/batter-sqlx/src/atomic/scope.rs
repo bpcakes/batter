@@ -60,11 +60,11 @@ pub(crate) async fn command(
 }
 
 // Clear the driver's statement cache before server-side DEALLOCATE ALL.
+// Raw-pool acquisitions always retire afterward, so always discard plans too.
 // Any failure leaves the owning lease armed for retirement.
 pub(crate) async fn normalize(connection: &mut PgConnection) -> Result<(), PgTransactionError> {
     connection.clear_cached_statements().await?;
-    let sql = format!("{}; COMMIT", crate::profile::validation::RESET_STATEMENTS);
-    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+    match sqlx::raw_sql(crate::profile::validation::RESET_COMMIT_DISCARD)
         .execute(&mut *connection)
         .await
     {
@@ -138,7 +138,8 @@ pub(crate) fn check_transaction_row(
     profile: Option<&PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
     let (xid, isolation, read_only) = if let Some(profile) = profile {
-        profile.check_row(row)?
+        let verified = profile.check_row(row)?;
+        (verified.xid, verified.isolation, verified.read_only)
     } else {
         (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)
     };

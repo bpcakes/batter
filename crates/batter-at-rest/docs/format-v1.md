@@ -1,5 +1,9 @@
 # batter-at-rest envelope format version 1
 
+> **Status:** Legacy format retained for controlled migration reads and Phase-1
+> rollout (`FormatPolicy::MigrateReadV2SealV1` / `FormatPolicy::MigrateReadV1SealV2`).
+> New deployments use [version 2](format-v2.md) (`FormatPolicy::V2Only`).
+
 Dependency upgrades preserve these bytes. The RustCrypto 0.11 AES-GCM / 0.13
 HKDF and HMAC implementation is checked against the same independent version-1
 fixture. System randomness comes from `getrandom::fill`; any error, including
@@ -90,7 +94,7 @@ Payload AAD is ASCII magic `ATRA`, `role:u8 = 1`, `format_version:u8 = 1`, and t
 
 Wrapping AAD is ASCII magic `ATRA`, `role:u8 = 2`, `format_version:u8 = 1`, the wrapping-key ID as `length:u16 || bytes`, the 12-byte payload nonce as `length:u16 || bytes`, and the complete context as `length:u16 || bytes`. Its distinct role prevents a valid body/tag from being interpreted as a wrapped key or vice versa.
 
-Seal generates a random data key, payload nonce, and wrapping nonce. Open authenticates the wrapper before authenticating the body and returns plaintext only after both succeed. Rewrap authenticates the wrapper and context, then encrypts the same data key under the current wrapping key with a fresh wrapping nonce. The preferred `Keyring::rewrap_envelope` returns a complete `Envelope` containing the exact input descriptor and its replacement wrapper. It does not take, read, copy, authenticate, or rewrite a body. If the stored wrapping-key ID already is current, it still authenticates the wrapper and returns the byte-identical input envelope without requesting randomness. The older `Keyring::rewrap` returns only `WrappedKey` metadata for compatibility with explicit split-storage assembly.
+Seal generates a random data key, payload nonce, and wrapping nonce. Open authenticates the wrapper before authenticating the body and returns plaintext only after both succeed. Rewrap (permitted for version-1 headers under `FormatPolicy::MigrateReadV2SealV1`; rejected before key lookup or authentication with `Error::LegacyFormatRequiresReseal` under `FormatPolicy::MigrateReadV1SealV2` and `Error::LegacyFormatDisabled` under `FormatPolicy::V2Only`) authenticates the wrapper and context, then encrypts the same data key under the current wrapping key with a fresh wrapping nonce. The preferred `Keyring::rewrap_envelope` returns a complete `Envelope` containing the exact input descriptor and its replacement wrapper. It does not take, read, copy, authenticate, or rewrite a body. When allowed by policy and the stored wrapping-key ID already is current, it still authenticates the wrapper and returns the byte-identical input envelope without requesting randomness. The older `Keyring::rewrap` returns only `WrappedKey` metadata for compatibility with explicit split-storage assembly.
 
 A replacement wrapper is valid only with the exact descriptor supplied to rewrap.
 `WrappedKey::decode_for`, `Envelope::from_parts`, and `with_wrapped_key` are

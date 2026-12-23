@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked_jobs AS MATERIALIZED (\n            SELECT\n                jq.id,\n                jq.execution_resource_key,\n                jq.run_number,\n                jq.attempt,\n                jq.priority,\n                jq.next_run_at,\n                jq.created_at\n            FROM job_queue jq\n            WHERE jq.id = ANY($1::uuid[])\n              AND jq.status = 'PENDING'\n              AND jq.next_run_at <= now()\n              AND ($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))\n              AND (\n                  jq.execution_resource_key IS NULL\n                  OR NOT EXISTS (\n                      SELECT 1\n                      FROM job_execution_resource_claims rc\n                      WHERE rc.resource_key = jq.execution_resource_key\n                  )\n              )\n            ORDER BY jq.id ASC\n            FOR UPDATE OF jq SKIP LOCKED\n        ),\n        acquired AS (\n            INSERT INTO job_execution_resource_claims (\n                resource_key,\n                job_id,\n                run_number,\n                attempt,\n                worker_id,\n                lease_expires_at\n            )\n            SELECT\n                execution_resource_key,\n                id,\n                run_number,\n                attempt + 1,\n                $2,\n                now() + make_interval(secs => $3::int4)\n            FROM locked_jobs\n            WHERE execution_resource_key IS NOT NULL\n            ORDER BY execution_resource_key\n            ON CONFLICT DO NOTHING\n            RETURNING job_id\n        )\n        SELECT\n            lj.id AS \"id!\",\n            (lj.execution_resource_key IS NOT NULL) AS \"acquired_resource!\"\n        FROM locked_jobs lj\n        WHERE lj.execution_resource_key IS NULL\n           OR lj.id IN (SELECT job_id FROM acquired)\n        ORDER BY\n            lj.priority DESC,\n            lj.next_run_at ASC,\n            lj.created_at ASC,\n            lj.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "acquired_resource!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text",
+        "Int4",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "0de0ac82757e650803fb8f145471187e95921a4ce65037d5555eeb4b91dc6484"
+}

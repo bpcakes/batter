@@ -9,7 +9,7 @@ use crate::transaction::{fetch_all_on_caller_pinned, fetch_optional_on_caller_pi
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
 /// Locks and fences a live reservation before application writes; hold the same
-/// transaction through [`finish_in`] and commit, rolling back on any error.
+/// transaction through [`finish_in`] and commit, rolling back on `Stale` or any error.
 ///
 /// # Errors
 ///
@@ -63,7 +63,7 @@ pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
     completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 /// Stages one fenced completion in a caller-owned transaction. Callers must rollback on
-/// any error without retrying or publishing application output.
+/// `Stale` or any error without retrying or publishing application output.
 ///
 /// # Errors
 ///

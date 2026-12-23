@@ -3,7 +3,9 @@ use crate::verification::LockStatus;
 use super::verification::wait_for_lock;
 use super::{Fixture, Role, catalog_state, pid};
 use crate::support::{Result, bounded, require};
-use batter_sqlx::managed::{ManagedObject, ManagedObjectManifest, PublicExecute, Retirement};
+use batter_sqlx::managed::{
+    ManagedApplyError, ManagedObject, ManagedObjectManifest, PublicExecute, Retirement,
+};
 use batter_sqlx::verification::{
     FindingKind, Identifier, QualifiedName, RoutineSignature, VerificationPlan, VerificationStatus,
 };
@@ -461,6 +463,7 @@ async fn managed_trigger_retirements_leave_the_other_trigger_kind_alone() -> Res
                 Retirement::constraint_trigger(table.clone(), name.clone()),
             ),
         ] {
+            let identity = declared.identity().to_owned();
             let installed = fixture.objects_with(
                 PublicExecute::Revoke,
                 [check_function(&schema, "v1")?, declared],
@@ -473,10 +476,25 @@ async fn managed_trigger_retirements_leave_the_other_trigger_kind_alone() -> Res
                 [check_function(&schema, "v1")?],
                 [retirement],
             )?;
+            let error = fixture
+                .apply(&migrator, &retiring.manifest)
+                .await
+                .expect_err("a retirement of the other kind must not abandon the trigger");
+            require!(
+                matches!(&error, ManagedApplyError::AbandonedObjects { identities }
+                    if *identities == [identity.clone()])
+                    && holder(&migrator, &schema).await?.0 == oid,
+                "a trigger was abandoned or retired as the other trigger kind",
+            )?;
+            fixture
+                .admin(&format!(
+                    "DELETE FROM {schema}.managed_objects WHERE identity = '{identity}'"
+                ))
+                .await?;
             let applied = fixture.apply(&migrator, &retiring.manifest).await?;
             require!(
                 applied.retired() == 0 && holder(&migrator, &schema).await?.0 == oid,
-                "a trigger was retired as the other trigger kind",
+                "a released trigger was retired as the other trigger kind",
             )?;
             require!(
                 verifies(fixture, &reader, &retiring.manifest).await?,

@@ -10,7 +10,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use crate::online_support;
 use crate::support;
 use online_support::{
-    DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, hold_writer_lock, index_catalog,
+    DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, index_catalog, interrupt_build,
     raw_apply_through, sqlx_history,
 };
 
@@ -131,26 +131,12 @@ async fn repair_interrupted_quoted_index(database: &RunledgerDatabase, pool: &Pg
         .execute(pool)
         .await
         .expect("remove canonical index");
-    let writer = hold_writer_lock(pool).await;
-    let mut builder = pool.acquire().await.expect("interrupted builder");
-    builder.close_on_drop();
-    sqlx::raw_sql("SET statement_timeout = '300ms'")
-        .execute(&mut *builder)
-        .await
-        .expect("bound concurrent build");
-    let error = sqlx::raw_sql(
+    interrupt_build(
+        pool,
         "CREATE INDEX CONCURRENTLY idx_job_queue_created_id
          ON job_queue (created_at DESC, id DESC)",
     )
-    .execute(&mut *builder)
-    .await
-    .expect_err("writer interrupts build");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("57014")
-    );
-    drop(builder);
-    writer.rollback().await.expect("release writer");
+    .await;
     let error = ensure_schema_compatible_after_idempotency_cutover(database)
         .await
         .expect_err("canonical interrupted definition stays repairable");

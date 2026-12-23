@@ -1,9 +1,9 @@
 use crate::{
-    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeRolledBack,
-    PgSessionProfile,
+    PgAtomicError, PgAtomicScope, PgFailurePolicy, PgPolicyScope, PgScopeError, PgScopeRolledBack,
+    PgScopedSql, PgSessionProfile,
     atomic_context::{retain, retain_with_fallback},
     atomic_policy::{RollbackSlot, fail_fast_profiled_pool, with_profiled_pool},
-    atomic_runner::atomic_profiled_pool,
+    atomic_runner::{atomic_profiled_pool, atomic_sql},
 };
 use batter_core::operation::{OperationContext, OperationError};
 use sqlx::{
@@ -35,7 +35,7 @@ impl PgProfiledPool {
     ) -> Result<Self, sqlx::Error> {
         validate_capacity(max_connections)?;
         let mut probe = options.connect().await?;
-        profile.reset_and_apply(&mut probe).await?;
+        profile.reset_and_apply_discarding(&mut probe).await?;
         drop(probe);
         let database = Self::connect_lazy(
             options,
@@ -75,7 +75,7 @@ impl PgProfiledPool {
                 let profile = Arc::clone(&on_release);
                 // Fast native acquisitions skip before_acquire. Normalize before
                 // publishing idle sessions; SQLx closes the connection on Err.
-                Box::pin(async move { profile.reset_and_apply(connection).await.map(|()| true) })
+                Box::pin(async move { profile.reset_for_reuse(connection).await.map(|()| true) })
             })
             .connect_lazy_with(options);
         Ok(Self { pool, profile })
@@ -114,6 +114,33 @@ impl PgProfiledPool {
             atomic_profiled_pool(self, work)
         }))
         .await
+    }
+
+    /// Run one SQL scope as a whole atomic workflow under `context`, matching [`Self::run_atomic_in`]
+    /// once the callback starts. Combines idle check, `BEGIN`, and scope opening into one message on
+    /// `min_connections == 0` pools (saving two round trips; `min_connections > 0` saves one via `acquire()`).
+    ///
+    /// # Errors
+    ///
+    /// Pre-callback opening failures return [`PgAtomicError::Begin`]; replaceable idle failures log
+    /// under `batter_sqlx::pool` and retry once within `acquire_timeout` (losing queue position and
+    /// omitting SQLx's `before_acquire` / slow-acquire logs on the idle fast path).
+    ///
+    /// ```no_run
+    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
+    /// # context: &batter_core::operation::OperationContext) {
+    /// let _ = database.run_atomic_sql_in(context, "audit.append", async |sql| {
+    ///     sqlx::query("SELECT 1").execute(sql.executor()).await
+    /// }).await;
+    /// # }
+    /// ```
+    pub async fn run_atomic_sql_in<T, E>(
+        &self,
+        context: &OperationContext,
+        operation: &'static str,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<T, OperationError<PgAtomicError<T, PgScopeError<E>>>> {
+        Box::pin(retain(context, operation, || atomic_sql(self, work))).await
     }
 
     /// Policy-bound counterpart of [`Self::run_atomic`] mapping outcomes through

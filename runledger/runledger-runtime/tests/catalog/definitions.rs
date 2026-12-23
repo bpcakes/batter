@@ -1,4 +1,10 @@
 use super::*;
+use crate::test_jobs::queued_job;
+use runledger_postgres::jobs::{
+    JobDefinitionCatalogSyncMode, JobDefinitionUpsert, enqueue_job_tx,
+    sync_catalog_job_definitions_tx,
+};
+use runledger_runtime::catalog::JobCatalogSyncScope;
 
 #[tokio::test]
 async fn sync_definitions_creates_readable_job_definition_with_defaults() {
@@ -423,4 +429,90 @@ async fn sync_definitions_rejects_zero_max_attempts_before_database_write() {
         "max_attempts",
     )
     .await;
+}
+
+#[tokio::test]
+async fn unchanged_definition_syncs_do_not_wait_for_an_open_enqueue() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_noop_sync_lock", 4).await;
+    let catalog = test_catalog();
+    let scope = JobCatalogSyncScope::job_type(CATALOG_TEST_JOB).expect("definition scope");
+    sync_definitions(&pool, &catalog).await;
+
+    let payload = json!({});
+    let job = queued_job(JobType::new(CATALOG_TEST_JOB), &payload);
+    let mut producer = pool.begin().await.expect("begin producer transaction");
+    enqueue_job_tx(&mut producer, &job)
+        .await
+        .expect("enqueue without committing");
+
+    timeout(Duration::from_secs(5), async {
+        sync_definitions(&pool, &catalog).await;
+        catalog
+            .sync_definitions_exact(&pool, &scope)
+            .await
+            .expect("exact sync");
+    })
+    .await
+    .expect("an unchanged definition must not wait for a producer transaction");
+
+    let changed = test_catalog().defaults(JobCatalogDefaults::new().max_attempts(9));
+    assert_waits_for_lock(&mut producer, changed.sync_definitions(&pool)).await;
+
+    producer.rollback().await.expect("release producer");
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn concurrent_identical_definition_upserts_do_not_rewind_updated_at() {
+    let (pool, database) = setup_ephemeral_pool("runtime_catalog_concurrent_upsert_ts", 4).await;
+    for (job_type, mode) in [
+        (
+            CATALOG_TEST_JOB,
+            JobDefinitionCatalogSyncMode::PreserveExistingEnabledForEnabledDefinitions,
+        ),
+        (
+            CATALOG_OTHER_JOB,
+            JobDefinitionCatalogSyncMode::RestoreCatalogEnabledState,
+        ),
+    ] {
+        let definition = JobDefinitionUpsert {
+            job_type: JobType::new(job_type),
+            version: 1,
+            max_attempts: 5,
+            default_timeout_seconds: 120,
+            default_priority: 10,
+            is_enabled: true,
+        };
+        let mut earlier = pool.begin().await.expect("begin earlier transaction");
+        let earlier_now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *earlier)
+            .await
+            .expect("read earlier transaction timestamp");
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut later = pool.begin().await.expect("begin later transaction");
+        sync_catalog_job_definitions_tx(&mut later, std::slice::from_ref(&definition), mode)
+            .await
+            .expect("insert definition in later transaction");
+
+        let mut earlier_task = tokio::spawn(async move {
+            sync_catalog_job_definitions_tx(&mut earlier, std::slice::from_ref(&definition), mode)
+                .await
+                .expect("conflicting identical upsert");
+            earlier.commit().await.expect("commit earlier transaction");
+        });
+        assert_waits_for_lock(&mut later, &mut earlier_task).await;
+
+        later.commit().await.expect("commit later transaction");
+        timeout(Duration::from_secs(5), earlier_task)
+            .await
+            .expect("earlier upsert should finish after commit")
+            .expect("earlier upsert task should not panic");
+
+        let stored = stored_definition(&pool, job_type).await;
+        assert!(stored.created_at > earlier_now, "{job_type}");
+        assert_eq!(stored.updated_at, stored.created_at, "{job_type}");
+    }
+    teardown_ephemeral_pool(pool, database).await;
 }

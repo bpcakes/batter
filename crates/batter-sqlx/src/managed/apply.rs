@@ -1,6 +1,7 @@
 use crate::CompletionStatus;
 use crate::migration::{NoTxMigrationPolicy, validate_migrator};
 
+mod abandoned;
 mod drops;
 mod release;
 
@@ -58,23 +59,23 @@ impl AppliedManagedObjects {
     }
 }
 
-/// Failure during migrate-then-apply; every variant retires the leased connection and
-/// authorizes no replay. Native causes are redacted in `Display`/`Debug` (inspect via
-/// [`std::error::Error::source`]); except [`Self::CommitUnconfirmed`], managed DDL rolls back.
+/// Failure during migrate-then-apply; every variant retires the leased connection and redacts
+/// native causes in `Display`/`Debug` (`std::error::Error::source` retains the cause). Except
+/// [`Self::CommitUnconfirmed`], managed DDL rolls back; already-committed migrations never do.
 pub enum ManagedApplyError {
     /// Release ordering or legacy adoption refused this manifest.
     Release(ManagedReleaseError),
-    /// The session lock or the SQLx migrator failed before any managed-object
-    /// statement ran. A migrator error is retained as `sqlx::Error::Migrate`.
+    /// Pre-lock `no_tx` rejection, session lock failure, or SQLx migrator failure before managed
+    /// DDL ran; some or all pending migrations (and executed `no_tx` statements) may be committed.
     Migration(SqlxFailure),
     /// Statement failure in the managed-object transaction (ledger setup/lock, retirement,
     /// object DDL, `PUBLIC` revoke, or ledger write, including blocking dependencies).
     Statement(SqlxFailure),
     /// Existing relation at the ledger name has the wrong kind, columns, RLS, or inheritance;
-    /// nothing was written.
+    /// no managed objects or ledger changes were written.
     LedgerShape,
     /// Ledger/catalog read exceeded capacity bounds, or trigger partition trees kept changing
-    /// across bounded lock rounds; nothing was changed.
+    /// across bounded lock rounds; no managed objects or ledger changes were committed.
     Capacity,
     /// Statement did not affect exactly its declared kind and identity, or a concurrent trigger
     /// replacement bypassed apply's table lock; the managed transaction is rolled back.
@@ -87,6 +88,13 @@ pub enum ManagedApplyError {
     PublicExecuteRetained {
         /// The canonical identity `PUBLIC` can still execute.
         identity: String,
+    },
+    /// Objects the ledger records still exist, but the manifest neither declares nor retires them
+    /// (matched by exact identity). Add a [`super::Retirement`] to drop one (if no other manifest
+    /// manages it), or delete its ledger row with a `to_regclass`-guarded migration to keep it unmanaged.
+    AbandonedObjects {
+        /// The canonical ledger identities concerned, sorted and never empty.
+        identities: Vec<String>,
     },
     /// `COMMIT` outcome was unconfirmed; objects may or may not be installed and replay is not
     /// authorized. Use read-only verification to inspect current database state.
@@ -111,6 +119,19 @@ impl fmt::Display for ManagedApplyError {
                 formatter,
                 "PUBLIC still holds EXECUTE on a managed routine: {identity}"
             ),
+            Self::AbandonedObjects { identities } => match identities.as_slice() {
+                [] => formatter
+                    .write_str("managed objects still exist but are neither declared nor retired"),
+                [only] => write!(
+                    formatter,
+                    "managed objects still exist but are neither declared nor retired: {only}"
+                ),
+                [first, rest @ ..] => write!(
+                    formatter,
+                    "managed objects still exist but are neither declared nor retired: {first} and {} more",
+                    rest.len()
+                ),
+            },
             Self::CommitUnconfirmed(_) => {
                 formatter.write_str("managed object commit was not acknowledged")
             }
@@ -128,6 +149,7 @@ impl fmt::Debug for ManagedApplyError {
             Self::Capacity => "ManagedApplyError::Capacity",
             Self::IdentityMismatch { .. } => "ManagedApplyError::IdentityMismatch",
             Self::PublicExecuteRetained { .. } => "ManagedApplyError::PublicExecuteRetained",
+            Self::AbandonedObjects { .. } => "ManagedApplyError::AbandonedObjects",
             Self::CommitUnconfirmed(_) => "ManagedApplyError::CommitUnconfirmed",
         })
     }
@@ -143,7 +165,8 @@ impl std::error::Error for ManagedApplyError {
             Self::LedgerShape
             | Self::Capacity
             | Self::IdentityMismatch { .. }
-            | Self::PublicExecuteRetained { .. } => None,
+            | Self::PublicExecuteRetained { .. }
+            | Self::AbandonedObjects { .. } => None,
         }
     }
 }
@@ -159,7 +182,8 @@ impl ManagedApplyError {
             | Self::LedgerShape
             | Self::Capacity
             | Self::IdentityMismatch { .. }
-            | Self::PublicExecuteRetained { .. } => None,
+            | Self::PublicExecuteRetained { .. }
+            | Self::AbandonedObjects { .. } => None,
         }
     }
 }
@@ -263,8 +287,10 @@ async fn apply(
         .iter()
         .map(|row| (row.identity.as_str(), row))
         .collect::<HashMap<_, _>>();
-    let (pending, retired) = execute_changes(connection, &settings, &authorized, &recorded).await?;
-    let installed = installed_objects(connection, manifest).await?;
+    let (pending, retired) =
+        execute_changes(connection, &settings, &authorized, &rows, &recorded).await?;
+    let (installed, live) = installed_objects_with_live(connection, manifest).await?;
+    abandoned::refuse_reappeared_retirements(manifest, &recorded, &live)?;
     if manifest.public_execute() == PublicExecute::Revoke {
         revoke_public_execute(connection, &installed).await?;
     }
@@ -285,14 +311,24 @@ async fn execute_changes<'m>(
     connection: &mut PgConnection,
     settings: &RenderSettings,
     authorized: &release::AuthorizedRelease<'m>,
+    rows: &[catalog::LedgerRow],
     recorded: &HashMap<&str, &catalog::LedgerRow>,
 ) -> Result<(Vec<&'m ManagedObject>, Retired), ManagedApplyError> {
     let manifest = authorized.manifest();
+    if manifest.retirements().is_empty() {
+        abandoned::refuse(connection, manifest, rows).await?;
+    }
     let live = catalog::resolve_live(connection, manifest).await?;
     let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
     let pending = pending_entries(manifest, recorded, &live, &hashes);
     let locks = lock_trigger_tables(connection, manifest, &live, &pending).await?;
     let retired = retire(connection, manifest, &live).await?;
+    if !manifest.retirements().is_empty() {
+        // Check after retirements drop matching objects/clones and before
+        // create() can install new parent triggers whose partition clones
+        // would collide with a migration-dropped partition ledger entry.
+        abandoned::refuse(connection, manifest, rows).await?;
+    }
     // Dropping a partitioned table's trigger also drops its clones on the
     // partitions, and a clone can hold a declared identity, so the pending
     // set is decided again from a catalog read after any trigger retirement.
@@ -333,9 +369,24 @@ pub(super) async fn installed_objects<'m>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
 ) -> Result<Vec<(&'m ManagedObject, i64, [u8; 32])>, ManagedApplyError> {
+    installed_objects_with_live(connection, manifest)
+        .await
+        .map(|(installed, _)| installed)
+}
+
+async fn installed_objects_with_live<'m>(
+    connection: &mut PgConnection,
+    manifest: &'m ManagedObjectManifest,
+) -> Result<
+    (
+        Vec<(&'m ManagedObject, i64, [u8; 32])>,
+        HashMap<String, LiveObject>,
+    ),
+    ManagedApplyError,
+> {
     let live = catalog::resolve_live(connection, manifest).await?;
     let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
-    manifest
+    let installed = manifest
         .objects()
         .iter()
         .map(|object| {
@@ -346,7 +397,8 @@ pub(super) async fn installed_objects<'m>(
                     identity: object.identity().to_owned(),
                 })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((installed, live))
 }
 
 fn pending_entries<'m>(

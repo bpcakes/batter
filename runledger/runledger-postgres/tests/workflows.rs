@@ -3,6 +3,7 @@ mod workflow_active_claims;
 mod workflow_batch_inserts;
 mod workflow_dependency_persistence;
 mod workflow_lock_order;
+mod workflow_mutation_scope;
 mod workflow_ordering;
 mod workflow_read_scope;
 mod workflow_recovery;

@@ -157,12 +157,14 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
     let inline = app_only
         .sql()
         .reset_apply_verify_sql
-        .as_deref()
+        .as_ref()
         .expect("application_name-only profile uses single-RT inline reset");
-    assert!(
-        inline.contains(r#"E'svc ''a''\\b'"#),
-        "inline literal must escape quotes and backslashes for E'...' safety"
-    );
+    for sql in [inline.discard.as_ref(), inline.keep.as_ref()] {
+        assert!(
+            sql.contains(r#"E'svc ''a''\\b'"#),
+            "inline literal must escape quotes and backslashes for E'...' safety"
+        );
+    }
     assert!(
         app_only
             .sql()
@@ -186,14 +188,17 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
         with_custom.sql().reset_apply_verify_sql.is_none(),
         "custom settings must keep values in bound parameters"
     );
+    let reset_role = with_custom
+        .sql()
+        .reset_role_sql
+        .as_ref()
+        .expect("ASCII profile keeps combined reset_role_sql");
     for sql in [
         with_custom.sql().verify_sql.as_str(),
-        with_custom.sql().verify_idle_sql.as_str(),
-        with_custom
-            .sql()
-            .reset_role_sql
-            .as_deref()
-            .expect("ASCII profile keeps combined reset_role_sql"),
+        with_custom.sql().verify_idle_sql.as_ref(),
+        reset_role.discard.as_ref(),
+        reset_role.keep.as_ref(),
+        reset_role.keep_prepared.as_ref(),
     ] {
         assert!(
             !sql.contains("secret-tenant-token"),
@@ -216,14 +221,16 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
         with_tz.sql().reset_apply_verify_sql.is_none(),
         "timezone must keep values in bound parameters"
     );
+    let tz_reset_role = with_tz
+        .sql()
+        .reset_role_sql
+        .as_ref()
+        .expect("ASCII profile keeps combined reset_role_sql");
     for sql in [
         with_tz.sql().verify_sql.as_str(),
-        with_tz.sql().verify_idle_sql.as_str(),
-        with_tz
-            .sql()
-            .reset_role_sql
-            .as_deref()
-            .expect("ASCII profile keeps combined reset_role_sql"),
+        with_tz.sql().verify_idle_sql.as_ref(),
+        tz_reset_role.discard.as_ref(),
+        tz_reset_role.keep.as_ref(),
     ] {
         assert!(
             !sql.contains("Secret/Timezone-Marker"),
@@ -258,17 +265,22 @@ fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
     let inline = ascii
         .sql()
         .reset_apply_verify_sql
-        .as_deref()
+        .as_ref()
         .expect("ASCII profile uses single-RT inline reset");
     assert_eq!(
-        ascii.sql().verify_idle_sql,
-        ascii.sql().verify_sql,
+        ascii.sql().verify_idle_sql.as_ref(),
+        ascii.sql().verify_sql.as_str(),
         "profiles without extra settings reuse verify_sql on idle acquire"
     );
-    assert!(
-        !validation::RESET_STATEMENTS.contains("READ WRITE"),
-        "reset transactions must stay standby-compatible without explicit READ WRITE"
-    );
+    for reset in [
+        validation::RESET_STATEMENTS_DISCARD,
+        validation::RESET_STATEMENTS_KEEP,
+    ] {
+        assert!(
+            !reset.contains("READ WRITE"),
+            "reset transactions must stay standby-compatible without explicit READ WRITE"
+        );
+    }
     let parameterized_sql = include_str!("apply_and_verify.sql");
     for fragment in [
         "session_user::pg_catalog.text AS login",
@@ -276,10 +288,138 @@ fn non_ascii_profiles_split_reset_and_keep_qualified_sql() {
         "OPERATOR(pg_catalog.>=)",
         "OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric)::pg_catalog.int8",
         "pg_catalog.count(*)",
+        "pg_catalog.current_setting('server_version_num') AS server_version_num",
+        "pg_catalog.current_setting('server_version') AS server_version",
     ] {
         assert!(
-            parameterized_sql.contains(fragment) && inline.contains(fragment),
+            parameterized_sql.contains(fragment)
+                && inline.discard.contains(fragment)
+                && inline.keep.contains(fragment),
             "qualified SQL fragment missing from parameterized or inline SQL: {fragment}"
         );
+    }
+}
+
+#[test]
+fn plans_are_kept_only_where_postgresql_follows_role_changes() {
+    assert!(validation::RESET_STATEMENTS_DISCARD.contains("; DISCARD PLANS; DISCARD TEMP; "));
+    assert_eq!(
+        validation::RESET_STATEMENTS_DISCARD.replace("DISCARD PLANS; ", ""),
+        validation::RESET_STATEMENTS_KEEP
+    );
+    assert!(!validation::startup_version_keeps_plans(None));
+    for version in [180_000, 180_005, 180_100, 180_300, 190_000] {
+        assert!(
+            !validation::startup_version_keeps_plans(Some(version)),
+            "startup version {version} must discard"
+        );
+    }
+    for version in [180_006, 180_010, 190_001, 200_000] {
+        assert!(
+            validation::startup_version_keeps_plans(Some(version)),
+            "startup version {version} should attempt plan retention"
+        );
+    }
+    for (num, text, expected) in [
+        ("", "18.7", false),
+        ("180000", "18.0", false),
+        ("180000", "18.0.6", false),
+        ("180003", "18.3.0", false),
+        ("180005", "18.5", false),
+        ("180006", "18.6", true),
+        ("180007", "18.7 (Homebrew)", true),
+        ("190000", "19devel", false),
+        ("190000", "19beta1", false),
+        ("190000", "19rc1", false),
+        ("190000", "19.0beta1", false),
+        ("190000", "19.0", true),
+        ("190000", "19.0 (Debian 19.0-1)", true),
+        ("190001", "19.1", true),
+        ("200000", "20devel", false),
+        ("200000", "20beta1", false),
+        ("200000", "20.0beta1", false),
+        ("200000", "20.0", true),
+        ("200000", "20.0 (Ubuntu 20.0-1)", true),
+        ("200001", "20.1", true),
+    ] {
+        assert_eq!(
+            validation::authoritative_version_keeps_plans(num, text),
+            expected,
+            "authoritative check mismatch for ({num}, {text})"
+        );
+    }
+}
+
+#[test]
+fn kept_statements_skip_only_deallocate_and_capture_temp_and_counts() {
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP
+            .matches("DEALLOCATE ALL; ")
+            .count(),
+        1
+    );
+    assert!(!validation::RESET_STATEMENTS_KEEP_PREPARED.contains("DEALLOCATE ALL"));
+    let silent = "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+                  WHERE _c.n OPERATOR(pg_catalog.<) 0; ";
+    let with_temp = "SELECT (pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.<>) \
+                     0::pg_catalog.oid \
+                     AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS _d \
+                     WHERE _d.refclassid OPERATOR(pg_catalog.=) \
+                     'pg_catalog.pg_namespace'::pg_catalog.regclass \
+                     AND _d.refobjid OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema())) \
+                     AS had_temp \
+                     FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+                     WHERE _c.n OPERATOR(pg_catalog.>=) 0; ";
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP
+            .replace("DEALLOCATE ALL; ", "")
+            .replace(silent, with_temp),
+        validation::RESET_STATEMENTS_KEEP_PREPARED
+    );
+    let temp_pos = validation::RESET_STATEMENTS_KEEP_PREPARED
+        .find("pg_my_temp_schema()")
+        .expect("temp schema check present");
+    let discard_temp_pos = validation::RESET_STATEMENTS_KEEP_PREPARED
+        .find("DISCARD TEMP;")
+        .expect("DISCARD TEMP present");
+    assert!(
+        temp_pos < discard_temp_pos,
+        "pg_my_temp_schema() must run before DISCARD TEMP"
+    );
+
+    let opts = options("app_login");
+    let inline = PgSessionProfile::for_connect_options(
+        &opts,
+        "app_role",
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .expect("valid profile");
+    let parameterized = inline
+        .clone()
+        .with_setting("app.tenant", "secret-tenant")
+        .expect("valid setting");
+    for kept in [
+        inline
+            .sql()
+            .reset_apply_verify_sql
+            .as_ref()
+            .expect("inline reset")
+            .keep_prepared
+            .as_ref(),
+        parameterized
+            .sql()
+            .reset_role_sql
+            .as_ref()
+            .expect("parameterized reset")
+            .keep_prepared
+            .as_ref(),
+    ] {
+        assert!(kept.ends_with("FROM pg_catalog.pg_prepared_statements AS s"));
+        assert!(kept.contains("pg_catalog.count(*) AS total"));
+        assert!(kept.contains("OPERATOR(pg_catalog.~) '^sqlx_s_[0-9]+$'"));
+        assert!(kept.contains("s.generic_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
+        assert!(kept.contains("s.custom_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
+        assert!(!kept.contains("secret-tenant"));
     }
 }

@@ -8,6 +8,7 @@ use crate::test_jobs::{queued_job, register_jobs};
 
 #[path = "support/intent_inspection.rs"]
 mod intent_inspection;
+mod resource_burst;
 use intent_inspection::inspect_intent;
 use std::future::pending;
 use std::sync::Arc;

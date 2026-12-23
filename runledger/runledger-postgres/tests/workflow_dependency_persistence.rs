@@ -10,10 +10,10 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, CompleteExternalWorkflowStepInput,
-    ExternalWorkflowStepTerminalOutcome, append_workflow_steps, claim_jobs_for_types,
-    complete_external_workflow_step, complete_external_workflow_step_tx, complete_job_success,
-    enqueue_or_get_active_workflow, enqueue_workflow_run, list_workflow_step_dependencies,
-    list_workflow_steps,
+    ExternalWorkflowStepTerminalOutcome, WorkflowRunMutationScope, append_workflow_steps,
+    claim_jobs_for_types, complete_external_workflow_step, complete_external_workflow_step_tx,
+    complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
+    list_workflow_step_dependencies, list_workflow_steps,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
 use runledger_test_support::{assert_postgres_18, setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -106,7 +106,7 @@ async fn assert_cross_run_completion_rejected(
         &mut tx,
         &CompleteExternalWorkflowStepInput {
             workflow_run_id: source_run_id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             step_key: StepKey::new("source-gate"),
             outcome: ExternalWorkflowStepTerminalOutcome::Succeeded {
                 output: Some(&output),
@@ -203,7 +203,7 @@ async fn dependency_writes_preserve_edge_orientation_and_release_modes_for_appen
         &pool,
         &AppendWorkflowStepsInput {
             workflow_run_id: run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             mutation_key: "append-dependency-edges",
             mutation_metadata: &mutation_metadata,
             append_window_step_key: StepKey::new("gate"),
@@ -299,7 +299,7 @@ async fn append_resolves_only_immediately_ready_steps_and_cancels_born_unsatisfi
         &pool,
         &CompleteExternalWorkflowStepInput {
             workflow_run_id: run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             step_key: StepKey::new("failed-prerequisite"),
             outcome: ExternalWorkflowStepTerminalOutcome::Failed,
             status_reason: Some("make appended on-success dependent unsatisfied"),
@@ -332,7 +332,7 @@ async fn append_resolves_only_immediately_ready_steps_and_cancels_born_unsatisfi
         &pool,
         &AppendWorkflowStepsInput {
             workflow_run_id: run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             mutation_key: "append-ready-state",
             mutation_metadata: &mutation_metadata,
             append_window_step_key: StepKey::new("append-window"),
@@ -557,7 +557,7 @@ async fn terminal_propagation_batches_high_fan_out_and_preserves_breadth_first_c
         &pool,
         &CompleteExternalWorkflowStepInput {
             workflow_run_id: run.id,
-            organization_id: None,
+            scope: WorkflowRunMutationScope::Global,
             step_key: StepKey::new("gate"),
             outcome: ExternalWorkflowStepTerminalOutcome::Failed,
             status_reason: Some("forced high fan-out failure"),

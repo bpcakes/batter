@@ -5,7 +5,8 @@ use std::fmt;
 /// The result of comparing one snapshot with the declared policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationStatus {
-    /// Every requested surface was observed and no policy violation occurred.
+    /// Every requested surface was observed and no policy violation occurred. Surfaces listed
+    /// by [`VerificationReport::unsupported`] were not checked.
     WithinDeclaredPolicy,
     /// At least one observed object, role or migration violates the policy.
     Violations,
@@ -225,6 +226,9 @@ pub enum UnsupportedSurface {
     EventTriggers,
     /// Procedural-language installation and trust.
     Languages,
+    /// Row-level security on relations inspected by authority verification (declared or
+    /// discovered): enablement, `FORCE` and policies are not checked (ledger RLS is checked separately).
+    RowLevelSecurity,
     /// The connected server is outside the PostgreSQL 18 contract.
     PostgresVersion,
     /// A requested built-in or custom parameter lacks observable context in `pg_settings`.
@@ -308,6 +312,9 @@ impl VerificationReport {
                     ) | (
                         super::policy::RequiredSurface::Languages,
                         UnsupportedSurface::Languages,
+                    ) | (
+                        super::policy::RequiredSurface::RowLevelSecurity,
+                        UnsupportedSurface::RowLevelSecurity,
                     )
                 )
             })
@@ -397,7 +404,8 @@ impl VerificationReport {
         &self.current_user
     }
 
-    /// Whether the observed snapshot satisfied the declared policy.
+    /// Whether the observed snapshot satisfied the declared policy; check
+    /// [`Self::unsupported`] for unchecked surfaces such as [`UnsupportedSurface::RowLevelSecurity`].
     pub fn is_within_declared_policy(&self) -> bool {
         self.status == VerificationStatus::WithinDeclaredPolicy
     }
@@ -544,25 +552,45 @@ mod tests {
 
     #[test]
     fn unsupported_coverage_is_incomplete_only_when_required() {
-        let report = VerificationReport::new(
-            Vec::new(),
-            vec![SupportedSurface::RoleMembership],
-            vec![UnsupportedSurface::SecurityDefinerBody],
-            "session".to_owned(),
-            "current".to_owned(),
-            &[],
-        );
-        assert_eq!(report.status(), VerificationStatus::WithinDeclaredPolicy);
-
-        let report = VerificationReport::new(
-            Vec::new(),
-            vec![SupportedSurface::RoleMembership],
-            vec![UnsupportedSurface::SecurityDefinerBody],
-            "session".to_owned(),
-            "current".to_owned(),
-            &[crate::verification::policy::RequiredSurface::SecurityDefinerBody],
-        );
-        assert_eq!(report.status(), VerificationStatus::Incomplete);
+        use crate::verification::policy::RequiredSurface;
+        for (unsupported, required) in [
+            (
+                UnsupportedSurface::SecurityDefinerBody,
+                RequiredSurface::SecurityDefinerBody,
+            ),
+            (
+                UnsupportedSurface::RowLevelSecurity,
+                RequiredSurface::RowLevelSecurity,
+            ),
+        ] {
+            let status = |required: &[RequiredSurface]| {
+                VerificationReport::new(
+                    Vec::new(),
+                    vec![SupportedSurface::RoleMembership],
+                    vec![unsupported],
+                    "session".to_owned(),
+                    "current".to_owned(),
+                    required,
+                )
+                .status()
+            };
+            assert_eq!(status(&[]), VerificationStatus::WithinDeclaredPolicy);
+            assert_eq!(status(&[required]), VerificationStatus::Incomplete);
+            let with_finding = VerificationReport::new(
+                vec![Finding::new(
+                    FindingKind::MissingPrivilege,
+                    Some("app.items".to_owned()),
+                    Some("app_role".to_owned()),
+                    None,
+                )],
+                vec![SupportedSurface::RoleMembership],
+                vec![unsupported],
+                "session".to_owned(),
+                "current".to_owned(),
+                &[required],
+            );
+            assert_eq!(with_finding.status(), VerificationStatus::Violations);
+        }
     }
 
     #[test]

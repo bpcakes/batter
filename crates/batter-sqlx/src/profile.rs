@@ -8,7 +8,10 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use validation::{ProfileSql, RESET_STATEMENTS, StatementPersistence, is_insufficient_privilege};
+use validation::{
+    PlanAction, PlanCache, ProfileSql, RESET_COMMIT_DISCARD, RESET_COMMIT_KEEP,
+    StatementPersistence, fetch_exact_rows, is_insufficient_privilege, kept_statements_clean,
+};
 
 /// Validated PostgreSQL session timeouts (`0..=i32::MAX` whole milliseconds; `0` explicitly
 /// disables). Construct via [`Self::new`] or [`Self::disabled`] (no `Default`;
@@ -151,6 +154,7 @@ pub struct PgSessionProfile {
     search_path: String,
     timeouts: PgSessionTimeouts,
     settings: BTreeMap<String, String>,
+    keeps_prepared_statements: bool,
     sql: Arc<OnceLock<ProfileSql>>,
 }
 
@@ -246,6 +250,7 @@ impl PgSessionProfile {
             search_path,
             timeouts,
             settings,
+            keeps_prepared_statements: false,
             sql: Arc::new(OnceLock::new()),
         })
     }
@@ -303,6 +308,15 @@ impl PgSessionProfile {
         Ok(self)
     }
 
+    /// Keep SQLx's prepared statements when [`crate::PgProfiledPool`] takes a connection back, so a
+    /// repeated query costs one round trip instead of two. Needs a server that also keeps routine plans;
+    /// others still clear them. Read "Prepared statements kept between checkouts" in the crate README first.
+    #[must_use]
+    pub const fn with_kept_prepared_statements(mut self) -> Self {
+        self.keeps_prepared_statements = true;
+        self
+    }
+
     pub(crate) fn sql(&self) -> &ProfileSql {
         self.sql.get_or_init(|| {
             ProfileSql::build(
@@ -331,47 +345,151 @@ impl PgSessionProfile {
     }
 
     /// Reset an idle session and apply/verify this profile; retire the connection on failure or
-    /// cancellation. Failures return [`sqlx::Error::Configuration`] wrapping a redacted
-    /// [`crate::SqlxFailure`] (`SqlxFailure::native()` exposes the underlying cause).
+    /// cancellation. Keeps routine plans on verified PostgreSQL 18.6–18.x/19.1+ servers and
+    /// discards them otherwise; failures return [`sqlx::Error::Configuration`] wrapping [`crate::SqlxFailure`].
     pub async fn reset_and_apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        self.reset_and_apply_raw(connection)
+        self.reset_and_apply_inner(
+            connection,
+            StatementPersistence::Ephemeral,
+            PlanCache::KeepIfSafe,
+        )
+        .await
+        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+    }
+
+    pub(crate) const fn keeps_prepared_statements(&self) -> bool {
+        self.keeps_prepared_statements
+    }
+
+    pub(crate) async fn reset_for_reuse(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        if self.keeps_prepared_statements {
+            match self.reset_keeping_statements(connection).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) if is_insufficient_privilege(&error) => {
+                    return self
+                        .reset_with_discard_all_and_apply(
+                            connection,
+                            StatementPersistence::Ephemeral,
+                        )
+                        .await
+                        .map_err(|error| {
+                            sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error)))
+                        });
+                }
+                Err(error) => {
+                    return Err(sqlx::Error::Configuration(Box::new(
+                        crate::SqlxFailure::from(error),
+                    )));
+                }
+            }
+        }
+        self.reset_and_apply(connection).await
+    }
+
+    // Returns false when statements and type-OID caches must be cleared: when
+    // nothing is cached, on a server that must discard plans, when pg_temp was
+    // touched, or when server statements do not match SQLx's cache.
+    async fn reset_keeping_statements(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        let cached_size = connection.cached_statements_size();
+        let Ok(cached) = i64::try_from(cached_size) else {
+            return Ok(false);
+        };
+        if cached_size == 0
+            || PlanCache::KeepIfSafe.resolve(connection.server_version_num()) == PlanAction::Discard
+        {
+            return Ok(false);
+        }
+        let sql = self.sql();
+        if let Some(batch) = &sql.reset_apply_verify_sql {
+            let [temp, observed, counts] =
+                fetch_exact_rows::<3>(connection, Arc::clone(&batch.keep_prepared)).await?;
+            let server_keeps_plans = self.check_row(&observed)?.server_keeps_plans;
+            Ok(server_keeps_plans && kept_statements_clean(&temp, &counts, cached)?)
+        } else if let Some(reset_role) = &sql.reset_role_sql {
+            let [temp, counts] =
+                fetch_exact_rows::<2>(connection, Arc::clone(&reset_role.keep_prepared)).await?;
+            if !kept_statements_clean(&temp, &counts, cached)? {
+                return Ok(false);
+            }
+            let server_keeps_plans = self
+                .apply_and_verify_parameterized(connection, StatementPersistence::Ephemeral)
+                .await?;
+            // A 26000 retry on an equal-count orphan evicts the missing entry.
+            Ok(server_keeps_plans && connection.cached_statements_size() == cached_size)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) async fn reset_and_apply_discarding(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        self.reset_and_apply_retiring_raw(connection)
             .await
             .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 
-    pub(crate) async fn reset_and_apply_raw(
+    pub(crate) async fn reset_and_apply_retiring_raw(
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), sqlx::Error> {
-        self.reset_and_apply_inner(connection, StatementPersistence::Ephemeral)
-            .await
+        self.reset_and_apply_inner(
+            connection,
+            StatementPersistence::Ephemeral,
+            PlanCache::Discard,
+        )
+        .await
     }
 
     pub(crate) async fn reset_and_apply_for_connect(
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), sqlx::Error> {
-        // Use a persistent statement once at physical connection establishment so
-        // cached_statements_size() proves whether this connection has an enabled
-        // statement cache for PgDecisionRead without penalizing warm checkouts.
-        self.reset_and_apply_inner(connection, StatementPersistence::Persistent)
-            .await
-            .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
+        // Prepare apply_and_verify persistently at connect so cached_statements_size()
+        // proves an enabled cache for PgDecisionRead (and opted-in parameterized
+        // releases can reuse it after provenance verification).
+        self.reset_and_apply_inner(
+            connection,
+            StatementPersistence::Persistent,
+            PlanCache::Discard,
+        )
+        .await
+        .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 
     async fn reset_and_apply_inner(
         &self,
         connection: &mut PgConnection,
         persistence: StatementPersistence,
+        plan_cache: PlanCache,
     ) -> Result<(), sqlx::Error> {
         let sql = self.sql();
         // Clear the driver's statement cache before server-side DEALLOCATE ALL.
         connection.clear_cached_statements().await?;
+        let action = plan_cache.resolve(connection.server_version_num());
         if persistence == StatementPersistence::Ephemeral
             && let Some(batch) = &sql.reset_apply_verify_sql
         {
-            match self.fetch_single_observation(connection, batch).await {
-                Ok(()) => return Ok(()),
+            match self
+                .fetch_single_observation(connection, batch.select(action))
+                .await
+            {
+                Ok(server_keeps_plans) => {
+                    if action == PlanAction::Keep && !server_keeps_plans {
+                        sqlx::raw_sql("DISCARD PLANS")
+                            .execute(&mut *connection)
+                            .await?;
+                    }
+                    return Ok(());
+                }
                 Err(error) if is_insufficient_privilege(&error) => {
                     return self
                         .reset_with_discard_all_and_apply(connection, persistence)
@@ -382,14 +500,16 @@ impl PgSessionProfile {
         }
         let reset = async {
             if let Some(reset_role) = &sql.reset_role_sql {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(reset_role.clone()))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(reset_role.select(action)))
                     .execute(&mut *connection)
                     .await?;
             } else {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{RESET_STATEMENTS}; COMMIT")))
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+                let reset_sql = match action {
+                    PlanAction::Keep => RESET_COMMIT_KEEP,
+                    PlanAction::Discard => RESET_COMMIT_DISCARD,
+                };
+                sqlx::raw_sql(reset_sql).execute(&mut *connection).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(Arc::clone(&sql.set_role_sql)))
                     .execute(&mut *connection)
                     .await?;
             }
@@ -398,8 +518,15 @@ impl PgSessionProfile {
         .await;
         match reset {
             Ok(()) => {
-                self.apply_and_verify_parameterized(connection, persistence)
-                    .await
+                let server_keeps_plans = self
+                    .apply_and_verify_parameterized(connection, persistence)
+                    .await?;
+                if action == PlanAction::Keep && !server_keeps_plans {
+                    sqlx::raw_sql("DISCARD PLANS")
+                        .execute(&mut *connection)
+                        .await?;
+                }
+                Ok(())
             }
             Err(error) if is_insufficient_privilege(&error) => {
                 self.reset_with_discard_all_and_apply(connection, persistence)
@@ -417,24 +544,26 @@ impl PgSessionProfile {
         // Hardened databases may revoke EXECUTE on pg_advisory_unlock_all();
         // native DISCARD ALL releases advisory locks internally without SQL EXECUTE.
         let sql = self.sql();
-        connection.clear_cached_statements().await?;
         sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+        connection.clear_cached_statements().await?;
         sqlx::raw_sql("DISCARD ALL")
             .execute(&mut *connection)
             .await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.set_role_sql.clone()))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(Arc::clone(&sql.set_role_sql)))
             .execute(&mut *connection)
             .await?;
         self.apply_and_verify_parameterized(connection, persistence)
             .await
+            .map(|_| ())
     }
 
     pub(crate) async fn verify_idle(
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), sqlx::Error> {
-        self.fetch_single_observation(connection, &self.sql().verify_idle_sql)
+        self.fetch_single_observation(connection, Arc::clone(&self.sql().verify_idle_sql))
             .await
+            .map(|_| ())
             .map_err(|error| sqlx::Error::Configuration(Box::new(crate::SqlxFailure::from(error))))
     }
 }

@@ -9,6 +9,7 @@ use super::super::super::errors::{
     validate_completion_progress,
 };
 use super::super::super::row_decode::parse_job_type_name;
+use super::super::super::stored_json::validate_json;
 use super::super::super::types::{JobContinuationOutcome, JobContinuationUpdate, JobLeaseIdentity};
 use super::super::super::workflows::on_handler_continuation;
 use super::super::advance::{
@@ -101,6 +102,7 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
 ) -> Result<JobContinuationOutcome> {
     let delay_us = continuation_delay_microseconds(continuation.delay)?;
     validate_completion_progress(continuation.progress_done, continuation.progress_total)?;
+    continuation.checkpoint.map_or(Ok(()), validate_json)?;
     let mut progress = ContinuationProgressUpdate {
         progress_done: continuation.progress_done,
         progress_total: continuation.progress_total,
