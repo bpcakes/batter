@@ -1,5 +1,6 @@
 use super::{
     InspectionFragment, PgTransaction, VerificationError,
+    catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
     request::SchemaInspectionPolicy,
 };
@@ -7,7 +8,6 @@ use std::collections::HashMap;
 
 const MAX_CONFIGURATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONFIGURATION_ENTRY_BYTES: usize = 1_024;
-const MAX_CONFIGURATION_ROWS: usize = 10_000;
 
 #[derive(Debug)]
 struct RoutineSettings {
@@ -43,13 +43,15 @@ pub(super) async fn inspect(
               AS config(value, position) ON true
          WHERE p.prosecdef AND n.nspname = ANY($1::text[])
          ORDER BY p.oid, config.position
-         LIMIT 10001",
+         LIMIT $2",
     )
     .bind(&schemas)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))?;
-    if !configuration_is_within_bounds(rows.len(), rows.iter().map(|row| row.4)) {
+    .map_err(|error| VerificationError::Native(error.into()))
+    .and_then(|rows| bounded_rows("pg_proc SECURITY DEFINER settings", rows))?;
+    if !configuration_is_within_bounds(rows.iter().map(|row| row.4)) {
         return Err(VerificationError::CatalogCapacity);
     }
 
@@ -77,13 +79,7 @@ pub(super) async fn inspect(
     Ok(fragment)
 }
 
-fn configuration_is_within_bounds(
-    row_count: usize,
-    lengths: impl IntoIterator<Item = Option<i64>>,
-) -> bool {
-    if row_count > MAX_CONFIGURATION_ROWS {
-        return false;
-    }
+fn configuration_is_within_bounds(lengths: impl IntoIterator<Item = Option<i64>>) -> bool {
     lengths
         .into_iter()
         .try_fold(0usize, |total, length| {
@@ -203,14 +199,13 @@ mod tests {
     }
 
     #[test]
-    fn configuration_bounds_cover_rows_entries_and_aggregate_bytes() {
-        assert!(configuration_is_within_bounds(1, [Some(1_024)]));
-        assert!(!configuration_is_within_bounds(10_001, []));
-        assert!(!configuration_is_within_bounds(1, [Some(1_025)]));
-        assert!(!configuration_is_within_bounds(
-            8_193,
-            std::iter::repeat_n(Some(1_024), 8_193)
-        ));
+    fn configuration_bounds_cover_entries_and_aggregate_bytes() {
+        assert!(configuration_is_within_bounds([Some(1_024)]));
+        assert!(!configuration_is_within_bounds([Some(1_025)]));
+        assert!(!configuration_is_within_bounds(std::iter::repeat_n(
+            Some(1_024),
+            8_193
+        )));
     }
 
     #[test]

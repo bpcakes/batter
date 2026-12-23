@@ -170,10 +170,12 @@ fn leaf_verification_cause(error: &VerificationError) -> DiagnosticCause {
             "sqlx.verification_missing_session_user",
             "PostgreSQL session user was absent from the role catalog",
         ),
-        VerificationError::CatalogCapacity => DiagnosticCause::new(
-            "sqlx.verification_catalog_capacity",
-            "PostgreSQL verification catalog capacity exceeded",
-        ),
+        VerificationError::CatalogRows { .. } | VerificationError::CatalogCapacity => {
+            DiagnosticCause::new(
+                "sqlx.verification_catalog_capacity",
+                "PostgreSQL verification catalog capacity exceeded",
+            )
+        }
         VerificationError::EvaluationCapacity => DiagnosticCause::new(
             "sqlx.verification_evaluation_capacity",
             "PostgreSQL verification evaluation capacity exceeded",

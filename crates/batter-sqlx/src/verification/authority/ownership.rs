@@ -1,6 +1,7 @@
 use super::{RoleGraph, database::load_roles};
 use crate::verification::{
     InspectionFragment, PgTransaction, VerificationError,
+    catalog_rows::{CATALOG_ROW_SENTINEL, MAX_CATALOG_ROWS},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
 };
 use std::collections::HashSet;
@@ -27,7 +28,7 @@ const OWNERSHIP_ROWS_SQL: &str = "SELECT d.classid::bigint, catalog.relname::tex
            OR referenced_role.oid IS NULL
            OR d.deptype NOT IN ('a', 'i', 'o', 'r')
            OR (d.deptype = 'o' AND d.refobjid = ANY($2::bigint[]::oid[])))
-     LIMIT 10001";
+     LIMIT $3";
 
 pub(crate) async fn inspect(
     transaction: &mut PgTransaction<'_>,
@@ -54,10 +55,11 @@ pub(crate) async fn inspect(
         sqlx::query_as::<_, (i64, Option<String>, i64, i32, i64, String)>(OWNERSHIP_ROWS_SQL)
             .bind(database_oid)
             .bind(&reachable_owners)
+            .bind(CATALOG_ROW_SENTINEL)
             .fetch_all(&mut **transaction)
             .await
             .map_err(|error| VerificationError::Native(error.into()))?;
-    if rows.len() > 10_000 {
+    if rows.len() > MAX_CATALOG_ROWS {
         return Ok(capacity_fragment(
             roles
                 .len()
