@@ -89,23 +89,47 @@ async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
         let pool = fixture.login(&names.login_a).await?;
         let baseline: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
             .fetch_one(&mut fixture.admin).await?;
-        let room = 10_000 - baseline;
-        require!(room >= 3, "catalog capacity fixture has insufficient isolated headroom")?;
-        let parameters = (0..room / 3).map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
-            .collect::<Vec<_>>().join(", ");
-        exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {parameters} TO {}", quote(&names.login_a))).await?;
+        let room = 100_000 - baseline;
+        require!(room >= 6, "catalog capacity fixture has insufficient isolated headroom")?;
+        let grantee_list = format!("{}, {}", quote(&names.login_b), quote(&names.login_noinherit));
+        let parameter_count = usize::try_from(room / 6)?;
+        for start in (0..parameter_count).step_by(1_000) {
+            let end = (start + 1_000).min(parameter_count);
+            let parameters = (start..end)
+                .map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
+                .collect::<Vec<_>>()
+                .join(", ");
+            exec(
+                &mut fixture.admin,
+                format!("GRANT SET, ALTER SYSTEM ON PARAMETER {parameters} TO {grantee_list}"),
+            )
+            .await?;
+        }
         let first = format!("{}_capacity_0", names.hidden_parameter);
-        for role in [&names.login_b, &names.login_noinherit].into_iter().take((room % 3) as usize) {
-            exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(role))).await?;
+        let remainder_grants = [
+            ("SET", &names.owner),
+            ("ALTER SYSTEM", &names.owner),
+            ("SET", &names.login_a),
+            ("ALTER SYSTEM", &names.login_a),
+            ("SET", &names.unrelated_creator),
+        ];
+        for (privilege, role) in remainder_grants.into_iter().take((room % 6) as usize) {
+            exec(
+                &mut fixture.admin,
+                format!("GRANT {privilege} ON PARAMETER {first} TO {}", quote(role)),
+            )
+            .await?;
         }
         let exact: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
             .fetch_one(&mut fixture.admin).await?;
-        require!(exact == 10_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
+        require!(exact == 100_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
         let _report = super::verify_policy(&pool, &policy(&names)?).await?;
-        exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
+        exec(&mut fixture.admin, format!("GRANT ALTER SYSTEM ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
         let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
         let result = verify(&pool, &context, &policy(&names)?).await;
-        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogCapacity))),
+        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogRows {
+            catalog: "pg_parameter_acl grants", limit: 100_000,
+        }))),
             "oversized parameter ACL catalog produced a partial report instead of rejecting capacity")?;
         require!(pool.size() == 0, "failed capacity inspection returned its client to the pool")?;
         Ok(())

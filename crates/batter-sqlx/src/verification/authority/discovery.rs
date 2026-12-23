@@ -1,6 +1,6 @@
+use super::super::catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows};
 use super::super::policy::*;
 use super::super::report::VerificationError;
-use super::database::bounded_rows;
 use super::evaluation::Evaluation;
 use super::privileges::routine_signature_from_catalog;
 use super::selection::CatalogSelection;
@@ -81,14 +81,15 @@ pub(super) async fn select(
          UNION ALL
          SELECT 'type', n.nspname::text, t.typname::text
          FROM selected n JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid
-         LIMIT 10001",
+         LIMIT $3",
     )
     .bind(schemas)
     .bind(all)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("schema object discovery", rows))?;
     for (kind, schema, name) in rows {
         match kind.as_str() {
             "schema" => selected.schemas.push(name),
@@ -192,40 +193,74 @@ pub(super) async fn expand(
             &defaults.types,
         );
     }
+    expand_routines(evaluation, snapshot, original, &declared, &mut policy).await?;
+    Ok(CatalogAuthorityPolicy(policy.finish_catalog_expansion()))
+}
+
+async fn expand_routines(
+    evaluation: &mut Evaluation,
+    snapshot: &CatalogSnapshot,
+    original: &AuthorityPolicy,
+    declared: &DeclaredPolicies<'_>,
+    policy: &mut AuthorityPolicyBuilder,
+) -> Result<(), VerificationError> {
+    let defaults = &original.defaults;
     let mut catalog_routines = HashSet::with_capacity(snapshot.routines.len());
     for object in &snapshot.routines {
-        evaluation.checkpoint(&[]).await?;
+        evaluation
+            .checkpoint_many(1usize.saturating_add(object.argument_types.len()), &[])
+            .await?;
         if !original.discovery.includes(&object.schema) {
             continue;
         }
         let name = routine_signature_from_catalog(object, &snapshot.type_names)
             .map_err(VerificationError::CatalogIdentity)?;
-        if !catalog_routines.insert(name.clone()) {
-            return Err(VerificationError::CatalogPolicyExpansion(
-                PolicyError::DuplicateAuthorityObject,
-            ));
-        }
         let defaults = if object.security_definer {
             &defaults.definer_routines
         } else {
             &defaults.invoker_routines
         };
-        if !declared.routines.contains(&name) {
+        let add_routine = !declared.routines.contains(&name);
+        let public_object = PublicObject::Routine(name.clone());
+        let public_copies = if declared.public.defaults_apply(&public_object) {
+            defaults.public_privileges.len()
+        } else {
+            0
+        };
+        let copies = 1usize
+            .saturating_add(usize::from(add_routine))
+            .saturating_add(public_copies);
+        evaluation.charge_expansion_bytes(routine_signature_bytes(&name).saturating_mul(copies))?;
+        if !catalog_routines.insert(name.clone()) {
+            return Err(VerificationError::CatalogPolicyExpansion(
+                PolicyError::DuplicateAuthorityObject,
+            ));
+        }
+        if add_routine {
             policy.routines.push(RoutinePolicy {
-                routine: name.clone(),
+                routine: name,
                 privileges: defaults.privileges.clone(),
                 allow_owner: defaults.allow_owner,
                 allow_security_definer: true,
             });
         }
-        add_public(
-            &mut policy,
-            &declared,
-            PublicObject::Routine(name),
-            defaults,
-        );
+        add_public(policy, declared, public_object, defaults);
     }
-    Ok(CatalogAuthorityPolicy(policy.finish_catalog_expansion()))
+    Ok(())
+}
+
+fn routine_signature_bytes(signature: &RoutineSignature) -> usize {
+    let arguments_bytes = signature.arguments().iter().fold(0usize, |total, arg| {
+        total
+            .saturating_add(std::mem::size_of::<RoutineType>())
+            .saturating_add(arg.schema().len())
+            .saturating_add(arg.name().len())
+    });
+    std::mem::size_of::<RoutineSignature>()
+        .saturating_add(signature.schema().len())
+        .saturating_add(signature.name().len())
+        .saturating_add(signature.as_str().len())
+        .saturating_add(arguments_bytes)
 }
 
 #[cfg(test)]

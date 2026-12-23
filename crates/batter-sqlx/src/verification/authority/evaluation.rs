@@ -5,6 +5,7 @@ pub(crate) struct Evaluation {
     visits: usize,
     observed_findings: usize,
     finding_bytes: usize,
+    expansion_bytes: usize,
 }
 
 const MAX_VISITS: usize = 1_000_000;
@@ -18,7 +19,16 @@ impl Evaluation {
             visits: 0,
             observed_findings: 0,
             finding_bytes: 0,
+            expansion_bytes: 0,
         }
+    }
+
+    pub(super) fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), VerificationError> {
+        self.expansion_bytes = self.expansion_bytes.saturating_add(bytes);
+        if self.expansion_bytes > MAX_FINDING_BYTES {
+            return Err(VerificationError::EvaluationCapacity);
+        }
+        Ok(())
     }
 
     pub(super) async fn checkpoint(

@@ -5,6 +5,7 @@ pub(in crate::verification::authority) use parameters::ParameterCatalog;
 use parameters::{load_parameters, settings_visible};
 
 use super::super::PgTransaction;
+use super::super::catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows};
 use super::super::policy::{AuthorityPolicy, ObjectPrivilege};
 use super::super::report::VerificationError;
 use super::selection::CatalogSelection;
@@ -82,12 +83,13 @@ pub(super) async fn load_roles(
     let role_rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, bool, bool)>(
         "SELECT oid::bigint, rolname::text, rolsuper,
                 rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
-         FROM pg_catalog.pg_roles LIMIT 10001",
+         FROM pg_catalog.pg_roles LIMIT $1",
     )
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_roles", rows))?;
     let roles: Vec<RoleInfo> = role_rows
         .into_iter()
         .map(
@@ -105,12 +107,13 @@ pub(super) async fn load_roles(
     let memberships = sqlx::query_as::<_, (i64, i64, bool, bool, bool)>(
         "SELECT roleid::bigint, member::bigint, admin_option,
                 inherit_option, set_option
-         FROM pg_catalog.pg_auth_members LIMIT 10001",
+         FROM pg_catalog.pg_auth_members LIMIT $1",
     )
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?
+    .and_then(|rows| bounded_rows("pg_auth_members", rows))?
     .into_iter()
     .map(|(role, member, admin, inherit, set)| Membership {
         role,
@@ -137,13 +140,14 @@ async fn load_schemas(
     let objects = sqlx::query_as::<_, (i64, String, i64)>(
         "SELECT n.oid::bigint, n.nspname::text, n.nspowner::bigint
          FROM pg_catalog.pg_namespace AS n
-         WHERE n.nspname = ANY($1::text[]) LIMIT 10001",
+         WHERE n.nspname = ANY($1::text[]) LIMIT $2",
     )
     .bind(names)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_namespace", rows))?;
     let object_oids = objects.iter().map(|(oid, _, _)| *oid).collect::<Vec<_>>();
     let acl_rows = sqlx::query_as::<_, (i64, i64, String, bool)>(
         "SELECT n.oid::bigint, acl.grantee::bigint,
@@ -151,13 +155,14 @@ async fn load_schemas(
          FROM pg_catalog.pg_namespace AS n
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(n.nspacl, pg_catalog.acldefault('n'::\"char\", n.nspowner))) AS acl
-         WHERE n.oid = ANY($1::bigint[]::oid[]) LIMIT 10001",
+         WHERE n.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
     )
     .bind(&object_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_namespace grants", rows))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Schema);
     Ok(objects
         .into_iter()
@@ -191,14 +196,15 @@ async fn load_relations(
          JOIN pg_catalog.pg_namespace AS n ON n.nspname = requested.schema_name
          JOIN pg_catalog.pg_class AS c
            ON c.relnamespace = n.oid AND c.relname = requested.object_name
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') LIMIT 10001",
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') LIMIT $3",
     )
     .bind(&schemas)
     .bind(&objects_names)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_class", rows))?;
     let object_oids = objects
         .iter()
         .map(|(oid, _, _, _, _)| *oid)
@@ -214,13 +220,14 @@ async fn load_relations(
                      CASE WHEN c.relkind = 'S'::\"char\"
                           THEN 's'::\"char\" ELSE 'r'::\"char\" END,
                      c.relowner))) AS acl
-         WHERE c.oid = ANY($1::bigint[]::oid[]) LIMIT 10001",
+         WHERE c.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
     )
     .bind(&object_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_class grants", rows))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Relation);
     Ok(objects
         .into_iter()
@@ -249,13 +256,14 @@ async fn load_columns(
          FROM pg_catalog.pg_attribute AS a
          LEFT JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS acl ON true
          WHERE a.attnum > 0 AND NOT a.attisdropped
-           AND a.attrelid = ANY($1::bigint[]::oid[]) LIMIT 10001",
+           AND a.attrelid = ANY($1::bigint[]::oid[]) LIMIT $2",
     )
     .bind(relation_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_attribute columns and grants", rows))?;
     let mut grouped: HashMap<(i64, String), Vec<AclEntry>> = HashMap::new();
     for (relation, column, grantee, privilege, grant_option) in rows {
         let acl = grouped.entry((relation, column)).or_default();
@@ -311,13 +319,14 @@ async fn load_type_names(
          FROM selected
          JOIN pg_catalog.pg_type AS t ON t.oid = selected.oid
          JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
-         LEFT JOIN pg_catalog.pg_type AS element ON element.oid = t.typelem LIMIT 10001",
+         LEFT JOIN pg_catalog.pg_type AS element ON element.oid = t.typelem LIMIT $2",
     )
     .bind(&argument_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_type names", rows))?;
     Ok(rows
         .into_iter()
         .map(|(oid, schema, name, array_element)| {
@@ -371,15 +380,16 @@ async fn load_types(
                    WHERE requested.schema_name = n.nspname
                      AND requested.type_name = t.typname
                )
-            OR t.typrelid = ANY($3::bigint[]::oid[]) LIMIT 10001",
+            OR t.typrelid = ANY($3::bigint[]::oid[]) LIMIT $4",
     )
     .bind(&schemas)
     .bind(&type_names)
     .bind(relation_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_type", rows))?;
     let source_oids = objects
         .iter()
         .map(|(_, _, _, source, _, _)| *source)
@@ -392,13 +402,14 @@ async fn load_types(
          FROM pg_catalog.pg_type effective
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(effective.typacl, pg_catalog.acldefault('T'::\"char\", effective.typowner))) AS acl
-         WHERE effective.oid = ANY($1::bigint[]::oid[]) LIMIT 10001",
+         WHERE effective.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
     )
     .bind(&source_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_type grants", rows))?;
     let acls: HashMap<_, std::sync::Arc<[AclEntry]>> = group_acl_rows(acl_rows, AclKind::Type)
         .into_iter()
         .map(|(oid, acl)| (oid, acl.into()))
@@ -444,14 +455,15 @@ async fn load_routines(
                         AS requested(schema_name, routine_name)
                    WHERE requested.schema_name = n.nspname
                      AND requested.routine_name = p.proname
-               ) LIMIT 10001",
+               ) LIMIT $3",
     )
     .bind(&schemas)
     .bind(&routine_names)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_proc", rows))?;
     let object_oids = objects
         .iter()
         .map(|(oid, _, _, _, _, _)| *oid)
@@ -462,13 +474,14 @@ async fn load_routines(
          FROM pg_catalog.pg_proc AS p
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(p.proacl, pg_catalog.acldefault('f'::\"char\", p.proowner))) AS acl
-         WHERE p.oid = ANY($1::bigint[]::oid[]) LIMIT 10001",
+         WHERE p.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
     )
     .bind(&object_oids)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_proc grants", rows))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Routine);
     Ok(objects
         .into_iter()
@@ -502,13 +515,14 @@ async fn load_database(
          FROM pg_catalog.pg_database AS d
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(d.datacl, pg_catalog.acldefault('d'::\"char\", d.datdba))) AS acl
-         WHERE d.oid = $1::oid LIMIT 10001",
+         WHERE d.oid = $1::oid LIMIT $2",
     )
     .bind(oid)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("pg_database grants", rows))?;
     Ok(DatabaseObject {
         name,
         owner,
@@ -567,27 +581,5 @@ fn map_privilege(kind: AclKind, privilege: &str) -> Option<ObjectPrivilege> {
         (AclKind::Parameter, "SET") => Some(ObjectPrivilege::Set),
         (AclKind::Parameter, "ALTER SYSTEM") => Some(ObjectPrivilege::AlterSystem),
         _ => None,
-    }
-}
-
-// Reject the sentinel before any truncated result is evaluated.
-pub(super) fn bounded_rows<T>(rows: Vec<T>) -> Result<Vec<T>, VerificationError> {
-    if rows.len() > 10_000 {
-        Err(VerificationError::CatalogCapacity)
-    } else {
-        Ok(rows)
-    }
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-    #[test]
-    fn overflow_sentinel_never_becomes_a_partial_catalog() {
-        assert_eq!(bounded_rows(vec![0u8; 10_000]).unwrap().len(), 10_000);
-        assert!(matches!(
-            bounded_rows(vec![0u8; 10_001]),
-            Err(VerificationError::CatalogCapacity)
-        ));
     }
 }
