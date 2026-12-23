@@ -75,7 +75,7 @@ impl PgProfiledPool {
                 let profile = Arc::clone(&on_release);
                 // Fast native acquisitions skip before_acquire. Normalize before
                 // publishing idle sessions; SQLx closes the connection on Err.
-                Box::pin(async move { profile.reset_and_apply(connection).await.map(|()| true) })
+                Box::pin(async move { profile.reset_for_reuse(connection).await.map(|()| true) })
             })
             .connect_lazy_with(options);
         Ok(Self { pool, profile })

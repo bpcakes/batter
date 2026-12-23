@@ -198,6 +198,7 @@ fn sensitive_setting_values_never_appear_in_inline_profile_sql() {
         with_custom.sql().verify_idle_sql.as_ref(),
         reset_role.discard.as_ref(),
         reset_role.keep.as_ref(),
+        reset_role.keep_prepared.as_ref(),
     ] {
         assert!(
             !sql.contains("secret-tenant-token"),
@@ -346,5 +347,79 @@ fn plans_are_kept_only_where_postgresql_follows_role_changes() {
             expected,
             "authoritative check mismatch for ({num}, {text})"
         );
+    }
+}
+
+#[test]
+fn kept_statements_skip_only_deallocate_and_capture_temp_and_counts() {
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP
+            .matches("DEALLOCATE ALL; ")
+            .count(),
+        1
+    );
+    assert!(!validation::RESET_STATEMENTS_KEEP_PREPARED.contains("DEALLOCATE ALL"));
+    let silent = "SELECT 1 FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+                  WHERE _c.n OPERATOR(pg_catalog.<) 0; ";
+    let with_temp = "SELECT (pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.<>) \
+                     0::pg_catalog.oid \
+                     AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS _d \
+                     WHERE _d.refclassid OPERATOR(pg_catalog.=) \
+                     'pg_catalog.pg_namespace'::pg_catalog.regclass \
+                     AND _d.refobjid OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema())) \
+                     AS had_temp \
+                     FROM (SELECT pg_catalog.count(*) AS n FROM _u) AS _c \
+                     WHERE _c.n OPERATOR(pg_catalog.>=) 0; ";
+    assert_eq!(
+        validation::RESET_STATEMENTS_KEEP
+            .replace("DEALLOCATE ALL; ", "")
+            .replace(silent, with_temp),
+        validation::RESET_STATEMENTS_KEEP_PREPARED
+    );
+    let temp_pos = validation::RESET_STATEMENTS_KEEP_PREPARED
+        .find("pg_my_temp_schema()")
+        .expect("temp schema check present");
+    let discard_temp_pos = validation::RESET_STATEMENTS_KEEP_PREPARED
+        .find("DISCARD TEMP;")
+        .expect("DISCARD TEMP present");
+    assert!(
+        temp_pos < discard_temp_pos,
+        "pg_my_temp_schema() must run before DISCARD TEMP"
+    );
+
+    let opts = options("app_login");
+    let inline = PgSessionProfile::for_connect_options(
+        &opts,
+        "app_role",
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .expect("valid profile");
+    let parameterized = inline
+        .clone()
+        .with_setting("app.tenant", "secret-tenant")
+        .expect("valid setting");
+    for kept in [
+        inline
+            .sql()
+            .reset_apply_verify_sql
+            .as_ref()
+            .expect("inline reset")
+            .keep_prepared
+            .as_ref(),
+        parameterized
+            .sql()
+            .reset_role_sql
+            .as_ref()
+            .expect("parameterized reset")
+            .keep_prepared
+            .as_ref(),
+    ] {
+        assert!(kept.ends_with("FROM pg_catalog.pg_prepared_statements AS s"));
+        assert!(kept.contains("pg_catalog.count(*) AS total"));
+        assert!(kept.contains("OPERATOR(pg_catalog.~) '^sqlx_s_[0-9]+$'"));
+        assert!(kept.contains("s.generic_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
+        assert!(kept.contains("s.custom_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
+        assert!(!kept.contains("secret-tenant"));
     }
 }
