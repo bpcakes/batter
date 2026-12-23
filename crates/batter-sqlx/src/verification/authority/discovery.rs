@@ -1,6 +1,6 @@
+use super::super::catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows};
 use super::super::policy::*;
 use super::super::report::VerificationError;
-use super::database::bounded_rows;
 use super::evaluation::Evaluation;
 use super::privileges::routine_signature_from_catalog;
 use super::selection::CatalogSelection;
@@ -81,14 +81,15 @@ pub(super) async fn select(
          UNION ALL
          SELECT 'type', n.nspname::text, t.typname::text
          FROM selected n JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid
-         LIMIT 10001",
+         LIMIT $3",
     )
     .bind(schemas)
     .bind(all)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?;
+    .and_then(|rows| bounded_rows("schema object discovery", rows))?;
     for (kind, schema, name) in rows {
         match kind.as_str() {
             "schema" => selected.schemas.push(name),
