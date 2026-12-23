@@ -1,5 +1,5 @@
 use super::{
-    InspectionFragment, PgTransaction, QualifiedName, VerificationError,
+    CapacityUse, InspectionFragment, PgTransaction, QualifiedName, VerificationError,
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
 };
 use crate::managed::{
@@ -80,6 +80,13 @@ pub(super) async fn inspect(
     let mut fragment = InspectionFragment {
         supported: vec![SupportedSurface::ManagedObjects],
         evaluated_items: manifest.objects().len() + manifest.retirements().len(),
+        capacity: CapacityUse::at_half(
+            "managed objects",
+            manifest.objects().len() + manifest.retirements().len(),
+            managed::MAX_MANAGED_OBJECTS,
+        )
+        .into_iter()
+        .collect(),
         ..InspectionFragment::default()
     };
     let ledger_finding = |kind| Finding::new(kind, Some(ledger.quoted()), None::<String>, None);

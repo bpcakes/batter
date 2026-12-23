@@ -3,6 +3,7 @@
 //! Does not run migrations, repair ACLs, or acknowledge server-session termination.
 
 mod authority;
+mod capacity;
 mod catalog_rows;
 mod executor;
 mod managed_objects;
@@ -15,6 +16,7 @@ mod schema_inspection;
 mod sqlx_migration;
 mod work;
 
+pub use capacity::CapacityUse;
 pub use manifest::{
     AuthorityAllowance, ColumnGrantGroup, CompiledExactRole, DatabaseGrantSpec, DeclarationPurpose,
     ExactRoleManifest, FragmentObjectPolicy, GrantFragment, GrantPlan, GrantRenderError,
@@ -48,6 +50,7 @@ struct InspectionFragment {
     supported: Vec<SupportedSurface>,
     unsupported: Vec<UnsupportedSurface>,
     evaluated_items: usize,
+    capacity: Vec<CapacityUse>,
 }
 
 /// Verify schema, ledger, and authority on a fresh lease in a `REPEATABLE READ` snapshot,

@@ -1,5 +1,5 @@
 use super::{
-    InspectionFragment, PgTransaction, VerificationError,
+    CapacityUse, InspectionFragment, PgTransaction, VerificationError,
     catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows},
     migration::{self, LedgerLock, ProtectedRows},
     policy::MAX_MIGRATION_LEDGER_ROWS,
@@ -102,6 +102,7 @@ pub(super) async fn inspect(
         }
     };
     fragment.evaluated_items = fragment.evaluated_items.saturating_add(rows.len());
+    fragment.capacity.extend(history_capacity(rows.len()));
     if rows.len() > MAX_MIGRATION_LEDGER_ROWS {
         fragment.findings.push(Finding::new(
             FindingKind::MigrationLedgerLimit,
@@ -113,6 +114,10 @@ pub(super) async fn inspect(
     }
     compare_rows(manifest, &rows, &mut fragment.findings);
     Ok(fragment)
+}
+
+fn history_capacity(rows: usize) -> Option<CapacityUse> {
+    CapacityUse::at_half("migration history rows", rows, MAX_MIGRATION_LEDGER_ROWS)
 }
 
 async fn ledger_exists(

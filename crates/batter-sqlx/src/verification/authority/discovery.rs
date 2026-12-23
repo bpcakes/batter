@@ -1,4 +1,4 @@
-use super::super::catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows};
+use super::super::catalog_rows::{OidCursor, PORTION};
 use super::super::policy::*;
 use super::super::report::VerificationError;
 use super::evaluation::Evaluation;
@@ -51,53 +51,91 @@ impl Deref for CatalogAuthorityPolicy {
     }
 }
 
+macro_rules! discovery {
+    ($object:literal) => {
+        concat!(
+            "SELECT o.oid::bigint, n.nspname::text, ",
+            $object,
+            " AND (n.nspname = ANY($1::text[])
+                   OR ($2 AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_'))
+              AND o.oid > $3::bigint::oid ORDER BY o.oid LIMIT $4"
+        )
+    };
+}
+
+const SCHEMAS: &str = discovery!(
+    "o.nspname::text FROM pg_catalog.pg_namespace o
+     JOIN pg_catalog.pg_namespace n ON n.oid = o.oid WHERE true"
+);
+const RELATIONS: &str = discovery!(
+    "o.relname::text FROM pg_catalog.pg_class o
+     JOIN pg_catalog.pg_namespace n ON n.oid = o.relnamespace
+     WHERE o.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')"
+);
+const ROUTINES: &str = discovery!(
+    "o.proname::text FROM pg_catalog.pg_proc o
+     JOIN pg_catalog.pg_namespace n ON n.oid = o.pronamespace WHERE true"
+);
+const TYPES: &str = discovery!(
+    "o.typname::text FROM pg_catalog.pg_type o
+     JOIN pg_catalog.pg_namespace n ON n.oid = o.typnamespace WHERE true"
+);
+
+struct SchemaScope<'a> {
+    named: Vec<&'a str>,
+    every_user_schema: bool,
+}
+
+async fn discover(
+    transaction: &mut PgTransaction<'_>,
+    query: &'static str,
+    scope: &SchemaScope<'_>,
+) -> Result<Vec<(String, String)>, VerificationError> {
+    let mut objects = Vec::new();
+    let mut cursor = OidCursor::default();
+    while let Some(after) = cursor.next() {
+        let rows = sqlx::query_as::<_, (i64, String, String)>(query)
+            .bind(&scope.named)
+            .bind(scope.every_user_schema)
+            .bind(after)
+            .bind(PORTION as i64)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| VerificationError::Native(error.into()))?;
+        cursor.read(rows.iter().map(|row| row.0));
+        objects.extend(rows.into_iter().map(|(_, schema, name)| (schema, name)));
+    }
+    Ok(objects)
+}
+
 pub(super) async fn select(
     transaction: &mut PgTransaction<'_>,
     policy: &AuthorityPolicy,
     selected: &mut CatalogSelection,
 ) -> Result<(), VerificationError> {
-    let (schemas, all) = match &policy.discovery {
+    let scope = match &policy.discovery {
         DiscoveryScope::Declared => return Ok(()),
-        DiscoveryScope::Schemas(names) => (
-            names.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
-            false,
-        ),
-        DiscoveryScope::UserSchemas => (Vec::new(), true),
+        DiscoveryScope::Schemas(names) => SchemaScope {
+            named: names.iter().map(|name| name.as_str()).collect(),
+            every_user_schema: false,
+        },
+        DiscoveryScope::UserSchemas => SchemaScope {
+            named: Vec::new(),
+            every_user_schema: true,
+        },
     };
-    let rows = sqlx::query_as::<_, (String, String, String)>(
-        "WITH selected AS (
-            SELECT oid, nspname FROM pg_catalog.pg_namespace
-            WHERE nspname = ANY($1::text[])
-               OR ($2 AND nspname <> 'information_schema' AND left(nspname, 3) <> 'pg_')
-         )
-         SELECT 'schema'::text, nspname::text, nspname::text FROM selected
-         UNION ALL
-         SELECT 'relation', n.nspname::text, c.relname::text
-         FROM selected n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
-         UNION ALL
-         SELECT 'routine', n.nspname::text, p.proname::text
-         FROM selected n JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid
-         UNION ALL
-         SELECT 'type', n.nspname::text, t.typname::text
-         FROM selected n JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid
-         LIMIT $3",
-    )
-    .bind(schemas)
-    .bind(all)
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("schema object discovery", rows))?;
-    for (kind, schema, name) in rows {
-        match kind.as_str() {
-            "schema" => selected.schemas.push(name),
-            "relation" => selected.relations.push((schema, name)),
-            "routine" => selected.routines.push((schema, name)),
-            "type" => selected.types.push((schema, name)),
-            _ => unreachable!("fixed discovery discriminator"),
-        }
+    selected.schemas.extend(
+        discover(transaction, SCHEMAS, &scope)
+            .await?
+            .into_iter()
+            .map(|(_, name)| name),
+    );
+    for (query, objects) in [
+        (RELATIONS, &mut selected.relations),
+        (ROUTINES, &mut selected.routines),
+        (TYPES, &mut selected.types),
+    ] {
+        objects.extend(discover(transaction, query, &scope).await?);
     }
     selected.schemas.sort();
     selected.schemas.dedup();

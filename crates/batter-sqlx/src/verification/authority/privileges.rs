@@ -1,11 +1,10 @@
 use super::evaluation::Evaluation;
 mod public;
 use super::super::policy::{
-    AllowedPrivilege, ObjectPrivilege, PolicyError, PublicObject, RoutinePolicy, RoutineSignature,
-    RoutineType,
+    AllowedPrivilege, ObjectPrivilege, PolicyError, PublicObject, RoutineSignature, RoutineType,
 };
 use super::super::report::{Finding, FindingKind, VerificationError};
-use super::{AclEntry, CatalogSnapshot, ParameterIndex, RoleGraph, RoutineObject, TypeName};
+use super::{AclEntry, RoleGraph, RoutineObject, TypeName};
 pub(super) use public::PublicPolicy;
 use std::collections::HashMap;
 
@@ -325,8 +324,9 @@ fn allows_parts(
         .any(|entry| entry.privilege == privilege && (!grant_option || entry.grant_option))
 }
 
+#[cfg(test)]
 pub(super) fn routine_matches(
-    policy: &RoutinePolicy,
+    policy: &super::super::policy::RoutinePolicy,
     routine: &RoutineObject,
     types: &HashMap<i64, TypeName>,
 ) -> bool {
@@ -389,45 +389,6 @@ pub(super) fn routine_signature_from_catalog(
         });
     }
     RoutineSignature::new(routine.schema.clone(), routine.name.clone(), arguments)
-}
-
-pub(super) fn public_object_exists(
-    snapshot: &CatalogSnapshot,
-    parameters: &ParameterIndex<'_>,
-    object: &PublicObject,
-) -> bool {
-    match object {
-        PublicObject::Relation(name) => snapshot.relations.iter().any(|candidate| {
-            candidate.kind != "S" && name.matches(&candidate.schema, &candidate.name)
-        }),
-        PublicObject::Column(name, column) => snapshot.relations.iter().any(|candidate| {
-            candidate.kind != "S"
-                && name.matches(&candidate.schema, &candidate.name)
-                && candidate
-                    .columns
-                    .iter()
-                    .any(|candidate| candidate.name == column.as_str())
-        }),
-        PublicObject::Sequence(name) => snapshot.relations.iter().any(|candidate| {
-            candidate.kind == "S" && name.matches(&candidate.schema, &candidate.name)
-        }),
-        PublicObject::Schema(name) => snapshot
-            .schemas
-            .iter()
-            .any(|candidate| candidate.name == name.as_str()),
-        PublicObject::Routine(signature) => snapshot
-            .routines
-            .iter()
-            .any(|candidate| routine_signature_matches(signature, candidate, &snapshot.type_names)),
-        PublicObject::Type(name) => snapshot
-            .types
-            .iter()
-            .any(|candidate| name.matches(&candidate.schema, &candidate.name)),
-        PublicObject::Parameter(name) => parameters
-            .get(name.as_str())
-            .is_some_and(|candidate| candidate.exists),
-        PublicObject::Database => true,
-    }
 }
 
 pub(super) fn public_object_name(object: &PublicObject) -> String {

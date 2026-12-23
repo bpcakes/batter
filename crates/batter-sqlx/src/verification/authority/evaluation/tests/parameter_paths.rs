@@ -32,7 +32,7 @@ fn captured_parameters() -> Vec<ParameterObject> {
 // without changing the findings or the counted parameter work.
 fn fill_to_capacity(policy: &mut AuthorityPolicyBuilder) {
     policy.roles.allowed_admin_roles.extend(
-        (0..10_000).map(|ordinal| Identifier::new(format!("unused_role_{ordinal}")).unwrap()),
+        (0..190_000).map(|ordinal| Identifier::new(format!("unused_role_{ordinal}")).unwrap()),
     );
 }
 
@@ -62,8 +62,8 @@ fn evaluate(
     assert_eq!(
         overflow.build(),
         Err(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         })
     );
 

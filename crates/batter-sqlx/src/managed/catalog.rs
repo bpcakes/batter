@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 // 10x manifest bound because routine resolution returns all overloads.
-const MAX_CATALOG_ROWS: usize = 100_000;
+const MAX_CATALOG_ROWS: usize = 2_000_000;
 
 #[derive(Debug)]
 pub(crate) enum CatalogError {
@@ -364,7 +364,7 @@ macro_rules! concat_routines {
              WHERE (n.nspname, p.proname) IN (
                        SELECT requested.schema_name, requested.routine_name
                        FROM unnest($1::text[], $2::text[]) AS requested(schema_name, routine_name))
-             LIMIT 100001"
+             LIMIT 2000001"
         )
     };
 }
@@ -437,7 +437,7 @@ macro_rules! concat_triggers {
                        SELECT requested.schema_name, requested.table_name, requested.trigger_name
                        FROM unnest($1::text[], $2::text[], $3::text[])
                             AS requested(schema_name, table_name, trigger_name))
-             LIMIT 100001"
+             LIMIT 2000001"
         )
     };
 }

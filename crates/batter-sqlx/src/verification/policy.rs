@@ -20,10 +20,8 @@ pub(crate) const MAX_MIGRATION_LEDGER_ROWS: usize = 10_000;
 // One limit for exact-role manifests and the authority policy they compile to,
 // so a manifest that passes its own preflights never fails policy validation.
 // On the measured routine-heavy exact-role workload, compile and verification
-// cost scale linearly here. Verification's per-query catalog bound
-// (`catalog_rows::MAX_CATALOG_ROWS`) is separate: it counts the rights of every
-// login, not this policy's inputs.
-pub(crate) const MAX_AUTHORITY_INPUTS: usize = 20_000;
+// cost scale linearly here.
+pub(crate) const MAX_AUTHORITY_INPUTS: usize = 200_000;
 
 pub(crate) const fn ensure_authority_inputs(count: usize) -> Result<(), PolicyError> {
     if count > MAX_AUTHORITY_INPUTS {
@@ -123,10 +121,6 @@ impl QualifiedName {
 
     pub(crate) fn quoted(&self) -> String {
         format!("{}.{}", self.schema.quoted(), self.name.quoted())
-    }
-
-    pub(crate) fn matches(&self, schema: &str, name: &str) -> bool {
-        self.schema() == schema && self.name() == name
     }
 }
 
@@ -506,7 +500,7 @@ pub enum PolicyError {
     /// One allowance list exceeds 32 entries, or migration rows or inspected schemas exceed 10,000.
     AuthorityCapacity,
     /// Authority inputs, counting nested columns, arguments and allowance entries, exceed `limit`
-    /// (currently `20_000`).
+    /// (currently `200_000`).
     ///
     /// `count` is the number observed at the rejecting stage: exact for policy validation and
     /// compiled-manifest policy preflight, `limit + 1` when bounded iterator collection stops

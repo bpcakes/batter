@@ -5,7 +5,7 @@ use super::{
 // Bound validation and default expansion before either walks caller data.
 // The entry budget includes nested columns, arguments and allowance entries;
 // counting reads only lengths, so the refusal can report the exact total.
-pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), PolicyError> {
+pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<usize, PolicyError> {
     let mut used = 0usize;
     let mut charge = |count: usize| used = used.saturating_add(count);
     for count in [
@@ -90,5 +90,6 @@ pub(super) fn validate_builder(policy: &AuthorityPolicyBuilder) -> Result<(), Po
         }
         charge(privileges.len());
     }
-    ensure_authority_inputs(used)
+    ensure_authority_inputs(used)?;
+    Ok(used)
 }
