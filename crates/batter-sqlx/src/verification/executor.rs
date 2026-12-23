@@ -249,6 +249,17 @@ async fn inspect_plan(
             &[],
         )
     };
+    let mut capacity = Vec::new();
+    if let Some(policy) = authority_policy {
+        let inputs = policy
+            .authority_inputs()
+            .map_err(VerificationError::CatalogPolicyExpansion)?;
+        capacity.extend(CapacityUse::at_half(
+            "authority policy inputs",
+            inputs,
+            MAX_AUTHORITY_INPUTS,
+        ));
+    }
     let mut fragments = Vec::new();
     if let Some((manifest, lock)) = sqlx_ledger {
         fragments.push(sqlx_migration::inspect(transaction, manifest, lock).await?);
@@ -267,16 +278,19 @@ async fn inspect_plan(
         report.findings.append(&mut fragment.findings);
         report.supported.append(&mut fragment.supported);
         report.unsupported.append(&mut fragment.unsupported);
+        capacity.append(&mut fragment.capacity);
         evaluation
             .checkpoint_many(evaluated_items, &report.findings)
             .await?;
     }
-    Ok(VerificationReport::new(
+    let mut report = VerificationReport::new(
         report.findings,
         report.supported,
         report.unsupported,
         report.session_user,
         report.current_user,
         required,
-    ))
+    );
+    report.capacity = capacity;
+    Ok(report)
 }

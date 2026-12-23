@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod database;
 mod discovery;
 mod evaluation;
+mod holders;
+mod index;
 mod ownership;
 mod parameter_index;
 mod privileges;

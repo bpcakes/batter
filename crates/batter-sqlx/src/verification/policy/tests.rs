@@ -573,6 +573,10 @@ fn near_capacity_validation_indexes_every_declared_object_kind_once() {
         EXPECTED_LOGICAL_OPERATIONS
     );
     let mut overflow = policy.to_builder();
+    // The counted policy has 20,000 inputs; roles fill it to the limit.
+    overflow.roles.allowed_admin_roles.extend(
+        (0..180_000).map(|ordinal| Identifier::new(format!("unused_role_{ordinal}")).unwrap()),
+    );
     overflow.parameters.push(ParameterPolicy {
         parameter: ParameterName::new("overflow").unwrap(),
         privileges: Vec::new(),
@@ -580,8 +584,8 @@ fn near_capacity_validation_indexes_every_declared_object_kind_once() {
     assert_eq!(
         overflow.build(),
         Err(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         })
     );
     let mut denied = policy.to_builder();
@@ -686,17 +690,20 @@ fn authority_inputs_accept_the_limit_and_report_the_refused_count() {
         ..AuthorityPolicyBuilder::default()
     };
 
-    assert_eq!(parameters(20_000).build().unwrap().parameters.len(), 20_000);
-    let refused = parameters(20_001).build().unwrap_err();
+    assert_eq!(
+        parameters(200_000).build().unwrap().parameters.len(),
+        200_000
+    );
+    let refused = parameters(200_001).build().unwrap_err();
     assert_eq!(
         refused,
         PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         }
     );
     assert_eq!(
         refused.to_string(),
-        "authority policy has 20001 inputs, over its capacity of 20000"
+        "authority policy has 200001 inputs, over its capacity of 200000"
     );
 }

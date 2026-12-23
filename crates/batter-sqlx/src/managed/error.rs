@@ -34,7 +34,7 @@ pub enum ManagedObjectError {
         /// The canonical identity both declared and retired.
         identity: String,
     },
-    /// More than 10,000 entries plus retirements, or more than 64 MiB of source.
+    /// More than 200,000 entries plus retirements, or more than 64 MiB of source.
     Capacity,
     /// The manifest declares no object and no retirement.
     EmptyManifest,

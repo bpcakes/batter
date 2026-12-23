@@ -83,7 +83,12 @@ fn required_privilege_uses_effective_current_role_inheritance_without_set_or_adm
         object: PublicObject::Relation(QualifiedName::new("service", "records").unwrap()),
         privilege: ObjectPrivilege::Select,
     };
-    let inherited = inherited_roles(&snapshot, 2);
+    let inherited = inherited_roles(
+        &snapshot.roles,
+        &snapshot.memberships,
+        snapshot.database.owner,
+        2,
+    );
     let parameters = super::super::index_parameters(&snapshot.parameters);
     assert_eq!(inherited, HashSet::from([2, 3]));
     for grantee in [0, 2, 3, 1, 4, 5] {
@@ -95,6 +100,7 @@ fn required_privilege_uses_effective_current_role_inheritance_without_set_or_adm
         assert_eq!(
             has_privilege(
                 &snapshot,
+                &CatalogIndex::new(&snapshot),
                 &parameters,
                 &inherited,
                 RolePower::Ordinary,
@@ -108,6 +114,7 @@ fn required_privilege_uses_effective_current_role_inheritance_without_set_or_adm
     assert!(
         !has_privilege(
             &snapshot,
+            &CatalogIndex::new(&snapshot),
             &parameters,
             &inherited,
             RolePower::Ordinary,

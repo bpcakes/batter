@@ -115,31 +115,51 @@ pub(super) fn settings_visible(
     false
 }
 
+type ParameterRightRow = (
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<bool>,
+);
+
 pub(super) async fn load_parameters(
     transaction: &mut PgTransaction<'_>,
     requested: &[String],
     settings_visible: SettingsVisibility,
 ) -> Result<ParameterCatalog, VerificationError> {
     let settings_visible = settings_visible == SettingsVisibility::Visible;
-    let rows = sqlx::query_as::<_, (Option<String>, i64, String, bool)>(
-        "SELECT CASE WHEN octet_length(p.parname) <= 1024 THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text END, acl.grantee::bigint,
-                acl.privilege_type::text, acl.is_grantable
-         FROM pg_catalog.pg_parameter_acl AS p
-         CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl LIMIT $1",
-    )
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into())).and_then(|rows| bounded_rows("pg_parameter_acl grants", rows))?;
+    // Not limited to the holders that matter: an undeclared parameter is
+    // evaluated when anybody holds a right on it.
     let mut grouped: HashMap<String, Vec<AclEntry>> = HashMap::new();
-    for (name, grantee, privilege, grant_option) in rows {
-        let name = name.ok_or(VerificationError::CatalogCapacity)?;
-        if let Some(privilege) = map_privilege(AclKind::Parameter, &privilege) {
-            grouped.entry(name).or_default().push(AclEntry {
-                grantee,
-                privilege,
-                grant_option,
-            });
+    let mut cursor = OidCursor::default();
+    while let Some(after) = cursor.next() {
+        let rows = sqlx::query_as::<_, ParameterRightRow>(
+            "SELECT p.oid::bigint,
+                    CASE WHEN octet_length(p.parname) <= 1024 THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text END,
+                    acl.grantee::bigint, acl.privilege_type::text, acl.is_grantable
+             FROM (SELECT oid, parname, paracl FROM pg_catalog.pg_parameter_acl
+                   WHERE oid > $1::bigint::oid ORDER BY oid LIMIT $2) AS p
+             LEFT JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl ON true",
+        )
+        .bind(after)
+        .bind(PORTION as i64)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))?;
+        cursor.read(rows.iter().map(|row| row.0));
+        for (_, name, grantee, privilege, grant_option) in rows {
+            let name = name.ok_or(VerificationError::CatalogCapacity)?;
+            if let (Some(grantee), Some(privilege), Some(grant_option)) =
+                (grantee, privilege, grant_option)
+                && let Some(privilege) = map_privilege(AclKind::Parameter, &privilege)
+            {
+                grouped.entry(name).or_default().push(AclEntry {
+                    grantee,
+                    privilege,
+                    grant_option,
+                });
+            }
         }
     }
     let mut selected_names = requested.iter().cloned().collect::<HashSet<_>>();
@@ -149,23 +169,22 @@ pub(super) async fn load_parameters(
     }
     let mut selected_names = selected_names.into_iter().collect::<Vec<_>>();
     selected_names.sort();
-    let settings = sqlx::query_as::<_, (String, String)>(
-        "SELECT translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text, context::text
-         FROM pg_catalog.pg_settings
-         WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[]) LIMIT $2",
-    )
-    .bind(&selected_names)
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_settings", rows))?
-    .into_iter()
-    .collect::<HashMap<_, _>>();
+    let mut settings = HashMap::new();
+    for names in selected_names.chunks(PORTION) {
+        settings.extend(
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text, context::text
+                 FROM pg_catalog.pg_settings
+                 WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[])",
+            )
+            .bind(names)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| VerificationError::Native(error.into()))?,
+        );
+    }
     // NO_SHOW_ALL settings remain absent even with full settings visibility.
     // Probe only existence, never transfer values or infer parameter context.
-    // Filter to existing names in SQL so LIMIT bounds catalog rows rather
-    // than the number of absent parameter names declared by the policy.
     let mut presence = HashMap::new();
     if settings_visible {
         let absent = selected_names
@@ -174,19 +193,20 @@ pub(super) async fn load_parameters(
             .cloned()
             .collect::<Vec<_>>();
         if !absent.is_empty() {
-            let existing = sqlx::query_scalar::<_, String>(
-                "SELECT requested.name
-                 FROM pg_catalog.unnest($1::text[]) AS requested(name)
-                 WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL LIMIT $2",
-            )
-            .bind(&absent)
-            .bind(CATALOG_ROW_SENTINEL)
-            .fetch_all(&mut **transaction)
-            .await
-            .map_err(|error| VerificationError::Native(error.into()))
-            .and_then(|rows| bounded_rows("parameter presence", rows))?
-            .into_iter()
-            .collect::<HashSet<_>>();
+            let mut existing = HashSet::new();
+            for names in absent.chunks(PORTION) {
+                existing.extend(
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT requested.name
+                         FROM pg_catalog.unnest($1::text[]) AS requested(name)
+                         WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL",
+                    )
+                    .bind(names)
+                    .fetch_all(&mut **transaction)
+                    .await
+                    .map_err(|error| VerificationError::Native(error.into()))?,
+                );
+            }
             presence = absent
                 .into_iter()
                 .map(|name| {

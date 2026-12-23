@@ -75,7 +75,7 @@ use crate::verification::{Identifier, QualifiedName, RoutineSignature, temporary
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashSet, fmt};
 
-pub(crate) const MAX_MANAGED_OBJECTS: usize = 10_000;
+pub(crate) const MAX_MANAGED_OBJECTS: usize = 200_000;
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_MANIFEST_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const SET_ROW: &str = "manifest";

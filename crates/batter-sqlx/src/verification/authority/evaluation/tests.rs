@@ -222,15 +222,7 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
 }
 
 #[tokio::test]
-async fn evaluation_capacity_rejects_excess_work_and_report_bytes() {
-    let mut evaluation = Evaluation::new();
-    for _ in 0..MAX_VISITS {
-        evaluation.checkpoint(&[]).await.unwrap();
-    }
-    assert!(matches!(
-        evaluation.checkpoint(&[]).await,
-        Err(VerificationError::EvaluationCapacity)
-    ));
+async fn evaluation_capacity_rejects_excess_findings_and_report_bytes() {
     let mut evaluation = Evaluation::new();
     let finding = Finding::new(
         FindingKind::MissingObject,
@@ -415,7 +407,7 @@ fn allowed_relation_owner_may_hold_an_explicit_column_grant() {
 }
 
 #[tokio::test]
-async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report() {
+async fn more_than_a_million_evaluation_steps_complete_and_stay_interruptible() {
     use crate::verification::authority::ParameterObject;
     use crate::verification::authority::database::ParameterCatalog;
     use crate::verification::{ParameterName, ParameterPolicy};
@@ -442,10 +434,24 @@ async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report(
     }
     snapshot.parameters = ParameterCatalog::try_from_objects(captured_parameters).unwrap();
     policy.validate().unwrap();
-    assert!(matches!(
-        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded).await,
-        Err(VerificationError::EvaluationCapacity)
-    ));
+    let mut evaluation = Evaluation::new();
+    let _report = crate::verification::authority::evaluate_snapshot_with(
+        snapshot.clone(),
+        &policy,
+        Vec::new(),
+        MigrationCoverage::Excluded,
+        &mut evaluation,
+    )
+    .await
+    .unwrap();
+    assert!(evaluation.visits > 1_000_000, "{}", evaluation.visits);
+
+    let interrupted = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded),
+    )
+    .await;
+    assert!(interrupted.is_err());
 }
 
 #[test]
@@ -459,12 +465,12 @@ fn policy_limits_bound_nested_input_and_repeated_default_expansion() {
     ));
     let mut repeated_roles = AuthorityPolicyBuilder::default();
     repeated_roles.roles.allowed_admin_roles =
-        vec![crate::verification::Identifier::new("role").unwrap(); 20_001];
+        vec![crate::verification::Identifier::new("role").unwrap(); 200_001];
     assert_eq!(
         repeated_roles.build(),
         Err(crate::verification::PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         })
     );
 }

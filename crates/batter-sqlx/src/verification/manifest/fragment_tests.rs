@@ -210,7 +210,7 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         .unwrap();
     let oversized = ColumnGrantGroup::new(
         name("ledger"),
-        (0..20_000).map(|index| identifier(format!("c{index}"))),
+        (0..200_000).map(|index| identifier(format!("c{index}"))),
         [ObjectPrivilege::Select],
         DeclarationPurpose::RequiredAndProvisioned,
     )
@@ -219,8 +219,8 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
     assert_eq!(
         bounded.clone().with_columns(oversized.clone()).unwrap_err(),
         ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_008,
+            limit: 200_000,
+            count: 200_008,
         }),
     );
     let compiled = manifest()
@@ -230,7 +230,7 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         .unwrap();
     assert_eq!(compiled.grant_plan().len(), 2);
 
-    let half = 10_000;
+    let half = 100_000;
     let bulk = |prefix: char| {
         ColumnGrantGroup::new(
             name("ledger"),
@@ -251,8 +251,8 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
     assert_eq!(
         populated.with_fragment(large).unwrap_err(),
         ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_009,
+            limit: 200_000,
+            count: 200_009,
         }),
     );
 }
@@ -373,33 +373,35 @@ fn schema_and_relation_ownership_choices_propagate_independently() {
 #[test]
 fn fragment_object_policy_reports_exact_cumulative_privilege_overflow() {
     let schema = FragmentObjectPolicy::new(identifier("service"))
-        .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 15_000))
+        .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 150_000))
         .unwrap();
     assert_eq!(
-        schema.with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 10_000)),
+        schema.with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 100_000)),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 25_001,
+            limit: 200_000,
+            count: 250_001,
         })),
     );
     assert_eq!(
         FragmentObjectPolicy::new(identifier("service"))
-            .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 25_000)),
+            .with_schema_privileges(std::iter::repeat_n(ObjectPrivilege::Create, 250_000)),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         })),
     );
 
     let public = FragmentObjectPolicy::new(identifier("service"))
-        .with_public_delivered_privileges(std::iter::repeat_n(ObjectPrivilege::Select, 15_000))
+        .with_public_delivered_privileges(std::iter::repeat_n(ObjectPrivilege::Select, 150_000))
         .unwrap();
     assert_eq!(
-        public
-            .with_public_delivered_privileges(std::iter::repeat_n(ObjectPrivilege::Select, 10_000)),
+        public.with_public_delivered_privileges(std::iter::repeat_n(
+            ObjectPrivilege::Select,
+            100_000
+        )),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 25_000,
+            limit: 200_000,
+            count: 250_000,
         })),
     );
 }

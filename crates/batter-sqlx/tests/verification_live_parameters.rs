@@ -83,35 +83,44 @@ async fn verification_checks_mixed_case_builtin_parameter_names() -> Result {
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
-    AuthorityFixture::create().await?.run(|fixture| Box::pin(async move {
-        let names = fixture.names.clone();
-        let pool = fixture.login(&names.login_a).await?;
-        let baseline: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
-            .fetch_one(&mut fixture.admin).await?;
-        let room = 100_000 - baseline;
-        require!(room >= 3, "catalog capacity fixture has insufficient isolated headroom")?;
-        let parameters = (0..room / 3).map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
-            .collect::<Vec<_>>().join(", ");
-        exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {parameters} TO {}", quote(&names.login_a))).await?;
-        let first = format!("{}_capacity_0", names.hidden_parameter);
-        for role in [&names.login_b, &names.login_noinherit].into_iter().take((room % 3) as usize) {
-            exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(role))).await?;
-        }
-        let exact: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
-            .fetch_one(&mut fixture.admin).await?;
-        require!(exact == 100_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
-        let _report = super::verify_policy(&pool, &policy(&names)?).await?;
-        exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
-        let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
-        let result = verify(&pool, &context, &policy(&names)?).await;
-        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogRows {
-            catalog: "pg_parameter_acl grants", limit: 100_000,
-        }))),
-            "oversized parameter ACL catalog produced a partial report instead of rejecting capacity")?;
-        require!(pool.size() == 0, "failed capacity inspection returned its client to the pool")?;
-        Ok(())
-    })).await
+async fn verification_reads_every_parameter_right_across_portions() -> Result {
+    AuthorityFixture::create()
+        .await?
+        .run(|fixture| {
+            Box::pin(async move {
+                // One more than two portions of 2,000 parameters.
+                const PARAMETERS: usize = 4_001;
+                let names = fixture.names.clone();
+                let pool = fixture.login(&names.login_a).await?;
+                let prefix = format!("{}_portion_", names.hidden_parameter);
+                let parameters = (0..PARAMETERS)
+                    .map(|index| format!("{prefix}{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "GRANT SET ON PARAMETER {parameters} TO {}",
+                        quote(&names.login_a)
+                    ),
+                )
+                .await?;
+                let report = super::verify_policy(&pool, &policy(&names)?).await?;
+                let reported = report
+                    .findings()
+                    .iter()
+                    .filter(|finding| finding.kind == FindingKind::ProtectedParameter)
+                    .filter_map(|finding| finding.object.as_deref())
+                    .filter(|object| object.starts_with(&prefix))
+                    .collect::<std::collections::HashSet<_>>();
+                require!(
+                    reported.len() == PARAMETERS,
+                    "a parameter right was lost between two portions"
+                )?;
+                Ok(())
+            })
+        })
+        .await
 }
 
 #[tokio::test]

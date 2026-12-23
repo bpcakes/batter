@@ -1,6 +1,6 @@
 use super::{
-    InspectionFragment, PgTransaction, VerificationError,
-    catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows},
+    CapacityUse, InspectionFragment, PgTransaction, VerificationError,
+    catalog_rows::{CATALOG_ROW_SENTINEL, MAX_CATALOG_ROWS, bounded_rows},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
     request::SchemaInspectionPolicy,
 };
@@ -51,9 +51,16 @@ pub(super) async fn inspect(
     .await
     .map_err(|error| VerificationError::Native(error.into()))
     .and_then(|rows| bounded_rows("pg_proc SECURITY DEFINER settings", rows))?;
-    if !configuration_is_within_bounds(rows.iter().map(|row| row.4)) {
-        return Err(VerificationError::CatalogCapacity);
-    }
+    let bytes = configuration_bytes(rows.iter().map(|row| row.4))
+        .ok_or(VerificationError::CatalogCapacity)?;
+    let capacity = [
+        CapacityUse::at_half("SECURITY DEFINER settings", rows.len(), MAX_CATALOG_ROWS),
+        CapacityUse::at_half(
+            "bytes of SECURITY DEFINER settings",
+            bytes,
+            MAX_CONFIGURATION_BYTES,
+        ),
+    ];
 
     let row_count = rows.len();
     let mut routines = HashMap::<i64, RoutineSettings>::new();
@@ -72,6 +79,7 @@ pub(super) async fn inspect(
         supported: vec![SupportedSurface::SecurityDefinerConfiguration],
         unsupported: vec![UnsupportedSurface::SecurityDefinerBody],
         evaluated_items: observed_schemas.len().saturating_add(row_count),
+        capacity: capacity.into_iter().flatten().collect(),
         ..InspectionFragment::default()
     };
     inspect_schema_presence(policy, observed_schemas, &mut fragment.findings);
@@ -79,7 +87,7 @@ pub(super) async fn inspect(
     Ok(fragment)
 }
 
-fn configuration_is_within_bounds(lengths: impl IntoIterator<Item = Option<i64>>) -> bool {
+fn configuration_bytes(lengths: impl IntoIterator<Item = Option<i64>>) -> Option<usize> {
     lengths
         .into_iter()
         .try_fold(0usize, |total, length| {
@@ -89,7 +97,7 @@ fn configuration_is_within_bounds(lengths: impl IntoIterator<Item = Option<i64>>
             }
             total.checked_add(length)
         })
-        .is_some_and(|bytes| bytes <= MAX_CONFIGURATION_BYTES)
+        .filter(|bytes| *bytes <= MAX_CONFIGURATION_BYTES)
 }
 
 fn routine_object(schema: &str, name: &str, oid: i64) -> String {
@@ -200,12 +208,16 @@ mod tests {
 
     #[test]
     fn configuration_bounds_cover_entries_and_aggregate_bytes() {
-        assert!(configuration_is_within_bounds([Some(1_024)]));
-        assert!(!configuration_is_within_bounds([Some(1_025)]));
-        assert!(!configuration_is_within_bounds(std::iter::repeat_n(
-            Some(1_024),
-            8_193
-        )));
+        assert_eq!(configuration_bytes([Some(1_024), None]), Some(1_024));
+        assert_eq!(configuration_bytes([Some(1_025)]), None);
+        assert_eq!(
+            configuration_bytes(std::iter::repeat_n(Some(1_024), 8_192)),
+            Some(8_388_608)
+        );
+        assert_eq!(
+            configuration_bytes(std::iter::repeat_n(Some(1_024), 8_193)),
+            None
+        );
     }
 
     #[test]

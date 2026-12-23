@@ -43,7 +43,7 @@ pub struct ManagedObjectManifest {
 
 impl ManagedObjectManifest {
     /// Validate a non-empty manifest for `revision`, `ledger`, `policy`, entries, and
-    /// retirements (bounded to 10,000 items total and 64 MiB of source). Returns
+    /// retirements (bounded to 200,000 items total and 64 MiB of source). Returns
     /// [`ManagedObjectError`] on empty, invalid, duplicate, reserved-ledger, or over-limit input.
     pub fn new(
         revision: ManagedRevision,

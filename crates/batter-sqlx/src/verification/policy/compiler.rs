@@ -25,6 +25,13 @@ impl AuthorityPolicyBuilder {
     }
 }
 
+impl AuthorityPolicy {
+    // Counted against `MAX_AUTHORITY_INPUTS`.
+    pub(crate) fn authority_inputs(&self) -> Result<usize, PolicyError> {
+        limits::validate_builder(&self.to_builder())
+    }
+}
+
 impl TryFrom<AuthorityPolicyBuilder> for AuthorityPolicy {
     type Error = PolicyError;
 

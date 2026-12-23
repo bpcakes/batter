@@ -11,6 +11,7 @@ use super::super::policy::{
 };
 use super::super::report::{Finding, FindingKind, RoleAttribute, VerificationError};
 use super::evaluation::Evaluation;
+use super::index::CatalogIndex;
 use super::privileges::*;
 use super::{
     CatalogSnapshot, PREDEFINED_ROLES, ParameterIndex, ParameterObject, RelationObject, RoleGraph,
@@ -109,18 +110,10 @@ pub(super) async fn inspect_requested_objects(
     findings: &mut Vec<Finding>,
 ) -> Result<(), VerificationError> {
     let mut missing = HashSet::new();
-    let relations: HashMap<(&str, &str), &RelationObject> = snapshot
-        .relations
-        .iter()
-        .map(|object| ((object.schema.as_str(), object.name.as_str()), object))
-        .collect();
+    let index = CatalogIndex::new(snapshot);
     for relation in &policy.relations {
         evaluation.checkpoint(findings).await?;
-        let object = relations
-            .get(&(relation.relation.schema(), relation.relation.name()))
-            .copied()
-            .filter(|object| object.kind != "S");
-        let Some(object) = object else {
+        let Some(object) = index.relation(&relation.relation) else {
             push_missing(findings, &mut missing, relation.relation.quoted());
             continue;
         };
@@ -144,16 +137,13 @@ pub(super) async fn inspect_requested_objects(
     }
     for sequence in &policy.sequences {
         evaluation.checkpoint(findings).await?;
-        let found = relations
-            .get(&(sequence.sequence.schema(), sequence.sequence.name()))
-            .is_some_and(|object| object.kind == "S");
-        if !found {
+        if index.sequence(&sequence.sequence).is_none() {
             push_missing(findings, &mut missing, sequence.sequence.quoted());
         }
     }
     inspect_other_requested(
         evaluation,
-        snapshot,
+        &index,
         parameters,
         policy,
         findings,
@@ -164,7 +154,7 @@ pub(super) async fn inspect_requested_objects(
 
 async fn inspect_other_requested(
     evaluation: &mut Evaluation,
-    snapshot: &CatalogSnapshot,
+    index: &CatalogIndex<'_>,
     parameters: &ParameterIndex<'_>,
     policy: &AuthorityPolicy,
     findings: &mut Vec<Finding>,
@@ -172,42 +162,26 @@ async fn inspect_other_requested(
 ) -> Result<(), VerificationError> {
     for schema in &policy.schemas {
         evaluation.checkpoint(findings).await?;
-        if !snapshot
-            .schemas
-            .iter()
-            .any(|object| object.name == schema.schema.as_str())
-        {
+        if index.schema(&schema.schema).is_none() {
             push_missing(findings, missing, schema.schema.quoted());
         }
     }
     for routine in &policy.routines {
         evaluation.checkpoint(findings).await?;
-        if !snapshot
-            .routines
-            .iter()
-            .any(|object| routine_matches(routine, object, &snapshot.type_names))
-        {
+        if index.routine(&routine.routine).is_none() {
             push_missing(findings, missing, routine.routine.as_str().to_owned());
         }
     }
     for type_policy in &policy.types {
         evaluation.checkpoint(findings).await?;
-        if !snapshot
-            .types
-            .iter()
-            .any(|object| type_policy.type_name.matches(&object.schema, &object.name))
-        {
+        if index.type_object(&type_policy.type_name).is_none() {
             push_missing(findings, missing, type_policy.type_name.quoted());
         }
     }
     if let super::super::policy::DiscoveryScope::Schemas(names) = &policy.discovery {
         for name in names {
             evaluation.checkpoint(findings).await?;
-            if !snapshot
-                .schemas
-                .iter()
-                .any(|schema| schema.name == name.as_str())
-            {
+            if index.schema(name).is_none() {
                 push_missing(findings, missing, name.quoted());
             }
         }
@@ -223,7 +197,7 @@ async fn inspect_other_requested(
         {
             continue;
         }
-        if !public_object_exists(snapshot, parameters, object) {
+        if !index.contains(parameters, object) {
             push_missing(findings, missing, public_object_name(object));
         }
     }
