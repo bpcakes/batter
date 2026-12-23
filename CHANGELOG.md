@@ -2,6 +2,14 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Fixed:** a deadline race in `batter_core::retry` and `batter::retry`.
+When an attempt reaches its deadline during the final poll, the executor
+now reports expiry (`AttemptDeadlineExceeded` for a strictly tighter attempt
+cap, preserving any previous attempt error, or `Interrupted` with
+`DeadlineExceeded`, retaining any returned error) instead of accepting a
+success, returning `Stopped`, or classifying an error for another attempt. A
+timeout does not undo external effects.
+
 **Added:** `batter_sqlx::PgSessionProfile::with_kept_prepared_statements` (also via `batter::sqlx`) opts a `PgProfiledPool` into keeping SQLx's prepared statements when a connection is returned, on the servers that also keep routine plans, so a repeated query costs one round trip instead of two. Profiles without it still clear them. Read [Prepared statements kept between checkouts](crates/batter-sqlx/README.md#prepared-statements-kept-between-checkouts) before you turn it on.
 
 **Added:** `batter_sqlx::PgProfiledPool::run_atomic_sql_in` (also via `batter::sqlx`) runs one SQL scope as a whole atomic workflow. On default `min_connections == 0` pools, one message verifies an idle session, begins the transaction and opens the scope, saving two round trips over `run_atomic_in` (`min_connections > 0` pools verify via `acquire()` first to avoid SQLx's 300 s detached maintenance task on idle refusal, still saving one round trip). Pre-callback opening failures return `PgAtomicError::Begin`; replaceable idle session, fatal termination or transport failures log a redacted warning under `batter_sqlx::pool` and retry once via `acquire()` within one `acquire_timeout` (losing queue position; idle opening timeouts log and return `PoolTimedOut`, non-session errors such as read-only recovery `0A000` or `25006` fail fast, and SQLx's `before_acquire` / slow-acquire logs do not run on the idle fast path). Once the callback runs, commit, rollback and uncertainty outcomes match `run_atomic_in`. Use it where a workflow calls `scope.application` once.
