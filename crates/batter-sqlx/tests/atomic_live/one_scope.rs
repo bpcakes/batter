@@ -1,6 +1,6 @@
 use super::{
     fixture, pid,
-    profiled_atomic::{assert_retired, assert_reused, wait_for_idle},
+    profiled_atomic::{assert_retired, wait_for_idle},
     profiled_return::database,
     support::{Result, bounded, combine, require},
 };
@@ -13,7 +13,7 @@ use std::time::Duration;
 async fn one_scope_transaction_commits_or_acknowledges_its_rollback() -> Result {
     let mut fixture = fixture().await?;
     let database = database(&fixture, "public")?;
-    let table = format!("one_scope_{}", fixture.key);
+    let table = format!("public.one_scope_{}", fixture.key);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE {table} (id int)"
     )))
@@ -23,7 +23,7 @@ async fn one_scope_transaction_commits_or_acknowledges_its_rollback() -> Result 
     let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
     let body = async {
         let committed = database
-            .run_atomic_sql_in(&context, "one.commit", async |sql| {
+            .run_atomic_sql_in(&context, "one.commit.cold", async |sql| {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(insert(1)))
                     .execute(sql.executor())
                     .await?;
@@ -31,13 +31,28 @@ async fn one_scope_transaction_commits_or_acknowledges_its_rollback() -> Result 
             })
             .await?;
         wait_for_idle(&database).await?;
-        assert_reused(&database, committed).await?;
+        assert_eq!(database.pool().num_idle(), 1);
+
+        let reused = database
+            .run_atomic_sql_in(&context, "one.commit.idle", async |sql| {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(insert(2)))
+                    .execute(sql.executor())
+                    .await?;
+                pid(sql).await
+            })
+            .await?;
+        assert_eq!(reused, committed);
+        wait_for_idle(&database).await?;
+        assert_eq!(database.pool().num_idle(), 1);
 
         let mut rejected = None;
         let error = database
-            .run_atomic_sql_in(&context, "one.reject", async |sql| {
+            .run_atomic_sql_in(&context, "one.reject.idle", async |sql| {
                 rejected = Some(pid(sql).await?);
-                sqlx::raw_sql(sqlx::AssertSqlSafe(insert(2)))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(insert(3)))
+                    .execute(sql.executor())
+                    .await?;
+                sqlx::raw_sql("SET app.profile = 'dirty'; SET LOCAL app.profile = 'local'")
                     .execute(sql.executor())
                     .await?;
                 Err::<(), _>(sqlx::Error::RowNotFound)
@@ -50,12 +65,14 @@ async fn one_scope_transaction_commits_or_acknowledges_its_rollback() -> Result 
                 sqlx::Error::RowNotFound
             )))
         ));
-        assert_retired(&database, rejected.unwrap()).await?;
+        assert_eq!(rejected, Some(committed));
+        assert_retired(&database, committed).await?;
         wait_for_idle(&database).await?;
+        assert_eq!(database.pool().num_idle(), 1);
 
         let error = database
             .run_atomic_sql_in(&context, "one.escape", async |sql| {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(insert(3)))
+                sqlx::raw_sql(sqlx::AssertSqlSafe(insert(4)))
                     .execute(sql.executor())
                     .await?;
                 sqlx::raw_sql("ROLLBACK").execute(sql.executor()).await?;
@@ -70,11 +87,12 @@ async fn one_scope_transaction_commits_or_acknowledges_its_rollback() -> Result 
             ))
         ));
 
-        let kept: Vec<i32> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT id FROM {table}")))
-                .fetch_all(&mut fixture.observer)
-                .await?;
-        assert_eq!(kept, [1]);
+        let kept: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM {table} ORDER BY id"
+        )))
+        .fetch_all(&mut fixture.observer)
+        .await?;
+        assert_eq!(kept, [1, 2]);
         Ok(())
     }
     .await;
