@@ -169,9 +169,9 @@ fn had_temp_row(out: &mut Vec<u8>, config: &MockConfig) {
     frame(out, b'C', b"SELECT 1\0");
 }
 
-fn statement_counts(out: &mut Vec<u8>, from_sql: i64, from_driver: i64) {
+fn statement_counts(out: &mut Vec<u8>, total: i64, from_driver: i64) {
     let mut body = 2_i16.to_be_bytes().to_vec();
-    for name in ["from_sql", "from_driver"] {
+    for name in ["total", "from_driver"] {
         body.extend_from_slice(name.as_bytes());
         body.push(0);
         body.extend_from_slice(&0_u32.to_be_bytes());
@@ -185,7 +185,7 @@ fn statement_counts(out: &mut Vec<u8>, from_sql: i64, from_driver: i64) {
     data_row(
         out,
         &[
-            Some(from_sql.to_string().into_bytes()),
+            Some(total.to_string().into_bytes()),
             Some(from_driver.to_string().into_bytes()),
         ],
     );
@@ -215,7 +215,7 @@ struct MockConfig {
     observed_version: &'static str,
     extra_setting: Option<&'static str>,
     had_temp: bool,
-    from_sql: i64,
+    total: i64,
     from_driver: i64,
     fail_advisory_unlock: bool,
     stale_bind_once: bool,
@@ -236,7 +236,7 @@ impl MockConfig {
             observed_version,
             extra_setting,
             had_temp: false,
-            from_sql: 0,
+            total: 1,
             from_driver: 1,
             fail_advisory_unlock: false,
             stale_bind_once: false,
@@ -301,9 +301,9 @@ fn handle_simple_query(
         frame(out, b'C', b"SELECT 1\0");
     }
     if counts {
-        statement_counts(out, config.from_sql, config.from_driver);
+        statement_counts(out, config.total, config.from_driver);
         if config.extra_row_on_keep {
-            statement_counts(out, config.from_sql, config.from_driver);
+            statement_counts(out, config.total, config.from_driver);
         }
     }
     if !has_temp && !is_obs && !counts {
@@ -565,11 +565,14 @@ async fn kept_release_clears_on_temp_objects_count_drift_and_orphan_26000() {
     .with_kept_prepared_statements();
     let parameterized = inline.clone().with_setting("app.tenant", "alpha").unwrap();
 
-    // Temp objects and statement drift fall back to clearing before any parameterized Bind.
-    for (name, had_temp, from_sql, from_driver) in [
-        ("had_temp", true, 0, 1),
-        ("from_sql", false, 1, 1),
-        ("from_driver_mismatch", false, 0, 0),
+    // Temp objects, SQL-prepared statements, missing driver statements, and
+    // equal-count unexecuted Parse orphans (total == cached == 1, from_driver == 0)
+    // all fall back to clearing before any parameterized Bind.
+    for (name, had_temp, total, from_driver) in [
+        ("had_temp", true, 1, 1),
+        ("extra_sql_statement", false, 2, 1),
+        ("equal_count_unexecuted_orphan", false, 1, 0),
+        ("from_driver_missing", false, 0, 0),
     ] {
         for (profile, extra, label) in [
             (inline.clone(), None, "inline"),
@@ -577,11 +580,16 @@ async fn kept_release_clears_on_temp_objects_count_drift_and_orphan_26000() {
         ] {
             let mut config = MockConfig::new("18.7", "180007", "18.7", extra);
             config.had_temp = had_temp;
-            config.from_sql = from_sql;
+            config.total = total;
             config.from_driver = from_driver;
             let mock = mock_server(config).await;
+            let options = if name == "equal_count_unexecuted_orphan" {
+                mock.options.statement_cache_capacity(1)
+            } else {
+                mock.options
+            };
             let database = low_level::connect_profiled_pool_lazy(
-                mock.options,
+                options,
                 profile,
                 PgPoolOptions::new().max_connections(1),
             )

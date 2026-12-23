@@ -74,9 +74,18 @@ pub(crate) const RESET_COMMIT_KEEP: &str = concat!(
     "; COMMIT"
 );
 
+// Require every server prepared statement to be an executed sqlx_s_<n>
+// protocol statement: in sqlx-postgres 0.9.1, Parse orphans from cancelled or
+// failed prepare() calls never reach Bind/Execute (0 generic and 0 custom
+// plans), so filtering on execution closes equal-count orphan masking too.
 const COUNT_STATEMENTS: &str = "\
-SELECT pg_catalog.count(*) FILTER (WHERE s.from_sql) AS from_sql, \
-pg_catalog.count(*) FILTER (WHERE NOT s.from_sql) AS from_driver \
+SELECT pg_catalog.count(*) AS total, \
+pg_catalog.count(*) FILTER (\
+WHERE NOT s.from_sql \
+AND s.name::pg_catalog.text OPERATOR(pg_catalog.~) '^sqlx_s_[0-9]+$' \
+AND (s.generic_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8 \
+OR s.custom_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8)\
+) AS from_driver \
 FROM pg_catalog.pg_prepared_statements AS s";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -447,7 +456,7 @@ pub(crate) fn kept_statements_clean(
     cached: i64,
 ) -> Result<bool, sqlx::Error> {
     Ok(!temp.try_get::<bool, _>("had_temp")?
-        && counts.try_get::<i64, _>("from_sql")? == 0
+        && counts.try_get::<i64, _>("total")? == cached
         && counts.try_get::<i64, _>("from_driver")? == cached)
 }
 

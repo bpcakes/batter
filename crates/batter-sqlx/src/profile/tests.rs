@@ -416,6 +416,10 @@ fn kept_statements_skip_only_deallocate_and_capture_temp_and_counts() {
             .as_ref(),
     ] {
         assert!(kept.ends_with("FROM pg_catalog.pg_prepared_statements AS s"));
+        assert!(kept.contains("pg_catalog.count(*) AS total"));
+        assert!(kept.contains("OPERATOR(pg_catalog.~) '^sqlx_s_[0-9]+$'"));
+        assert!(kept.contains("s.generic_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
+        assert!(kept.contains("s.custom_plans OPERATOR(pg_catalog.>) 0::pg_catalog.int8"));
         assert!(!kept.contains("secret-tenant"));
     }
 }
