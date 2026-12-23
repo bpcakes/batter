@@ -1,36 +1,14 @@
+mod cursor;
+
 use super::{Identity, MAX_MANAGED_OBJECTS, ManagedObjectKind, ManagedObjectManifest};
 use crate::verification::{QualifiedName, RoutineSignature, RoutineType};
+use cursor::{
+    MAX_CATALOG_ROWS, PORTION, available_cursor_name, charge_catalog_rows,
+    charge_routine_signature_bytes, finish_cursor,
+};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-// 10x manifest bound because routine resolution returns all overloads.
-const MAX_CATALOG_ROWS: usize = 2_000_000;
-const PORTION: usize = 2_000;
-// Matches authority verification's routine-signature memory budget.
-const MAX_ROUTINE_SIGNATURE_BYTES: usize = 256 * 1024 * 1024;
-
-fn charge_catalog_rows(seen: &mut usize, added: usize) -> Result<(), CatalogError> {
-    *seen = seen.saturating_add(added);
-    if *seen > MAX_CATALOG_ROWS {
-        return Err(CatalogError::Capacity);
-    }
-    Ok(())
-}
-
-fn charge_routine_signature_bytes(
-    used: &mut usize,
-    signature_len: usize,
-) -> Result<(), CatalogError> {
-    let entry_bytes = signature_len
-        .saturating_add(std::mem::size_of::<String>())
-        .saturating_add(std::mem::size_of::<LiveObject>());
-    *used = used.saturating_add(entry_bytes);
-    if *used > MAX_ROUTINE_SIGNATURE_BYTES {
-        return Err(CatalogError::Capacity);
-    }
-    Ok(())
-}
 
 #[derive(Debug)]
 pub(crate) enum CatalogError {
@@ -302,6 +280,8 @@ type RoutineRow = (
     Vec<bool>,
 );
 
+// Use one server-side NO SCROLL cursor so READ COMMITTED apply keeps a single
+// statement snapshot across all requested identities while bounding each fetch.
 pub(crate) async fn resolve_routines(
     connection: &mut PgConnection,
     names: &[(&str, &str)],
@@ -313,65 +293,73 @@ pub(crate) async fn resolve_routines(
     let mut unique = names.to_vec();
     unique.sort_unstable();
     unique.dedup();
+    let schemas = unique.iter().map(|(schema, _)| *schema).collect::<Vec<_>>();
+    let routines = unique.iter().map(|(_, name)| *name).collect::<Vec<_>>();
     let query = match touched {
         Touched::Report => ROUTINES_TOUCHED,
         Touched::Ignore => ROUTINES,
     };
+    let cursor = available_cursor_name(connection).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DECLARE {cursor} NO SCROLL CURSOR WITHOUT HOLD FOR {query}"
+    )))
+    .persistent(false)
+    .bind(schemas)
+    .bind(routines)
+    .execute(&mut *connection)
+    .await?;
+    let result = fetch_routines(connection, &cursor).await;
+    finish_cursor(connection, &cursor, result).await
+}
+
+async fn fetch_routines(
+    connection: &mut PgConnection,
+    cursor: &str,
+) -> Result<HashMap<String, LiveObject>, CatalogError> {
     let mut resolved = HashMap::new();
     let mut seen_rows = 0usize;
     let mut signature_bytes = 0usize;
-    for chunk in unique.chunks(PORTION) {
-        let schemas = chunk.iter().map(|(schema, _)| *schema).collect::<Vec<_>>();
-        let routines = chunk.iter().map(|(_, name)| *name).collect::<Vec<_>>();
-        let mut after = 0i64;
-        loop {
-            let fetch_limit = (MAX_CATALOG_ROWS + 1 - seen_rows).min(PORTION);
-            let rows = sqlx::query_as::<_, RoutineRow>(query)
-                .bind(&schemas)
-                .bind(&routines)
-                .bind(after)
-                .bind(fetch_limit as i64)
-                .fetch_all(&mut *connection)
-                .await?;
-            let returned = rows.len();
-            charge_catalog_rows(&mut seen_rows, returned)?;
-            let last_oid = rows.iter().map(|row| row.0).max();
-            for (oid, schema, name, prokind, touched, arg_schemas, arg_names, arg_arrays) in rows {
-                let arguments = arg_schemas
-                    .into_iter()
-                    .zip(arg_names)
-                    .zip(arg_arrays)
-                    .map(|((schema, name), array)| {
-                        if array {
-                            RoutineType::array(schema, name)
-                        } else {
-                            RoutineType::new(schema, name)
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>();
-                let Ok(signature) =
-                    arguments.and_then(|args| RoutineSignature::new(schema, name, args))
-                else {
-                    continue;
-                };
-                let kind = match prokind.as_str() {
-                    "f" => Some(ManagedObjectKind::Function),
-                    "p" => Some(ManagedObjectKind::Procedure),
-                    _ => None,
-                };
-                charge_routine_signature_bytes(&mut signature_bytes, signature.as_str().len())?;
-                resolved.insert(
-                    signature.as_str().to_owned(),
-                    LiveObject { oid, kind, touched },
-                );
-            }
-            if returned < fetch_limit {
-                break;
-            }
-            let Some(last_oid) = last_oid else {
-                break;
+    loop {
+        let fetch_limit = (MAX_CATALOG_ROWS + 1 - seen_rows).min(PORTION);
+        let rows = sqlx::query_as::<_, RoutineRow>(sqlx::AssertSqlSafe(format!(
+            "FETCH FORWARD {fetch_limit} FROM {cursor}"
+        )))
+        .persistent(false)
+        .fetch_all(&mut *connection)
+        .await?;
+        let returned = rows.len();
+        charge_catalog_rows(&mut seen_rows, returned)?;
+        for (oid, schema, name, prokind, touched, arg_schemas, arg_names, arg_arrays) in rows {
+            let arguments = arg_schemas
+                .into_iter()
+                .zip(arg_names)
+                .zip(arg_arrays)
+                .map(|((schema, name), array)| {
+                    if array {
+                        RoutineType::array(schema, name)
+                    } else {
+                        RoutineType::new(schema, name)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>();
+            let Ok(signature) =
+                arguments.and_then(|args| RoutineSignature::new(schema, name, args))
+            else {
+                continue;
             };
-            after = last_oid;
+            let kind = match prokind.as_str() {
+                "f" => Some(ManagedObjectKind::Function),
+                "p" => Some(ManagedObjectKind::Procedure),
+                _ => None,
+            };
+            charge_routine_signature_bytes(&mut signature_bytes, signature.as_str().len())?;
+            resolved.insert(
+                signature.as_str().to_owned(),
+                LiveObject { oid, kind, touched },
+            );
+        }
+        if returned < fetch_limit {
+            break;
         }
     }
     Ok(resolved)
@@ -410,9 +398,7 @@ macro_rules! concat_routines {
              JOIN pg_catalog.pg_namespace AS n ON n.nspname = requested.schema_name
              JOIN pg_catalog.pg_proc AS p
                ON p.pronamespace = n.oid AND p.proname = requested.routine_name
-             WHERE p.oid > $3::bigint::oid
-             ORDER BY p.oid
-             LIMIT $4"
+             LIMIT 2000001"
         )
     };
 }
@@ -431,59 +417,67 @@ pub(crate) async fn resolve_triggers(
     let mut unique = keys.to_vec();
     unique.sort_unstable();
     unique.dedup();
+    let schemas = unique.iter().map(|key| key.0).collect::<Vec<_>>();
+    let tables = unique.iter().map(|key| key.1).collect::<Vec<_>>();
+    let names = unique.iter().map(|key| key.2).collect::<Vec<_>>();
     let query = match touched {
         Touched::Report => TRIGGERS_TOUCHED,
         Touched::Ignore => TRIGGERS,
     };
+    let cursor = available_cursor_name(connection).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DECLARE {cursor} NO SCROLL CURSOR WITHOUT HOLD FOR {query}"
+    )))
+    .persistent(false)
+    .bind(schemas)
+    .bind(tables)
+    .bind(names)
+    .execute(&mut *connection)
+    .await?;
+    let result = fetch_triggers(connection, &cursor).await;
+    finish_cursor(connection, &cursor, result).await
+}
+
+async fn fetch_triggers(
+    connection: &mut PgConnection,
+    cursor: &str,
+) -> Result<HashMap<String, LiveObject>, CatalogError> {
     let mut resolved = HashMap::new();
     let mut seen_rows = 0usize;
-    for chunk in unique.chunks(PORTION) {
-        let schemas = chunk.iter().map(|key| key.0).collect::<Vec<_>>();
-        let tables = chunk.iter().map(|key| key.1).collect::<Vec<_>>();
-        let names = chunk.iter().map(|key| key.2).collect::<Vec<_>>();
-        let mut after = 0i64;
-        loop {
-            let fetch_limit = (MAX_CATALOG_ROWS + 1 - seen_rows).min(PORTION);
-            let rows = sqlx::query_as::<_, (i64, String, String, String, bool, bool)>(query)
-                .bind(&schemas)
-                .bind(&tables)
-                .bind(&names)
-                .bind(after)
-                .bind(fetch_limit as i64)
-                .fetch_all(&mut *connection)
-                .await?;
-            let returned = rows.len();
-            charge_catalog_rows(&mut seen_rows, returned)?;
-            let last_oid = rows.iter().map(|row| row.0).max();
-            for (oid, schema, table, name, constraint, touched) in rows {
-                let (Ok(table), Ok(name)) = (
-                    QualifiedName::new(schema, table),
-                    crate::verification::Identifier::new(name),
-                ) else {
-                    continue;
-                };
-                let identity = Identity::Trigger { table, name }.render();
-                let kind = if constraint {
-                    ManagedObjectKind::ConstraintTrigger
-                } else {
-                    ManagedObjectKind::Trigger
-                };
-                resolved.insert(
-                    identity,
-                    LiveObject {
-                        oid,
-                        kind: Some(kind),
-                        touched,
-                    },
-                );
-            }
-            if returned < fetch_limit {
-                break;
-            }
-            let Some(last_oid) = last_oid else {
-                break;
+    loop {
+        let fetch_limit = (MAX_CATALOG_ROWS + 1 - seen_rows).min(PORTION);
+        let rows = sqlx::query_as::<_, (i64, String, String, String, bool, bool)>(
+            sqlx::AssertSqlSafe(format!("FETCH FORWARD {fetch_limit} FROM {cursor}")),
+        )
+        .persistent(false)
+        .fetch_all(&mut *connection)
+        .await?;
+        let returned = rows.len();
+        charge_catalog_rows(&mut seen_rows, returned)?;
+        for (oid, schema, table, name, constraint, touched) in rows {
+            let (Ok(table), Ok(name)) = (
+                QualifiedName::new(schema, table),
+                crate::verification::Identifier::new(name),
+            ) else {
+                continue;
             };
-            after = last_oid;
+            let identity = Identity::Trigger { table, name }.render();
+            let kind = if constraint {
+                ManagedObjectKind::ConstraintTrigger
+            } else {
+                ManagedObjectKind::Trigger
+            };
+            resolved.insert(
+                identity,
+                LiveObject {
+                    oid,
+                    kind: Some(kind),
+                    touched,
+                },
+            );
+        }
+        if returned < fetch_limit {
+            break;
         }
     }
     Ok(resolved)
@@ -504,9 +498,7 @@ macro_rules! concat_triggers {
              JOIN pg_catalog.pg_trigger AS t
                ON t.tgrelid = c.oid AND t.tgname = requested.trigger_name
              WHERE NOT t.tgisinternal
-               AND t.oid > $4::bigint::oid
-             ORDER BY t.oid
-             LIMIT $5"
+             LIMIT 2000001"
         )
     };
 }
@@ -713,28 +705,4 @@ pub(crate) fn rendered_set_digest<'a>(
         hasher.update(hash);
     }
     hasher.finalize().into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_resolution_enforces_cumulative_row_and_signature_byte_bounds() {
-        let mut rows = MAX_CATALOG_ROWS - 1;
-        charge_catalog_rows(&mut rows, 1).unwrap();
-        assert!(matches!(
-            charge_catalog_rows(&mut rows, 1),
-            Err(CatalogError::Capacity)
-        ));
-
-        let mut bytes = MAX_ROUTINE_SIGNATURE_BYTES
-            - std::mem::size_of::<String>()
-            - std::mem::size_of::<LiveObject>();
-        charge_routine_signature_bytes(&mut bytes, 0).unwrap();
-        assert!(matches!(
-            charge_routine_signature_bytes(&mut bytes, 1),
-            Err(CatalogError::Capacity)
-        ));
-    }
 }
