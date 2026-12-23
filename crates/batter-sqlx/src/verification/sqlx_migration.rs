@@ -1,5 +1,6 @@
 use super::{
     InspectionFragment, PgTransaction, VerificationError,
+    catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows},
     migration::{self, LedgerLock, ProtectedRows},
     policy::MAX_MIGRATION_LEDGER_ROWS,
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
@@ -155,15 +156,14 @@ async fn shape_is_exact(
          JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
          JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
          WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
-         LIMIT 10001",
+         LIMIT $2",
     )
     .bind(oid)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))?;
-    if columns.len() > 10_000 {
-        return Err(VerificationError::CatalogCapacity);
-    }
+    .map_err(|error| VerificationError::Native(error.into()))
+    .and_then(|rows| bounded_rows("pg_attribute of the migration ledger", rows))?;
     *evaluated_items = evaluated_items.saturating_add(columns.len());
     let actual = columns
         .into_iter()

@@ -89,7 +89,7 @@ async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
         let pool = fixture.login(&names.login_a).await?;
         let baseline: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
             .fetch_one(&mut fixture.admin).await?;
-        let room = 10_000 - baseline;
+        let room = 100_000 - baseline;
         require!(room >= 3, "catalog capacity fixture has insufficient isolated headroom")?;
         let parameters = (0..room / 3).map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
             .collect::<Vec<_>>().join(", ");
@@ -100,12 +100,14 @@ async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
         }
         let exact: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
             .fetch_one(&mut fixture.admin).await?;
-        require!(exact == 10_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
+        require!(exact == 100_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
         let _report = super::verify_policy(&pool, &policy(&names)?).await?;
         exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
         let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
         let result = verify(&pool, &context, &policy(&names)?).await;
-        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogCapacity))),
+        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogRows {
+            catalog: "pg_parameter_acl grants", limit: 100_000,
+        }))),
             "oversized parameter ACL catalog produced a partial report instead of rejecting capacity")?;
         require!(pool.size() == 0, "failed capacity inspection returned its client to the pool")?;
         Ok(())

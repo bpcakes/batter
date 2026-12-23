@@ -20,10 +20,9 @@ pub(crate) const MAX_MIGRATION_LEDGER_ROWS: usize = 10_000;
 // One limit for exact-role manifests and the authority policy they compile to,
 // so a manifest that passes its own preflights never fails policy validation.
 // On the measured routine-heavy exact-role workload, compile and verification
-// cost scale linearly here and stay well below the ~55,000 inputs where
-// verification's separate 10,000-row per-query catalog bound refuses that
-// shape (other shapes, such as many relation ACLs, columns, or zero-argument
-// PUBLIC routines, can hit the catalog bound earlier).
+// cost scale linearly here. Verification's per-query catalog bound
+// (`catalog_rows::MAX_CATALOG_ROWS`) is separate: it counts the rights of every
+// login, not this policy's inputs.
 pub(crate) const MAX_AUTHORITY_INPUTS: usize = 20_000;
 
 pub(crate) const fn ensure_authority_inputs(count: usize) -> Result<(), PolicyError> {

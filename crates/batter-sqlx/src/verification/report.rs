@@ -435,7 +435,14 @@ pub enum VerificationError {
     CatalogPolicyExpansion(PolicyError),
     /// Authenticated session identity was absent from the role catalog; fails closed.
     MissingSessionUser,
-    /// A catalog query exceeded 10,000 rows or a parameter name exceeded 1,024 bytes.
+    /// A catalog query returned more rows than its limit; nothing was evaluated.
+    CatalogRows {
+        /// The catalog the query read (a fixed label).
+        catalog: &'static str,
+        /// The most rows one catalog query may return.
+        limit: usize,
+    },
+    /// Managed objects, `SECURITY DEFINER` settings or a parameter name exceeded their own bound.
     CatalogCapacity,
     /// Evaluation exceeded 1M visits, 100k findings, or 16 MiB payload; checkout is retired.
     EvaluationCapacity,
@@ -452,6 +459,12 @@ pub enum VerificationError {
 
 impl fmt::Display for VerificationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::CatalogRows { catalog, limit } = self {
+            return write!(
+                formatter,
+                "PostgreSQL verification catalog capacity exceeded: {catalog} returned more than {limit} rows"
+            );
+        }
         formatter.write_str(match self {
             Self::Native(_) => "PostgreSQL verification query failed",
             Self::CatalogIdentity(_) => "PostgreSQL verification catalog identity is unsupported",
@@ -459,7 +472,9 @@ impl fmt::Display for VerificationError {
                 "PostgreSQL catalog expansion violated verification policy invariants"
             }
             Self::ConnectionState => "verification checkout retained managed transaction state",
-            Self::CatalogCapacity => "PostgreSQL verification catalog capacity exceeded",
+            Self::CatalogRows { .. } | Self::CatalogCapacity => {
+                "PostgreSQL verification catalog capacity exceeded"
+            }
             Self::EvaluationCapacity => "PostgreSQL verification evaluation capacity exceeded",
             Self::MissingSessionUser => "PostgreSQL session user was absent from the role catalog",
             Self::Rollback { .. } => "PostgreSQL verification rollback failed",
@@ -474,6 +489,7 @@ impl fmt::Debug for VerificationError {
             Self::CatalogIdentity(_) => "VerificationError::CatalogIdentity",
             Self::CatalogPolicyExpansion(_) => "VerificationError::CatalogPolicyExpansion",
             Self::ConnectionState => "VerificationError::ConnectionState",
+            Self::CatalogRows { .. } => "VerificationError::CatalogRows",
             Self::CatalogCapacity => "VerificationError::CatalogCapacity",
             Self::EvaluationCapacity => "VerificationError::EvaluationCapacity",
             Self::MissingSessionUser => "VerificationError::MissingSessionUser",
@@ -491,6 +507,7 @@ impl std::error::Error for VerificationError {
             Self::Native(error) => Some(error),
             Self::CatalogIdentity(error) | Self::CatalogPolicyExpansion(error) => Some(error),
             Self::MissingSessionUser
+            | Self::CatalogRows { .. }
             | Self::CatalogCapacity
             | Self::EvaluationCapacity
             | Self::ConnectionState => None,
