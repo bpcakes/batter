@@ -285,9 +285,18 @@ async fn exec_secret<'e>(
         } else {
             statement.replace(secret, "<redacted>")
         };
+        let preview = if safe_statement.len() > 512 {
+            let cutoff = safe_statement.floor_char_boundary(512);
+            format!(
+                "{}... ({} bytes)",
+                &safe_statement[..cutoff],
+                safe_statement.len()
+            )
+        } else {
+            safe_statement
+        };
         std::io::Error::other(format!(
-            "fixture statement failed: {}; native: {error}",
-            safe_statement,
+            "fixture statement failed: native: {error}; statement: {preview}",
         ))
     })?;
     Ok(())

@@ -435,14 +435,14 @@ pub enum VerificationError {
     CatalogPolicyExpansion(PolicyError),
     /// Authenticated session identity was absent from the role catalog; fails closed.
     MissingSessionUser,
-    /// A catalog query returned more rows than its limit; nothing was evaluated.
+    /// A catalog query returned more rows than its limit; no truncated result or partial report is returned.
     CatalogRows {
         /// The catalog the query read (a fixed label).
         catalog: &'static str,
         /// The most rows one catalog query may return.
         limit: usize,
     },
-    /// Managed objects, `SECURITY DEFINER` settings or a parameter name exceeded their own bound.
+    /// Managed objects, `SECURITY DEFINER` settings size, a parameter name, or migration cursor naming exceeded its bound.
     CatalogCapacity,
     /// Evaluation exceeded 1M visits, 100k findings, or 16 MiB payload; checkout is retired.
     EvaluationCapacity,
@@ -459,12 +459,6 @@ pub enum VerificationError {
 
 impl fmt::Display for VerificationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::CatalogRows { catalog, limit } = self {
-            return write!(
-                formatter,
-                "PostgreSQL verification catalog capacity exceeded: {catalog} returned more than {limit} rows"
-            );
-        }
         formatter.write_str(match self {
             Self::Native(_) => "PostgreSQL verification query failed",
             Self::CatalogIdentity(_) => "PostgreSQL verification catalog identity is unsupported",
@@ -472,9 +466,13 @@ impl fmt::Display for VerificationError {
                 "PostgreSQL catalog expansion violated verification policy invariants"
             }
             Self::ConnectionState => "verification checkout retained managed transaction state",
-            Self::CatalogRows { .. } | Self::CatalogCapacity => {
-                "PostgreSQL verification catalog capacity exceeded"
+            Self::CatalogRows { catalog, limit } => {
+                return write!(
+                    formatter,
+                    "PostgreSQL verification catalog capacity exceeded: {catalog} returned more than {limit} rows"
+                );
             }
+            Self::CatalogCapacity => "PostgreSQL verification catalog capacity exceeded",
             Self::EvaluationCapacity => "PostgreSQL verification evaluation capacity exceeded",
             Self::MissingSessionUser => "PostgreSQL session user was absent from the role catalog",
             Self::Rollback { .. } => "PostgreSQL verification rollback failed",

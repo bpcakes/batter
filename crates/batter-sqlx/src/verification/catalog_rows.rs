@@ -26,7 +26,9 @@ pub(super) fn bounded_rows<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SqlxFailure;
     use batter_core::RedactedDiagnostic;
+    use std::error::Error;
 
     #[test]
     fn overflow_sentinel_never_becomes_a_partial_catalog_and_names_it() {
@@ -40,9 +42,21 @@ mod tests {
             error.to_string(),
             "PostgreSQL verification catalog capacity exceeded: pg_class returned more than 100000 rows"
         );
+        assert_eq!(format!("{error:?}"), "VerificationError::CatalogRows");
+        assert!(error.source().is_none());
+        let cause = error.diagnostic_cause();
+        assert_eq!(cause.code, "sqlx.verification_catalog_capacity");
         assert_eq!(
-            error.diagnostic_cause().code,
-            "sqlx.verification_catalog_capacity"
+            cause.summary,
+            "PostgreSQL verification catalog capacity exceeded"
+        );
+        let rollback = VerificationError::Rollback {
+            primary: Some(Box::new(error)),
+            source: SqlxFailure::from(sqlx::Error::PoolClosed),
+        };
+        assert_eq!(
+            rollback.diagnostic_cause().code,
+            "sqlx.verification_rollback_failed"
         );
     }
 }
