@@ -8,7 +8,7 @@ use batter_sqlx::{
     PgScopedSql, PgSessionProfile, PgSessionTimeouts,
 };
 use sqlx::{
-    Connection, Executor, PgConnection, SqlSafeStr,
+    Connection, Executor, PgConnection, SqlSafeStr, Statement,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::time::Duration;
@@ -349,14 +349,26 @@ async fn statements_the_driver_does_not_know_clear_every_kept_one() -> Result {
 async fn a_kept_pool_isolates_decision_reads_temporary_objects_and_fallbacks() -> Result {
     let kept = Kept::new(None).await?;
     let body = async {
-        // Reversed same-typed columns and same-width parameter OIDs would pass
-        // silently if PgDecisionRead inherited kept statements.
-        let mut session = bounded(kept.database.pool().acquire()).await??;
+        // Import a PgStatement prepared on a separate shadowed connection
+        // (blocked, approved) and execute it on the pooled connection so its
+        // cached metadata swaps column ordinals without triggering 0A000.
+        let login_options = admin_options()?
+            .username(&format!("kept_login_{}", kept.key))
+            .password("kept-test-password");
+        let mut shadow_conn = bounded(PgConnection::connect_with(&login_options)).await??;
+        kept.database
+            .profile()
+            .reset_and_apply(&mut shadow_conn)
+            .await?;
         let shadow = format!("SET search_path = kept_shadow_{}, pg_temp", kept.key);
         sqlx::raw_sql(sqlx::AssertSqlSafe(shadow))
-            .execute(&mut *session)
+            .execute(&mut shadow_conn)
             .await?;
-        bounded(session.prepare("SELECT * FROM flags".into_sql_str())).await??;
+        let imported = bounded(shadow_conn.prepare("SELECT * FROM flags".into_sql_str())).await??;
+        shadow_conn.close().await?;
+
+        let mut session = bounded(kept.database.pool().acquire()).await??;
+        let _ = bounded(imported.query().fetch_one(&mut *session)).await??;
         let eq: bool = sqlx::query_scalar("SELECT $1 = 1.0")
             .bind(1.0_f64)
             .fetch_one(&mut *session)
@@ -403,43 +415,65 @@ async fn a_kept_pool_isolates_decision_reads_temporary_objects_and_fallbacks() -
             "PgDecisionRead reused float8 parameter OID for int8 bind"
         )?;
 
-        let login_options = admin_options()?
-            .username(&format!("kept_login_{}", kept.key))
-            .password("kept-test-password");
-        let mut direct = bounded(PgConnection::connect_with(&login_options)).await??;
-        kept.database.profile().reset_and_apply(&mut direct).await?;
-        let _: String = sqlx::query_scalar(ORIGIN).fetch_one(&mut direct).await?;
-        require!(direct.cached_statements_size() > 0, "statement prepared")?;
-        kept.database.profile().reset_and_apply(&mut direct).await?;
-        require!(
-            direct.cached_statements_size() == 0,
-            "direct reset_and_apply must clear statements"
-        )?;
-        direct.close().await?;
-
-        let zero_cache = batter_sqlx::low_level::connect_profiled_pool_lazy(
-            login_options.statement_cache_capacity(0),
-            kept.database.profile().clone(),
-            PgPoolOptions::new().max_connections(1),
-        )?;
-        let disabled = PgDecisionRead::within(
-            &zero_cache,
-            &kept.context,
-            Duration::from_secs(5),
-            "kept.decision.disabled",
-        )?
-        .fetch_one(PgDecisionQuery::scalar::<i64>("SELECT 1::bigint"))
-        .await;
-        zero_cache.pool().close().await;
-        require!(
-            matches!(disabled, Err(PgDecisionError::StatementCacheDisabled)),
-            format!("zero-capacity kept pool must fail closed: {disabled:?}")
-        )?;
-        Ok(())
+        check_unexecuted_and_direct_clearing(&kept, login_options).await
     }
     .await;
     kept.close(body).await?;
     check_temp_object_clearing().await
+}
+
+async fn check_unexecuted_and_direct_clearing(
+    kept: &Kept,
+    login_options: PgConnectOptions,
+) -> Result {
+    // Unexecuted prepare() (0 generic / 0 custom plans, like a cancelled Parse
+    // orphan) must clear statements on release rather than passing count checks.
+    let mut session = bounded(kept.database.pool().acquire()).await??;
+    bounded(session.prepare("SELECT 2".into_sql_str())).await??;
+    drop(session);
+    wait_for_idle(&kept.database).await?;
+    let mut session = bounded(kept.database.pool().acquire()).await??;
+    require!(
+        session.cached_statements_size() == 0,
+        "unexecuted prepared statement must clear cache on release"
+    )?;
+    let count: i64 = sqlx::raw_sql("SELECT count(*) FROM pg_prepared_statements")
+        .fetch_one(&mut *session)
+        .await
+        .map(|row| sqlx::Row::get(&row, 0))?;
+    require!(count == 0, "unexecuted prepared statement survived release")?;
+    drop(session);
+    wait_for_idle(&kept.database).await?;
+
+    let mut direct = bounded(PgConnection::connect_with(&login_options)).await??;
+    kept.database.profile().reset_and_apply(&mut direct).await?;
+    let _: String = sqlx::query_scalar(ORIGIN).fetch_one(&mut direct).await?;
+    require!(direct.cached_statements_size() > 0, "statement prepared")?;
+    kept.database.profile().reset_and_apply(&mut direct).await?;
+    require!(
+        direct.cached_statements_size() == 0,
+        "direct reset_and_apply must clear statements"
+    )?;
+    direct.close().await?;
+
+    let zero_cache = batter_sqlx::low_level::connect_profiled_pool_lazy(
+        login_options.statement_cache_capacity(0),
+        kept.database.profile().clone(),
+        PgPoolOptions::new().max_connections(1),
+    )?;
+    let disabled = PgDecisionRead::within(
+        &zero_cache,
+        &kept.context,
+        Duration::from_secs(5),
+        "kept.decision.disabled",
+    )?
+    .fetch_one(PgDecisionQuery::scalar::<i64>("SELECT 1::bigint"))
+    .await;
+    zero_cache.pool().close().await;
+    require!(
+        matches!(disabled, Err(PgDecisionError::StatementCacheDisabled)),
+        format!("zero-capacity kept pool must fail closed: {disabled:?}")
+    )
 }
 
 async fn check_temp_object_clearing() -> Result {
