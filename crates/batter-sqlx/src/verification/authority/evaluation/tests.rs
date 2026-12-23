@@ -221,6 +221,22 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
     }));
 }
 
+#[test]
+fn expansion_memory_is_reported_at_half_and_refused_past_its_limit() {
+    const MIB: usize = 1024 * 1024;
+    let mut evaluation = Evaluation::new();
+    evaluation.charge_expansion_bytes(128 * MIB - 1).unwrap();
+    assert_eq!(evaluation.expansion_capacity(), None);
+    evaluation.charge_expansion_bytes(1).unwrap();
+    let reported = evaluation.expansion_capacity().unwrap();
+    assert_eq!((reported.used, reported.limit), (128 * MIB, 256 * MIB));
+    evaluation.charge_expansion_bytes(128 * MIB).unwrap();
+    assert!(matches!(
+        evaluation.charge_expansion_bytes(1),
+        Err(VerificationError::EvaluationCapacity)
+    ));
+}
+
 #[tokio::test]
 async fn evaluation_capacity_rejects_excess_findings_and_report_bytes() {
     let mut evaluation = Evaluation::new();

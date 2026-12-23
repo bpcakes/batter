@@ -600,10 +600,39 @@ async fn protected_schema_checks_all_definers_and_exact_stored_search_path() -> 
                         .any(|finding| finding.kind == FindingKind::SecurityDefinerSearchPath),
                     "missing trigger-function search_path escaped schema verification",
                 )?;
+                require_oversized_definer_rejected(&mut fixture.admin, &pool, &schema, plan)
+                    .await?;
                 Ok(())
             })
         })
         .await
+}
+
+async fn require_oversized_definer_rejected(
+    admin: &mut sqlx::PgConnection,
+    pool: &sqlx::PgPool,
+    schema: &str,
+    plan: VerificationPlan<'_>,
+) -> Result {
+    let oversized = "x".repeat(1_025);
+    exec(
+        admin,
+        format!(
+            "CREATE FUNCTION {schema}.oversized_setting_definer() RETURNS integer
+         LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
+         SET app.oversized TO '{oversized}' AS 'SELECT 1'"
+        ),
+    )
+    .await?;
+    require!(
+        matches!(
+            verify(pool, &context()?, plan).await,
+            Err(batter_core::operation::OperationError::Failed(
+                batter_sqlx::verification::VerificationError::CatalogCapacity
+            ))
+        ),
+        "oversized SECURITY DEFINER setting entry was not rejected with CatalogCapacity",
+    )
 }
 
 #[tokio::test]
