@@ -248,7 +248,7 @@ pub enum RetryExecutionError<E> {
         last_error: Option<E>,
     },
     /// A per-attempt deadline expired while tighter than the total deadline.
-    /// Scheduling delays mean the total deadline may also have elapsed upon return.
+    /// Scheduling delays or a long final poll mean the total deadline may also have elapsed.
     #[error("retry attempt deadline exceeded after {attempts} attempt(s)")]
     AttemptDeadlineExceeded {
         /// Number of factories started; may be zero if the cap expires before
@@ -302,7 +302,7 @@ pub struct Attempt {
 
 /// Execute `factory` with explicit replay authorization and one total `context` deadline.
 /// Callbacks must not block or detach work; backoff and provider delays count toward budget.
-/// Cancellation in `context` or [`Attempt`] returns [`RetryError::Interrupted`] over `Ok`.
+/// Cancellation or deadline expiry before an attempt returns yields [`RetryError::Interrupted`] over `Ok`.
 ///
 /// ```
 /// use batter_core::{
@@ -396,7 +396,7 @@ where
 
 /// Execute like [`execute`] with equal jitter in `[max(1 ns, backoff / 2), backoff]`.
 /// `sample` must be non-blocking and independently seeded per execution; `RetryAfter` acts as
-/// a post-jitter floor. Cancellation returns [`RetryError::Interrupted`] even on `Ok`.
+/// a post-jitter floor. Cancellation or expiry yields [`RetryError::Interrupted`] even on `Ok`.
 pub async fn execute_with_jitter<T, E, F, Fut, C, S>(
     context: &OperationContext,
     operation: &'static str,
@@ -468,6 +468,7 @@ enum AttemptFailure<E> {
 
 enum AttemptCompletion<T, E> {
     Returned(Result<T, E>),
+    AttemptDeadlineExceeded,
     Interrupted(Interruption, Option<E>),
 }
 
@@ -479,7 +480,8 @@ fn attempt_outcome<T, E>(
         Ok(AttemptCompletion::Returned(Err(_))) => Outcome::Failed,
         Ok(AttemptCompletion::Interrupted(Interruption::Cancelled, _))
         | Err(OperationError::Interrupted(Interruption::Cancelled)) => Outcome::Cancelled,
-        Ok(AttemptCompletion::Interrupted(Interruption::DeadlineExceeded, _))
+        Ok(AttemptCompletion::AttemptDeadlineExceeded)
+        | Ok(AttemptCompletion::Interrupted(Interruption::DeadlineExceeded, _))
         | Err(OperationError::Interrupted(Interruption::DeadlineExceeded)) => {
             Outcome::DeadlineExceeded
         }
@@ -524,6 +526,12 @@ where
                     let result = future.await;
                     let completion = match completion_scope.check() {
                         Ok(()) => AttemptCompletion::Returned(result),
+                        Err(Interruption::DeadlineExceeded) if attempt_deadline_is_tighter => {
+                            // Destroy any discarded late value or error inside the attempt's
+                            // span and captured dispatcher before terminal metrics finish.
+                            drop(result);
+                            AttemptCompletion::AttemptDeadlineExceeded
+                        }
                         Err(reason) => AttemptCompletion::Interrupted(reason, result.err()),
                     };
                     Ok::<_, Infallible>(completion)
@@ -538,8 +546,8 @@ where
     match result {
         Ok(AttemptCompletion::Returned(Ok(value))) => Ok(value),
         Ok(AttemptCompletion::Returned(Err(error))) => Err(AttemptFailure::Application(error)),
-        Ok(AttemptCompletion::Interrupted(Interruption::DeadlineExceeded, _))
-        | Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
+        Ok(AttemptCompletion::AttemptDeadlineExceeded) => Err(AttemptFailure::DeadlineExceeded),
+        Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
             if attempt_deadline_is_tighter =>
         {
             Err(AttemptFailure::DeadlineExceeded)
