@@ -23,7 +23,9 @@ use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use prepared::{Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure};
+use prepared::{
+    Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, StatementCache, WireFailure,
+};
 use sqlx::{Connection, postgres::PgQueryResult};
 use std::{fmt, sync::Mutex, time::Duration};
 
@@ -223,29 +225,9 @@ where
                 let arguments = arguments.map_err(|e| Stop::Failed(Native::Arguments(e)))?;
                 phases::run(
                     &scope,
-                    async {
-                        let connection = crate::acquire(database.pool())
-                            .await
-                            .map_err(Native::Acquisition)?;
-                        let mut lease = PgLease {
-                            connection: Some(connection),
-                        };
-                        // Fresh connections from after_connect already ran a
-                        // persistent statement, so cached_statements_size() > 0
-                        // proves caching directly. Idle connections cleared their
-                        // cache on release and verified via raw_sql; probe this
-                        // exact physical connection before trusting its cache.
-                        if lease.connection_mut().cached_statements_size() == 0 {
-                            database
-                                .profile()
-                                .verify_persistent(lease.connection_mut())
-                                .await
-                                .map_err(Native::Acquisition)?;
-                        }
-                        Ok(lease)
-                    },
-                    async move |mut lease: PgLease| {
-                        let prepared = Prepared::new(lease.connection_mut())
+                    acquire_decision_lease(database),
+                    async move |(mut lease, cache): (PgLease, StatementCache)| {
+                        let prepared = Prepared::new(lease.connection_mut(), cache)
                             .ok_or(Native::StatementCacheDisabled)?;
                         *progress.lock().expect("private decision stage") =
                             PgDecisionStage::Statement;
@@ -293,6 +275,54 @@ where
             stage: *reached.lock().expect("private decision stage"),
         },
     })
+}
+
+async fn acquire_decision_lease(
+    database: &PgProfiledPool,
+) -> Result<(PgLease, StatementCache), Native> {
+    let connection = crate::acquire(database.pool())
+        .await
+        .map_err(Native::Acquisition)?;
+    let mut lease = PgLease {
+        connection: Some(connection),
+    };
+    // Fresh connections from after_connect already ran a persistent statement,
+    // so cached_statements_size() > 0 proves caching directly. On opted-in
+    // pools, clear retained application statements and type-OID caches first so
+    // the decision runs a fresh Parse + Describe.
+    let enabled = if database.profile().keeps_prepared_statements() {
+        let had_cached = lease.connection_mut().cached_statements_size() > 0;
+        lease
+            .connection_mut()
+            .clear_cached_statements()
+            .await
+            .map_err(Native::Acquisition)?;
+        if had_cached {
+            true
+        } else {
+            database
+                .profile()
+                .verify_persistent(lease.connection_mut())
+                .await
+                .map_err(Native::Acquisition)?;
+            lease.connection_mut().cached_statements_size() > 0
+        }
+    } else {
+        if lease.connection_mut().cached_statements_size() == 0 {
+            database
+                .profile()
+                .verify_persistent(lease.connection_mut())
+                .await
+                .map_err(Native::Acquisition)?;
+        }
+        lease.connection_mut().cached_statements_size() > 0
+    };
+    let cache = if enabled {
+        StatementCache::Enabled
+    } else {
+        StatementCache::Disabled
+    };
+    Ok((lease, cache))
 }
 
 enum Native {

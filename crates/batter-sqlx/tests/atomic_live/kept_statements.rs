@@ -4,10 +4,11 @@ use super::{
 };
 use batter_core::operation::{OperationContext, OperationError, OperationOwner};
 use batter_sqlx::{
-    PgAtomicError, PgProfiledPool, PgScopeError, PgScopedSql, PgSessionProfile, PgSessionTimeouts,
+    PgAtomicError, PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool, PgScopeError,
+    PgScopedSql, PgSessionProfile, PgSessionTimeouts,
 };
 use sqlx::{
-    Connection, PgConnection,
+    Connection, Executor, PgConnection, SqlSafeStr,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::time::Duration;
@@ -22,6 +23,7 @@ struct Kept {
     database: PgProfiledPool,
     context: OperationContext,
     key: String,
+    expect_kept: bool,
 }
 
 impl Kept {
@@ -32,6 +34,26 @@ impl Kept {
         )?
         .parse()?;
         let mut admin = bounded(PgConnection::connect_with(&options)).await??;
+        let (server_num, server_version): (String, String) = sqlx::query_as(
+            "SELECT current_setting('server_version_num'), current_setting('server_version')",
+        )
+        .fetch_one(&mut admin)
+        .await?;
+        let expect_kept = matches!(
+            admin.server_version_num(),
+            Some(180_006..=180_099 | 190_001..)
+        ) && match server_num.parse::<u32>() {
+            Ok(180_006..190_000) => true,
+            Ok(n @ 190_001..) if n % 10_000 != 0 => true,
+            Ok(n @ 190_000..) if n % 10_000 == 0 => server_version
+                .strip_prefix(&format!("{}.0", n / 10_000))
+                .is_some_and(|rest| {
+                    rest.as_bytes()
+                        .first()
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+                }),
+            _ => false,
+        };
         let key = uuid::Uuid::new_v4().simple().to_string();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE kept_login_{key} LOGIN PASSWORD 'kept-test-password'; \
@@ -43,6 +65,10 @@ impl Kept {
              INSERT INTO kept_{key}.items VALUES ('trusted'); \
              CREATE TABLE kept_shadow_{key}.items (origin text NOT NULL); \
              INSERT INTO kept_shadow_{key}.items VALUES ('shadow'); \
+             CREATE TABLE kept_{key}.flags (approved boolean NOT NULL, blocked boolean NOT NULL); \
+             INSERT INTO kept_{key}.flags VALUES (true, false); \
+             CREATE TABLE kept_shadow_{key}.flags (blocked boolean NOT NULL, approved boolean NOT NULL); \
+             INSERT INTO kept_shadow_{key}.flags VALUES (false, true); \
              CREATE TABLE kept_{key}.guarded (tenant text NOT NULL); \
              INSERT INTO kept_{key}.guarded VALUES ('one'), ('two'); \
              ALTER TABLE kept_{key}.guarded ENABLE ROW LEVEL SECURITY; \
@@ -75,14 +101,12 @@ impl Kept {
             database,
             context: OperationOwner::new(Duration::from_secs(20))?.into_context(),
             key,
+            expect_kept,
         })
     }
 
     fn keeps(&self) -> bool {
-        matches!(
-            self.admin.server_version_num(),
-            Some(180_006..=180_099 | 190_001..)
-        )
+        self.expect_kept
     }
 
     async fn run<T>(
@@ -145,7 +169,7 @@ async fn opted_in_checkouts_execute_a_kept_statement_again() -> Result {
     for setting in [None, Some(("app.tenant", "one"))] {
         let kept = Kept::new(setting).await?;
         let body = async {
-            for _ in 0..3 {
+            for _ in 0..6 {
                 assert_eq!(
                     kept.run(async |sql| strings(sql, ORIGIN).await).await??,
                     ["trusted"]
@@ -153,7 +177,7 @@ async fn opted_in_checkouts_execute_a_kept_statement_again() -> Result {
                 wait_for_idle(&kept.database).await?;
             }
             let (_, executions) = kept.executions(ORIGIN).await?;
-            assert_eq!(executions, if kept.keeps() { 3 } else { 0 });
+            assert_eq!(executions, if kept.keeps() { 6 } else { 0 });
             Ok(())
         }
         .await;
@@ -239,16 +263,62 @@ fn admin_options() -> Result<PgConnectOptions> {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn statements_the_driver_does_not_know_clear_every_kept_one() -> Result {
-    let kept = Kept::new(None).await?;
-    let body = async {
-        for change in [
-            "PREPARE leaked AS SELECT 1",
-            "DEALLOCATE ALL",
-            "DISCARD ALL",
-        ] {
-            kept.run(async |sql| strings(sql, ORIGIN).await).await??;
-            wait_for_idle(&kept.database).await?;
+    for setting in [None, Some(("app.tenant", "one"))] {
+        let kept = Kept::new(setting).await?;
+        let body = async {
+            for change in [
+                "PREPARE leaked AS SELECT 1",
+                "DEALLOCATE ALL",
+                "DISCARD ALL",
+            ] {
+                kept.run(async |sql| strings(sql, ORIGIN).await).await??;
+                wait_for_idle(&kept.database).await?;
+                let mut session = bounded(kept.database.pool().acquire()).await??;
+                sqlx::raw_sql(change).execute(&mut *session).await?;
+                drop(session);
+                wait_for_idle(&kept.database).await?;
+
+                let mut session = bounded(kept.database.pool().acquire()).await??;
+                require!(
+                    session.cached_statements_size() == 0,
+                    format!("{change} left cached statements")
+                )?;
+                let names: Vec<String> = sqlx::raw_sql("SELECT name FROM pg_prepared_statements")
+                    .fetch_all(&mut *session)
+                    .await?
+                    .iter()
+                    .map(|row| sqlx::Row::get(row, 0))
+                    .collect();
+                assert_eq!(names, Vec::<String>::new(), "after {change}");
+                drop(session);
+                wait_for_idle(&kept.database).await?;
+                assert_eq!(
+                    kept.run(async |sql| strings(sql, ORIGIN).await).await??,
+                    ["trusted"]
+                );
+                wait_for_idle(&kept.database).await?;
+            }
+            Ok(())
+        }
+        .await;
+        kept.close(body).await?;
+    }
+
+    // Parameterized profile with only connect-time apply_and_verify cached must
+    // still clear on DEALLOCATE/DISCARD ALL (no 26000 self-healing bypass) and
+    // must detect SQL replacement of sqlx_s_1 before executing it.
+    for change in [
+        "DEALLOCATE ALL",
+        "DISCARD ALL",
+        "DEALLOCATE sqlx_s_1; PREPARE sqlx_s_1(text[], text[], text[], text[], text[]) AS SELECT 1",
+    ] {
+        let kept = Kept::new(Some(("app.tenant", "one"))).await?;
+        let body = async {
             let mut session = bounded(kept.database.pool().acquire()).await??;
+            require!(
+                session.cached_statements_size() == 1,
+                "fresh connection should cache only apply_and_verify"
+            )?;
             sqlx::raw_sql(change).execute(&mut *session).await?;
             drop(session);
             wait_for_idle(&kept.database).await?;
@@ -256,7 +326,7 @@ async fn statements_the_driver_does_not_know_clear_every_kept_one() -> Result {
             let mut session = bounded(kept.database.pool().acquire()).await??;
             require!(
                 session.cached_statements_size() == 0,
-                format!("{change} left cached statements")
+                format!("connect-only {change} bypassed cache clear")
             )?;
             let names: Vec<String> = sqlx::raw_sql("SELECT name FROM pg_prepared_statements")
                 .fetch_all(&mut *session)
@@ -264,19 +334,165 @@ async fn statements_the_driver_does_not_know_clear_every_kept_one() -> Result {
                 .iter()
                 .map(|row| sqlx::Row::get(row, 0))
                 .collect();
-            assert_eq!(names, Vec::<String>::new(), "after {change}");
+            assert_eq!(names, Vec::<String>::new(), "connect-only after {change}");
             drop(session);
-            wait_for_idle(&kept.database).await?;
-            assert_eq!(
-                kept.run(async |sql| strings(sql, ORIGIN).await).await??,
-                ["trusted"]
-            );
-            wait_for_idle(&kept.database).await?;
+            Ok(())
         }
+        .await;
+        kept.close(body).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn a_kept_pool_isolates_decision_reads_temporary_objects_and_fallbacks() -> Result {
+    let kept = Kept::new(None).await?;
+    let body = async {
+        // Reversed same-typed columns and same-width parameter OIDs would pass
+        // silently if PgDecisionRead inherited kept statements.
+        let mut session = bounded(kept.database.pool().acquire()).await??;
+        let shadow = format!("SET search_path = kept_shadow_{}, pg_temp", kept.key);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(shadow))
+            .execute(&mut *session)
+            .await?;
+        bounded(session.prepare("SELECT * FROM flags".into_sql_str())).await??;
+        let eq: bool = sqlx::query_scalar("SELECT $1 = 1.0")
+            .bind(1.0_f64)
+            .fetch_one(&mut *session)
+            .await?;
+        require!(eq, "prior checkout prepared float8 parameter")?;
+        drop(session);
+        wait_for_idle(&kept.database).await?;
+
+        let approved = PgDecisionRead::within(
+            &kept.database,
+            &kept.context,
+            Duration::from_secs(5),
+            "kept.decision.describe",
+        )?
+        .fetch_one(PgDecisionQuery::column::<bool>(
+            "SELECT * FROM flags",
+            "approved",
+        ))
+        .await?;
+        require!(
+            approved,
+            "PgDecisionRead reused stale column metadata from kept statement"
+        )?;
+
+        let mut session = bounded(kept.database.pool().acquire()).await??;
+        let eq: bool = sqlx::query_scalar("SELECT $1 = 1.0")
+            .bind(1.0_f64)
+            .fetch_one(&mut *session)
+            .await?;
+        require!(eq, "re-cached float8 statement")?;
+        drop(session);
+        wait_for_idle(&kept.database).await?;
+
+        let matched = PgDecisionRead::within(
+            &kept.database,
+            &kept.context,
+            Duration::from_secs(5),
+            "kept.decision.oid",
+        )?
+        .fetch_one(PgDecisionQuery::scalar::<bool>("SELECT $1 = 1.0").bind(1_i64))
+        .await?;
+        require!(
+            matched,
+            "PgDecisionRead reused float8 parameter OID for int8 bind"
+        )?;
+
+        let login_options = admin_options()?
+            .username(&format!("kept_login_{}", kept.key))
+            .password("kept-test-password");
+        let mut direct = bounded(PgConnection::connect_with(&login_options)).await??;
+        kept.database.profile().reset_and_apply(&mut direct).await?;
+        let _: String = sqlx::query_scalar(ORIGIN).fetch_one(&mut direct).await?;
+        require!(direct.cached_statements_size() > 0, "statement prepared")?;
+        kept.database.profile().reset_and_apply(&mut direct).await?;
+        require!(
+            direct.cached_statements_size() == 0,
+            "direct reset_and_apply must clear statements"
+        )?;
+        direct.close().await?;
+
+        let zero_cache = batter_sqlx::low_level::connect_profiled_pool_lazy(
+            login_options.statement_cache_capacity(0),
+            kept.database.profile().clone(),
+            PgPoolOptions::new().max_connections(1),
+        )?;
+        let disabled = PgDecisionRead::within(
+            &zero_cache,
+            &kept.context,
+            Duration::from_secs(5),
+            "kept.decision.disabled",
+        )?
+        .fetch_one(PgDecisionQuery::scalar::<i64>("SELECT 1::bigint"))
+        .await;
+        zero_cache.pool().close().await;
+        require!(
+            matches!(disabled, Err(PgDecisionError::StatementCacheDisabled)),
+            format!("zero-capacity kept pool must fail closed: {disabled:?}")
+        )?;
         Ok(())
     }
     .await;
-    kept.close(body).await
+    kept.close(body).await?;
+    check_temp_object_clearing().await
+}
+
+async fn check_temp_object_clearing() -> Result {
+    for setting in [None, Some(("app.tenant", "one"))] {
+        let kept = Kept::new(setting).await?;
+        let body = async {
+            assert!(
+                kept.run(async |sql| {
+                    sqlx::raw_sql(
+                        "CREATE TEMP TABLE temp_flags (blocked boolean, approved boolean); \
+                         INSERT INTO temp_flags VALUES (false, true)",
+                    )
+                    .execute(sql.executor())
+                    .await?;
+                    sqlx::query_scalar::<_, bool>("SELECT approved FROM temp_flags")
+                        .fetch_one(sql.executor())
+                        .await
+                })
+                .await??
+            );
+            wait_for_idle(&kept.database).await?;
+
+            let mut session = bounded(kept.database.pool().acquire()).await??;
+            require!(
+                session.cached_statements_size() == 0,
+                "checkout touching pg_temp must clear cached statements"
+            )?;
+            let count: i64 = sqlx::raw_sql("SELECT count(*) FROM pg_prepared_statements")
+                .fetch_one(&mut *session)
+                .await
+                .map(|row| sqlx::Row::get(&row, 0))?;
+            require!(
+                count == 0,
+                "checkout touching pg_temp left server statements"
+            )?;
+            drop(session);
+            wait_for_idle(&kept.database).await?;
+
+            for _ in 0..2 {
+                assert_eq!(
+                    kept.run(async |sql| strings(sql, ORIGIN).await).await??,
+                    ["trusted"]
+                );
+                wait_for_idle(&kept.database).await?;
+            }
+            let (_, executions) = kept.executions(ORIGIN).await?;
+            assert_eq!(executions, if kept.keeps() { 2 } else { 0 });
+            Ok(())
+        }
+        .await;
+        kept.close(body).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

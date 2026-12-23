@@ -84,6 +84,7 @@ TARGETS = {
         "opted_in_checkouts_execute_a_kept_statement_again",
         "a_kept_statement_follows_the_next_checkout_and_its_role",
         "statements_the_driver_does_not_know_clear_every_kept_one",
+        "a_kept_pool_isolates_decision_reads_temporary_objects_and_fallbacks",
         "a_changed_result_type_fails_a_kept_statement_once",
         "one_scope_transaction_commits_or_acknowledges_its_rollback",
         "one_scope_transaction_replaces_a_dead_idle_backend",
