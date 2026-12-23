@@ -1,5 +1,6 @@
 use super::{
     InspectionFragment, PgTransaction, VerificationError,
+    catalog_rows::{CATALOG_ROW_SENTINEL, MAX_CATALOG_ROWS, bounded_rows},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
     request::SchemaInspectionPolicy,
 };
@@ -7,7 +8,65 @@ use std::collections::HashMap;
 
 const MAX_CONFIGURATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONFIGURATION_ENTRY_BYTES: usize = 1_024;
-const MAX_CONFIGURATION_ROWS: usize = 10_000;
+
+type ConfigurationRow = (
+    i64,
+    bool,
+    bool,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<Vec<u8>>,
+);
+
+// Enforce row, entry and aggregate byte limits in SQL before transmitting
+// proconfig text so oversized settings never buffer past 8 MiB in memory.
+const CONFIGURATION_ROWS_SQL: &str = "WITH bounded AS (
+         SELECT p.oid,
+                config.position,
+                octet_length(pg_catalog.convert_to(config.value, 'UTF8'))::bigint AS entry_bytes
+         FROM pg_catalog.pg_proc AS p
+         JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+         LEFT JOIN LATERAL unnest(p.proconfig) WITH ORDINALITY
+              AS config(value, position) ON true
+         WHERE p.prosecdef AND n.nspname = ANY($1::text[])
+         ORDER BY p.oid, config.position
+         LIMIT $2
+     ),
+     totals AS (
+         SELECT count(*)::bigint AS total_rows,
+                COALESCE(sum(COALESCE(entry_bytes, 0)), 0) > $3::bigint AS bytes_exceeded,
+                COALESCE(bool_or(entry_bytes > $4::bigint), false) AS entry_exceeded
+         FROM bounded
+     )
+     SELECT t.total_rows, t.bytes_exceeded, t.entry_exceeded,
+            b.oid::bigint, n.nspname::text, p.proname::text,
+            CASE
+                WHEN b.position IS NOT NULL THEN
+                    CASE
+                        WHEN pg_catalog.starts_with(
+                            p.proconfig[pg_catalog.array_lower(p.proconfig, 1) + b.position::integer - 1],
+                            'search_path='
+                        )
+                        THEN pg_catalog.convert_to(
+                            p.proconfig[pg_catalog.array_lower(p.proconfig, 1) + b.position::integer - 1],
+                            'UTF8'
+                        )
+                    END
+            END
+     FROM totals AS t
+     LEFT JOIN bounded AS b
+       ON t.total_rows <= $5::bigint AND NOT t.bytes_exceeded AND NOT t.entry_exceeded
+     LEFT JOIN pg_catalog.pg_proc AS p ON p.oid = b.oid
+     LEFT JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+     ORDER BY b.oid, b.position";
+
+#[derive(Clone, Copy)]
+struct ConfigurationTotals {
+    total_rows: i64,
+    bytes_exceeded: bool,
+    entry_exceeded: bool,
+}
 
 #[derive(Debug)]
 struct RoutineSettings {
@@ -33,29 +92,41 @@ pub(super) async fn inspect(
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))?;
-    let rows = sqlx::query_as::<_, (i64, String, String, Option<Vec<u8>>, Option<i64>)>(
-        "SELECT p.oid::bigint, n.nspname::text, p.proname::text,
-                substring(pg_catalog.convert_to(config.value, 'UTF8') FROM 1 FOR 1025),
-                octet_length(pg_catalog.convert_to(config.value, 'UTF8'))::bigint
-         FROM pg_catalog.pg_proc AS p
-         JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
-         LEFT JOIN LATERAL unnest(p.proconfig) WITH ORDINALITY
-              AS config(value, position) ON true
-         WHERE p.prosecdef AND n.nspname = ANY($1::text[])
-         ORDER BY p.oid, config.position
-         LIMIT 10001",
-    )
-    .bind(&schemas)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))?;
-    if !configuration_is_within_bounds(rows.len(), rows.iter().map(|row| row.4)) {
+    let rows = sqlx::query_as::<_, ConfigurationRow>(CONFIGURATION_ROWS_SQL)
+        .bind(&schemas)
+        .bind(CATALOG_ROW_SENTINEL)
+        .bind(MAX_CONFIGURATION_BYTES as i64)
+        .bind(MAX_CONFIGURATION_ENTRY_BYTES as i64)
+        .bind(MAX_CATALOG_ROWS as i64)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))
+        .and_then(|rows| bounded_rows("pg_proc SECURITY DEFINER settings", rows))?;
+    let Some(&(total_rows, bytes_exceeded, entry_exceeded, ..)) = rows.first() else {
+        return Err(VerificationError::CatalogCapacity);
+    };
+    check_configuration_totals(ConfigurationTotals {
+        total_rows,
+        bytes_exceeded,
+        entry_exceeded,
+    })?;
+    if !configuration_is_within_bounds(
+        rows.iter()
+            .map(|row| row.6.as_deref().map(|setting| setting.len() as i64)),
+    ) {
         return Err(VerificationError::CatalogCapacity);
     }
 
-    let row_count = rows.len();
+    let mut row_count = 0usize;
     let mut routines = HashMap::<i64, RoutineSettings>::new();
-    for (oid, schema, name, setting, _) in rows {
+    for (_, _, _, oid, schema, name, setting) in rows {
+        let Some(oid) = oid else {
+            continue;
+        };
+        let (Some(schema), Some(name)) = (schema, name) else {
+            return Err(VerificationError::CatalogCapacity);
+        };
+        row_count += 1;
         let routine = routines.entry(oid).or_insert_with(|| RoutineSettings {
             object: routine_object(&schema, &name, oid),
             search_paths: Vec::new(),
@@ -65,6 +136,9 @@ pub(super) async fn inspect(
         {
             routine.search_paths.push(setting);
         }
+    }
+    if usize::try_from(total_rows).ok() != Some(row_count) {
+        return Err(VerificationError::CatalogCapacity);
     }
     let mut fragment = InspectionFragment {
         supported: vec![SupportedSurface::SecurityDefinerConfiguration],
@@ -77,13 +151,23 @@ pub(super) async fn inspect(
     Ok(fragment)
 }
 
-fn configuration_is_within_bounds(
-    row_count: usize,
-    lengths: impl IntoIterator<Item = Option<i64>>,
-) -> bool {
-    if row_count > MAX_CONFIGURATION_ROWS {
-        return false;
+fn check_configuration_totals(totals: ConfigurationTotals) -> Result<(), VerificationError> {
+    let Ok(row_count) = usize::try_from(totals.total_rows) else {
+        return Err(VerificationError::CatalogCapacity);
+    };
+    if row_count > MAX_CATALOG_ROWS {
+        return Err(VerificationError::CatalogRows {
+            catalog: "pg_proc SECURITY DEFINER settings",
+            limit: MAX_CATALOG_ROWS,
+        });
     }
+    if totals.bytes_exceeded || totals.entry_exceeded {
+        return Err(VerificationError::CatalogCapacity);
+    }
+    Ok(())
+}
+
+fn configuration_is_within_bounds(lengths: impl IntoIterator<Item = Option<i64>>) -> bool {
     lengths
         .into_iter()
         .try_fold(0usize, |total, length| {
@@ -203,13 +287,44 @@ mod tests {
     }
 
     #[test]
-    fn configuration_bounds_cover_rows_entries_and_aggregate_bytes() {
-        assert!(configuration_is_within_bounds(1, [Some(1_024)]));
-        assert!(!configuration_is_within_bounds(10_001, []));
-        assert!(!configuration_is_within_bounds(1, [Some(1_025)]));
-        assert!(!configuration_is_within_bounds(
-            8_193,
-            std::iter::repeat_n(Some(1_024), 8_193)
+    fn configuration_bounds_cover_entries_and_aggregate_bytes() {
+        assert!(configuration_is_within_bounds([Some(1_024)]));
+        assert!(!configuration_is_within_bounds([Some(1_025)]));
+        assert!(!configuration_is_within_bounds(std::iter::repeat_n(
+            Some(1_024),
+            8_193
+        )));
+    }
+
+    #[test]
+    fn configuration_totals_prioritize_row_limit_before_byte_limits() {
+        let check = |total_rows, bytes_exceeded, entry_exceeded| {
+            check_configuration_totals(ConfigurationTotals {
+                total_rows,
+                bytes_exceeded,
+                entry_exceeded,
+            })
+        };
+        check(0, false, false).unwrap();
+        check(MAX_CATALOG_ROWS as i64, false, false).unwrap();
+        assert!(matches!(
+            check(CATALOG_ROW_SENTINEL, true, true),
+            Err(VerificationError::CatalogRows {
+                catalog: "pg_proc SECURITY DEFINER settings",
+                limit: MAX_CATALOG_ROWS,
+            })
+        ));
+        assert!(matches!(
+            check(1, true, false),
+            Err(VerificationError::CatalogCapacity)
+        ));
+        assert!(matches!(
+            check(1, false, true),
+            Err(VerificationError::CatalogCapacity)
+        ));
+        assert!(matches!(
+            check(-1, false, false),
+            Err(VerificationError::CatalogCapacity)
         ));
     }
 

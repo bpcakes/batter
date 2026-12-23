@@ -2,6 +2,8 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Breaking:** each verification catalog query in `batter_sqlx::verification` (also via `batter::sqlx::verification`) may now return 100,000 rows instead of 10,000 (superseding the earlier 10,000-row note below). Queries exceeding the bound return the new `VerificationError::CatalogRows { catalog, limit }`, which displays as "PostgreSQL verification catalog capacity exceeded: {catalog} returned more than {limit} rows" and keeps the diagnostic code `sqlx.verification_catalog_capacity`. Exceptions: current-database ownership (`pg_shdepend`) also raised its bound to 100,000 rows and continues returning an `Incomplete` report with `UnsupportedSurface::OwnershipCatalog`, and managed-object catalog queries keep their existing 100,000-row bound and `VerificationError::CatalogCapacity`. `VerificationError::CatalogCapacity` now covers only managed-object catalog bounds, `SECURITY DEFINER` settings size, oversized parameter names, and migration cursor-name exhaustion. Add a `CatalogRows { .. }` arm to exhaustive matches on `VerificationError`, and update non-exhaustive matches (`matches!(..., VerificationError::CatalogCapacity)`, `if let`, or `_ =>`) that expect catalog-row overflow to handle `CatalogRows { .. }` as well.
+
 **Fixed:** a deadline race in `batter_core::retry` and `batter::retry`.
 When an attempt reaches its deadline during the final poll, the executor
 now reports expiry (`AttemptDeadlineExceeded` for a strictly tighter attempt

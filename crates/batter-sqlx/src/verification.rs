@@ -3,6 +3,7 @@
 //! Does not run migrations, repair ACLs, or acknowledge server-session termination.
 
 mod authority;
+mod catalog_rows;
 mod executor;
 mod managed_objects;
 mod manifest;
