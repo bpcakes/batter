@@ -66,6 +66,13 @@ fn lazy_database() -> PgProfiledPool {
 
 fn assert_send<F: Future + Send>(_: F) {}
 
+fn assert_cancelled<T, E>(result: Result<T, OperationError<E>>) {
+    assert!(matches!(
+        result,
+        Err(OperationError::Interrupted(Interruption::Cancelled))
+    ));
+}
+
 #[tokio::test]
 async fn profiled_pool_in_methods_do_not_acquire_when_unpolled_or_cancelled() {
     let database = lazy_database();
@@ -79,6 +86,12 @@ async fn profiled_pool_in_methods_do_not_acquire_when_unpolled_or_cancelled() {
     }));
     assert_send(
         database.run_atomic_in(&context, "methods.unpolled", async |_| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        }),
+    );
+    assert_send(
+        database.run_atomic_sql_in(&context, "methods.unpolled.sql", async |_| {
             called.fetch_add(1, Ordering::SeqCst);
             Ok::<(), ()>(())
         }),
@@ -114,48 +127,48 @@ async fn profiled_pool_in_methods_do_not_acquire_when_unpolled_or_cancelled() {
 
     owner.cancel();
 
-    let result = database
-        .run_atomic_in(&context, "methods.cancelled", async |_| {
-            called.fetch_add(1, Ordering::SeqCst);
-            Ok::<(), ()>(())
-        })
-        .await;
-    assert!(matches!(
-        result,
-        Err(OperationError::Interrupted(Interruption::Cancelled))
-    ));
-
-    let result = database
-        .run_atomic_with_in(
-            &context,
-            "methods.cancelled.with",
-            &ClosedPolicy,
-            async |_| {
+    assert_cancelled(
+        database
+            .run_atomic_in(&context, "methods.cancelled", async |_| {
                 called.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(OperationError::Interrupted(Interruption::Cancelled))
-    ));
-
-    let result = database
-        .run_atomic_fail_fast_with_in(
-            &context,
-            "methods.cancelled.fast",
-            &ClosedPolicy,
-            async |_| {
+                Ok::<(), ()>(())
+            })
+            .await,
+    );
+    assert_cancelled(
+        database
+            .run_atomic_sql_in(&context, "methods.cancelled.sql", async |_| {
                 called.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(OperationError::Interrupted(Interruption::Cancelled))
-    ));
+                Ok::<(), ()>(())
+            })
+            .await,
+    );
+    assert_cancelled(
+        database
+            .run_atomic_with_in(
+                &context,
+                "methods.cancelled.with",
+                &ClosedPolicy,
+                async |_| {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await,
+    );
+    assert_cancelled(
+        database
+            .run_atomic_fail_fast_with_in(
+                &context,
+                "methods.cancelled.fast",
+                &ClosedPolicy,
+                async |_| {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await,
+    );
 
     assert_eq!(called.load(Ordering::SeqCst), 0);
     assert_eq!(database.pool().size(), 0);
@@ -186,6 +199,19 @@ async fn profiled_pool_methods_report_closed_pool_without_invoking_callback() {
             .await
     else {
         panic!("expected begin query error for run_atomic_in");
+    };
+    assert!(matches!(cause.native(), sqlx::Error::PoolClosed));
+
+    let Err(OperationError::Failed(PgAtomicError::Begin(PgTransactionError::Query(cause)))) =
+        database
+            .run_atomic_sql_in(
+                &context,
+                "methods.closed.sql_in",
+                async |_| -> Result<(), ()> { panic!("closed pool") },
+            )
+            .await
+    else {
+        panic!("expected begin query error for run_atomic_sql_in");
     };
     assert!(matches!(cause.native(), sqlx::Error::PoolClosed));
 
