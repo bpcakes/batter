@@ -171,6 +171,7 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
                 } else {
                     Vec::new()
                 },
+                has_any_grant: ordinal + 2 == POLICY_PARAMETER_COUNT,
             });
         }
     }
@@ -221,16 +222,24 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
     }));
 }
 
-#[tokio::test]
-async fn evaluation_capacity_rejects_excess_work_and_report_bytes() {
+#[test]
+fn expansion_memory_is_reported_at_half_and_refused_past_its_limit() {
+    const MIB: usize = 1024 * 1024;
     let mut evaluation = Evaluation::new();
-    for _ in 0..MAX_VISITS {
-        evaluation.checkpoint(&[]).await.unwrap();
-    }
+    evaluation.charge_expansion_bytes(128 * MIB - 1).unwrap();
+    assert_eq!(evaluation.expansion_capacity(), None);
+    evaluation.charge_expansion_bytes(1).unwrap();
+    let reported = evaluation.expansion_capacity().unwrap();
+    assert_eq!((reported.used, reported.limit), (128 * MIB, 256 * MIB));
+    evaluation.charge_expansion_bytes(128 * MIB).unwrap();
     assert!(matches!(
-        evaluation.checkpoint(&[]).await,
+        evaluation.charge_expansion_bytes(1),
         Err(VerificationError::EvaluationCapacity)
     ));
+}
+
+#[tokio::test]
+async fn evaluation_capacity_rejects_excess_findings_and_report_bytes() {
     let mut evaluation = Evaluation::new();
     let finding = Finding::new(
         FindingKind::MissingObject,
@@ -415,7 +424,7 @@ fn allowed_relation_owner_may_hold_an_explicit_column_grant() {
 }
 
 #[tokio::test]
-async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report() {
+async fn more_than_a_million_evaluation_steps_complete_and_stay_interruptible() {
     use crate::verification::authority::ParameterObject;
     use crate::verification::authority::database::ParameterCatalog;
     use crate::verification::{ParameterName, ParameterPolicy};
@@ -434,6 +443,7 @@ async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report(
             exists: true,
             custom: false,
             acl: Vec::new(),
+            has_any_grant: false,
         });
         policy.parameters.push(ParameterPolicy {
             parameter: ParameterName::new(name).unwrap(),
@@ -442,9 +452,31 @@ async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report(
     }
     snapshot.parameters = ParameterCatalog::try_from_objects(captured_parameters).unwrap();
     policy.validate().unwrap();
+    let mut evaluation = Evaluation::new();
+    let _report = crate::verification::authority::evaluate_snapshot_with(
+        snapshot.clone(),
+        &policy,
+        Vec::new(),
+        MigrationCoverage::Excluded,
+        &mut evaluation,
+    )
+    .await
+    .unwrap();
+    assert!(evaluation.visits > 1_000_000, "{}", evaluation.visits);
+
+    tokio::time::pause();
+    let context = batter_core::operation::OperationOwner::new(Duration::from_secs(1))
+        .unwrap()
+        .into_context();
+    let operation = context.run("test.million_steps", |_| {
+        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded)
+    });
+    tokio::pin!(operation);
+    assert!(futures_util::poll!(&mut operation).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
     assert!(matches!(
-        evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded).await,
-        Err(VerificationError::EvaluationCapacity)
+        operation.await,
+        Err(OperationError::Interrupted(Interruption::DeadlineExceeded))
     ));
 }
 
@@ -459,12 +491,12 @@ fn policy_limits_bound_nested_input_and_repeated_default_expansion() {
     ));
     let mut repeated_roles = AuthorityPolicyBuilder::default();
     repeated_roles.roles.allowed_admin_roles =
-        vec![crate::verification::Identifier::new("role").unwrap(); 20_001];
+        vec![crate::verification::Identifier::new("role").unwrap(); 200_001];
     assert_eq!(
         repeated_roles.build(),
         Err(crate::verification::PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         })
     );
 }

@@ -5,10 +5,11 @@ pub(in crate::verification::authority) use parameters::ParameterCatalog;
 use parameters::{load_parameters, settings_visible};
 
 use super::super::PgTransaction;
-use super::super::catalog_rows::{CATALOG_ROW_SENTINEL, bounded_rows};
+use super::super::catalog_rows::{OidCursor, PORTION};
 use super::super::policy::{AuthorityPolicy, ObjectPrivilege};
 use super::super::report::VerificationError;
-use super::selection::CatalogSelection;
+use super::holders::RightHolders;
+use super::selection::{CatalogSelection, SelectedColumns};
 use super::{
     AclEntry, ColumnObject, DatabaseObject, Membership, ParameterObject, RelationObject, RoleInfo,
     RoutineObject, SchemaObject, TypeName, TypeObject,
@@ -24,34 +25,44 @@ impl super::CatalogSnapshot {
     ) -> Result<Self, VerificationError> {
         let mut selection = CatalogSelection::from_policy(policy);
         super::discovery::select(transaction, policy, &mut selection).await?;
-        let database = load_database(transaction).await?;
         let (roles, memberships, root) = load_roles(transaction, &session_user).await?;
+        let (database_oid, mut database) = load_database(transaction).await?;
+        let holders = RightHolders::new(&roles, &memberships, root, database.owner, &current_user);
+        database.acl = load_database_acl(transaction, database_oid, &holders).await?;
 
-        let schemas = load_schemas(transaction, &selection.schemas).await?;
-        let mut relations = load_relations(transaction, &selection.relations).await?;
-        let relation_oids = relations
-            .iter()
-            .filter(|relation| relation.kind != "S")
-            .map(|relation| relation.oid)
-            .collect::<Vec<_>>();
-        let mut columns_by_relation: HashMap<i64, Vec<ColumnObject>> = HashMap::new();
-        for (relation, column, acl) in load_columns(transaction, &relation_oids).await? {
-            columns_by_relation
-                .entry(relation)
-                .or_default()
-                .push(ColumnObject { name: column, acl });
+        let mut schemas = Vec::new();
+        for names in selection.schemas.chunks(PORTION) {
+            schemas.extend(load_schemas(transaction, names, &holders).await?);
         }
-        for relation in &mut relations {
-            relation.columns = columns_by_relation
-                .remove(&relation.oid)
-                .unwrap_or_default();
+        let mut relations = Vec::new();
+        let mut types = Vec::new();
+        let mut type_oids = HashSet::new();
+        for names in selection.types.chunks(PORTION) {
+            let named = load_type_identities(transaction, TypeSelection::Names(names)).await?;
+            types.extend(load_types(transaction, named, &mut type_oids, &holders).await?);
         }
-        let types = load_types(transaction, &selection.types, &relation_oids).await?;
-        let routines = load_routines(transaction, &selection.routines).await?;
+        for names in selection.relations.chunks(PORTION) {
+            let mut portion = load_relations(transaction, names, &holders).await?;
+            load_columns(transaction, &mut portion, &selection.columns, &holders).await?;
+            let relation_oids = portion
+                .iter()
+                .filter(|relation| relation.kind != "S")
+                .map(|relation| relation.oid)
+                .collect::<Vec<_>>();
+            let row_types =
+                load_type_identities(transaction, TypeSelection::Rows(&relation_oids)).await?;
+            types.extend(load_types(transaction, row_types, &mut type_oids, &holders).await?);
+            relations.extend(portion);
+        }
+        let mut routines = Vec::new();
+        for names in selection.routines.chunks(PORTION) {
+            routines.extend(load_routines(transaction, names, &holders).await?);
+        }
         let type_names = load_type_names(transaction, &routines).await?;
         let parameters = load_parameters(
             transaction,
             &selection.parameters,
+            &holders,
             if settings_visible(&roles, &memberships, &current_user) {
                 SettingsVisibility::Visible
             } else {
@@ -80,19 +91,24 @@ pub(super) async fn load_roles(
     transaction: &mut PgTransaction<'_>,
     session_user: &str,
 ) -> Result<(Vec<RoleInfo>, Vec<Membership>, Option<i64>), VerificationError> {
-    let role_rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, bool, bool)>(
-        "SELECT oid::bigint, rolname::text, rolsuper,
-                rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
-         FROM pg_catalog.pg_roles LIMIT $1",
-    )
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_roles", rows))?;
-    let roles: Vec<RoleInfo> = role_rows
-        .into_iter()
-        .map(
+    let mut roles = Vec::new();
+    let mut cursor = OidCursor::default();
+    // Qualify OID in ORDER BY so PostgreSQL resolves it to the native indexed
+    // oid column instead of the `oid::bigint` output expression.
+    while let Some(after) = cursor.next() {
+        let rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, bool, bool)>(
+            "SELECT r.oid::bigint, r.rolname::text, r.rolsuper,
+                    r.rolcreatedb, r.rolcreaterole, r.rolreplication, r.rolbypassrls
+             FROM pg_catalog.pg_roles AS r
+             WHERE r.oid > $1::bigint::oid ORDER BY r.oid LIMIT $2",
+        )
+        .bind(after)
+        .bind(PORTION as i64)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))?;
+        cursor.read(rows.iter().map(|row| row.0));
+        roles.extend(rows.into_iter().map(
             |(oid, name, superuser, createdb, createrole, replication, bypassrls)| RoleInfo {
                 oid,
                 name,
@@ -102,27 +118,34 @@ pub(super) async fn load_roles(
                 replication,
                 bypassrls,
             },
+        ));
+    }
+    let mut memberships = Vec::new();
+    let mut cursor = OidCursor::default();
+    while let Some(after) = cursor.next() {
+        let rows = sqlx::query_as::<_, (i64, i64, i64, bool, bool, bool)>(
+            "SELECT m.oid::bigint, m.roleid::bigint, m.member::bigint, m.admin_option,
+                    m.inherit_option, m.set_option
+             FROM pg_catalog.pg_auth_members AS m
+             WHERE m.oid > $1::bigint::oid ORDER BY m.oid LIMIT $2",
         )
-        .collect();
-    let memberships = sqlx::query_as::<_, (i64, i64, bool, bool, bool)>(
-        "SELECT roleid::bigint, member::bigint, admin_option,
-                inherit_option, set_option
-         FROM pg_catalog.pg_auth_members LIMIT $1",
-    )
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_auth_members", rows))?
-    .into_iter()
-    .map(|(role, member, admin, inherit, set)| Membership {
-        role,
-        member,
-        admin,
-        inherit,
-        set,
-    })
-    .collect::<Vec<_>>();
+        .bind(after)
+        .bind(PORTION as i64)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))?;
+        cursor.read(rows.iter().map(|row| row.0));
+        memberships.extend(
+            rows.into_iter()
+                .map(|(_, role, member, admin, inherit, set)| Membership {
+                    role,
+                    member,
+                    admin,
+                    inherit,
+                    set,
+                }),
+        );
+    }
     let root = roles
         .iter()
         .find(|role| role.name == session_user)
@@ -133,6 +156,7 @@ pub(super) async fn load_roles(
 async fn load_schemas(
     transaction: &mut PgTransaction<'_>,
     names: &[String],
+    holders: &RightHolders,
 ) -> Result<Vec<SchemaObject>, VerificationError> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -140,14 +164,12 @@ async fn load_schemas(
     let objects = sqlx::query_as::<_, (i64, String, i64)>(
         "SELECT n.oid::bigint, n.nspname::text, n.nspowner::bigint
          FROM pg_catalog.pg_namespace AS n
-         WHERE n.nspname = ANY($1::text[]) LIMIT $2",
+         WHERE n.nspname = ANY($1::text[])",
     )
     .bind(names)
-    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_namespace", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let object_oids = objects.iter().map(|(oid, _, _)| *oid).collect::<Vec<_>>();
     let acl_rows = sqlx::query_as::<_, (i64, i64, String, bool)>(
         "SELECT n.oid::bigint, acl.grantee::bigint,
@@ -155,14 +177,14 @@ async fn load_schemas(
          FROM pg_catalog.pg_namespace AS n
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(n.nspacl, pg_catalog.acldefault('n'::\"char\", n.nspowner))) AS acl
-         WHERE n.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
+         WHERE n.oid = ANY($1::bigint[]::oid[])
+           AND acl.grantee = ANY($2::bigint[]::oid[])",
     )
     .bind(&object_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(holders.oids())
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_namespace grants", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Schema);
     Ok(objects
         .into_iter()
@@ -177,6 +199,7 @@ async fn load_schemas(
 async fn load_relations(
     transaction: &mut PgTransaction<'_>,
     names: &[(String, String)],
+    holders: &RightHolders,
 ) -> Result<Vec<RelationObject>, VerificationError> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -196,15 +219,13 @@ async fn load_relations(
          JOIN pg_catalog.pg_namespace AS n ON n.nspname = requested.schema_name
          JOIN pg_catalog.pg_class AS c
            ON c.relnamespace = n.oid AND c.relname = requested.object_name
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') LIMIT $3",
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
     )
     .bind(&schemas)
     .bind(&objects_names)
-    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_class", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let object_oids = objects
         .iter()
         .map(|(oid, _, _, _, _)| *oid)
@@ -220,14 +241,14 @@ async fn load_relations(
                      CASE WHEN c.relkind = 'S'::\"char\"
                           THEN 's'::\"char\" ELSE 'r'::\"char\" END,
                      c.relowner))) AS acl
-         WHERE c.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
+         WHERE c.oid = ANY($1::bigint[]::oid[])
+           AND acl.grantee = ANY($2::bigint[]::oid[])",
     )
     .bind(&object_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(holders.oids())
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_class grants", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Relation);
     Ok(objects
         .into_iter()
@@ -245,28 +266,55 @@ async fn load_relations(
 
 async fn load_columns(
     transaction: &mut PgTransaction<'_>,
-    relation_oids: &[i64],
-) -> Result<Vec<(i64, String, Vec<AclEntry>)>, VerificationError> {
+    relations: &mut [RelationObject],
+    selected: &SelectedColumns,
+    holders: &RightHolders,
+) -> Result<(), VerificationError> {
+    let mut relation_oids = Vec::new();
+    let mut named_oids = Vec::new();
+    let mut named_columns = Vec::new();
+    for relation in relations.iter().filter(|relation| relation.kind != "S") {
+        relation_oids.push(relation.oid);
+        let key = (relation.schema.clone(), relation.name.clone());
+        for column in selected.get(&key).into_iter().flatten() {
+            named_oids.push(relation.oid);
+            named_columns.push(column.as_str());
+        }
+    }
     if relation_oids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let rows = sqlx::query_as::<_, (i64, String, Option<i64>, Option<String>, Option<bool>)>(
         "SELECT a.attrelid::bigint, a.attname::text, acl.grantee::bigint,
                 acl.privilege_type::text, acl.is_grantable
          FROM pg_catalog.pg_attribute AS a
-         LEFT JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS acl ON true
+         LEFT JOIN LATERAL (
+             SELECT entry.grantee, entry.privilege_type, entry.is_grantable
+             FROM pg_catalog.aclexplode(a.attacl) AS entry
+             WHERE entry.grantee = ANY($2::bigint[]::oid[])) AS acl ON true
          WHERE a.attnum > 0 AND NOT a.attisdropped
-           AND a.attrelid = ANY($1::bigint[]::oid[]) LIMIT $2",
+           AND a.attrelid = ANY($1::bigint[]::oid[])
+           AND (acl.grantee IS NOT NULL OR $3
+                OR (a.attrelid, a.attname::text) IN (
+                    SELECT named.relation::oid, named.column_name
+                    FROM unnest($4::bigint[], $5::text[])
+                         AS named(relation, column_name)))",
     )
-    .bind(relation_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(&relation_oids)
+    .bind(holders.oids())
+    .bind(holders.need_every_column())
+    .bind(&named_oids)
+    .bind(&named_columns)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_attribute columns and grants", rows))?;
-    let mut grouped: HashMap<(i64, String), Vec<AclEntry>> = HashMap::new();
+    .map_err(|error| VerificationError::Native(error.into()))?;
+    let mut grouped: HashMap<i64, HashMap<String, Vec<AclEntry>>> = HashMap::new();
     for (relation, column, grantee, privilege, grant_option) in rows {
-        let acl = grouped.entry((relation, column)).or_default();
+        let acl = grouped
+            .entry(relation)
+            .or_default()
+            .entry(column)
+            .or_default();
         if let (Some(grantee), Some(privilege), Some(grant_option)) =
             (grantee, privilege, grant_option)
             && let Some(privilege) = map_privilege(AclKind::Column, &privilege)
@@ -278,10 +326,15 @@ async fn load_columns(
             });
         }
     }
-    Ok(grouped
-        .into_iter()
-        .map(|((relation, column), acl)| (relation, column, acl))
-        .collect())
+    for relation in relations {
+        relation.columns = grouped
+            .remove(&relation.oid)
+            .into_iter()
+            .flatten()
+            .map(|(name, acl)| ColumnObject { name, acl })
+            .collect();
+    }
+    Ok(())
 }
 
 async fn load_type_names(
@@ -294,9 +347,17 @@ async fn load_type_names(
         .collect::<Vec<_>>();
     argument_oids.sort_unstable();
     argument_oids.dedup();
-    if argument_oids.is_empty() {
-        return Ok(HashMap::new());
+    let mut names = HashMap::new();
+    for argument_oids in argument_oids.chunks(PORTION) {
+        names.extend(load_type_name_portion(transaction, argument_oids).await?);
     }
+    Ok(names)
+}
+
+async fn load_type_name_portion(
+    transaction: &mut PgTransaction<'_>,
+    argument_oids: &[i64],
+) -> Result<HashMap<i64, TypeName>, VerificationError> {
     let rows = sqlx::query_as::<_, (i64, String, String, Option<i64>)>(
         "WITH RECURSIVE selected(oid) AS (
              SELECT requested.oid::oid
@@ -319,14 +380,12 @@ async fn load_type_names(
          FROM selected
          JOIN pg_catalog.pg_type AS t ON t.oid = selected.oid
          JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
-         LEFT JOIN pg_catalog.pg_type AS element ON element.oid = t.typelem LIMIT $2",
+         LEFT JOIN pg_catalog.pg_type AS element ON element.oid = t.typelem",
     )
-    .bind(&argument_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(argument_oids)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_type names", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     Ok(rows
         .into_iter()
         .map(|(oid, schema, name, array_element)| {
@@ -342,54 +401,79 @@ async fn load_type_names(
         .collect())
 }
 
+type TypeIdentity = (i64, String, String, i64, i64, i64);
+
+#[derive(Clone, Copy)]
+enum TypeSelection<'a> {
+    Names(&'a [(String, String)]),
+    Rows(&'a [i64]),
+}
+
+// PostgreSQL ACL resolution follows IsTrueArrayType (element + handler),
+// then multirange -> range. Unlike routine identity/discovery alias
+// detection this deliberately includes oidvector and int2vector.
+macro_rules! type_identities {
+    ($from:literal) => {
+        concat!(
+            "SELECT t.oid::bigint, n.nspname::text, t.typname::text,
+                    effective.oid::bigint, effective.typowner::bigint, effective.typrelid::bigint
+             FROM ",
+            $from,
+            " LEFT JOIN pg_catalog.pg_type element
+               ON element.oid = t.typelem
+              AND t.typsubscript = 'pg_catalog.array_subscript_handler'::regproc
+             LEFT JOIN pg_catalog.pg_range range_type
+               ON range_type.rngmultitypid = COALESCE(element.oid, t.oid)
+             JOIN pg_catalog.pg_type effective
+               ON effective.oid = COALESCE(range_type.rngtypid, element.oid, t.oid)"
+        )
+    };
+}
+
+async fn load_type_identities(
+    transaction: &mut PgTransaction<'_>,
+    selection: TypeSelection<'_>,
+) -> Result<Vec<TypeIdentity>, VerificationError> {
+    let query = match selection {
+        TypeSelection::Names(names) => {
+            let (schemas, names): (Vec<_>, Vec<_>) = names
+                .iter()
+                .map(|(schema, name)| (schema.as_str(), name.as_str()))
+                .unzip();
+            sqlx::query_as::<_, TypeIdentity>(type_identities!(
+                "unnest($1::text[], $2::text[]) AS requested(schema_name, type_name)
+                 JOIN pg_catalog.pg_namespace AS n ON n.nspname = requested.schema_name
+                 JOIN pg_catalog.pg_type AS t
+                   ON t.typnamespace = n.oid AND t.typname = requested.type_name"
+            ))
+            .bind(schemas)
+            .bind(names)
+        }
+        TypeSelection::Rows(relations) => sqlx::query_as::<_, TypeIdentity>(type_identities!(
+            "pg_catalog.pg_class AS relation
+             JOIN pg_catalog.pg_type AS t ON t.oid = relation.reltype
+             JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+              AND relation.oid = ANY($1::bigint[]::oid[])"
+        ))
+        .bind(relations),
+    };
+    query
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))
+}
+
+// A row type selected by name and again by its relation is deduplicated via `seen`.
 async fn load_types(
     transaction: &mut PgTransaction<'_>,
-    names: &[(String, String)],
-    relation_oids: &[i64],
+    mut objects: Vec<TypeIdentity>,
+    seen: &mut HashSet<i64>,
+    holders: &RightHolders,
 ) -> Result<Vec<TypeObject>, VerificationError> {
-    if names.is_empty() && relation_oids.is_empty() {
+    objects.retain(|(oid, ..)| seen.insert(*oid));
+    if objects.is_empty() {
         return Ok(Vec::new());
     }
-    let schemas = names
-        .iter()
-        .map(|(schema, _)| schema.clone())
-        .collect::<Vec<_>>();
-    let type_names = names
-        .iter()
-        .map(|(_, name)| name.clone())
-        .collect::<Vec<_>>();
-    // PostgreSQL ACL resolution follows IsTrueArrayType (element + handler),
-    // then multirange -> range. Unlike routine identity/discovery alias
-    // detection this deliberately includes oidvector and int2vector.
-    let objects = sqlx::query_as::<_, (i64, String, String, i64, i64, i64)>(
-        "SELECT t.oid::bigint, n.nspname::text, t.typname::text,
-                effective.oid::bigint, effective.typowner::bigint, effective.typrelid::bigint
-         FROM pg_catalog.pg_type AS t
-         JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
-         LEFT JOIN pg_catalog.pg_type element
-           ON element.oid = t.typelem
-          AND t.typsubscript = 'pg_catalog.array_subscript_handler'::regproc
-         LEFT JOIN pg_catalog.pg_range range_type
-           ON range_type.rngmultitypid = COALESCE(element.oid, t.oid)
-         JOIN pg_catalog.pg_type effective
-           ON effective.oid = COALESCE(range_type.rngtypid, element.oid, t.oid)
-         WHERE EXISTS (
-                   SELECT 1
-                   FROM unnest($1::text[], $2::text[])
-                        AS requested(schema_name, type_name)
-                   WHERE requested.schema_name = n.nspname
-                     AND requested.type_name = t.typname
-               )
-            OR t.typrelid = ANY($3::bigint[]::oid[]) LIMIT $4",
-    )
-    .bind(&schemas)
-    .bind(&type_names)
-    .bind(relation_oids)
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_type", rows))?;
     let source_oids = objects
         .iter()
         .map(|(_, _, _, source, _, _)| *source)
@@ -402,14 +486,14 @@ async fn load_types(
          FROM pg_catalog.pg_type effective
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(effective.typacl, pg_catalog.acldefault('T'::\"char\", effective.typowner))) AS acl
-         WHERE effective.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
+         WHERE effective.oid = ANY($1::bigint[]::oid[])
+           AND acl.grantee = ANY($2::bigint[]::oid[])",
     )
     .bind(&source_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(holders.oids())
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_type grants", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let acls: HashMap<_, std::sync::Arc<[AclEntry]>> = group_acl_rows(acl_rows, AclKind::Type)
         .into_iter()
         .map(|(oid, acl)| (oid, acl.into()))
@@ -431,6 +515,7 @@ async fn load_types(
 async fn load_routines(
     transaction: &mut PgTransaction<'_>,
     names: &[(String, String)],
+    holders: &RightHolders,
 ) -> Result<Vec<RoutineObject>, VerificationError> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -447,23 +532,16 @@ async fn load_routines(
         "SELECT p.oid::bigint, n.nspname::text, p.proname::text,
                 p.proowner::bigint, p.prosecdef,
                 ARRAY(SELECT argument::bigint FROM unnest(p.proargtypes) AS argument)
-         FROM pg_catalog.pg_proc AS p
-         JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
-         WHERE EXISTS (
-                   SELECT 1
-                   FROM unnest($1::text[], $2::text[])
-                        AS requested(schema_name, routine_name)
-                   WHERE requested.schema_name = n.nspname
-                     AND requested.routine_name = p.proname
-               ) LIMIT $3",
+         FROM unnest($1::text[], $2::text[]) AS requested(schema_name, routine_name)
+         JOIN pg_catalog.pg_namespace AS n ON n.nspname = requested.schema_name
+         JOIN pg_catalog.pg_proc AS p
+           ON p.pronamespace = n.oid AND p.proname = requested.routine_name",
     )
     .bind(&schemas)
     .bind(&routine_names)
-    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_proc", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let object_oids = objects
         .iter()
         .map(|(oid, _, _, _, _, _)| *oid)
@@ -474,14 +552,14 @@ async fn load_routines(
          FROM pg_catalog.pg_proc AS p
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(p.proacl, pg_catalog.acldefault('f'::\"char\", p.proowner))) AS acl
-         WHERE p.oid = ANY($1::bigint[]::oid[]) LIMIT $2",
+         WHERE p.oid = ANY($1::bigint[]::oid[])
+           AND acl.grantee = ANY($2::bigint[]::oid[])",
     )
     .bind(&object_oids)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(holders.oids())
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_proc grants", rows))?;
+    .map_err(|error| VerificationError::Native(error.into()))?;
     let mut acls = group_acl_rows(acl_rows, AclKind::Routine);
     Ok(objects
         .into_iter()
@@ -500,7 +578,7 @@ async fn load_routines(
 
 async fn load_database(
     transaction: &mut PgTransaction<'_>,
-) -> Result<DatabaseObject, VerificationError> {
+) -> Result<(i64, DatabaseObject), VerificationError> {
     let (oid, name, owner) = sqlx::query_as::<_, (i64, String, i64)>(
         "SELECT d.oid::bigint, d.datname::text, d.datdba::bigint
          FROM pg_catalog.pg_database AS d
@@ -509,27 +587,38 @@ async fn load_database(
     .fetch_one(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))?;
+    Ok((
+        oid,
+        DatabaseObject {
+            name,
+            owner,
+            acl: Vec::new(),
+        },
+    ))
+}
+
+async fn load_database_acl(
+    transaction: &mut PgTransaction<'_>,
+    oid: i64,
+    holders: &RightHolders,
+) -> Result<Vec<AclEntry>, VerificationError> {
     let acl_rows = sqlx::query_as::<_, (i64, i64, String, bool)>(
         "SELECT d.oid::bigint, acl.grantee::bigint,
                 acl.privilege_type::text, acl.is_grantable
          FROM pg_catalog.pg_database AS d
          CROSS JOIN LATERAL pg_catalog.aclexplode(
              COALESCE(d.datacl, pg_catalog.acldefault('d'::\"char\", d.datdba))) AS acl
-         WHERE d.oid = $1::oid LIMIT $2",
+         WHERE d.oid = $1::bigint::oid
+           AND acl.grantee = ANY($2::bigint[]::oid[])",
     )
     .bind(oid)
-    .bind(CATALOG_ROW_SENTINEL)
+    .bind(holders.oids())
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_database grants", rows))?;
-    Ok(DatabaseObject {
-        name,
-        owner,
-        acl: group_acl_rows(acl_rows, AclKind::Database)
-            .remove(&oid)
-            .unwrap_or_default(),
-    })
+    .map_err(|error| VerificationError::Native(error.into()))?;
+    Ok(group_acl_rows(acl_rows, AclKind::Database)
+        .remove(&oid)
+        .unwrap_or_default())
 }
 
 #[derive(Clone, Copy)]

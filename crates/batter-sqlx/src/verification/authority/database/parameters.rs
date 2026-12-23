@@ -115,33 +115,104 @@ pub(super) fn settings_visible(
     false
 }
 
+type ParameterIdentityRow = (i64, Option<String>, bool, bool);
+
+fn classify_parameter_identity(
+    (oid, name, has_raw_acl, has_grant): ParameterIdentityRow,
+) -> Result<Option<(i64, String, bool)>, VerificationError> {
+    // PostgreSQL can retain an empty paracl `{}` row after revoking all grants;
+    // ignore empty rows before enforcing the 1024-byte name bound.
+    if !has_raw_acl {
+        return Ok(None);
+    }
+    let name = name.ok_or(VerificationError::CatalogCapacity)?;
+    Ok(Some((oid, name, has_grant)))
+}
+
+async fn load_parameter_acls(
+    transaction: &mut PgTransaction<'_>,
+    holders: &RightHolders,
+) -> Result<(HashMap<String, Vec<AclEntry>>, HashSet<String>), VerificationError> {
+    let mut grouped: HashMap<String, Vec<AclEntry>> = HashMap::new();
+    let mut any_grant: HashSet<String> = HashSet::new();
+    let mut cursor = OidCursor::default();
+    while let Some(after) = cursor.next() {
+        let rows = sqlx::query_as::<_, ParameterIdentityRow>(
+            "SELECT p.oid::bigint,
+                    CASE WHEN octet_length(p.parname) <= 1024
+                         THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text
+                    END,
+                    EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.paracl)) AS has_raw_acl,
+                    EXISTS (
+                        SELECT 1 FROM pg_catalog.aclexplode(p.paracl) AS entry
+                        WHERE entry.privilege_type IN ('SET', 'ALTER SYSTEM')
+                    ) AS has_grant
+             FROM pg_catalog.pg_parameter_acl AS p
+             WHERE p.oid > $1::bigint::oid
+             ORDER BY p.oid
+             LIMIT $2",
+        )
+        .bind(after)
+        .bind(PORTION as i64)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))?;
+        cursor.read(rows.iter().map(|row| row.0));
+        let mut portion_names = HashMap::new();
+        let mut portion_oids = Vec::new();
+        for row in rows {
+            let Some((oid, name, has_grant)) = classify_parameter_identity(row)? else {
+                continue;
+            };
+            if !has_grant {
+                continue;
+            }
+            if holders.has_active_superuser() {
+                any_grant.insert(name.clone());
+                grouped.entry(name.clone()).or_default();
+            }
+            portion_names.insert(oid, name);
+            portion_oids.push(oid);
+        }
+        if portion_oids.is_empty() {
+            continue;
+        }
+        let acl_rows = sqlx::query_as::<_, (i64, i64, String, bool)>(
+            "SELECT p.oid::bigint, acl.grantee::bigint,
+                    acl.privilege_type::text, acl.is_grantable
+             FROM pg_catalog.pg_parameter_acl AS p
+             CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl
+             WHERE p.oid = ANY($1::bigint[]::oid[])
+               AND acl.grantee = ANY($2::bigint[]::oid[])",
+        )
+        .bind(&portion_oids)
+        .bind(holders.oids())
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| VerificationError::Native(error.into()))?;
+        for (oid, grantee, privilege, grant_option) in acl_rows {
+            if let Some(name) = portion_names.get(&oid)
+                && let Some(privilege) = map_privilege(AclKind::Parameter, &privilege)
+            {
+                grouped.entry(name.clone()).or_default().push(AclEntry {
+                    grantee,
+                    privilege,
+                    grant_option,
+                });
+            }
+        }
+    }
+    Ok((grouped, any_grant))
+}
+
 pub(super) async fn load_parameters(
     transaction: &mut PgTransaction<'_>,
     requested: &[String],
+    holders: &RightHolders,
     settings_visible: SettingsVisibility,
 ) -> Result<ParameterCatalog, VerificationError> {
     let settings_visible = settings_visible == SettingsVisibility::Visible;
-    let rows = sqlx::query_as::<_, (Option<String>, i64, String, bool)>(
-        "SELECT CASE WHEN octet_length(p.parname) <= 1024 THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text END, acl.grantee::bigint,
-                acl.privilege_type::text, acl.is_grantable
-         FROM pg_catalog.pg_parameter_acl AS p
-         CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl LIMIT $1",
-    )
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into())).and_then(|rows| bounded_rows("pg_parameter_acl grants", rows))?;
-    let mut grouped: HashMap<String, Vec<AclEntry>> = HashMap::new();
-    for (name, grantee, privilege, grant_option) in rows {
-        let name = name.ok_or(VerificationError::CatalogCapacity)?;
-        if let Some(privilege) = map_privilege(AclKind::Parameter, &privilege) {
-            grouped.entry(name).or_default().push(AclEntry {
-                grantee,
-                privilege,
-                grant_option,
-            });
-        }
-    }
+    let (grouped, any_grant) = load_parameter_acls(transaction, holders).await?;
     let mut selected_names = requested.iter().cloned().collect::<HashSet<_>>();
     selected_names.extend(grouped.keys().cloned());
     if selected_names.is_empty() {
@@ -149,23 +220,22 @@ pub(super) async fn load_parameters(
     }
     let mut selected_names = selected_names.into_iter().collect::<Vec<_>>();
     selected_names.sort();
-    let settings = sqlx::query_as::<_, (String, String)>(
-        "SELECT translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text, context::text
-         FROM pg_catalog.pg_settings
-         WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[]) LIMIT $2",
-    )
-    .bind(&selected_names)
-    .bind(CATALOG_ROW_SENTINEL)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(|rows| bounded_rows("pg_settings", rows))?
-    .into_iter()
-    .collect::<HashMap<_, _>>();
+    let mut settings = HashMap::new();
+    for names in selected_names.chunks(PORTION) {
+        settings.extend(
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text, context::text
+                 FROM pg_catalog.pg_settings
+                 WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[])",
+            )
+            .bind(names)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| VerificationError::Native(error.into()))?,
+        );
+    }
     // NO_SHOW_ALL settings remain absent even with full settings visibility.
     // Probe only existence, never transfer values or infer parameter context.
-    // Filter to existing names in SQL so LIMIT bounds catalog rows rather
-    // than the number of absent parameter names declared by the policy.
     let mut presence = HashMap::new();
     if settings_visible {
         let absent = selected_names
@@ -174,19 +244,20 @@ pub(super) async fn load_parameters(
             .cloned()
             .collect::<Vec<_>>();
         if !absent.is_empty() {
-            let existing = sqlx::query_scalar::<_, String>(
-                "SELECT requested.name
-                 FROM pg_catalog.unnest($1::text[]) AS requested(name)
-                 WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL LIMIT $2",
-            )
-            .bind(&absent)
-            .bind(CATALOG_ROW_SENTINEL)
-            .fetch_all(&mut **transaction)
-            .await
-            .map_err(|error| VerificationError::Native(error.into()))
-            .and_then(|rows| bounded_rows("parameter presence", rows))?
-            .into_iter()
-            .collect::<HashSet<_>>();
+            let mut existing = HashSet::new();
+            for names in absent.chunks(PORTION) {
+                existing.extend(
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT requested.name
+                         FROM pg_catalog.unnest($1::text[]) AS requested(name)
+                         WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL",
+                    )
+                    .bind(names)
+                    .fetch_all(&mut **transaction)
+                    .await
+                    .map_err(|error| VerificationError::Native(error.into()))?,
+                );
+            }
             presence = absent
                 .into_iter()
                 .map(|name| {
@@ -198,6 +269,7 @@ pub(super) async fn load_parameters(
     }
     Ok(build_parameter_objects(
         grouped,
+        any_grant,
         settings,
         selected_names,
         presence,
@@ -206,12 +278,14 @@ pub(super) async fn load_parameters(
 
 fn build_parameter_objects(
     grouped: HashMap<String, Vec<AclEntry>>,
+    any_grant: HashSet<String>,
     settings: HashMap<String, String>,
     selected_names: Vec<String>,
     presence: HashMap<String, bool>,
 ) -> ParameterCatalog {
     build_parameter_objects_with_work(
         grouped,
+        any_grant,
         settings,
         selected_names,
         presence,
@@ -221,6 +295,7 @@ fn build_parameter_objects(
 
 fn build_parameter_objects_with_work(
     grouped: HashMap<String, Vec<AclEntry>>,
+    any_grant: HashSet<String>,
     settings: HashMap<String, String>,
     selected_names: Vec<String>,
     presence: HashMap<String, bool>,
@@ -230,6 +305,7 @@ fn build_parameter_objects_with_work(
     let mut catalog = ParameterCatalogBuilder::with_capacity(capacity, work);
     for (name, acl) in grouped {
         let context = settings.get(&name).cloned();
+        let has_any_grant = !acl.is_empty() || any_grant.contains(&name);
         catalog.insert_if_absent(ParameterObject {
             observable: context.is_some()
                 || presence.get(&name) == Some(&false)
@@ -239,6 +315,7 @@ fn build_parameter_objects_with_work(
             exists: presence.get(&name) != Some(&false),
             name,
             acl,
+            has_any_grant,
         });
     }
     for (name, context) in settings {
@@ -249,6 +326,7 @@ fn build_parameter_objects_with_work(
             exists: true,
             custom: false,
             acl: Vec::new(),
+            has_any_grant: false,
         });
     }
     for name in selected_names {
@@ -260,6 +338,7 @@ fn build_parameter_objects_with_work(
             name,
             context: None,
             acl: Vec::new(),
+            has_any_grant: false,
         });
     }
     catalog.finish()
@@ -276,6 +355,7 @@ mod tests {
         for visible in [false, true] {
             let objects = build_parameter_objects(
                 HashMap::new(),
+                HashSet::new(),
                 HashMap::new(),
                 vec![
                     "missing_parameter".to_owned(),
@@ -305,6 +385,7 @@ mod tests {
     fn builtin_presence_without_context_is_still_incomplete() {
         let objects = build_parameter_objects(
             HashMap::new(),
+            HashSet::new(),
             HashMap::new(),
             vec!["role".to_owned()],
             HashMap::from([("role".to_owned(), true)]),
@@ -324,6 +405,7 @@ mod tests {
         };
         let objects = build_parameter_objects(
             HashMap::from([("extension.setting".to_owned(), vec![acl])]),
+            HashSet::new(),
             HashMap::from([("extension.setting".to_owned(), "superuser".to_owned())]),
             vec!["extension.setting".to_owned()],
             HashMap::new(),
@@ -346,6 +428,7 @@ mod tests {
             exists: true,
             custom: false,
             acl: Vec::new(),
+            has_any_grant: false,
         };
         let mut conflicting = first.clone();
         conflicting.observable = false;
@@ -383,6 +466,7 @@ mod tests {
         let operations = Arc::new(AtomicUsize::new(0));
         let objects = build_parameter_objects_with_work(
             grouped,
+            HashSet::new(),
             settings,
             selected_names,
             HashMap::from([
@@ -416,6 +500,36 @@ mod tests {
             .find(|object| object.name == "parameter_9999")
             .unwrap();
         assert!(!missing.exists && missing.observable && !missing.custom);
+    }
+
+    #[test]
+    fn empty_parameter_acl_skips_oversized_name_check_while_active_acl_refuses() {
+        assert_eq!(
+            classify_parameter_identity((1, None, false, false)).unwrap(),
+            None
+        );
+        assert!(matches!(
+            classify_parameter_identity((1, None, true, true)),
+            Err(VerificationError::CatalogCapacity)
+        ));
+        assert_eq!(
+            classify_parameter_identity((2, Some("app.flag".to_owned()), true, true)).unwrap(),
+            Some((2, "app.flag".to_owned(), true))
+        );
+    }
+
+    #[test]
+    fn superuser_grant_flag_preserves_undeclared_parameter_evaluation_without_other_role_acls() {
+        let objects = build_parameter_objects(
+            HashMap::from([("app.other_role_only".to_owned(), Vec::new())]),
+            HashSet::from(["app.other_role_only".to_owned()]),
+            HashMap::new(),
+            vec!["app.other_role_only".to_owned()],
+            HashMap::new(),
+        );
+        let object = objects.iter().next().unwrap();
+        assert!(object.acl.is_empty());
+        assert!(object.has_any_grant);
     }
 }
 

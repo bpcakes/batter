@@ -83,57 +83,74 @@ async fn verification_checks_mixed_case_builtin_parameter_names() -> Result {
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
-    AuthorityFixture::create().await?.run(|fixture| Box::pin(async move {
-        let names = fixture.names.clone();
-        let pool = fixture.login(&names.login_a).await?;
-        let baseline: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
-            .fetch_one(&mut fixture.admin).await?;
-        let room = 100_000 - baseline;
-        require!(room >= 6, "catalog capacity fixture has insufficient isolated headroom")?;
-        let grantee_list = format!("{}, {}", quote(&names.login_b), quote(&names.login_noinherit));
-        let parameter_count = usize::try_from(room / 6)?;
-        for start in (0..parameter_count).step_by(1_000) {
-            let end = (start + 1_000).min(parameter_count);
-            let parameters = (start..end)
-                .map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
-                .collect::<Vec<_>>()
-                .join(", ");
-            exec(
-                &mut fixture.admin,
-                format!("GRANT SET, ALTER SYSTEM ON PARAMETER {parameters} TO {grantee_list}"),
-            )
-            .await?;
-        }
-        let first = format!("{}_capacity_0", names.hidden_parameter);
-        let remainder_grants = [
-            ("SET", &names.owner),
-            ("ALTER SYSTEM", &names.owner),
-            ("SET", &names.login_a),
-            ("ALTER SYSTEM", &names.login_a),
-            ("SET", &names.unrelated_creator),
-        ];
-        for (privilege, role) in remainder_grants.into_iter().take((room % 6) as usize) {
-            exec(
-                &mut fixture.admin,
-                format!("GRANT {privilege} ON PARAMETER {first} TO {}", quote(role)),
-            )
-            .await?;
-        }
-        let exact: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
-            .fetch_one(&mut fixture.admin).await?;
-        require!(exact == 100_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
-        let _report = super::verify_policy(&pool, &policy(&names)?).await?;
-        exec(&mut fixture.admin, format!("GRANT ALTER SYSTEM ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
-        let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
-        let result = verify(&pool, &context, &policy(&names)?).await;
-        require!(matches!(result, Err(OperationError::Failed(VerificationError::CatalogRows {
-            catalog: "pg_parameter_acl grants", limit: 100_000,
-        }))),
-            "oversized parameter ACL catalog produced a partial report instead of rejecting capacity")?;
-        require!(pool.size() == 0, "failed capacity inspection returned its client to the pool")?;
-        Ok(())
-    })).await
+async fn verification_reads_every_parameter_right_across_portions() -> Result {
+    AuthorityFixture::create()
+        .await?
+        .run(|fixture| {
+            Box::pin(async move {
+                // One more than two portions of 2,000 parameters.
+                const PARAMETERS: usize = 4_001;
+                let names = fixture.names.clone();
+                let pool = fixture.login(&names.login_a).await?;
+                let prefix = format!("{}_portion_", names.hidden_parameter);
+                let parameters = (0..PARAMETERS)
+                    .map(|index| format!("{prefix}{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "GRANT SET ON PARAMETER {parameters} TO {}",
+                        quote(&names.login_a)
+                    ),
+                )
+                .await?;
+                let other_only = format!("{prefix}other_login_only");
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "GRANT SET ON PARAMETER {other_only} TO {}",
+                        quote(&names.login_b)
+                    ),
+                )
+                .await?;
+                let report = super::verify_policy(&pool, &policy(&names)?).await?;
+                let reported = report
+                    .findings()
+                    .iter()
+                    .filter(|finding| finding.kind == FindingKind::ProtectedParameter)
+                    .filter(|finding| {
+                        finding
+                            .object
+                            .as_deref()
+                            .is_some_and(|object| object.starts_with(&prefix))
+                    })
+                    .collect::<Vec<_>>();
+                require!(
+                    reported.len() == PARAMETERS,
+                    "a parameter right was lost or duplicated across portions"
+                )?;
+                let mut distinct = std::collections::HashSet::with_capacity(PARAMETERS);
+                for finding in reported {
+                    require!(
+                        finding.subject.as_deref() == Some(names.login_a.as_str())
+                            && finding.privilege == Some(ObjectPrivilege::Set),
+                        "parameter finding had unexpected subject or privilege"
+                    )?;
+                    let object = finding.object.as_deref().unwrap_or_default();
+                    require!(
+                        object != other_only,
+                        "unrelated login parameter grant leaked into login_a findings"
+                    )?;
+                    require!(
+                        distinct.insert(object),
+                        "duplicate parameter finding across portions"
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
 }
 
 #[tokio::test]
@@ -171,6 +188,54 @@ async fn verification_rejects_oversized_parameter_name() -> Result {
                         Err(OperationError::Failed(VerificationError::CatalogCapacity))
                     ),
                     "oversized variable-length catalog value was retained or silently omitted",
+                )?;
+                let bootstrap_role: String = sqlx::query_scalar(
+                    "SELECT rolname::text FROM pg_catalog.pg_roles WHERE oid = 10",
+                )
+                .fetch_one(&mut fixture.admin)
+                .await?;
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "REVOKE ALL ON PARAMETER {parameter} FROM {}",
+                        quote(&bootstrap_role),
+                    ),
+                )
+                .await?;
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "REVOKE SET ON PARAMETER {parameter} FROM {}",
+                        quote(&names.login_a),
+                    ),
+                )
+                .await?;
+                let empty_row_retained: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_catalog.pg_parameter_acl
+                         WHERE parname = $1
+                           AND paracl IS NOT NULL
+                           AND pg_catalog.cardinality(paracl) = 0)",
+                )
+                .bind(parameter.to_ascii_lowercase())
+                .fetch_one(&mut fixture.admin)
+                .await?;
+                let after_revoke = verify(&pool, &context, &policy(&names)?).await;
+                exec(
+                    &mut fixture.admin,
+                    format!(
+                        "GRANT SET, ALTER SYSTEM ON PARAMETER {parameter} TO {}",
+                        quote(&bootstrap_role),
+                    ),
+                )
+                .await?;
+                require!(
+                    empty_row_retained,
+                    "empty paracl control did not leave an empty pg_parameter_acl row"
+                )?;
+                require!(
+                    after_revoke.is_ok(),
+                    "empty pg_parameter_acl row with oversized name aborted verification"
                 )?;
                 Ok(())
             })

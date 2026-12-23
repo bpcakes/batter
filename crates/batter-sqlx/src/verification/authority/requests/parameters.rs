@@ -55,7 +55,7 @@ pub(in super::super) async fn inspect_parameters(
             ));
         }
         let configured = declared.get(parameter.name.as_str()).copied();
-        if configured.is_none() && parameter.acl.is_empty() {
+        if configured.is_none() && parameter.acl.is_empty() && !parameter.has_any_grant {
             continue;
         }
         inspect_parameter(

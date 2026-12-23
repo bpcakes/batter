@@ -1,3 +1,4 @@
+use super::CapacityUse;
 use super::policy::{ObjectPrivilege, PolicyError};
 use crate::SqlxFailure;
 use std::fmt;
@@ -264,6 +265,7 @@ pub struct VerificationReport {
     pub(crate) unsupported: Vec<UnsupportedSurface>,
     pub(crate) session_user: String,
     pub(crate) current_user: String,
+    pub(crate) capacity: Vec<CapacityUse>,
 }
 
 impl VerificationReport {
@@ -354,6 +356,7 @@ impl VerificationReport {
             unsupported,
             session_user,
             current_user,
+            capacity: Vec::new(),
         }
     }
 
@@ -371,6 +374,7 @@ impl VerificationReport {
             unsupported,
             session_user,
             current_user,
+            capacity: Vec::new(),
         }
     }
 
@@ -392,6 +396,13 @@ impl VerificationReport {
     /// Return the catalog and ACL surfaces evaluated, in [`SupportedSurface`] declaration order.
     pub fn supported(&self) -> &[SupportedSurface] {
         &self.supported
+    }
+
+    /// Return fixed verification limits used by half or more (compiled authority inputs,
+    /// routine-signature bytes, migration history, definer settings, reachable ownership, and
+    /// managed limits); authority catalog object counts have no fixed row cap.
+    pub fn capacity(&self) -> &[CapacityUse] {
+        &self.capacity
     }
 
     /// Return the initially authenticated PostgreSQL role recovered via transaction-local auth.
@@ -444,7 +455,8 @@ pub enum VerificationError {
     },
     /// Managed objects, `SECURITY DEFINER` settings size, a parameter name, or migration cursor naming exceeded its bound.
     CatalogCapacity,
-    /// Evaluation exceeded 1M visits, 100k findings, or 16 MiB payload; checkout is retired.
+    /// Evaluation exceeded 100k findings, their 16 MiB payload, or 256 MiB of discovered
+    /// routine signatures; checkout is retired.
     EvaluationCapacity,
     /// Checkout retained a SQLx-managed transaction.
     ConnectionState,

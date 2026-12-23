@@ -525,7 +525,7 @@ fn every_declared_target_kind_rejects_an_invalid_allowed_only_privilege() {
 
 #[test]
 fn grouped_expansion_and_retained_input_have_hard_capacity_bounds() {
-    let relations = (0..10_001)
+    let relations = (0..100_001)
         .map(|index| QualifiedName::new("service", format!("r{index}")).unwrap())
         .collect::<Vec<_>>();
     let group = RelationGrantGroup::new(
@@ -539,20 +539,20 @@ fn grouped_expansion_and_retained_input_have_hard_capacity_bounds() {
     assert_eq!(
         manifest.compile(),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_002,
+            limit: 200_000,
+            count: 200_002,
         }))
     );
 
     assert_eq!(
         RelationGrantGroup::new(
-            (0..=20_000).map(|index| QualifiedName::new("service", format!("r{index}")).unwrap()),
+            (0..=200_000).map(|index| QualifiedName::new("service", format!("r{index}")).unwrap()),
             [],
             DeclarationPurpose::AllowedOnly,
         ),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         }))
     );
 }
@@ -584,17 +584,17 @@ fn manifest_input_preflight_accepts_its_limit_and_reports_one_more() {
     };
 
     // The manifest itself and each group count one input besides their entries.
-    let mut at_limit = manifest_with(19_996);
+    let mut at_limit = manifest_with(199_996);
     assert_eq!(at_limit.add_relations(one_relation()), Ok(()));
-    let mut over_limit = manifest_with(19_997);
+    let mut over_limit = manifest_with(199_997);
     assert_eq!(
         over_limit.add_relations(one_relation()),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_001,
+            limit: 200_000,
+            count: 200_001,
         }))
     );
-    assert_eq!(over_limit, manifest_with(19_997));
+    assert_eq!(over_limit, manifest_with(199_997));
 }
 
 #[test]
@@ -617,12 +617,15 @@ fn generated_policy_entries_have_an_exact_capacity_preflight() {
         manifest.compile()
     };
 
-    assert_eq!(compile_relations(4_000).unwrap().grant_plan().len(), 4_000);
     assert_eq!(
-        compile_relations(4_001),
+        compile_relations(40_000).unwrap().grant_plan().len(),
+        40_000
+    );
+    assert_eq!(
+        compile_relations(40_001),
         Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-            limit: 20_000,
-            count: 20_005,
+            limit: 200_000,
+            count: 200_005,
         }))
     );
 }
@@ -656,7 +659,7 @@ fn generated_policy_preflight_counts_routine_arguments_exactly() {
             2,
             DeclarationPurpose::RequiredAndProvisioned,
             PublicDelivery::Deny,
-            2_000,
+            20_000,
         ),
         (
             3,
@@ -665,22 +668,22 @@ fn generated_policy_preflight_counts_routine_arguments_exactly() {
             0,
         ),
     ] {
-        let compiled = compile_routines(2_000, args, purpose, delivery).unwrap();
+        let compiled = compile_routines(20_000, args, purpose, delivery).unwrap();
         assert_eq!(compiled.grant_plan().len(), expected_grants);
         let mut overflow = compiled.authority_policy().to_builder();
         overflow.roles.allowed_admin_roles.push(identifier("extra"));
         assert_eq!(
             overflow.build(),
             Err(PolicyError::AuthorityInputs {
-                limit: 20_000,
-                count: 20_001,
+                limit: 200_000,
+                count: 200_001,
             }),
         );
         assert_eq!(
-            compile_routines(2_001, args, purpose, delivery),
+            compile_routines(20_001, args, purpose, delivery),
             Err(ManifestError::Policy(PolicyError::AuthorityInputs {
-                limit: 20_000,
-                count: 20_010,
+                limit: 200_000,
+                count: 200_010,
             })),
         );
     }

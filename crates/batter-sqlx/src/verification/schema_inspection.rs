@@ -1,5 +1,5 @@
 use super::{
-    InspectionFragment, PgTransaction, VerificationError,
+    CapacityUse, InspectionFragment, PgTransaction, VerificationError,
     catalog_rows::{CATALOG_ROW_SENTINEL, MAX_CATALOG_ROWS, bounded_rows},
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
     request::SchemaInspectionPolicy,
@@ -10,6 +10,7 @@ const MAX_CONFIGURATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONFIGURATION_ENTRY_BYTES: usize = 1_024;
 
 type ConfigurationRow = (
+    i64,
     i64,
     bool,
     bool,
@@ -35,11 +36,12 @@ const CONFIGURATION_ROWS_SQL: &str = "WITH bounded AS (
      ),
      totals AS (
          SELECT count(*)::bigint AS total_rows,
+                COALESCE(sum(entry_bytes), 0)::bigint AS total_bytes,
                 COALESCE(sum(COALESCE(entry_bytes, 0)), 0) > $3::bigint AS bytes_exceeded,
                 COALESCE(bool_or(entry_bytes > $4::bigint), false) AS entry_exceeded
          FROM bounded
      )
-     SELECT t.total_rows, t.bytes_exceeded, t.entry_exceeded,
+     SELECT t.total_rows, t.total_bytes, t.bytes_exceeded, t.entry_exceeded,
             b.oid::bigint, n.nspname::text, p.proname::text,
             CASE
                 WHEN b.position IS NOT NULL THEN
@@ -102,7 +104,7 @@ pub(super) async fn inspect(
         .await
         .map_err(|error| VerificationError::Native(error.into()))
         .and_then(|rows| bounded_rows("pg_proc SECURITY DEFINER settings", rows))?;
-    let Some(&(total_rows, bytes_exceeded, entry_exceeded, ..)) = rows.first() else {
+    let Some(&(total_rows, total_bytes, bytes_exceeded, entry_exceeded, ..)) = rows.first() else {
         return Err(VerificationError::CatalogCapacity);
     };
     check_configuration_totals(ConfigurationTotals {
@@ -112,14 +114,14 @@ pub(super) async fn inspect(
     })?;
     if !configuration_is_within_bounds(
         rows.iter()
-            .map(|row| row.6.as_deref().map(|setting| setting.len() as i64)),
+            .map(|row| row.7.as_deref().map(|setting| setting.len() as i64)),
     ) {
         return Err(VerificationError::CatalogCapacity);
     }
 
     let mut row_count = 0usize;
     let mut routines = HashMap::<i64, RoutineSettings>::new();
-    for (_, _, _, oid, schema, name, setting) in rows {
+    for (_, _, _, _, oid, schema, name, setting) in rows {
         let Some(oid) = oid else {
             continue;
         };
@@ -144,11 +146,26 @@ pub(super) async fn inspect(
         supported: vec![SupportedSurface::SecurityDefinerConfiguration],
         unsupported: vec![UnsupportedSurface::SecurityDefinerBody],
         evaluated_items: observed_schemas.len().saturating_add(row_count),
+        capacity: configuration_capacity(row_count, usize::try_from(total_bytes).unwrap_or(0)),
         ..InspectionFragment::default()
     };
     inspect_schema_presence(policy, observed_schemas, &mut fragment.findings);
     evaluate(policy, routines.into_values(), &mut fragment.findings);
     Ok(fragment)
+}
+
+fn configuration_capacity(rows: usize, bytes: usize) -> Vec<CapacityUse> {
+    [
+        CapacityUse::at_half("SECURITY DEFINER settings", rows, MAX_CATALOG_ROWS),
+        CapacityUse::at_half(
+            "bytes of SECURITY DEFINER settings",
+            bytes,
+            MAX_CONFIGURATION_BYTES,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn check_configuration_totals(totals: ConfigurationTotals) -> Result<(), VerificationError> {
@@ -294,6 +311,16 @@ mod tests {
             Some(1_024),
             8_193
         )));
+    }
+
+    #[test]
+    fn half_used_settings_limits_are_reported() {
+        assert_eq!(configuration_capacity(49_999, 4_194_303), []);
+        let reported = configuration_capacity(50_000, 4_194_304);
+        assert_eq!(
+            reported.iter().map(|used| used.used).collect::<Vec<_>>(),
+            [50_000, 4_194_304]
+        );
     }
 
     #[test]

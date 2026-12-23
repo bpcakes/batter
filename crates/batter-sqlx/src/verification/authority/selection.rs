@@ -1,5 +1,9 @@
 use super::super::policy::{AuthorityPolicy, PublicObject};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+// Columns named in policy by relation; unnamed columns are loaded only when
+// carrying a relevant grant or under an active superuser.
+pub(super) type SelectedColumns = HashMap<(String, String), HashSet<String>>;
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct CatalogSelection {
@@ -8,6 +12,7 @@ pub(super) struct CatalogSelection {
     pub(super) routines: Vec<(String, String)>,
     pub(super) types: Vec<(String, String)>,
     pub(super) parameters: Vec<String>,
+    pub(super) columns: SelectedColumns,
 }
 
 impl CatalogSelection {
@@ -99,6 +104,7 @@ impl CatalogSelection {
             routines: routines.into_iter().collect(),
             types: types.into_iter().collect(),
             parameters: parameters.into_iter().collect(),
+            columns: selected_columns(policy),
         };
         selection.schemas.sort();
         selection.relations.sort();
@@ -107,6 +113,38 @@ impl CatalogSelection {
         selection.parameters.sort();
         selection
     }
+}
+
+fn selected_columns(policy: &AuthorityPolicy) -> SelectedColumns {
+    let declared = policy.relations.iter().flat_map(|relation| {
+        relation
+            .columns
+            .iter()
+            .map(|entry| (&relation.relation, &entry.column))
+    });
+    let objects = policy
+        .public_grants
+        .iter()
+        .map(|grant| &grant.object)
+        .chain(policy.public_overrides.iter().map(|entry| &entry.object))
+        .chain(
+            policy
+                .required_privileges
+                .iter()
+                .map(|required| &required.object),
+        )
+        .filter_map(|object| match object {
+            PublicObject::Column(relation, column) => Some((relation, column)),
+            _ => None,
+        });
+    let mut columns = SelectedColumns::new();
+    for (relation, column) in declared.chain(objects) {
+        columns
+            .entry((relation.schema().to_owned(), relation.name().to_owned()))
+            .or_default()
+            .insert(column.as_str().to_owned());
+    }
+    columns
 }
 
 #[cfg(test)]
@@ -156,6 +194,17 @@ mod tests {
                 ("selected".to_owned(), "records".to_owned()),
                 ("selected".to_owned(), "visible".to_owned()),
             ]
+        );
+        assert_eq!(
+            selected.columns,
+            ["records", "visible"]
+                .map(|name| {
+                    (
+                        ("selected".to_owned(), name.to_owned()),
+                        HashSet::from(["value".to_owned()]),
+                    )
+                })
+                .into()
         );
         assert_eq!(selected.parameters, vec!["work_mem"]);
         assert!(selected.schemas.is_empty());

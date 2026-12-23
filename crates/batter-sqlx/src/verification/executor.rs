@@ -249,6 +249,14 @@ async fn inspect_plan(
             &[],
         )
     };
+    let mut capacity = std::mem::take(&mut report.capacity);
+    if let Some(policy) = authority_policy {
+        capacity.extend(CapacityUse::at_half(
+            "authority policy inputs",
+            policy.authority_inputs(),
+            MAX_AUTHORITY_INPUTS,
+        ));
+    }
     let mut fragments = Vec::new();
     if let Some((manifest, lock)) = sqlx_ledger {
         fragments.push(sqlx_migration::inspect(transaction, manifest, lock).await?);
@@ -267,16 +275,71 @@ async fn inspect_plan(
         report.findings.append(&mut fragment.findings);
         report.supported.append(&mut fragment.supported);
         report.unsupported.append(&mut fragment.unsupported);
+        capacity.append(&mut fragment.capacity);
         evaluation
             .checkpoint_many(evaluated_items, &report.findings)
             .await?;
     }
-    Ok(VerificationReport::new(
+    let mut report = VerificationReport::new(
         report.findings,
         report.supported,
         report.unsupported,
         report.session_user,
         report.current_user,
         required,
-    ))
+    );
+    capacity.extend(evaluation.expansion_capacity());
+    report.capacity = capacity;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_capacity_retains_assembled_entries_across_sources() {
+        let policy = AuthorityPolicyBuilder {
+            parameters: (0..100_000)
+                .map(|ordinal| ParameterPolicy {
+                    parameter: ParameterName::new(format!("p_{ordinal}")).unwrap(),
+                    privileges: Vec::new(),
+                })
+                .collect(),
+            ..AuthorityPolicyBuilder::default()
+        }
+        .build()
+        .unwrap();
+        let mut capacity = Vec::new();
+        capacity.extend(CapacityUse::at_half(
+            "authority policy inputs",
+            policy.authority_inputs(),
+            MAX_AUTHORITY_INPUTS,
+        ));
+        capacity.extend(CapacityUse::migration_history(5_000));
+        let mut report = VerificationReport::new(
+            Vec::new(),
+            vec![SupportedSurface::MigrationLedger],
+            Vec::new(),
+            "session".to_owned(),
+            "current".to_owned(),
+            &[],
+        );
+        report.capacity = capacity;
+        assert_eq!(
+            report.capacity(),
+            [
+                CapacityUse {
+                    resource: "authority policy inputs",
+                    used: 100_000,
+                    limit: MAX_AUTHORITY_INPUTS,
+                },
+                CapacityUse {
+                    resource: "migration history rows",
+                    used: 5_000,
+                    limit: policy::MAX_MIGRATION_LEDGER_ROWS,
+                },
+            ]
+        );
+    }
 }

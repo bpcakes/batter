@@ -1,8 +1,31 @@
 use super::VerificationError;
 
-// Most rows one catalog query of a verification may return. Rights count one
-// row per grantee, privilege and object, so the logins of an application
-// multiply its columns here.
+// Objects read by one catalog query. A verification repeats the query until it
+// has read them all, in its one snapshot, so this bounds a result, not a database.
+pub(super) const PORTION: usize = 2_000;
+
+// PostgreSQL never assigns OID 0, so the first portion starts strictly after it.
+#[derive(Debug, Default)]
+pub(super) struct OidCursor {
+    after: i64,
+    finished: bool,
+}
+
+impl OidCursor {
+    pub(super) fn next(&self) -> Option<i64> {
+        (!self.finished).then_some(self.after)
+    }
+
+    pub(super) fn read(&mut self, oids: impl Iterator<Item = i64>) {
+        match oids.max() {
+            Some(last) => self.after = last,
+            None => self.finished = true,
+        }
+    }
+}
+
+// Most rows a query may return whose object has no portions: a ledger's
+// columns, the settings of SECURITY DEFINER routines and reachable ownership.
 pub(super) const MAX_CATALOG_ROWS: usize = 100_000;
 
 // Each query's `LIMIT`: one row over the bound shows that it was passed.
@@ -29,6 +52,18 @@ mod tests {
     use crate::SqlxFailure;
     use batter_core::RedactedDiagnostic;
     use std::error::Error;
+
+    #[test]
+    fn an_oid_cursor_continues_after_the_last_oid_until_a_portion_is_empty() {
+        let mut cursor = OidCursor::default();
+        assert_eq!(cursor.next(), Some(0));
+        cursor.read([7, 9].into_iter());
+        assert_eq!(cursor.next(), Some(9));
+        cursor.read([12].into_iter());
+        assert_eq!(cursor.next(), Some(12));
+        cursor.read([].into_iter());
+        assert_eq!(cursor.next(), None);
+    }
 
     #[test]
     fn overflow_sentinel_never_becomes_a_partial_catalog_and_names_it() {

@@ -1,13 +1,15 @@
 use super::super::policy::{AuthorityPolicy, ObjectPrivilege, PublicObject, RequiredPrivilege};
 use super::super::report::{Finding, FindingKind, VerificationError};
 use super::evaluation::Evaluation;
-use super::privileges::{public_object_name, routine_signature_matches};
-use super::{AclEntry, CatalogSnapshot, ParameterIndex};
+use super::index::CatalogIndex;
+use super::privileges::public_object_name;
+use super::{AclEntry, CatalogSnapshot, Membership, ParameterIndex, RoleInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) async fn inspect(
     evaluation: &mut Evaluation,
     snapshot: &CatalogSnapshot,
+    index: &CatalogIndex<'_>,
     parameters: &ParameterIndex<'_>,
     policy: &AuthorityPolicy,
     findings: &mut Vec<Finding>,
@@ -17,7 +19,12 @@ pub(super) async fn inspect(
         .iter()
         .find(|role| role.name == snapshot.current_user)
         .ok_or(VerificationError::MissingSessionUser)?;
-    let inherited = inherited_roles(snapshot, current.oid);
+    let inherited = inherited_roles(
+        &snapshot.roles,
+        &snapshot.memberships,
+        snapshot.database.owner,
+        current.oid,
+    );
     for required in &policy.required_privileges {
         evaluation.checkpoint(findings).await?;
         if matches!(&required.object, PublicObject::Parameter(name) if parameters.get(name.as_str()).is_some_and(|parameter| !parameter.observable || parameter.custom))
@@ -26,6 +33,7 @@ pub(super) async fn inspect(
         }
         if !has_privilege(
             snapshot,
+            index,
             parameters,
             &inherited,
             if current.superuser {
@@ -46,9 +54,14 @@ pub(super) async fn inspect(
     Ok(())
 }
 
-fn inherited_roles(snapshot: &CatalogSnapshot, current: i64) -> HashSet<i64> {
+pub(super) fn inherited_roles(
+    roles: &[RoleInfo],
+    memberships: &[Membership],
+    database_owner: i64,
+    current: i64,
+) -> HashSet<i64> {
     let mut by_member: HashMap<i64, Vec<i64>> = HashMap::new();
-    for membership in &snapshot.memberships {
+    for membership in memberships {
         if membership.inherit {
             by_member
                 .entry(membership.member)
@@ -63,11 +76,8 @@ fn inherited_roles(snapshot: &CatalogSnapshot, current: i64) -> HashSet<i64> {
             continue;
         }
         queue.extend(by_member.get(&member).into_iter().flatten().copied());
-        if member == snapshot.database.owner
-            && let Some(role) = snapshot
-                .roles
-                .iter()
-                .find(|role| role.name == "pg_database_owner")
+        if member == database_owner
+            && let Some(role) = roles.iter().find(|role| role.name == "pg_database_owner")
         {
             queue.push_back(role.oid);
         }
@@ -83,6 +93,7 @@ fn acl_grants(acl: &[AclEntry], inherited: &HashSet<i64>, privilege: ObjectPrivi
 
 fn has_privilege(
     snapshot: &CatalogSnapshot,
+    index: &CatalogIndex<'_>,
     parameters: &ParameterIndex<'_>,
     inherited: &HashSet<i64>,
     superuser: RolePower,
@@ -106,37 +117,29 @@ fn has_privilege(
         _ => false,
     };
     match &required.object {
-        PublicObject::Relation(name) => snapshot.relations.iter().any(|object| {
-            object.kind != "S"
-                && name.matches(&object.schema, &object.name)
-                && (granted(&object.acl) || data_access)
+        PublicObject::Relation(name) => index
+            .relation(name)
+            .is_some_and(|object| granted(&object.acl) || data_access),
+        PublicObject::Column(name, column) => index.relation(name).is_some_and(|object| {
+            object.columns.iter().any(|entry| {
+                entry.name == column.as_str()
+                    && (granted(&entry.acl) || granted(&object.acl) || data_access)
+            })
         }),
-        PublicObject::Column(name, column) => snapshot.relations.iter().any(|object| {
-            object.kind != "S"
-                && name.matches(&object.schema, &object.name)
-                && object.columns.iter().any(|entry| {
-                    entry.name == column.as_str()
-                        && (granted(&entry.acl) || granted(&object.acl) || data_access)
-                })
+        PublicObject::Sequence(name) => index
+            .sequence(name)
+            .is_some_and(|object| granted(&object.acl) || data_access),
+        PublicObject::Schema(name) => index.schema(name).is_some_and(|object| {
+            granted(&object.acl)
+                || (privilege == ObjectPrivilege::Usage
+                    && (predefined("pg_read_all_data") || predefined("pg_write_all_data")))
         }),
-        PublicObject::Sequence(name) => snapshot.relations.iter().any(|object| {
-            object.kind == "S"
-                && name.matches(&object.schema, &object.name)
-                && (granted(&object.acl) || data_access)
-        }),
-        PublicObject::Schema(name) => snapshot.schemas.iter().any(|object| {
-            object.name == name.as_str()
-                && (granted(&object.acl)
-                    || (privilege == ObjectPrivilege::Usage
-                        && (predefined("pg_read_all_data") || predefined("pg_write_all_data"))))
-        }),
-        PublicObject::Routine(name) => snapshot.routines.iter().any(|object| {
-            routine_signature_matches(name, object, &snapshot.type_names) && granted(&object.acl)
-        }),
-        PublicObject::Type(name) => snapshot
-            .types
-            .iter()
-            .any(|object| name.matches(&object.schema, &object.name) && granted(&object.acl)),
+        PublicObject::Routine(name) => index
+            .routine(name)
+            .is_some_and(|object| granted(&object.acl)),
+        PublicObject::Type(name) => index
+            .type_object(name)
+            .is_some_and(|object| granted(&object.acl)),
         PublicObject::Database => granted(&snapshot.database.acl),
         PublicObject::Parameter(name) => parameters.get(name.as_str()).is_some_and(|object| {
             object.exists && {
