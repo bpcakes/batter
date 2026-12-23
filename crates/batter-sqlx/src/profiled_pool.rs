@@ -116,9 +116,15 @@ impl PgProfiledPool {
         .await
     }
 
-    /// Run one SQL scope as a whole atomic workflow under `context`, with the guarantees of
-    /// [`Self::run_atomic_in`]. One message verifies an idle session, begins the transaction and
-    /// opens the scope, which saves two round trips.
+    /// Run one SQL scope as a whole atomic workflow under `context`, matching [`Self::run_atomic_in`]
+    /// once the callback starts. Combines idle check, `BEGIN`, and scope opening into one message on
+    /// `min_connections == 0` pools (saving two round trips; `min_connections > 0` saves one via `acquire()`).
+    ///
+    /// # Errors
+    ///
+    /// Pre-callback opening failures return [`PgAtomicError::Begin`]; replaceable idle failures log
+    /// under `batter_sqlx::pool` and retry once within `acquire_timeout` (losing queue position and
+    /// omitting SQLx's `before_acquire` / slow-acquire logs on the idle fast path).
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
