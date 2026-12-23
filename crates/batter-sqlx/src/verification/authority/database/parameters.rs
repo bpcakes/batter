@@ -125,11 +125,12 @@ pub(super) async fn load_parameters(
         "SELECT CASE WHEN octet_length(p.parname) <= 1024 THEN translate(p.parname, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text END, acl.grantee::bigint,
                 acl.privilege_type::text, acl.is_grantable
          FROM pg_catalog.pg_parameter_acl AS p
-         CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl LIMIT 10001",
+         CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS acl LIMIT $1",
     )
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|error| VerificationError::Native(error.into())).and_then(bounded_rows)?;
+    .map_err(|error| VerificationError::Native(error.into())).and_then(|rows| bounded_rows("pg_parameter_acl grants", rows))?;
     let mut grouped: HashMap<String, Vec<AclEntry>> = HashMap::new();
     for (name, grantee, privilege, grant_option) in rows {
         let name = name.ok_or(VerificationError::CatalogCapacity)?;
@@ -151,18 +152,19 @@ pub(super) async fn load_parameters(
     let settings = sqlx::query_as::<_, (String, String)>(
         "SELECT translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')::text, context::text
          FROM pg_catalog.pg_settings
-         WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[]) LIMIT 10001",
+         WHERE translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ANY($1::text[]) LIMIT $2",
     )
     .bind(&selected_names)
+    .bind(CATALOG_ROW_SENTINEL)
     .fetch_all(&mut **transaction)
     .await
     .map_err(|error| VerificationError::Native(error.into()))
-    .and_then(bounded_rows)?
+    .and_then(|rows| bounded_rows("pg_settings", rows))?
     .into_iter()
     .collect::<HashMap<_, _>>();
     // NO_SHOW_ALL settings remain absent even with full settings visibility.
     // Probe only existence, never transfer values or infer parameter context.
-    // Filter to existing names in SQL so LIMIT 10001 bounds catalog rows rather
+    // Filter to existing names in SQL so LIMIT bounds catalog rows rather
     // than the number of absent parameter names declared by the policy.
     let mut presence = HashMap::new();
     if settings_visible {
@@ -175,13 +177,14 @@ pub(super) async fn load_parameters(
             let existing = sqlx::query_scalar::<_, String>(
                 "SELECT requested.name
                  FROM pg_catalog.unnest($1::text[]) AS requested(name)
-                 WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL LIMIT 10001",
+                 WHERE pg_catalog.current_setting(requested.name, true) IS NOT NULL LIMIT $2",
             )
             .bind(&absent)
+            .bind(CATALOG_ROW_SENTINEL)
             .fetch_all(&mut **transaction)
             .await
             .map_err(|error| VerificationError::Native(error.into()))
-            .and_then(bounded_rows)?
+            .and_then(|rows| bounded_rows("parameter presence", rows))?
             .into_iter()
             .collect::<HashSet<_>>();
             presence = absent
