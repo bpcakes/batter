@@ -164,3 +164,129 @@ async fn bytes_read_with_the_upgrade_request_come_back_in_the_downcasts_buffer()
 
     outlives_the_server(served, resume, &mut client).await;
 }
+
+#[tokio::test]
+async fn an_upgraded_connection_used_without_downcast_outlives_the_server() {
+    plain_upgraded_socket(register_http_in::<Supervisor>).await;
+}
+
+#[tokio::test]
+async fn peer_server_upgraded_connection_used_without_downcast_outlives_the_server() {
+    plain_upgraded_socket(register_http_with_connect_info_in).await;
+}
+
+async fn plain_upgraded_socket(register: RegisterHttp) {
+    let (resume, resumed) = oneshot::channel::<()>();
+    let resumed = Arc::new(Mutex::new(Some(resumed)));
+    let served = Served::start(register, CANCEL, |router| {
+        router.route(
+            "/",
+            get(move |mut request: Request| async move {
+                let resumed = resumed.lock().unwrap().take().unwrap();
+                let upgrading = hyper::upgrade::on(&mut request);
+                tokio::spawn(async move {
+                    let upgraded = upgrading.await.unwrap();
+                    let mut io = TokioIo::new(upgraded);
+                    let mut protocol = Vec::new();
+                    while protocol.len() < EARLY.len() {
+                        assert_ne!(io.read_buf(&mut protocol).await.unwrap(), 0);
+                    }
+                    io.write_all(b"plain;").await.unwrap();
+                    io.write_all(&protocol).await.unwrap();
+                    let _ = resumed.await;
+                    io.write_all(b"after shutdown;").await.unwrap();
+                });
+                (
+                    StatusCode::SWITCHING_PROTOCOLS,
+                    [(header::CONNECTION, "upgrade"), (header::UPGRADE, "raw")],
+                )
+                    .into_response()
+            }),
+        )
+    })
+    .await;
+    let mut client = served.request(&[HEAD, EARLY].concat()).await;
+    let text = read_until(&mut client, b"plain;early;").await;
+    assert!(text.starts_with("HTTP/1.1 101 "), "{text}");
+
+    outlives_the_server(served, resume, &mut client).await;
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_into_inner_on_an_upgraded_connection() {
+    let (upgraded_tx, upgraded_rx) = oneshot::channel::<()>();
+    let (recover_tx, recover_rx) = oneshot::channel::<()>();
+    let channels = Arc::new(Mutex::new(Some((upgraded_tx, recover_rx))));
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
+        router.route(
+            "/",
+            get(move |mut request: Request| async move {
+                let (upgraded_tx, recover_rx) = channels.lock().unwrap().take().unwrap();
+                let upgrading = hyper::upgrade::on(&mut request);
+                tokio::spawn(async move {
+                    let upgraded = upgrading.await.unwrap();
+                    let _ = upgraded_tx.send(());
+                    let _ = recover_rx.await;
+                    let parts = downcast::<TokioIo<ForcedCloseIo<TcpStream>>>(upgraded).unwrap();
+                    let mut io = parts.io.into_inner().into_inner();
+                    io.write_all(b"recovered late;").await.unwrap();
+                });
+                (
+                    StatusCode::SWITCHING_PROTOCOLS,
+                    [(header::CONNECTION, "upgrade"), (header::UPGRADE, "raw")],
+                )
+                    .into_response()
+            }),
+        )
+    })
+    .await;
+    let mut client = served.request(HEAD).await;
+    let text = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(text.starts_with("HTTP/1.1 101 "), "{text}");
+    timeout(WAIT, upgraded_rx).await.unwrap().unwrap();
+
+    let report = served.shut_down().await;
+    assert!(!report.forced_cancellation, "{report:?}");
+    served.assert_joined_and_cleaned(&report);
+
+    recover_tx.send(()).unwrap();
+    let tail = read_until(&mut client, b"recovered late;").await;
+    assert!(tail.ends_with("recovered late;"), "{tail}");
+}
+
+#[tokio::test]
+async fn a_connect_upgraded_connection_outlives_the_server() {
+    let (resume, resumed) = oneshot::channel::<()>();
+    let resumed = Arc::new(Mutex::new(Some(resumed)));
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
+        router
+            .route("/admitted", get(|| async { "admitted" }))
+            .fallback(move |mut request: Request| async move {
+                assert_eq!(request.method(), axum::http::Method::CONNECT);
+                let resumed = resumed.lock().unwrap().take().unwrap();
+                let upgrading = hyper::upgrade::on(&mut request);
+                tokio::spawn(async move {
+                    let upgraded = upgrading.await.unwrap();
+                    let mut io = TokioIo::new(upgraded);
+                    let mut protocol = Vec::new();
+                    while protocol.len() < EARLY.len() {
+                        assert_ne!(io.read_buf(&mut protocol).await.unwrap(), 0);
+                    }
+                    io.write_all(b"tunneled;").await.unwrap();
+                    io.write_all(&protocol).await.unwrap();
+                    let _ = resumed.await;
+                    io.write_all(b"after shutdown;").await.unwrap();
+                });
+                StatusCode::OK.into_response()
+            })
+    })
+    .await;
+    let connect_head = b"CONNECT tunnel.test:443 HTTP/1.1\r\nHost: tunnel.test:443\r\n\r\n";
+    let mut client = served
+        .request(&[connect_head.as_slice(), EARLY].concat())
+        .await;
+    let text = read_until(&mut client, b"tunneled;early;").await;
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+
+    outlives_the_server(served, resume, &mut client).await;
+}

@@ -1,6 +1,9 @@
+use super::ForcedCloseIo;
+use crate::lock;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
+    http::{Method, Version, header},
     response::Response,
     serve::{IncomingStream, Listener},
 };
@@ -10,6 +13,7 @@ use std::{
     convert::Infallible,
     future::Future,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
@@ -21,6 +25,10 @@ pub(super) struct Connections(TaskTracker);
 impl Connections {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn transport(&self) -> TransportCompletion {
+        TransportCompletion(Arc::new(Mutex::new(Some(self.token()))))
     }
 
     pub(super) fn track<M>(&self, make_service: M) -> Tracked<M> {
@@ -49,15 +57,45 @@ impl Connections {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct TransportCompletion(Arc<Mutex<Option<TaskTrackerToken>>>);
+
+impl TransportCompletion {
+    #[cfg(test)]
+    pub(super) fn untracked() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn release(&self) {
+        let token = lock(&self.0).take();
+        drop(token);
+    }
+}
+
+// Mirrors Hyper's HTTP/1 `wants_upgrade`: HTTP/1.1 `Upgrade` or `CONNECT`, and
+// HTTP/1.0 `CONNECT` without `Upgrade`. HTTP/2 `CONNECT` wraps a stream bridge
+// rather than detaching the underlying transport.
+fn may_hand_off_http1_transport(request: &Request) -> bool {
+    match request.version() {
+        Version::HTTP_11 => {
+            request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE)
+        }
+        Version::HTTP_10 => {
+            request.method() == Method::CONNECT && !request.headers().contains_key(header::UPGRADE)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Tracked<M> {
     inner: M,
     connections: Connections,
 }
 
-impl<'a, L, M> Service<IncomingStream<'a, L>> for Tracked<M>
+impl<'a, L, I, M> Service<IncomingStream<'a, L>> for Tracked<M>
 where
-    L: Listener,
+    L: Listener<Io = ForcedCloseIo<I>>,
     M: Service<IncomingStream<'a, L>, Error = Infallible>,
 {
     type Response = ConnectionService<M::Response>;
@@ -69,9 +107,11 @@ where
     }
 
     fn call(&mut self, stream: IncomingStream<'a, L>) -> Self::Future {
+        let transport = stream.io().completion();
         Connecting {
             inner: self.inner.call(stream),
             connections: self.connections.clone(),
+            transport,
         }
     }
 }
@@ -81,6 +121,7 @@ pin_project! {
         #[pin]
         inner: F,
         connections: Connections,
+        transport: TransportCompletion,
     }
 }
 
@@ -95,15 +136,19 @@ where
         let inner = ready!(this.inner.poll(cx))?;
         Poll::Ready(Ok(ConnectionService {
             inner,
+            transport: this.transport.clone(),
             token: this.connections.token(),
         }))
     }
 }
 
-// `_token` is declared last so it releases only after the service is dropped.
+// `token` is declared last so it releases only after the service is dropped;
+// `transport` releases on `ForcedCloseIo` teardown or eagerly on HTTP/1
+// upgrade-eligible requests (safe under Hyper HTTP/1's `conn`-before-`service` drop order).
 #[derive(Clone)]
 pub(super) struct ConnectionService<S> {
     inner: S,
+    transport: TransportCompletion,
     token: TaskTrackerToken,
 }
 
@@ -120,6 +165,9 @@ where
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
+        if may_hand_off_http1_transport(&request) {
+            self.transport.release();
+        }
         Responding {
             inner: self.inner.call(request),
             token: Some(self.token.clone()),

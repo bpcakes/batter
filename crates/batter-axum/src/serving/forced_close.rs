@@ -1,3 +1,4 @@
+use super::completion::{Connections as TrackedConnections, TransportCompletion};
 use crate::lock;
 use atomic_waker::AtomicWaker;
 use axum::serve::Listener;
@@ -42,10 +43,15 @@ impl Gate {
         Arc::new(Self::default())
     }
 
-    pub(super) fn listener<L: Listener>(self: &Arc<Self>, inner: L) -> ForcedCloseListener<L> {
+    pub(super) fn listener<L: Listener>(
+        self: &Arc<Self>,
+        inner: L,
+        connections: TrackedConnections,
+    ) -> ForcedCloseListener<L> {
         ForcedCloseListener {
             inner,
             gate: self.clone(),
+            connections,
         }
     }
 
@@ -156,6 +162,7 @@ where
 pub(super) struct ForcedCloseListener<L> {
     inner: L,
     gate: Arc<Gate>,
+    connections: TrackedConnections,
 }
 
 impl<L: Listener> Listener for ForcedCloseListener<L> {
@@ -164,7 +171,10 @@ impl<L: Listener> Listener for ForcedCloseListener<L> {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, address) = self.inner.accept().await;
-        (ForcedCloseIo::new(io, self.gate.clone()), address)
+        (
+            ForcedCloseIo::new(io, self.gate.clone(), self.connections.transport()),
+            address,
+        )
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -206,6 +216,8 @@ impl<L: Listener> Listener for ForcedCloseListener<L> {
 /// # let _ = opening;
 /// ```
 pub struct ForcedCloseIo<I> {
+    // Declared before `entry` so the inner transport destructor completes
+    // before `Entry::drop` releases its completion token.
     inner: I,
     entry: Entry,
 }
@@ -214,6 +226,7 @@ struct Entry {
     gate: Arc<Gate>,
     id: u64,
     pollers: Arc<Pollers>,
+    completion: TransportCompletion,
 }
 
 impl Entry {
@@ -229,11 +242,12 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         lock(&self.gate.connections).pollers.remove(&self.id);
+        self.completion.release();
     }
 }
 
 impl<I> ForcedCloseIo<I> {
-    fn new(inner: I, gate: Arc<Gate>) -> Self {
+    fn new(inner: I, gate: Arc<Gate>, completion: TransportCompletion) -> Self {
         let pollers = Arc::new(Pollers::default());
         let id = {
             let mut connections = lock(&gate.connections);
@@ -244,8 +258,17 @@ impl<I> ForcedCloseIo<I> {
         };
         Self {
             inner,
-            entry: Entry { gate, id, pollers },
+            entry: Entry {
+                gate,
+                id,
+                pollers,
+                completion,
+            },
         }
+    }
+
+    pub(super) fn completion(&self) -> TransportCompletion {
+        self.entry.completion.clone()
     }
 
     /// Borrow the inner listener I/O, such as for inspecting socket addresses or TLS state.

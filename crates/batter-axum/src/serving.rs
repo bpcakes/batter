@@ -130,7 +130,7 @@ where
         // it, reapplying every lazily mapped layer, for each accepted
         // connection. The make-service prepares it once, as the peer path does.
         axum::serve(
-            gate.listener(listener),
+            gate.listener(listener, connections.clone()),
             connections.track(application.into_make_service()),
         )
         .with_graceful_shutdown(draining)
@@ -149,7 +149,7 @@ where
 {
     register_gated(registration, name, move |gate, connections, draining| {
         axum::serve(
-            gate.listener(listener)
+            gate.listener(listener, connections.clone())
                 .tap_io(|_: &mut ForcedCloseIo<L::Io>| {}),
             connections.track(application.into_make_service_with_connect_info::<L::Addr>()),
         )

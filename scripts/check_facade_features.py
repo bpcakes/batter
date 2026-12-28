@@ -18,6 +18,7 @@ import tempfile
 from parallel_process import ProcessOutcome, render_outcomes, run_parallel
 from consumer_manifest import consumer_patches
 from decision_query_consumer import run_checked_decision_query_case
+from http2_shutdown_consumer import run_http2_shutdown_case
 from test_matrix import OUTBOUND_SHIPPED_EXAMPLE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1167,6 +1168,7 @@ def main() -> int:
         run_outbound_http_boundary_case(cargo, host, root_lock, parent, target)
         run_checked_completion_case(cargo, host, root_lock, known, parent, target)
         run_composed_handler_case(cargo, host, root_lock, known, parent, target)
+        run_http2_shutdown_case(sys.modules[__name__], cargo, host, root_lock, known, parent, target)
         run_sqlx_serde_json_isolation_case(cargo, host, root_lock, known, parent, target)
         run_checked_decision_query_case(sys.modules[__name__], cargo, host, root_lock, known, parent, target)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:

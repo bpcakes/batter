@@ -19,6 +19,7 @@ async fn destroyed_waits_for_the_service_and_every_response_body() {
         inner: tower::service_fn(|_request: Request| async {
             Ok::<_, Infallible>(Response::new(Body::from("body")))
         }),
+        transport: TransportCompletion::untracked(),
         token: connections.token(),
     };
     let response = service.call(Request::new(Body::empty())).await.unwrap();
@@ -42,6 +43,7 @@ async fn a_ready_response_future_hands_its_token_to_the_body() {
         inner: tower::service_fn(|_request: Request| async {
             Ok::<_, Infallible>(Response::new(Body::empty()))
         }),
+        transport: TransportCompletion::untracked(),
         token: connections.token(),
     };
     let mut responding = pin!(service.call(Request::new(Body::empty())));
@@ -67,4 +69,65 @@ async fn an_error_return_still_waits_for_every_connection() {
         .await
         .expect("the last holder released its token");
     assert_eq!(served.unwrap_err().to_string(), "serving failed");
+}
+
+#[tokio::test]
+async fn destroyed_waits_for_the_transport_after_the_service_drops() {
+    let connections = Connections::new();
+    let transport = connections.transport();
+    let service = ConnectionService {
+        inner: tower::service_fn(|_request: Request| async {
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        }),
+        transport: transport.clone(),
+        token: connections.token(),
+    };
+    let mut waiting = pin!(connections.destroyed());
+    assert!(pending(waiting.as_mut()).await);
+    drop(service);
+    assert!(pending(waiting.as_mut()).await);
+    transport.release();
+    timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("transport release unblocks destroyed");
+}
+
+#[tokio::test]
+async fn only_http1_upgrade_eligible_requests_release_the_transport_token() {
+    async fn releases_transport(version: Version, method: Method, upgrade: Option<&str>) -> bool {
+        let connections = Connections::new();
+        let transport = connections.transport();
+        let mut service = ConnectionService {
+            inner: tower::service_fn(|_request: Request| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }),
+            transport: transport.clone(),
+            token: connections.token(),
+        };
+        let mut builder = Request::builder().version(version).method(method);
+        if let Some(protocol) = upgrade {
+            builder = builder.header(header::UPGRADE, protocol);
+        }
+        let response = service
+            .call(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        drop(response);
+        drop(service);
+        let released = connections.0.is_empty();
+        drop(transport);
+        released
+    }
+
+    assert!(releases_transport(Version::HTTP_11, Method::GET, Some("raw")).await);
+    assert!(releases_transport(Version::HTTP_11, Method::CONNECT, None).await);
+    assert!(releases_transport(Version::HTTP_11, Method::CONNECT, Some("raw")).await);
+    assert!(releases_transport(Version::HTTP_10, Method::CONNECT, None).await);
+
+    assert!(!releases_transport(Version::HTTP_11, Method::GET, None).await);
+    assert!(!releases_transport(Version::HTTP_10, Method::GET, Some("raw")).await);
+    assert!(!releases_transport(Version::HTTP_10, Method::CONNECT, Some("raw")).await);
+    assert!(!releases_transport(Version::HTTP_2, Method::GET, None).await);
+    assert!(!releases_transport(Version::HTTP_2, Method::CONNECT, None).await);
+    assert!(!releases_transport(Version::HTTP_2, Method::GET, Some("raw")).await);
 }
