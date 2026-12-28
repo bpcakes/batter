@@ -52,6 +52,7 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(5);
 const SHORT_DRAIN: Duration = Duration::from_millis(50);
 const SHORT_CANCEL: Duration = Duration::from_millis(400);
+const FORCED_ABORT_CANCEL: Duration = Duration::from_millis(800);
 const LONG_CANCEL: Duration = Duration::from_secs(2);
 
 const UPGRADE_HEAD: &[u8] =
@@ -279,11 +280,6 @@ impl Served {
         }
     }
 
-    async fn shut_down(&self) -> batter::lifecycle::SharedShutdownReport {
-        self.handle.request();
-        timeout(WAIT, self.running.wait()).await.unwrap().unwrap()
-    }
-
     async fn shut_down_while_transport_held(mut self) -> batter::lifecycle::SharedShutdownReport {
         self.handle.request();
         let mut waiting = pin!(self.running.wait());
@@ -302,8 +298,8 @@ impl Served {
         .await
         .unwrap();
 
-        // Give the runtime a chance to finish any premature cleanup before
-        // releasing the held transport destructor.
+        // Give the runtime and supervisor time to run any premature cleanup
+        // before releasing the held transport destructor.
         for _ in 0..8 {
             tokio::task::yield_now().await;
             assert!(
@@ -311,6 +307,11 @@ impl Served {
                 "shutdown completed while the transport destructor was still held"
             );
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await,
+            "shutdown completed while the transport destructor was still held"
+        );
         assert!(
             !self.cleaned.load(Ordering::SeqCst),
             "cleanup ran while the transport destructor was still held"
@@ -327,13 +328,52 @@ impl Served {
         );
         report
     }
+
+    async fn shut_down_aborted_while_transport_held(
+        mut self,
+    ) -> batter::lifecycle::SharedShutdownReport {
+        self.handle.request();
+        let mut waiting = pin!(self.running.wait());
+        timeout(WAIT, async {
+            tokio::select! {
+                biased;
+                report = waiting.as_mut() => {
+                    panic!(
+                        "shutdown aborted before the transport destructor began: {:?}",
+                        report
+                    );
+                }
+                entered = &mut self.dropping => entered.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+
+        let report = timeout(WAIT, waiting).await.unwrap().unwrap();
+        let still_destroying = !self.destroyed.load(Ordering::SeqCst);
+        let _ = self.release.send(());
+        wait_until_destroyed(&self.destroyed).await;
+        assert!(
+            still_destroying,
+            "the HTTP/2 transport destructor finished before the abort report"
+        );
+        assert!(!report.is_success(), "{report:?}");
+        assert!(report.forced_cancellation, "{report:?}");
+        assert_eq!(report.abort_requested, ["http"]);
+        assert!(report.all_direct_tasks_joined());
+        assert_eq!(report.cleanup.skipped.len(), 1);
+        assert_eq!(report.cleanup.skipped[0].name, "dependency");
+        assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+        assert!(!self.cleaned.load(Ordering::SeqCst));
+        report
+    }
 }
 
 async fn connect_h2(
     address: SocketAddr,
 ) -> (
     hyper::client::conn::http2::SendRequest<Body>,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<Result<(), hyper::Error>>,
     SocketAddr,
 ) {
     let stream = TcpStream::connect(address).await.unwrap();
@@ -344,10 +384,28 @@ async fn connect_h2(
     )
     .await
     .unwrap();
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let driver = tokio::spawn(conn);
     (sender, driver, local)
+}
+
+async fn finish_h2_driver(
+    sender: hyper::client::conn::http2::SendRequest<Body>,
+    mut driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    allow_transport_error: bool,
+) {
+    drop(sender);
+    let joined = match timeout(WAIT, &mut driver).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            driver.abort();
+            let _ = driver.await;
+            panic!("HTTP/2 client driver did not exit within {WAIT:?}");
+        }
+    };
+    let result = joined.expect("HTTP/2 client driver task panicked");
+    if !allow_transport_error {
+        result.expect("HTTP/2 client driver failed on graceful shutdown");
+    }
 }
 
 async fn assert_h2_round_trip(
@@ -418,8 +476,7 @@ async fn run_graceful_h2_pair(registration: Registration) {
         assert!(report.abort_requested.is_empty(), "{report:?}");
         assert!(report.all_direct_tasks_joined());
         assert!(report.cleanup.skipped.is_empty(), "{report:?}");
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        finish_h2_driver(sender, driver, false).await;
     };
 
     let aborted = async {
@@ -433,24 +490,8 @@ async fn run_graceful_h2_pair(registration: Registration) {
         let (mut sender, driver, _) = connect_h2(served.address).await;
         assert_h2_round_trip(&mut sender, "/", "HTTP/2.0").await;
 
-        let report = served.shut_down().await;
-        let still_destroying = !served.destroyed.load(Ordering::SeqCst);
-        let _ = served.release.send(());
-        wait_until_destroyed(&served.destroyed).await;
-        assert!(
-            still_destroying,
-            "the HTTP/2 transport destructor finished before the abort report"
-        );
-        assert!(!report.is_success(), "{report:?}");
-        assert!(report.forced_cancellation, "{report:?}");
-        assert_eq!(report.abort_requested, ["http"]);
-        assert!(report.all_direct_tasks_joined());
-        assert_eq!(report.cleanup.skipped.len(), 1);
-        assert_eq!(report.cleanup.skipped[0].name, "dependency");
-        assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-        assert!(!served.cleaned.load(Ordering::SeqCst));
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        let _ = served.shut_down_aborted_while_transport_held().await;
+        finish_h2_driver(sender, driver, true).await;
     };
 
     tokio::join!(within, aborted);
@@ -517,8 +558,7 @@ async fn http2_forced_close_cleanup_waits_for_held_transport_destructor_or_skips
         assert!(report.cleanup.skipped.is_empty(), "{report:?}");
         drop(body_release);
         drop(incoming);
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        finish_h2_driver(sender, driver, true).await;
     };
 
     let aborted = async {
@@ -530,7 +570,7 @@ async fn http2_forced_close_cleanup_waits_for_held_transport_destructor_or_skips
         let served = Served::start(
             Registration::Plain,
             SHORT_DRAIN,
-            SHORT_CANCEL,
+            FORCED_ABORT_CANCEL,
             WAIT,
             |router| {
                 router.route(
@@ -562,21 +602,10 @@ async fn http2_forced_close_cleanup_waits_for_held_transport_destructor_or_skips
         .unwrap();
         assert_eq!(first.into_data().unwrap(), Bytes::from_static(b"first"));
 
-        let report = served.shut_down().await;
-        let still_destroying = !served.destroyed.load(Ordering::SeqCst);
-        let _ = served.release.send(());
-        wait_until_destroyed(&served.destroyed).await;
-        assert!(still_destroying);
-        assert!(!report.is_success(), "{report:?}");
-        assert!(report.forced_cancellation, "{report:?}");
-        assert_eq!(report.abort_requested, ["http"]);
-        assert_eq!(report.cleanup.skipped.len(), 1);
-        assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-        assert!(!served.cleaned.load(Ordering::SeqCst));
+        let _ = served.shut_down_aborted_while_transport_held().await;
         drop(body_release);
         drop(incoming);
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        finish_h2_driver(sender, driver, true).await;
     };
 
     tokio::join!(within, aborted);
@@ -604,8 +633,7 @@ async fn http2_idle_connection_without_requests_waits_for_held_transport_destruc
         assert!(!report.forced_cancellation, "{report:?}");
         assert!(report.abort_requested.is_empty(), "{report:?}");
         assert!(report.cleanup.skipped.is_empty(), "{report:?}");
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        finish_h2_driver(sender, driver, false).await;
     };
 
     let aborted = async {
@@ -621,19 +649,8 @@ async fn http2_idle_connection_without_requests_waits_for_held_transport_destruc
         timeout(WAIT, sender.ready()).await.unwrap().unwrap();
         timeout(WAIT, &mut served.wrote).await.unwrap().unwrap();
 
-        let report = served.shut_down().await;
-        let still_destroying = !served.destroyed.load(Ordering::SeqCst);
-        let _ = served.release.send(());
-        wait_until_destroyed(&served.destroyed).await;
-        assert!(still_destroying);
-        assert!(!report.is_success(), "{report:?}");
-        assert!(report.forced_cancellation, "{report:?}");
-        assert_eq!(report.abort_requested, ["http"]);
-        assert_eq!(report.cleanup.skipped.len(), 1);
-        assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-        assert!(!served.cleaned.load(Ordering::SeqCst));
-        drop(sender);
-        let _ = timeout(WAIT, driver).await;
+        let _ = served.shut_down_aborted_while_transport_held().await;
+        finish_h2_driver(sender, driver, true).await;
     };
 
     tokio::join!(within, aborted);

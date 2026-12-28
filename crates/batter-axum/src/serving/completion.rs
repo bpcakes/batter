@@ -143,8 +143,8 @@ where
 }
 
 // `token` is declared last so it releases only after the service is dropped;
-// `transport` stays held until `ForcedCloseIo` finishes dropping its inner
-// transport or an HTTP/1 upgrade request hands transport ownership off.
+// `transport` releases on `ForcedCloseIo` teardown or eagerly on HTTP/1
+// upgrade-eligible requests (safe under Hyper HTTP/1's `conn`-before-`service` drop order).
 #[derive(Clone)]
 pub(super) struct ConnectionService<S> {
     inner: S,
