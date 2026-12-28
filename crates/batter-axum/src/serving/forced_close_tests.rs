@@ -296,7 +296,10 @@ async fn the_close_is_recomputed_when_the_abort_deadline_moves_earlier_afterward
 
 fn connection(gate: &Arc<Gate>, capacity: usize) -> (ForcedCloseIo<DuplexStream>, DuplexStream) {
     let (server, client) = tokio::io::duplex(capacity);
-    (ForcedCloseIo::new(server, gate.clone()), client)
+    (
+        ForcedCloseIo::new(server, gate.clone(), TransportCompletion::untracked()),
+        client,
+    )
 }
 
 fn registered(gate: &Gate) -> usize {
@@ -438,4 +441,56 @@ fn polling_after_close_does_not_retain_the_callers_waker() {
         (Arc::strong_count(&handle), handle.0.load(Ordering::Relaxed)),
         (1, 0)
     );
+}
+
+#[tokio::test]
+async fn dropping_forced_close_io_releases_its_completion_token_after_the_inner_io_drops() {
+    struct ObserveDrop {
+        connections: TrackedConnections,
+        saw_pending_during_drop: Arc<AtomicBool>,
+    }
+
+    impl Drop for ObserveDrop {
+        fn drop(&mut self) {
+            let mut waiting = pin!(self.connections.destroyed());
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let still_waiting = waiting.as_mut().poll(&mut cx).is_pending();
+            self.saw_pending_during_drop
+                .store(still_waiting, Ordering::SeqCst);
+        }
+    }
+
+    let gate = Gate::new();
+    let connections = TrackedConnections::new();
+    let saw_pending_during_drop = Arc::new(AtomicBool::new(false));
+    let io = ForcedCloseIo::new(
+        ObserveDrop {
+            connections: connections.clone(),
+            saw_pending_during_drop: saw_pending_during_drop.clone(),
+        },
+        gate,
+        connections.transport(),
+    );
+    drop(io);
+    assert!(
+        saw_pending_during_drop.load(Ordering::SeqCst),
+        "completion token released before the inner transport finished dropping"
+    );
+    timeout(WAIT, connections.destroyed())
+        .await
+        .expect("dropping ForcedCloseIo releases its transport token");
+}
+
+#[tokio::test]
+async fn into_inner_releases_the_completion_token_before_the_inner_io_drops() {
+    let gate = Gate::new();
+    let connections = TrackedConnections::new();
+    let (server, _peer) = tokio::io::duplex(8);
+    let io = ForcedCloseIo::new(server, gate, connections.transport());
+    let inner = io.into_inner();
+    timeout(WAIT, connections.destroyed())
+        .await
+        .expect("into_inner releases the transport token while inner remains live");
+    drop(inner);
 }
