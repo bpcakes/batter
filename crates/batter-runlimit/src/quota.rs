@@ -337,6 +337,7 @@ where
         F: FnOnce(OperationContext) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
+        let recheck_work = matches!(observation, CheckObservation::Unrecorded);
         let mut interrupted_check = InterruptedCheck::NotStarted;
         let result = context
             .run("quota.check", |_| async {
@@ -392,7 +393,11 @@ where
                     work: context
                         .run_resolved("quota.work", work, |result| {
                             // A ready final poll can cross the deadline or cancel its parent.
-                            if !matches!(result, Err(OperationError::Interrupted(_))) {
+                            // HttpQuota delegates completion checks to batter-axum admission so
+                            // handler-rendered interruption responses are preserved.
+                            if recheck_work
+                                && !matches!(result, Err(OperationError::Interrupted(_)))
+                            {
                                 context.check()?;
                             }
                             result

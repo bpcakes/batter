@@ -115,3 +115,120 @@ async fn authentication_failure_leaves_observation_unstarted_and_body_unpolled()
     assert!(events[0].contains("quota_consumption=\"not_consumed\""));
     finish(running).await;
 }
+
+fn elapse_in_poll(time: Duration) {
+    // Awaiting advance would yield to the deadline timer before the handler returns.
+    let start = tokio::time::Instant::now();
+    let mut tick = std::pin::pin!(tokio::time::advance(time));
+    let _ = tick
+        .as_mut()
+        .poll(&mut Context::from_waker(std::task::Waker::noop()));
+    assert_eq!(start.elapsed(), time);
+}
+
+#[derive(Clone, Copy)]
+enum LateHandlerReply {
+    RenderedInterruption,
+    OrdinaryOk,
+}
+
+async fn assert_http_quota_late_completion(reply: LateHandlerReply) {
+    use axum::{http::HeaderValue, response::IntoResponse};
+    use batter_axum::{AdmittedRequest, HttpFailure, RequestPolicy, ResponseConstructionBudget};
+    use batter_core::{lifecycle::ShutdownHandle, operation::Interruption};
+
+    let capture = Capture::new("info");
+    let (control, approval) = ShutdownHandle::new_with_readiness_approval();
+    approval.approve();
+    let renders = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&renders);
+    let policy_cfg = RequestPolicy::new(
+        control.operation_admission(),
+        ResponseConstructionBudget::new(Duration::from_millis(10)).unwrap(),
+    )
+    .with_failure_renderer(move |reason, _| {
+        assert_eq!(reason, HttpFailure::DeadlineExceeded);
+        calls.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::SERVICE_UNAVAILABLE, "expired").into_response()
+    });
+    let client = prepare(
+        Quota::new(memory()),
+        vec![policy("owner", 1)],
+        policy_cfg,
+        Router::new().route(
+            "/work",
+            post(move |admitted: AdmittedRequest| async move {
+                assert!(admitted.context().check().is_ok());
+                elapse_in_poll(Duration::from_millis(11));
+                assert_eq!(
+                    admitted.context().check(),
+                    Err(Interruption::DeadlineExceeded)
+                );
+                match reply {
+                    LateHandlerReply::RenderedInterruption => {
+                        let mut response = admitted
+                            .interruption_responder()
+                            .render(Interruption::DeadlineExceeded);
+                        response
+                            .headers_mut()
+                            .insert("x-handler-meta", HeaderValue::from_static("preserved"));
+                        response
+                    }
+                    LateHandlerReply::OrdinaryOk => "ok".into_response(),
+                }
+            }),
+        ),
+    )
+    .in_process();
+
+    let response = capture
+        .run(client.request(request("/work", "Bearer secret-a"), peer()))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    if matches!(reply, LateHandlerReply::RenderedInterruption) {
+        assert_eq!(response.headers()["x-handler-meta"], "preserved");
+    }
+    assert_eq!(
+        &to_bytes(response.into_body(), 128).await.unwrap()[..],
+        b"expired"
+    );
+
+    let text = capture.text();
+    let http_ops: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.contains("operation boundary finished")
+                && line.contains("operation=\"http.response_construction\"")
+                && !line.contains("operation=\"quota.")
+        })
+        .collect();
+    assert_eq!(http_ops.len(), 1, "{text}");
+    assert!(
+        http_ops[0].contains("outcome=\"deadline_exceeded\""),
+        "{text}"
+    );
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{text}");
+    assert!(events[0].contains("status=503"), "{text}");
+    assert!(events[0].contains("quota_outcome=\"allowed\""), "{text}");
+    assert!(
+        events[0].contains("quota_consumption=\"consumed\""),
+        "{text}"
+    );
+
+    let second = client
+        .request(request("/work", "Bearer secret-a"), peer())
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_quota_preserves_handler_rendered_interruption_on_late_final_poll() {
+    assert_http_quota_late_completion(LateHandlerReply::RenderedInterruption).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_quota_replaces_late_ordinary_response_once_and_keeps_grant_consumed() {
+    assert_http_quota_late_completion(LateHandlerReply::OrdinaryOk).await;
+}
