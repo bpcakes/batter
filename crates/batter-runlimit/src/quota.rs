@@ -389,7 +389,15 @@ where
                 };
                 RunResult::Admitted {
                     admission,
-                    work: context.run("quota.work", work).await,
+                    work: context
+                        .run_resolved("quota.work", work, |result| {
+                            // A ready final poll can cross the deadline or cancel its parent.
+                            if !matches!(result, Err(OperationError::Interrupted(_))) {
+                                context.check()?;
+                            }
+                            result
+                        })
+                        .await,
                 }
             }
             Err(OperationError::Failed(error)) => RunResult::Backend {

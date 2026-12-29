@@ -144,7 +144,7 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
             request.extensions_mut().insert(scope);
             Ok::<_, Infallible>(next.run(request).await)
         },
-        |result| resolve_response(result, &responder),
+        |result| resolve_response(result, &responder, &context),
     )
     .await
 }
@@ -152,23 +152,30 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
 fn resolve_response(
     result: Result<Response, OperationError<Infallible>>,
     responder: &RequestInterruptionResponder,
+    context: &batter_core::operation::OperationContext,
 ) -> batter_core::operation::low_level::ResolvedOutcome<Response> {
     use batter_core::operation::low_level::ResolvedOutcome;
-    match result {
-        Ok(mut response) => match response
-            .extensions_mut()
-            .remove::<crate::RenderedInterruption>()
-        {
-            Some(crate::RenderedInterruption(reason)) => ResolvedOutcome::Interrupted {
-                reason,
-                value: response,
-            },
-            None => ResolvedOutcome::Succeeded(response),
-        },
-        Err(OperationError::Interrupted(reason)) => ResolvedOutcome::Interrupted {
-            reason,
-            value: responder.render_response(reason),
-        },
+    let reason = match result {
+        Ok(mut response) => {
+            let rendered = response
+                .extensions_mut()
+                .remove::<crate::RenderedInterruption>();
+            if let Some(crate::RenderedInterruption(reason)) = rendered {
+                return ResolvedOutcome::Interrupted {
+                    reason,
+                    value: response,
+                };
+            }
+            match context.check() {
+                Ok(()) => return ResolvedOutcome::Succeeded(response),
+                Err(reason) => reason,
+            }
+        }
+        Err(OperationError::Interrupted(reason)) => reason,
         Err(OperationError::Failed(never)) => match never {},
+    };
+    ResolvedOutcome::Interrupted {
+        reason,
+        value: responder.render_response(reason),
     }
 }
