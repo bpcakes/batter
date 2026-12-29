@@ -3,6 +3,8 @@
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 #[path = "../../../test-support/capture.rs"]
 mod capture;
+#[path = "observation/completion.rs"]
+mod completion;
 #[path = "observation/composition.rs"]
 mod composition;
 #[path = "observation/composition_edges.rs"]
