@@ -87,8 +87,8 @@ pub use runledger_postgres::{
     PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
     PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgSessionTimeouts,
     PgTransactionError, RequiredIntentError, RetainedIntent, RunledgerDatabase,
-    SchemaCompatibilityError, SchemaCompatibilitySnapshot, run_atomic,
-    run_atomic_fail_fast_with, run_atomic_with,
+    SchemaCompatibilityError, SchemaCompatibilitySnapshot, run_atomic, run_atomic_fail_fast_with,
+    run_atomic_with,
 };
 
 /// Verify that the PostgreSQL schema matches Runledger's post-idempotency-cutover migrations.

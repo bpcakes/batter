@@ -368,11 +368,11 @@ pub mod sqlx {
 /// # Ok::<(), batter::ConfigurationError>(())
 /// ```
 ///
-/// ### 2. Transactional outbox (`pool_in` + `RunledgerDatabase` + `verify_schema` + `run_atomic`)
+/// ### 2. Transactional outbox (`pool_in` + `RunledgerDatabase` + `verify_schema` + `run_atomic` + `CleanupStack`)
 ///
 /// ```no_run
 /// use batter::BoxError;
-/// use batter::cleanup::CleanupStack;
+/// use batter::cleanup::{CleanupBudget, CleanupStack};
 /// use batter::runledger::{
 ///     JobEnqueueIntent, JobType, PgAtomicError, PgSessionProfile, PgSessionTimeouts,
 ///     RunledgerDatabase, run_atomic, verify_schema,
@@ -386,29 +386,33 @@ pub mod sqlx {
 /// let timeouts = PgSessionTimeouts::new(
 ///     Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(60),
 /// )?;
-/// let profile = PgSessionProfile::new(opts.get_username(), "app", vec!["public".into()], timeouts)?;
+/// let profile = PgSessionProfile::for_connect_options(&opts, "app", vec!["public".into()], timeouts)?
+///     .with_application_name("billing-service")?;
 /// let mut cleanup = CleanupStack::new();
 /// let profiled = pool_in(cleanup.reserve("pool")?, PgPoolOptions::new().max_connections(4), opts, profile)?;
 /// let db = RunledgerDatabase::from_profiled(profiled)?;
 /// verify_schema(&db).await?;
-/// let payload = json!({ "receipt_id": 1 });
-/// let intent = JobEnqueueIntent::new(JobType::new("orders.fulfill"), &payload, "order-1");
-/// match run_atomic(&db, async |mut scope| {
+/// let payload = json!({ "invoice_id": 1 });
+/// let intent = JobEnqueueIntent::new(JobType::new("billing.notify"), &payload, "invoice-1");
+/// let result = run_atomic(&db, async |mut scope| {
 ///     let id = scope.application(async |sql| {
-///         sqlx::query_scalar::<_, i32>("INSERT INTO public.receipts VALUES ($1) RETURNING id")
+///         sqlx::query_scalar::<_, i32>("INSERT INTO public.invoices VALUES ($1) RETURNING id")
 ///             .bind(1_i32).fetch_one(sql.executor()).await
 ///     }).await.map_err(|_| "insert")?;
 ///     scope.record_required_job_enqueue_intent(&intent).await.map_err(|_| "intent")?;
 ///     Ok::<i32, &'static str>(id)
-/// }).await {
-///     Ok(_id) => {}
-///     Err(PgAtomicError::Begin(_)) | Err(PgAtomicError::Rejected(_)) | Err(PgAtomicError::Uncertain(_)) => {}
+/// }).await;
+/// let close_budget = CleanupBudget::new(Duration::from_secs(2), Duration::from_secs(2), Duration::from_secs(2))?;
+/// let report = cleanup.close(close_budget).await;
+/// if !report.is_success() { return Err("cleanup failed".into()); }
+/// match result {
+///     Ok(_id) => Ok(()),
+///     Err(PgAtomicError::Begin(_)) | Err(PgAtomicError::Rejected(_)) | Err(PgAtomicError::Uncertain(_)) => Err("atomic write failed".into()),
 /// }
-/// # Ok(())
 /// # }
 /// ```
 ///
-/// ### 3. Managed worker startup (`Startup::scoped` + `register_in` + `wait_ready`)
+/// ### 3. Managed worker startup (`Startup::protected` + `ApplicationError` + `register_in` + `wait_ready`)
 ///
 /// ```no_run
 /// use batter::BoxError;
@@ -416,7 +420,7 @@ pub mod sqlx {
 /// use batter::lifecycle::{RunningSupervisor, ShutdownBudget, Supervisor};
 /// use batter::operation::OperationOwner;
 /// use batter::runledger::{JobHandler, JobRegistry, JobsConfig, RuntimeSupervisor, register_in};
-/// use batter::startup::Startup;
+/// use batter::startup::{ApplicationError, Startup};
 /// use sqlx::PgPool;
 /// use std::time::Duration;
 ///
@@ -428,17 +432,15 @@ pub mod sqlx {
 /// supervisor.on_cleanup("pool", move || async move { close_pool.close().await; Ok(()) })?;
 /// let startup_ctx = OperationOwner::new(s * 5)?.into_context();
 /// let register_ctx = OperationOwner::new(s * 5)?.into_context();
-/// let starting = Startup::scoped(supervisor, startup_ctx, cleanup, move |scope| {
-///     Box::pin(async move {
-///         let mut registry = JobRegistry::new();
-///         registry.register(handler);
-///         let prepared = RuntimeSupervisor::builder(&pool, config)?
-///             .with_registry(registry).disable_scheduler().disable_reaper().prepare()?;
-///         register_in(scope, "worker", register_ctx, prepared)?;
-///         Ok::<(), BoxError>(())
-///     })
+/// let starting = Startup::protected(supervisor, startup_ctx, cleanup, async move |scope| {
+///     let mut registry = JobRegistry::new();
+///     registry.register(handler);
+///     let prepared = RuntimeSupervisor::builder(&pool, config)?
+///         .with_registry(registry).disable_scheduler().disable_reaper().prepare()?;
+///     register_in(scope, "worker", register_ctx, prepared)?;
+///     Ok::<(), ApplicationError>(())
 /// }).start();
-/// let running = starting.finish().await.map_err(|err| format!("startup failed: {err}"))?;
+/// let running = starting.finish().await?;
 /// running.status().wait_ready().await?;
 /// Ok(running)
 /// # }
@@ -574,5 +576,10 @@ mod tests {
         let _: fn(RegistrationError) -> BoxError = BoxError::from;
         let _: Option<operation::Interruption> = None;
         let _: Option<lifecycle::Readiness> = None;
+        let _: BoxError = lifecycle::Readiness::Draining.into();
+        assert_eq!(lifecycle::Readiness::Starting.to_string(), "starting");
+        assert_eq!(lifecycle::Readiness::Ready.to_string(), "ready");
+        assert_eq!(lifecycle::Readiness::Draining.to_string(), "draining");
+        assert_eq!(lifecycle::Readiness::Stopped.to_string(), "stopped");
     }
 }
