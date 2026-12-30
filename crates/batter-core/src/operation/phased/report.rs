@@ -118,6 +118,41 @@ pub enum PhasedFailure<T, E, U, F> {
     /// The coordinator terminated without a complete report.
     Coordinator(Arc<tokio::task::JoinError>),
 }
+impl<T, E, U, F> PhasedFailure<T, E, U, F> {
+    /// Retained work and finalization report, if the coordinator finished normally.
+    pub fn report(&self) -> Option<&PhasedReport<T, E, U, F>> {
+        match self {
+            Self::Report(report) => Some(report),
+            Self::Coordinator(_) => None,
+        }
+    }
+
+    /// Borrow the application error returned by the work phase, if any.
+    pub fn work_error(&self) -> Option<&E> {
+        self.report()?.work().returned_error()
+    }
+
+    /// Borrow the application error returned by the finalization phase, if any.
+    pub fn finalization_error(&self) -> Option<&F> {
+        self.report()?.finalization().returned_error()
+    }
+
+    /// True if the work phase was interrupted by its deadline.
+    pub fn is_work_timed_out(&self) -> bool {
+        self.report().is_some_and(|r| r.work().is_timed_out())
+    }
+
+    /// True if the work phase was interrupted by deadline or cancellation.
+    pub fn is_work_interrupted(&self) -> bool {
+        self.report()
+            .is_some_and(|r| r.work().interruption().is_some())
+    }
+
+    /// True if the finalization phase succeeded without interruption or destruction panic.
+    pub fn is_finalization_ok(&self) -> bool {
+        self.report().is_some_and(|r| r.finalization().is_success())
+    }
+}
 impl<T, E, U, F> Clone for PhasedFailure<T, E, U, F> {
     fn clone(&self) -> Self {
         match self {

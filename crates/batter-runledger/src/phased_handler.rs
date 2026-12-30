@@ -67,6 +67,53 @@ pub enum PhasedJobFailure<T, E> {
     /// At least one phase failed; both outcomes remain available.
     Phases(PhasedFailure<T, E, JobCompletion, E>),
 }
+impl<T, E> PhasedJobFailure<T, E> {
+    /// True if no phase ran because invocation phase setup was rejected.
+    pub fn is_rejected(&self) -> bool {
+        matches!(self, Self::Rejected(_))
+    }
+
+    /// Retained work phase outcome, if phases ran and the coordinator finished normally.
+    pub fn work(&self) -> Option<&PhaseOutcome<T, E>> {
+        match self {
+            Self::Phases(phases) => Some(phases.report()?.work()),
+            Self::Rejected(_) => None,
+        }
+    }
+
+    /// Retained finalization phase outcome, if phases ran and the coordinator finished normally.
+    pub fn finalization(&self) -> Option<&PhaseOutcome<JobCompletion, E>> {
+        match self {
+            Self::Phases(phases) => Some(phases.report()?.finalization()),
+            Self::Rejected(_) => None,
+        }
+    }
+
+    /// Borrow the application error returned by `work`, if it returned `Err(error)`.
+    pub fn work_error(&self) -> Option<&E> {
+        self.work()?.returned_error()
+    }
+
+    /// Borrow the application error returned by `finalize` or `settle_late`, if any.
+    pub fn finalization_error(&self) -> Option<&E> {
+        self.finalization()?.returned_error()
+    }
+
+    /// True if `work` was interrupted by its shortened deadline.
+    pub fn is_work_timed_out(&self) -> bool {
+        self.work().is_some_and(PhaseOutcome::is_timed_out)
+    }
+
+    /// True if `work` was interrupted by deadline or cancellation.
+    pub fn is_work_interrupted(&self) -> bool {
+        self.work().is_some_and(|w| w.interruption().is_some())
+    }
+
+    /// True if `work` panicked while running or during destruction.
+    pub fn is_work_panicked(&self) -> bool {
+        self.work().is_some_and(PhaseOutcome::is_panicked)
+    }
+}
 impl<T, E> fmt::Debug for PhasedJobFailure<T, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

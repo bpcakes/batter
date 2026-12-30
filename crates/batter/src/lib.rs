@@ -34,6 +34,35 @@
 //! # }
 //! ```
 //!
+//! Two-phase work with a reserved finalization budget (`PhasedOperation`): work runs under
+//! `total - reserve` and is dropped on expiry before finalization runs inside the remaining
+//! total budget. Inspect outcomes directly via `value()`, `work_error()`, and `is_finalization_ok()`.
+//!
+//! ```
+//! use batter::operation::{OperationOwner, PhasedOperation};
+//! use std::time::Duration;
+//!
+//! # #[derive(Debug)] enum WorkErr { Invalid, Store }
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), batter::ConfigurationError> {
+//! let owner = OperationOwner::new(Duration::from_secs(2))?;
+//! let op = PhasedOperation::new(
+//!     owner.context(),
+//!     Duration::from_millis(250),
+//!     async move |_work_ctx| Ok::<u64, WorkErr>(7),
+//!     async move |finalization| match finalization.work().value() {
+//!         Some(&count) => Ok::<u64, WorkErr>(count), // persist settled checkpoint
+//!         None => Ok(0),                             // persist interrupted checkpoint
+//!     },
+//! )?;
+//! match op.start().wait().await {
+//!     Ok(success) => assert_eq!(*success.work(), 7),
+//!     Err(err) if matches!(err.work_error(), Some(WorkErr::Invalid)) && err.is_finalization_ok() => {}
+//!     Err(_) => {}
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! ```no_run
 //! use batter::operation::OperationContext;
 //! use batter::retry::{
@@ -275,47 +304,144 @@ pub mod sqlx {
     }
 }
 
-/// Runledger initialization, phased job adapters, and native settlement translation.
-/// Enabled by `runledger` (also exposes [`crate::sqlx`] and [`crate::runledger::run_atomic`]).
+/// Runledger initialization, phased job adapters, transactional intents, and worker lifecycle.
+/// Enabled by `runledger` (also exposes [`crate::sqlx`]). Daily-driver types (`async_trait`,
+/// `JobType`, `JobCompletion`, `JobFailure`, `JobExecution`, `JobExecutionError`, `JobHandler`,
+/// `JobEnqueueIntent`, `JobsConfig`, `JobRegistry`, `RuntimeSupervisor`) are re-exported directly
+/// under `batter::runledger::*`; full native crates remain under `batter::runledger::native::*`.
+///
+/// ### 1. Phased job with reserved finalization, `settle_late`, and failure classification
 ///
 /// ```
-/// use batter::runledger::native::core::jobs::{
-///     JobCompletion, JobExecutionError, JobFailure, JobType,
-/// };
-/// use batter::runledger::native::core::prelude::async_trait;
-/// use batter::runledger::native::runtime::catalog::JobCatalog;
 /// use batter::runledger::{
-///     JobFinalization, JobWork, PhasedJob, PhasedJobFailure, PhasedJobHandler,
+///     JobCompletion, JobExecutionError, JobFailure, JobFinalization, JobType, JobWork,
+///     LateJobFinalization, LateJobSettlement, PhasedJob, PhasedJobFailure, PhasedJobHandler,
+///     async_trait,
 /// };
-/// use serde_json::Value;
+/// use serde_json::{Value, json};
 /// use std::time::Duration;
 ///
-/// struct Count;
+/// #[derive(Debug)]
+/// enum BatchError { InvalidPayload, WorkIncomplete, Execution(JobExecutionError) }
+/// impl From<JobExecutionError> for BatchError {
+///     fn from(err: JobExecutionError) -> Self { Self::Execution(err) }
+/// }
+///
+/// struct BatchJob;
 /// #[async_trait]
-/// impl PhasedJobHandler for Count {
+/// impl PhasedJobHandler for BatchJob {
 ///     type Output = u64;
-///     type Error = JobExecutionError;
-///     fn job_type(&self) -> JobType<'static> { JobType::new("example.count") }
-///     async fn work(&self, scope: JobWork<'_>, _: Value) -> Result<u64, Self::Error> {
-///         scope.execution().save_checkpoint(&1_u64).await?;
-///         Ok(2)
+///     type Error = BatchError;
+///     fn job_type(&self) -> JobType<'static> { JobType::new("example.batch") }
+///     async fn work(&self, scope: JobWork<'_>, payload: Value) -> Result<u64, Self::Error> {
+///         scope.execution().save_checkpoint(&json!({ "stage": "started" })).await?;
+///         payload.get("count").and_then(Value::as_u64).ok_or(BatchError::InvalidPayload)
 ///     }
 ///     async fn finalize(&self, scope: JobFinalization<'_, u64, Self::Error>)
 ///         -> Result<JobCompletion, Self::Error> {
-///         if let Ok(count) = scope.work().classify() {
-///             scope.execution().save_checkpoint(count).await?;
+///         match scope.work().value() {
+///             Some(&count) => {
+///                 scope.execution().save_checkpoint(&json!({ "stage": "settled", "count": count })).await?;
+///                 Ok(JobCompletion::success())
+///             }
+///             None => {
+///                 scope.execution().save_checkpoint(&json!({ "stage": "interrupted" })).await?;
+///                 Err(BatchError::WorkIncomplete)
+///             }
 ///         }
-///         Ok(JobCompletion::success())
 ///     }
-///     fn failed(&self, _: PhasedJobFailure<u64, Self::Error>) -> JobFailure {
-///         // This example chooses terminal policy for every failed invocation.
-///         JobFailure::terminal("example.count_failed", "Count phases failed.")
+///     fn settle_late<'a>(&'a self, scope: LateJobFinalization<'a, u64>) -> LateJobSettlement<'a, Self::Error> {
+///         scope.settle(async move |late| {
+///             late.execution().save_checkpoint(&json!({ "stage": "late_settled", "count": late.value() })).await?;
+///             Ok(JobCompletion::success())
+///         })
+///     }
+///     fn failed(&self, failure: PhasedJobFailure<u64, Self::Error>) -> JobFailure {
+///         match failure.work_error() {
+///             Some(BatchError::InvalidPayload) => JobFailure::terminal("example.invalid", "invalid payload"),
+///             _ if failure.is_work_timed_out() => JobFailure::timeout("example.timeout", "work timed out"),
+///             _ => JobFailure::retryable("example.failed", "work incomplete"),
+///         }
 ///     }
 /// }
-/// let catalog = JobCatalog::new()
-///     .handler(PhasedJob::new(Count, Duration::from_millis(300))?);
-/// # let _ = catalog;
+/// let _handler = PhasedJob::new(BatchJob, Duration::from_millis(250))?;
 /// # Ok::<(), batter::ConfigurationError>(())
+/// ```
+///
+/// ### 2. Transactional outbox (`pool_in` + `RunledgerDatabase` + `verify_schema` + `run_atomic`)
+///
+/// ```no_run
+/// use batter::BoxError;
+/// use batter::cleanup::CleanupStack;
+/// use batter::runledger::{
+///     JobEnqueueIntent, JobType, PgAtomicError, PgSessionProfile, PgSessionTimeouts,
+///     RunledgerDatabase, run_atomic, verify_schema,
+/// };
+/// use batter::sqlx::pool_in;
+/// use serde_json::json;
+/// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+/// use std::time::Duration;
+///
+/// # async fn example(opts: PgConnectOptions) -> Result<(), BoxError> {
+/// let timeouts = PgSessionTimeouts::new(
+///     Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(60),
+/// )?;
+/// let profile = PgSessionProfile::new(opts.get_username(), "app", vec!["public".into()], timeouts)?;
+/// let mut cleanup = CleanupStack::new();
+/// let profiled = pool_in(cleanup.reserve("pool")?, PgPoolOptions::new().max_connections(4), opts, profile)?;
+/// let db = RunledgerDatabase::from_profiled(profiled)?;
+/// verify_schema(&db).await?;
+/// let payload = json!({ "receipt_id": 1 });
+/// let intent = JobEnqueueIntent::new(JobType::new("orders.fulfill"), &payload, "order-1");
+/// match run_atomic(&db, async |mut scope| {
+///     let id = scope.application(async |sql| {
+///         sqlx::query_scalar::<_, i32>("INSERT INTO public.receipts VALUES ($1) RETURNING id")
+///             .bind(1_i32).fetch_one(sql.executor()).await
+///     }).await.map_err(|_| "insert")?;
+///     scope.record_required_job_enqueue_intent(&intent).await.map_err(|_| "intent")?;
+///     Ok::<i32, &'static str>(id)
+/// }).await {
+///     Ok(_id) => {}
+///     Err(PgAtomicError::Begin(_)) | Err(PgAtomicError::Rejected(_)) | Err(PgAtomicError::Uncertain(_)) => {}
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ### 3. Managed worker startup (`Startup::scoped` + `register_in` + `wait_ready`)
+///
+/// ```no_run
+/// use batter::BoxError;
+/// use batter::cleanup::CleanupBudget;
+/// use batter::lifecycle::{RunningSupervisor, ShutdownBudget, Supervisor};
+/// use batter::operation::OperationOwner;
+/// use batter::runledger::{JobHandler, JobRegistry, JobsConfig, RuntimeSupervisor, register_in};
+/// use batter::startup::Startup;
+/// use sqlx::PgPool;
+/// use std::time::Duration;
+///
+/// # async fn example<H: JobHandler + 'static>(pool: PgPool, config: JobsConfig, handler: H) -> Result<RunningSupervisor, BoxError> {
+/// let s = Duration::from_secs(1);
+/// let cleanup = CleanupBudget::new(s, s, s)?;
+/// let mut supervisor = Supervisor::new(ShutdownBudget::new(s * 5, s * 2, s * 2, cleanup)?);
+/// let close_pool = pool.clone();
+/// supervisor.on_cleanup("pool", move || async move { close_pool.close().await; Ok(()) })?;
+/// let startup_ctx = OperationOwner::new(s * 5)?.into_context();
+/// let register_ctx = OperationOwner::new(s * 5)?.into_context();
+/// let starting = Startup::scoped(supervisor, startup_ctx, cleanup, move |scope| {
+///     Box::pin(async move {
+///         let mut registry = JobRegistry::new();
+///         registry.register(handler);
+///         let prepared = RuntimeSupervisor::builder(&pool, config)?
+///             .with_registry(registry).disable_scheduler().disable_reaper().prepare()?;
+///         register_in(scope, "worker", register_ctx, prepared)?;
+///         Ok::<(), BoxError>(())
+///     })
+/// }).start();
+/// let running = starting.finish().await.map_err(|err| format!("startup failed: {err}"))?;
+/// running.status().wait_ready().await?;
+/// Ok(running)
+/// # }
 /// ```
 ///
 /// ```
