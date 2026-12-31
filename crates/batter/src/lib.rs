@@ -51,15 +51,23 @@
 //!     Duration::from_millis(250),
 //!     async move |_work_ctx| Ok::<u64, WorkErr>(7),
 //!     async move |finalization| match finalization.work().value() {
-//!         Some(&count) => Ok::<u64, WorkErr>(count), // persist settled checkpoint
-//!         None => Ok(0),                             // persist interrupted checkpoint
+//!         Some(&count) => Ok::<u64, WorkErr>(count),
+//!         None => Ok(0),
 //!     },
 //! )?;
-//! match op.start().wait().await {
-//!     Ok(success) => assert_eq!(*success.work(), 7),
-//!     Err(err) if matches!(err.work_error(), Some(WorkErr::Invalid)) && err.is_finalization_ok() => {}
-//!     Err(_) => {}
-//! }
+//! let success = op.start().wait().await.expect("phased operation succeeded");
+//! assert_eq!(*success.work(), 7);
+//! let failed = PhasedOperation::new(
+//!     owner.context(),
+//!     Duration::from_millis(250),
+//!     async move |_work_ctx| Err::<u64, WorkErr>(WorkErr::Invalid),
+//!     async move |finalization| Ok::<u64, WorkErr>(finalization.work().value().copied().unwrap_or(0)),
+//! )?
+//! .start()
+//! .wait()
+//! .await
+//! .expect_err("invalid work fails overall");
+//! assert!(matches!(failed.work_error(), Some(WorkErr::Invalid)) && failed.is_finalization_ok());
 //! # Ok(()) }
 //! ```
 //!
@@ -367,7 +375,7 @@ pub mod sqlx {
 ///
 /// ```no_run
 /// use batter::BoxError;
-/// use batter::cleanup::{CleanupBudget, CleanupStack};
+/// use batter::cleanup::{CleanupBudget, CleanupReport, CleanupStack};
 /// use batter::runledger::{
 ///     JobEnqueueIntent, JobType, PgAtomicError, PgAtomicUncertainty, PgSessionProfile,
 ///     PgSessionTimeouts, RunledgerDatabase, run_atomic, verify_schema,
@@ -378,7 +386,7 @@ pub mod sqlx {
 /// use std::time::Duration;
 ///
 /// # enum WriteOutcome { Committed(i32), NotStarted, RolledBack(&'static str), Uncertain(PgAtomicUncertainty<i32, &'static str>) }
-/// # async fn example(opts: PgConnectOptions) -> Result<WriteOutcome, BoxError> {
+/// # async fn example(opts: PgConnectOptions) -> Result<(Result<WriteOutcome, BoxError>, CleanupReport), BoxError> {
 /// let timeouts = PgSessionTimeouts::new(
 ///     Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(60),
 /// )?;
@@ -407,9 +415,7 @@ pub mod sqlx {
 ///     }
 /// }.await;
 /// let report = cleanup.close(close_budget).await;
-/// let outcome = work?;
-/// if !report.is_success() { return Err("cleanup failed".into()); }
-/// Ok(outcome)
+/// Ok((work, report))
 /// # }
 /// ```
 ///
@@ -437,7 +443,7 @@ pub mod sqlx {
 ///     let mut registry = JobRegistry::new();
 ///     registry.register(handler);
 ///     let prepared = RuntimeSupervisor::builder(&pool, config)?
-///         .with_registry(registry).disable_scheduler().disable_reaper().prepare()?;
+///         .with_registry(registry).prepare()?;
 ///     register_in(scope, "worker", register_ctx, prepared)?;
 ///     Ok::<(), ApplicationError>(())
 /// }).start();
