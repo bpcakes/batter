@@ -352,13 +352,16 @@ async fn upgrade<E>(
     reserved: drops::LockSet,
     retry_interval: Duration,
 ) -> Result<drops::LockSet, ManagedApplyWithError<E>> {
-    // A lock taken by the callback would survive the retry savepoint.
+    // A lock taken by the callback would survive the retry savepoint. The
+    // ledger's ACCESS EXCLUSIVE is apply's own, taken before the callback.
     let strong: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM pg_catalog.pg_locks WHERE pid=pg_backend_pid()
          AND granted AND mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')
-         AND relation IN (SELECT name::regclass FROM unnest($1::text[]) name))",
+         AND relation IN (SELECT name::regclass FROM unnest($1::text[]) name)
+         AND relation <> $2::regclass)",
     )
     .bind(reserved.0.keys().collect::<Vec<_>>())
+    .bind(manifest.ledger().quoted())
     .fetch_one(&mut *connection)
     .await
     .map_err(statement)?;

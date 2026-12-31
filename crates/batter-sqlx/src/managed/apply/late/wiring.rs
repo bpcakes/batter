@@ -156,6 +156,26 @@ pub(super) async fn inventory(
         .map(|(name, _)| name)
         .collect::<Vec<_>>();
     tables.push(manifest.ledger().quoted().to_owned());
+    // Trigger recursion also reaches foreign-table partitions, which no lock
+    // plan lists; their triggers belong to the same trees. Legacy inheritance
+    // children are not partitions and get no clones.
+    let foreign: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE tree(oid) AS (
+             SELECT name::regclass::oid FROM unnest($1::text[]) name
+             UNION
+             SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree ON i.inhparent = tree.oid
+             JOIN pg_catalog.pg_class parent ON parent.oid = tree.oid AND parent.relkind = 'p'
+         )
+         SELECT pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname)
+         FROM tree JOIN pg_catalog.pg_class c ON c.oid = tree.oid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'f'",
+    )
+    .bind(&tables)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(statement)?;
+    tables.extend(foreign);
     let relations = sqlx::query_as(
         "SELECT name, name::regclass::oid::bigint FROM unnest($1::text[]) name ORDER BY 1",
     )

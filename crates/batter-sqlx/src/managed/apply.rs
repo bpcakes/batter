@@ -413,10 +413,14 @@ async fn execute_changes<'m>(
         let live = match &retiring {
             // The late plan stays bound to its checked read: only the retired
             // triggers and their clones leave it.
-            Some(dropped) => live
-                .into_iter()
-                .filter(|(id, entry)| !(dropped.contains(&entry.oid) && is_trigger(manifest, id)))
-                .collect(),
+            Some(dropped) => {
+                let triggers = trigger_identities(manifest);
+                live.into_iter()
+                    .filter(|(id, entry)| {
+                        !(dropped.contains(&entry.oid) && triggers.contains(id.as_str()))
+                    })
+                    .collect()
+            }
             None => catalog::resolve_live(connection, manifest).await?,
         };
         let mut pending = pending_entries(manifest, recorded, &live, &hashes);
@@ -525,7 +529,7 @@ fn pending_entries<'m>(
         .collect()
 }
 
-fn is_trigger(manifest: &ManagedObjectManifest, identity: &str) -> bool {
+fn trigger_identities(manifest: &ManagedObjectManifest) -> std::collections::HashSet<&str> {
     manifest
         .objects()
         .iter()
@@ -536,7 +540,9 @@ fn is_trigger(manifest: &ManagedObjectManifest, identity: &str) -> bool {
                 .iter()
                 .map(|item| (item.identity(), item.structural_identity())),
         )
-        .any(|(id, structure)| id == identity && matches!(structure, Identity::Trigger { .. }))
+        .filter(|(_, structure)| matches!(structure, Identity::Trigger { .. }))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 pub(super) fn live_kinds(

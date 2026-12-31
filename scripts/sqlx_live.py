@@ -141,6 +141,8 @@ TARGETS = {
         "late_trigger_rejects_routine_replaced_during_the_upgrade_wait",
         "late_trigger_certification_refuses_public_execute_restored_by_recording",
         "late_trigger_rejects_parent_overwriting_a_declared_foreign_child",
+        "late_trigger_rejects_a_new_parent_trigger_absorbing_a_foreign_childs",
+        "late_trigger_replaces_a_managed_trigger_on_the_ledger",
         "late_trigger_replan_rejects_a_new_target_before_grants",
         "late_trigger_accepts_unrelated_ddl_on_an_unchanged_table",
         "late_trigger_flush_detects_deferred_enabled_drift_before_recording",

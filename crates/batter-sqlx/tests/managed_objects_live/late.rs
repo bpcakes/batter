@@ -16,6 +16,8 @@ use std::time::Duration;
 
 #[path = "late_drift.rs"]
 mod drift;
+#[path = "late_wiring.rs"]
+mod wiring;
 
 async fn late(
     fixture: &Fixture,
