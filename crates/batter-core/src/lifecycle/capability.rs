@@ -20,6 +20,20 @@ pub enum Readiness {
     Stopped,
 }
 
+impl std::fmt::Display for Readiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+            Self::Stopped => "stopped",
+        };
+        f.write_str(label)
+    }
+}
+
+impl std::error::Error for Readiness {}
+
 /// Root shutdown control for the process lifecycle; prefer [`LifecycleStatus`] or
 /// [`OperationAdmission`] for read-only or admission-only callers.
 ///

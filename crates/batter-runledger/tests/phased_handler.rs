@@ -300,3 +300,50 @@ async fn impossible_reserve_refuses_both_callbacks() {
     assert!(!finalized.load(Ordering::SeqCst));
     assert!(work_context.lock().unwrap().is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn phased_job_failure_accessors_classify_all_failure_modes() {
+    for (mode, expected_work_err, expected_final_err, timed_out, panicked) in [
+        (Mode::WorkError, Some("work error"), None, false, false),
+        (
+            Mode::BothError,
+            Some("work error"),
+            Some("final error"),
+            false,
+            false,
+        ),
+        (Mode::FinalError, None, Some("final error"), false, false),
+        (Mode::WorkTimeout, None, None, true, false),
+        (Mode::WorkPanic, None, None, false, true),
+    ] {
+        let probe = Probe::new(mode);
+        let failure = probe.failure.clone();
+        let handler = PhasedJob::new(probe, Duration::from_secs(2)).unwrap();
+        let run = HandlerInvocation::new(Duration::from_secs(5))
+            .unwrap()
+            .with_checkpoint(json!(0))
+            .execute(&handler, json!({}))
+            .await;
+        assert!(matches!(run.exit, HandlerExit::Returned(Err(_))));
+        let captured = failure.lock().unwrap().take().unwrap();
+        assert!(!captured.is_rejected());
+        assert_eq!(captured.work_error().copied(), expected_work_err);
+        assert_eq!(captured.finalization_error().copied(), expected_final_err);
+        assert_eq!(captured.is_work_timed_out(), timed_out);
+        assert_eq!(captured.is_work_interrupted(), timed_out);
+        assert_eq!(captured.is_work_panicked(), panicked);
+    }
+
+    let probe = Probe::new(Mode::Success);
+    let failure = probe.failure.clone();
+    let handler = PhasedJob::new(probe, Duration::from_secs(4)).unwrap();
+    let _ = HandlerInvocation::new(Duration::from_secs(3))
+        .unwrap()
+        .execute(&handler, json!({}))
+        .await;
+    let rejected = failure.lock().unwrap().take().unwrap();
+    assert!(rejected.is_rejected());
+    assert!(rejected.work().is_none());
+    assert!(rejected.finalization().is_none());
+    assert!(rejected.work_error().is_none());
+}

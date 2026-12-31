@@ -69,16 +69,30 @@ use std::{
 /// Runledger schema version, preserving `GrantFragment` type identity.
 pub use runledger_postgres::grants;
 
+/// Daily-driver Runledger core, persistence, and runtime types re-exported directly for
+/// concise imports without traversing `native::*`.
+pub use runledger_core::jobs::{
+    JobCompletion, JobContext, JobDeadLetterInfo, JobExecution, JobExecutionError, JobFailure,
+    JobFailureKind, JobHandler, JobType,
+};
+pub use runledger_core::prelude::async_trait;
+pub use runledger_postgres::jobs::JobEnqueueIntent;
+pub use runledger_runtime::Supervisor as RuntimeSupervisor;
+pub use runledger_runtime::config::JobsConfig;
+pub use runledger_runtime::registry::JobRegistry;
+
 pub use runledger_postgres::{
     AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob,
     IntentCorrelationState, IntentReconciliation, PgAtomicError, PgAtomicUncertainty,
     PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
     PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgSessionTimeouts,
     PgTransactionError, RequiredIntentError, RetainedIntent, RunledgerDatabase,
-    SchemaCompatibilitySnapshot,
-    ensure_schema_compatible_after_idempotency_cutover as verify_schema, run_atomic,
-    run_atomic_fail_fast_with, run_atomic_with,
+    SchemaCompatibilityError, SchemaCompatibilitySnapshot, run_atomic, run_atomic_fail_fast_with,
+    run_atomic_with,
 };
+
+/// Verify that the PostgreSQL schema matches Runledger's post-idempotency-cutover migrations.
+pub use runledger_postgres::ensure_schema_compatible_after_idempotency_cutover as verify_schema;
 
 /// Re-export of `batter_sqlx::PgScopeError`, returned by non-policy
 /// [`PgIntentScope::application`] and [`PgQueueScope::application`] scopes.
