@@ -136,7 +136,8 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
-    batter_core::operation::low_level::run_resolved_value(
+    let mut observer = None;
+    let response = batter_core::operation::low_level::run_resolved_value(
         &context,
         "http.response_construction",
         |scope| async move {
@@ -144,9 +145,20 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
             request.extensions_mut().insert(scope);
             Ok::<_, Infallible>(next.run(request).await)
         },
-        |result| resolve_response(result, &responder, &context),
+        |mut result| {
+            if let Ok(response) = &mut result {
+                observer = response
+                    .extensions_mut()
+                    .remove::<crate::AdmissionObserver>();
+            }
+            resolve_response(result, &responder, &context)
+        },
     )
-    .await
+    .await;
+    if let Some(observer) = observer {
+        observer.notify(&response);
+    }
+    response
 }
 
 fn resolve_response(
@@ -157,6 +169,10 @@ fn resolve_response(
     use batter_core::operation::low_level::ResolvedOutcome;
     let reason = match result {
         Ok(mut response) => {
+            let acknowledged = response
+                .extensions_mut()
+                .remove::<crate::Acknowledged>()
+                .is_some();
             let rendered = response
                 .extensions_mut()
                 .remove::<crate::RenderedInterruption>();
@@ -165,6 +181,9 @@ fn resolve_response(
                     reason,
                     value: response,
                 };
+            }
+            if acknowledged {
+                return ResolvedOutcome::Succeeded(response);
             }
             match context.check() {
                 Ok(()) => return ResolvedOutcome::Succeeded(response),

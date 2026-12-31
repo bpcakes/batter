@@ -408,6 +408,7 @@ where
                             // HttpQuota delegates completion checks to batter-axum admission so
                             // handler-rendered interruption responses are preserved.
                             if recheck_work
+                                && !(checks.acknowledged_success && result.is_ok())
                                 && !matches!(result, Err(OperationError::Interrupted(_)))
                             {
                                 context.check()?;

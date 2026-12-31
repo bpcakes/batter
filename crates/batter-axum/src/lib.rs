@@ -346,6 +346,19 @@ type Observer = Box<dyn FnOnce(&Response) + Send>;
 #[derive(Clone)]
 struct AdmissionObserver(Arc<std::sync::Mutex<Option<Observer>>>);
 
+impl AdmissionObserver {
+    fn notify(self, response: &Response) {
+        let callback = lock(&self.0).take();
+        // Observation cannot turn an acknowledged response into a failed request.
+        if let Some(callback) = callback
+            && let Err(panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(response)))
+        {
+            unwind::discard_superseded(panic);
+        }
+    }
+}
+
 /// Attach one synchronous observer to a ready handler response, replacing any previous one.
 /// Admission calls it with the selected response, including a replacement interruption.
 /// This does not confirm delivery to the peer.
