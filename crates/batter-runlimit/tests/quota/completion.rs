@@ -225,3 +225,44 @@ async fn discarded_late_work_result_drops_before_quota_operation_finishes() {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn acknowledged_success_survives_interruption_but_failed_work_does_not() {
+    for cancel in [false, true] {
+        for success in [true, false] {
+            let quota = Quota::new(memory());
+            let policy = policy("owner", 1);
+            let checks = [Check::new(subject(1).bind(&policy))];
+            let owner = OperationOwner::new(BUDGET).unwrap();
+            let result = quota
+                .run(
+                    owner.context(),
+                    Checks::new(&checks).unwrap().with_acknowledged_success(),
+                    |_| async {
+                        if cancel {
+                            owner.cancel();
+                        } else {
+                            elapse_in_poll(BUDGET);
+                        }
+                        if success { Ok(42) } else { Err(7) }
+                    },
+                )
+                .await;
+            let RunResult::Admitted { work, .. } = result else {
+                panic!("expected admission")
+            };
+            if success {
+                assert_eq!(work.unwrap(), 42);
+            } else {
+                let reason = if cancel {
+                    Interruption::Cancelled
+                } else {
+                    Interruption::DeadlineExceeded
+                };
+                assert!(
+                    matches!(work, Err(OperationError::Interrupted(actual)) if actual == reason)
+                );
+            }
+        }
+    }
+}

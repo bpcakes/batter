@@ -52,6 +52,7 @@ impl ConsumptionError for runlimit_memory::GcraBatchError {
 /// The protected path cannot accidentally admit an empty set of quotas.
 pub struct Checks<'a, P: RateLimitPolicy> {
     checks: &'a [Check<'a, P>],
+    acknowledged_success: bool,
 }
 
 /// A protected quota boundary requires at least one native check.
@@ -66,7 +67,18 @@ impl<'a, P: RateLimitPolicy> Checks<'a, P> {
         if checks.is_empty() {
             return Err(EmptyChecks);
         }
-        Ok(Self { checks })
+        Ok(Self {
+            checks,
+            acknowledged_success: false,
+        })
+    }
+
+    /// Use only when every work success proves a durable acknowledgement.
+    /// A ready success then survives interruption in the final poll of [`Quota::run`].
+    /// Pending work and failures retain the normal deadline and cancellation checks.
+    pub fn with_acknowledged_success(mut self) -> Self {
+        self.acknowledged_success = true;
+        self
     }
 }
 

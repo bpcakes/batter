@@ -332,3 +332,30 @@ impl IntoResponse for HttpFailure {
             .into_response()
     }
 }
+
+#[derive(Clone)]
+struct Acknowledged;
+
+/// Mark this ready response as the result of an acknowledged durable effect.
+/// Admission preserves it across final-poll cancellation or deadline expiry.
+pub fn acknowledge_response(response: &mut Response) {
+    response.extensions_mut().insert(Acknowledged);
+}
+
+type Observer = Box<dyn FnOnce(&Response) + Send>;
+#[derive(Clone)]
+struct AdmissionObserver(Arc<std::sync::Mutex<Option<Observer>>>);
+
+/// Attach one synchronous observer to a ready handler response, replacing any previous one.
+/// Admission calls it with the selected response, including a replacement interruption.
+/// This does not confirm delivery to the peer.
+pub fn observe_admission_response(
+    response: &mut Response,
+    observe: impl FnOnce(&Response) + Send + 'static,
+) {
+    response
+        .extensions_mut()
+        .insert(AdmissionObserver(Arc::new(std::sync::Mutex::new(Some(
+            Box::new(observe),
+        )))));
+}

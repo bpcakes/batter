@@ -214,3 +214,52 @@ async fn discarded_late_response_drops_before_rendering_interruption() {
     assert!(response_dropped.load(Ordering::SeqCst));
     assert!(dropped_before_render.load(Ordering::SeqCst));
 }
+
+#[tokio::test(start_paused = true)]
+async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() {
+    for committed in [false, true] {
+        let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+        approval.approve();
+        let policy = RequestPolicy::new(
+            handle.operation_admission(),
+            ResponseConstructionBudget::new(BUDGET).unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = HttpBoundary::new(policy)
+            .assemble(GuardedRouter::new().route(
+                "/work",
+                get(move || async move {
+                    elapse_in_poll(BUDGET);
+                    let mut response = (StatusCode::CREATED, "receipt").into_response();
+                    if committed {
+                        batter_axum::acknowledge_response(&mut response);
+                    }
+                    batter_axum::observe_admission_response(&mut response, move |answer| {
+                        tx.send(answer.status()).unwrap();
+                    });
+                    response
+                }),
+            ))
+            .await
+            .unwrap()
+            .in_process();
+        let response = client.request(request("GET", "/work")).await;
+        let expected = if committed {
+            StatusCode::CREATED
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(response.status(), expected);
+        assert_eq!(rx.try_recv().unwrap(), expected);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        if committed {
+            assert_eq!(
+                &to_bytes(response.into_body(), 128).await.unwrap()[..],
+                b"receipt"
+            );
+        }
+    }
+}
