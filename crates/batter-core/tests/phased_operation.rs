@@ -361,3 +361,65 @@ async fn successful_work_context_is_cancelled_before_finalization_begins() {
     assert_eq!(result.work().check(), Err(Interruption::Cancelled));
     assert!(parent.context().check().is_ok());
 }
+
+#[tokio::test(start_paused = true)]
+async fn outcome_and_failure_accessors_reflect_errors_timeouts_and_panics() {
+    let parent = parent();
+    let err_outcome = PhasedOperation::new(
+        parent.context(),
+        reserve(),
+        async |_work| Err::<u32, _>(Secret("bad-work")),
+        async |scope| {
+            assert!(scope.work().value().is_none());
+            assert!(matches!(
+                scope.work().returned_error(),
+                Some(Secret("bad-work"))
+            ));
+            assert!(!scope.work().is_timed_out());
+            assert!(!scope.work().is_cancelled());
+            assert!(!scope.work().is_panicked());
+            Ok::<_, Secret>(())
+        },
+    )
+    .unwrap()
+    .start()
+    .wait()
+    .await
+    .unwrap_err();
+    assert!(matches!(err_outcome.work_error(), Some(Secret("bad-work"))));
+    assert!(err_outcome.finalization_error().is_none());
+    assert!(!err_outcome.is_work_timed_out());
+    assert!(!err_outcome.is_work_interrupted());
+    assert!(err_outcome.is_finalization_ok());
+
+    let timeout_outcome = PhasedOperation::new(
+        parent.context(),
+        reserve(),
+        async |_work| pending::<Result<u32, Secret>>().await,
+        async |scope| {
+            assert!(scope.work().value().is_none());
+            assert!(scope.work().returned_error().is_none());
+            assert_eq!(
+                scope.work().interruption(),
+                Some(Interruption::DeadlineExceeded)
+            );
+            assert!(scope.work().is_timed_out());
+            assert!(!scope.work().is_cancelled());
+            assert!(!scope.work().is_panicked());
+            Err::<(), _>(Secret("final-err"))
+        },
+    )
+    .unwrap()
+    .start()
+    .wait()
+    .await
+    .unwrap_err();
+    assert!(timeout_outcome.work_error().is_none());
+    assert!(matches!(
+        timeout_outcome.finalization_error(),
+        Some(Secret("final-err"))
+    ));
+    assert!(timeout_outcome.is_work_timed_out());
+    assert!(timeout_outcome.is_work_interrupted());
+    assert!(!timeout_outcome.is_finalization_ok());
+}

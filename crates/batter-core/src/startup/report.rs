@@ -115,6 +115,8 @@ impl<E: Error + 'static> Error for StartupFailure<E> {
 }
 
 /// Startup failure versus an unexpected coordinator failure without a report.
+/// Implements `std::error::Error` when `E: Error + 'static`; for `Startup::protected` and
+/// `Startup::scoped`, return `ApplicationError` rather than `BoxError` so `finish().await?` works.
 pub enum StartupError<E> {
     /// Explicitly driven startup cleanup and retained original causes.
     Failed(Arc<StartupFailure<E>>),

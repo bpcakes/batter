@@ -32,6 +32,36 @@ impl<T, E> PhaseOutcome<T, E> {
     pub fn is_success(&self) -> bool {
         self.0.is_ok()
     }
+
+    /// Borrow the accepted phase value if the phase succeeded without interruption or panic.
+    pub fn value(&self) -> Option<&T> {
+        self.0.as_ref().ok()
+    }
+
+    /// Borrow the application error returned by the phase, if it returned `Err(error)`.
+    pub fn returned_error(&self) -> Option<&E> {
+        self.0.as_ref().err().and_then(PhaseFailure::returned_error)
+    }
+
+    /// Interruption observed while running or at the return boundary, if any.
+    pub fn interruption(&self) -> Option<Interruption> {
+        self.0.as_ref().err().and_then(PhaseFailure::interruption)
+    }
+
+    /// True if the phase was interrupted by its deadline (pending or at return).
+    pub fn is_timed_out(&self) -> bool {
+        self.interruption() == Some(Interruption::DeadlineExceeded)
+    }
+
+    /// True if the phase was interrupted by cancellation (pending or at return).
+    pub fn is_cancelled(&self) -> bool {
+        self.interruption() == Some(Interruption::Cancelled)
+    }
+
+    /// True if the phase panicked while running or during future destruction.
+    pub fn is_panicked(&self) -> bool {
+        self.0.as_ref().err().is_some_and(PhaseFailure::is_panicked)
+    }
 }
 
 impl<T, E> fmt::Debug for PhaseOutcome<T, E> {
@@ -70,6 +100,37 @@ impl<T, E> PhaseFailure<T, E> {
     /// Independent panic raised while destroying the future or uncalled factory.
     pub fn destruction_panic(&self) -> Option<&PanicPayload> {
         self.destruction.as_ref()
+    }
+
+    /// Borrow the application error returned by the phase, if it returned `Err(error)`.
+    pub fn returned_error(&self) -> Option<&E> {
+        match &self.result {
+            Err(CommandCause::Failed(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Interruption observed while running or at the return boundary, if any.
+    pub fn interruption(&self) -> Option<Interruption> {
+        match &self.result {
+            Err(CommandCause::Interrupted(reason)) => Some(*reason),
+            _ => self.interruption,
+        }
+    }
+
+    /// True if the phase was interrupted by its deadline (pending or at return).
+    pub fn is_timed_out(&self) -> bool {
+        self.interruption() == Some(Interruption::DeadlineExceeded)
+    }
+
+    /// True if the phase was interrupted by cancellation (pending or at return).
+    pub fn is_cancelled(&self) -> bool {
+        self.interruption() == Some(Interruption::Cancelled)
+    }
+
+    /// True if the phase panicked while running or during future destruction.
+    pub fn is_panicked(&self) -> bool {
+        matches!(self.result, Err(CommandCause::Panicked(_))) || self.destruction.is_some()
     }
 }
 
