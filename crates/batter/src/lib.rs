@@ -305,10 +305,8 @@ pub mod sqlx {
 }
 
 /// Runledger initialization, phased job adapters, transactional intents, and worker lifecycle.
-/// Enabled by `runledger` (also exposes [`crate::sqlx`]). Daily-driver types (`async_trait`,
-/// `JobType`, `JobCompletion`, `JobFailure`, `JobExecution`, `JobExecutionError`, `JobHandler`,
-/// `JobEnqueueIntent`, `JobsConfig`, `JobRegistry`, `RuntimeSupervisor`) are re-exported directly
-/// under `batter::runledger::*`; full native crates remain under `batter::runledger::native::*`.
+/// Enabled by `runledger` (also exposes [`crate::sqlx`]); common job, database, and worker
+/// types are re-exported directly here while full native crates remain under [`runledger::native`].
 ///
 /// ### 1. Phased job with reserved finalization, `settle_late`, and failure classification
 ///
@@ -339,16 +337,13 @@ pub mod sqlx {
 ///     }
 ///     async fn finalize(&self, scope: JobFinalization<'_, u64, Self::Error>)
 ///         -> Result<JobCompletion, Self::Error> {
-///         match scope.work().value() {
-///             Some(&count) => {
-///                 scope.execution().save_checkpoint(&json!({ "stage": "settled", "count": count })).await?;
-///                 Ok(JobCompletion::success())
-///             }
-///             None => {
-///                 scope.execution().save_checkpoint(&json!({ "stage": "interrupted" })).await?;
-///                 Err(BatchError::WorkIncomplete)
-///             }
+///         if let Some(&count) = scope.work().value() {
+///             scope.execution().save_checkpoint(&json!({ "stage": "settled", "count": count })).await?;
+///             return Ok(JobCompletion::success());
 ///         }
+///         let stage = if scope.work().interruption().is_some() { "interrupted" } else { "failed" };
+///         scope.execution().save_checkpoint(&json!({ "stage": stage })).await?;
+///         Err(BatchError::WorkIncomplete)
 ///     }
 ///     fn settle_late<'a>(&'a self, scope: LateJobFinalization<'a, u64>) -> LateJobSettlement<'a, Self::Error> {
 ///         scope.settle(async move |late| {
@@ -374,41 +369,47 @@ pub mod sqlx {
 /// use batter::BoxError;
 /// use batter::cleanup::{CleanupBudget, CleanupStack};
 /// use batter::runledger::{
-///     JobEnqueueIntent, JobType, PgAtomicError, PgSessionProfile, PgSessionTimeouts,
-///     RunledgerDatabase, run_atomic, verify_schema,
+///     JobEnqueueIntent, JobType, PgAtomicError, PgAtomicUncertainty, PgSessionProfile,
+///     PgSessionTimeouts, RunledgerDatabase, run_atomic, verify_schema,
 /// };
 /// use batter::sqlx::pool_in;
 /// use serde_json::json;
 /// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 /// use std::time::Duration;
 ///
-/// # async fn example(opts: PgConnectOptions) -> Result<(), BoxError> {
+/// # enum WriteOutcome { Committed(i32), NotStarted, RolledBack(&'static str), Uncertain(PgAtomicUncertainty<i32, &'static str>) }
+/// # async fn example(opts: PgConnectOptions) -> Result<WriteOutcome, BoxError> {
 /// let timeouts = PgSessionTimeouts::new(
 ///     Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(60),
 /// )?;
 /// let profile = PgSessionProfile::for_connect_options(&opts, "app", vec!["public".into()], timeouts)?
 ///     .with_application_name("billing-service")?;
 /// let mut cleanup = CleanupStack::new();
-/// let profiled = pool_in(cleanup.reserve("pool")?, PgPoolOptions::new().max_connections(4), opts, profile)?;
-/// let db = RunledgerDatabase::from_profiled(profiled)?;
-/// verify_schema(&db).await?;
-/// let payload = json!({ "invoice_id": 1 });
-/// let intent = JobEnqueueIntent::new(JobType::new("billing.notify"), &payload, "invoice-1");
-/// let result = run_atomic(&db, async |mut scope| {
-///     let id = scope.application(async |sql| {
-///         sqlx::query_scalar::<_, i32>("INSERT INTO public.invoices VALUES ($1) RETURNING id")
-///             .bind(1_i32).fetch_one(sql.executor()).await
-///     }).await.map_err(|_| "insert")?;
-///     scope.record_required_job_enqueue_intent(&intent).await.map_err(|_| "intent")?;
-///     Ok::<i32, &'static str>(id)
-/// }).await;
 /// let close_budget = CleanupBudget::new(Duration::from_secs(2), Duration::from_secs(2), Duration::from_secs(2))?;
+/// let profiled = pool_in(cleanup.reserve("pool")?, PgPoolOptions::new().max_connections(4), opts, profile)?;
+/// let work: Result<WriteOutcome, BoxError> = async {
+///     let db = RunledgerDatabase::from_profiled(profiled)?;
+///     verify_schema(&db).await?;
+///     let payload = json!({ "invoice_id": 1 });
+///     let intent = JobEnqueueIntent::new(JobType::new("billing.notify"), &payload, "invoice-1");
+///     match run_atomic(&db, async |mut scope| {
+///         let id = scope.application(async |sql| {
+///             sqlx::query_scalar::<_, i32>("INSERT INTO public.invoices VALUES ($1) RETURNING id")
+///                 .bind(1_i32).fetch_one(sql.executor()).await
+///         }).await.map_err(|_| "insert")?;
+///         scope.record_required_job_enqueue_intent(&intent).await.map_err(|_| "intent")?;
+///         Ok::<i32, &'static str>(id)
+///     }).await {
+///         Ok(id) => Ok(WriteOutcome::Committed(id)),
+///         Err(PgAtomicError::Begin(_)) => Ok(WriteOutcome::NotStarted),
+///         Err(PgAtomicError::Rejected(reason)) => Ok(WriteOutcome::RolledBack(reason)),
+///         Err(PgAtomicError::Uncertain(uncertainty)) => Ok(WriteOutcome::Uncertain(uncertainty)),
+///     }
+/// }.await;
 /// let report = cleanup.close(close_budget).await;
+/// let outcome = work?;
 /// if !report.is_success() { return Err("cleanup failed".into()); }
-/// match result {
-///     Ok(_id) => Ok(()),
-///     Err(PgAtomicError::Begin(_)) | Err(PgAtomicError::Rejected(_)) | Err(PgAtomicError::Uncertain(_)) => Err("atomic write failed".into()),
-/// }
+/// Ok(outcome)
 /// # }
 /// ```
 ///
@@ -441,7 +442,10 @@ pub mod sqlx {
 ///     Ok::<(), ApplicationError>(())
 /// }).start();
 /// let running = starting.finish().await?;
-/// running.status().wait_ready().await?;
+/// if let Err(readiness) = running.status().wait_ready().await {
+///     running.wait_checked().await?;
+///     return Err(readiness.into());
+/// }
 /// Ok(running)
 /// # }
 /// ```
@@ -454,6 +458,13 @@ pub mod sqlx {
 /// let _: Option<batter::runledger::native::core::jobs::JobType<'static>> = None;
 /// let _: Option<batter::runledger::native::postgres::SchemaCompatibilityError> = None;
 /// let _: Option<batter::runledger::native::runtime::config::JobsConfig> = None;
+/// fn _same_verify_schema(db: &batter::runledger::RunledgerDatabase, same: bool) {
+///     let _ = if same {
+///         batter::runledger::verify_schema(db)
+///     } else {
+///         batter::runledger::native::postgres::ensure_schema_compatible_after_idempotency_cutover(db)
+///     };
+/// }
 /// ```
 #[cfg(feature = "runledger")]
 pub mod runledger {

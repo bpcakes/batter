@@ -92,11 +92,7 @@ pub use runledger_postgres::{
 };
 
 /// Verify that the PostgreSQL schema matches Runledger's post-idempotency-cutover migrations.
-pub async fn verify_schema(
-    database: &RunledgerDatabase,
-) -> Result<SchemaCompatibilitySnapshot, SchemaCompatibilityError> {
-    runledger_postgres::ensure_schema_compatible_after_idempotency_cutover(database).await
-}
+pub use runledger_postgres::ensure_schema_compatible_after_idempotency_cutover as verify_schema;
 
 /// Re-export of `batter_sqlx::PgScopeError`, returned by non-policy
 /// [`PgIntentScope::application`] and [`PgQueueScope::application`] scopes.
