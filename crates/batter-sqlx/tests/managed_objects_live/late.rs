@@ -87,7 +87,7 @@ async fn late_trigger_grants_see_old_wiring_new_routine_and_writer_compatible_lo
             Ok(())
         })
         .await?;
-        require!(observed == Some((true, false, true, false)), "unexpected pre-grant state {observed:?}")?;
+        require!(observed == Some((true, false, true, false)), "unexpected pre-grant state")?;
         require!(result.created_or_replaced() == 2 && result.unchanged() == 3, "wrong change counts")?;
         let note: String = sqlx::query_scalar(AssertSqlSafe(format!("INSERT INTO {s}.records(note) VALUES ('old') RETURNING note")))
             .fetch_one(&pool)
@@ -136,9 +136,9 @@ async fn late_trigger_retirement_keeps_only_dependent_function_until_upgrade() -
             Ok(())
         })
         .await?;
-        require!(seen == Some((true, false, true)), "wrong retirement order {seen:?}")?;
+        require!(seen == Some((true, false, true)), "wrong retirement order")?;
         require!(
-            result.retired() == 3 && result.unchanged() == 1 && !fixture.trigger_exists(&pool, "records_touch").await? && !fixture.exists(&pool, "touch_updated_at()").await?,
+            result.retired() == 3 && result.unchanged() == 1 && !fixture.trigger_exists(&pool, "records_touch").await? && !fixture.exists(&pool, "touch_updated_at").await?,
             "retirement incomplete"
         )
     })
@@ -147,14 +147,14 @@ async fn late_trigger_retirement_keeps_only_dependent_function_until_upgrade() -
 
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn late_trigger_callback_drift_rolls_back_ledger_routine_and_grant() -> Result {
+async fn late_trigger_callback_drift_preserves_ledger_and_rolls_back_routine_and_grant() -> Result {
     Fixture::run(async |fixture| {
         let pool = fixture.pool(Role::Migrator).await?;
         let initial = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&pool, &initial.manifest).await?;
         let next = changed(fixture)?;
         let s = fixture.schema();
-        let ledger = fixture.object_rows(&pool).await?;
+        let ledger = ledger_rows(&pool,s).await?;
         let old = catalog_state(&pool, s).await?;
         let result = late(fixture, &pool, &next, async |sql| {
             sqlx::raw_sql(AssertSqlSafe(format!(
@@ -166,14 +166,14 @@ async fn late_trigger_callback_drift_rolls_back_ledger_routine_and_grant() -> Re
             Ok(())
         })
         .await;
-        require!(matches!(result, Err(ManagedApplyWithError::ManagedStateChanged)), "trigger drift was not refused: {result:?}")?;
+        require!(matches!(result, Err(ManagedApplyWithError::ManagedStateChanged)), "expected ManagedStateChanged on trigger drift")?;
         let granted: bool = sqlx::query_scalar("SELECT has_function_privilege($1,$2,'EXECUTE')")
             .bind(fixture.delegate())
             .bind(format!("{s}.touch_updated_at()"))
             .fetch_one(&pool)
             .await?;
         require!(
-            ledger == fixture.object_rows(&pool).await? && !granted && !fixture.exists(&pool, "stamp()").await? && old == catalog_state(&pool, s).await?,
+            ledger == ledger_rows(&pool,s).await? && !granted && !fixture.exists(&pool, "stamp").await? && old == catalog_state(&pool, s).await?,
             "failed apply escaped"
         )
     })
@@ -228,4 +228,161 @@ async fn late_trigger_defers_selected_routine_even_with_unchanged_wiring() -> Re
         )
     })
     .await
+}
+
+async fn ledger_rows(pool: &PgPool, s: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT row_to_json(m)::text FROM {s}.managed_objects m ORDER BY identity"
+    )))
+    .fetch_all(pool)
+    .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_early_revoke_cannot_certify_the_wrong_overload() -> Result {
+    Fixture::run(async |fixture| {
+        let pool=fixture.pool(Role::Migrator).await?;
+        let initial=fixture.objects(PublicExecute::Unmanaged);
+        let _=fixture.apply(&pool,&initial.manifest).await?;
+        let s=fixture.schema();
+        let old=catalog_state(&pool,s).await?;
+        let id=RoutineSignature::new(s,"record_total",[super::RoutineType::new("pg_catalog","int8")?])?;
+        let mut objects=fixture.standard_objects();
+        objects[1]=ManagedObject::function(id.clone(), format!(
+            "CREATE OR REPLACE FUNCTION {s}.record_total(amount integer)
+                 RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT amount::bigint $$;"
+        ))?;
+        let next=fixture.objects_with(PublicExecute::Revoke,objects,[])?;
+        let result=late(fixture,&pool,&next.manifest,async |_|Ok(())).await;
+        require!(matches!(result,Err(ManagedApplyWithError::Apply(super::ManagedApplyError::IdentityMismatch{identity})) if identity==id.as_str()),"early revoke hid the wrong overload")?;
+        require!(old==catalog_state(&pool,s).await?,"wrong overload or ACL escaped rollback")
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_refuses_abandonment_before_a_callback_can_hide_it() -> Result {
+    Fixture::run(async |fixture| {
+        let pool=fixture.pool(Role::Migrator).await?;
+        let initial=fixture.objects(PublicExecute::Revoke);
+        let _=fixture.apply(&pool,&initial.manifest).await?;
+        let mut objects=fixture.standard_objects();
+        objects.remove(2);
+        let next=fixture.objects_with(PublicExecute::Revoke,objects,[])?;
+        let mut called=false;
+        let result=late(fixture,&pool,&next.manifest,async |_|{called=true;Ok(())}).await;
+        require!(!called && matches!(result,Err(ManagedApplyWithError::Apply(super::ManagedApplyError::AbandonedObjects{identities})) if identities.len()==1 && identities[0].contains("archive_records")), "abandoned procedure reached callback")
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_waits_for_one_upgrade_without_blocking_a_writer_on_the_first() -> Result {
+    Fixture::run(async |fixture| {
+        let pool=fixture.pool(Role::Migrator).await?;
+        let blocker=fixture.pool(Role::Migrator).await?;
+        let observer=fixture.pool(Role::Reader).await?;
+        let initial=fixture.objects(PublicExecute::Revoke);
+        let _=fixture.apply(&pool,&initial.manifest).await?;
+        let s=fixture.schema();
+        sqlx::query(AssertSqlSafe(format!("CREATE TABLE {s}.another (LIKE {s}.records INCLUDING DEFAULTS)"))).execute(&pool).await?;
+        let mut objects=changed(fixture)?.objects().to_vec();
+        objects.push(ManagedObject::trigger(QualifiedName::new(s,"another")?,Identifier::new("touch")?,format!(
+            "CREATE OR REPLACE TRIGGER touch BEFORE INSERT ON {s}.another FOR EACH ROW EXECUTE FUNCTION {s}.stamp('first')"
+        ))?);
+        let next=fixture.objects_with(PublicExecute::Revoke,objects,[])?;
+        let backend=super::pid(&pool).await?;
+        let mut writer=blocker.begin().await?;
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {s}.records(note) VALUES ('held')"))).execute(&mut *writer).await?;
+        let apply=late(fixture,&pool,&next.manifest,async |_|Ok(()));
+        let other=async {
+            super::trigger_drops::wait_for_any_lock_wait(&observer,backend,s,"records").await?;
+            super::trigger_lock_order::concurrent_write(&mut writer,
+                format!("LOCK TABLE {s}.another IN ROW EXCLUSIVE MODE NOWAIT")).await?;
+            sqlx::query(AssertSqlSafe(format!("INSERT INTO {s}.another(id,note) VALUES (1,'during')"))).execute(&mut *writer).await?;
+            writer.commit().await?;
+            Ok::<_,batter_core::BoxError>(())
+        };
+        let (applied,write)=tokio::join!(apply,other);
+        write?;
+        require!(applied?.created_or_replaced()==3,"expected two triggers and stamp")
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_rejects_parent_overwriting_a_declared_child_after_grants() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let s = fixture.schema();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE {s}.z_parent(id int) PARTITION BY LIST(id);
+             CREATE TABLE {s}.a_child PARTITION OF {s}.z_parent FOR VALUES IN (1)"
+        )))
+        .execute(&pool)
+        .await?;
+        let ledger = ledger_rows(&pool, s).await?;
+        let old = catalog_state(&pool, s).await?;
+        let mut objects = changed(fixture)?.objects().to_vec();
+        for table in ["z_parent", "a_child"] {
+            objects.push(ManagedObject::trigger(
+                QualifiedName::new(s, table)?,
+                Identifier::new("log_insert")?,
+                format!(
+                    "CREATE OR REPLACE TRIGGER log_insert AFTER INSERT ON {s}.{table}
+                    FOR EACH ROW EXECUTE FUNCTION {s}.stamp('{table}')"
+                ),
+            )?);
+        }
+        let next = fixture.objects_with(PublicExecute::Revoke, objects, [])?;
+        let mut ran = false;
+        let result = late(fixture, &pool, &next.manifest, async |sql| {
+            sqlx::query(AssertSqlSafe(format!(
+                "GRANT EXECUTE ON FUNCTION {s}.touch_updated_at() TO {}",
+                fixture.delegate()
+            )))
+            .execute(sql.executor())
+            .await?;
+            ran = true;
+            Ok(())
+        })
+        .await;
+        require!(
+            ran && matches!(result, Err(ManagedApplyWithError::ManagedStateChanged)),
+            "expected post-grant wiring rejection"
+        )?;
+        require!(
+            ledger_rows(&pool, s).await? == ledger && old == catalog_state(&pool, s).await?,
+            "grant, wiring, routine or ledger escaped rollback"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_retirement_preserves_predicate_dependency_until_drop() -> Result {
+    Fixture::run(async |fixture| {
+        let pool=fixture.pool(Role::Migrator).await?;
+        let s=fixture.schema();
+        let mut objects=fixture.standard_objects();
+        let id=RoutineSignature::new(s,"matches",[])?;
+        objects.push(ManagedObject::function(id.clone(),format!(
+            "CREATE OR REPLACE FUNCTION {s}.matches() RETURNS bool LANGUAGE sql AS $$ SELECT true $$"
+        ))?);
+        objects[3]=ManagedObject::trigger(QualifiedName::new(s,"records")?,Identifier::new("records_touch")?,format!(
+            "CREATE OR REPLACE TRIGGER records_touch BEFORE UPDATE ON {s}.records
+             FOR EACH ROW WHEN ({s}.matches()) EXECUTE FUNCTION {s}.touch_updated_at()"
+        ))?;
+        let initial=fixture.objects_with(PublicExecute::Revoke,objects,[])?;
+        let _=fixture.apply(&pool,&initial.manifest).await?;
+        let next=fixture.objects_with(PublicExecute::Revoke,fixture.standard_objects().into_iter().take(3),[
+            Retirement::trigger(QualifiedName::new(s,"records")?,Identifier::new("records_touch")?),Retirement::function(id)
+        ])?;
+        let result=late(fixture,&pool,&next.manifest,async |_|Ok(())).await?;
+        require!(result.retired()==2 && !fixture.exists(&pool,"matches").await? && !fixture.trigger_exists(&pool,"records_touch").await?, "predicate or trigger survived retirement")
+    }).await
 }

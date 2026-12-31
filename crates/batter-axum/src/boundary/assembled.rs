@@ -131,7 +131,7 @@ impl AssembledHttp {
 
     /// Serve HTTP/1 with direct peer ConnectInfo and early connection retirement.
     /// On notice, finish active answers and retire their connections and mark subsequent answers
-    /// (including refusals) for close. No HTTP/2 or upgrades. Drain still stops admission.
+    /// (including refusals) for close. No HTTP/2 or upgrades. Drain stops accepting connections.
     pub fn register_http1_with_connect_info_in<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,

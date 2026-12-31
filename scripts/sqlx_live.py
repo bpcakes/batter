@@ -130,10 +130,15 @@ TARGETS = {
     },
     # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
     "managed_objects_live": {
+        "late_trigger_rejects_parent_overwriting_a_declared_child_after_grants",
+        "late_trigger_retirement_preserves_predicate_dependency_until_drop",
+        "late_trigger_callback_drift_preserves_ledger_and_rolls_back_routine_and_grant",
         "late_trigger_defers_selected_routine_even_with_unchanged_wiring",
+        "late_trigger_early_revoke_cannot_certify_the_wrong_overload",
         "late_trigger_grants_see_old_wiring_new_routine_and_writer_compatible_lock",
+        "late_trigger_refuses_abandonment_before_a_callback_can_hide_it",
         "late_trigger_retirement_keeps_only_dependent_function_until_upgrade",
-        "late_trigger_callback_drift_rolls_back_ledger_routine_and_grant",
+        "late_trigger_waits_for_one_upgrade_without_blocking_a_writer_on_the_first",
         "managed_release_refuses_downgrades_and_revision_conflicts",
         "managed_release_refusal_keeps_already_committed_migrations",
         "managed_release_waiting_older_writer_cannot_revert_newer_commit",

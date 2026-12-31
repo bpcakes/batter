@@ -27,8 +27,7 @@ pub enum ManagedApplyWithError<E> {
         /// Retained application refusal, independent of recovery failure.
         application: Option<E>,
     },
-    /// The callback changed a managed definition/identity or ledger content,
-    /// or restored PUBLIC execution contrary to the manifest. No COMMIT sent.
+    /// Unexpected managed state or PUBLIC execution policy during apply. No COMMIT sent.
     ManagedStateChanged,
 }
 
@@ -44,7 +43,7 @@ impl<E> fmt::Display for ManagedApplyWithError<E> {
             Self::Apply(_) => "managed apply failed",
             Self::Application(_) => "managed application SQL refused",
             Self::Unconfirmed { .. } => "managed application transaction is unconfirmed",
-            Self::ManagedStateChanged => "application SQL changed managed state",
+            Self::ManagedStateChanged => "managed state changed during apply",
         })
     }
 }
@@ -247,8 +246,8 @@ impl State {
         .into_iter()
         .collect();
         let resolved = catalog::resolve_live(connection, manifest).await?;
-        // Resolution includes unrelated overloads; compare only this manifest's
-        // exact identities, including retirements only when their kind matches.
+        // The identity map excludes unrelated overloads and opposite-kind holders.
+        // Pending definitions also protect holders that trigger DDL may replace.
         let live = manifest
             .objects()
             .iter()

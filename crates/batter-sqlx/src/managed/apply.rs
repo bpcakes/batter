@@ -79,8 +79,8 @@ pub enum ManagedApplyError {
     /// Ledger/catalog read exceeded capacity bounds, or trigger partition trees kept changing
     /// across bounded lock rounds; no managed objects or ledger changes were committed.
     Capacity,
-    /// Statement did not affect exactly its declared kind and identity, or a concurrent trigger
-    /// replacement bypassed apply's table lock; the managed transaction is rolled back.
+    /// An identity changed during apply or a statement missed its declared kind or identity.
+    /// The managed transaction is rolled back.
     IdentityMismatch {
         /// The canonical identity of the entry or retirement concerned.
         identity: String,
@@ -115,7 +115,7 @@ impl fmt::Display for ManagedApplyError {
             Self::Capacity => formatter.write_str("managed object catalog capacity exceeded"),
             Self::IdentityMismatch { identity } => write!(
                 formatter,
-                "managed object source did not create its declared identity: {identity}"
+                "managed object identity did not match the apply plan: {identity}"
             ),
             Self::PublicExecuteRetained { identity } => write!(
                 formatter,
@@ -369,24 +369,9 @@ async fn execute_changes<'m>(
     let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
     let mut pending = pending_entries(manifest, recorded, &live, &hashes);
     let mut early = std::collections::HashSet::new();
+    let late_holders = reserved.as_ref().map(|plan| plan.live);
     let locks = if let Some(upgrade) = reserved {
-        let identities = manifest
-            .objects()
-            .iter()
-            .map(ManagedObject::identity)
-            .chain(
-                manifest
-                    .retirements()
-                    .iter()
-                    .map(super::Retirement::identity),
-            );
-        for id in identities {
-            if live.get(id) != upgrade.live.get(id) {
-                return Err(ManagedApplyError::IdentityMismatch {
-                    identity: id.to_owned(),
-                });
-            }
-        }
+        upgrade.validate(manifest, &live)?;
         early = upgrade.created;
         pending.retain(|entry| !early.contains(entry.identity()));
         require_covered(connection, &upgrade.locks, &pending, &live).await?;
@@ -424,9 +409,20 @@ async fn execute_changes<'m>(
         (live, pending)
     };
 
+    install(connection, settings, &pending, &live, late_holders).await?;
+    Ok((pending, retired))
+}
+
+async fn install(
+    connection: &mut PgConnection,
+    settings: &RenderSettings,
+    pending: &[&ManagedObject],
+    live: &HashMap<String, LiveObject>,
+    late_holders: Option<&HashMap<String, LiveObject>>,
+) -> Result<(), ManagedApplyError> {
     // A renamed constraint can still occupy the new trigger’s constraint name.
     // Decide drops under the table locks and finish them before creating.
-    for object in &pending {
+    for object in pending {
         let holder = live.get(object.identity()).and_then(|live| live.kind);
         drop_holder(connection, object, holder).await?;
     }
@@ -435,10 +431,17 @@ async fn execute_changes<'m>(
             .iter()
             .filter(|object| object.kind().is_trigger() == trigger_phase)
         {
-            create(connection, settings, object).await?;
+            if let Some(entry) = late_holders.and_then(|live| {
+                live.get(object.identity())
+                    .filter(|_| object.kind().is_routine())
+            }) {
+                late::replace(connection, settings, object, entry.oid).await?;
+            } else {
+                create(connection, settings, object).await?;
+            }
         }
     }
-    Ok((pending, retired))
+    Ok(())
 }
 
 pub(super) async fn installed_objects<'m>(
@@ -559,8 +562,6 @@ async fn lock_ledger(
     Ok((catalog::load_ledger_rows(connection, ledger).await?, origin))
 }
 
-// Replaced triggers were already dropped earlier in this txn under ACCESS
-// EXCLUSIVE, blocking concurrent table access until commit.
 async fn create(
     connection: &mut PgConnection,
     settings: &RenderSettings,

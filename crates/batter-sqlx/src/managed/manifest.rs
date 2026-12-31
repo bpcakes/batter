@@ -2,7 +2,7 @@ use super::*;
 
 /// Validated, non-empty set of managed objects, retirements, [`PublicExecute`] policy, and
 /// release revision, keyed by an application-named ledger distinct from SQLx's ledger.
-/// Entries and retirements are stored and executed in sorted identity order.
+/// Entries and retirements are stored in sorted identity order and applied in dependency phases.
 ///
 /// ```
 /// use batter_sqlx::managed::{ManagedObjectError, ManagedObjectManifest, ManagedRevision, PublicExecute};

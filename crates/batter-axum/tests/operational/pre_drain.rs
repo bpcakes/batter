@@ -31,7 +31,24 @@ async fn server(test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, 
     let address = listener.local_addr().unwrap();
     let release = Arc::new(Notify::new());
     let signal = release.clone();
+    let last = closing.clone();
     let routes = GuardedRouter::new()
+        .route(
+            "/last",
+            get(move || {
+                let last = last.clone();
+                async move {
+                    let body = stream::once(async move {
+                        last.begin();
+                        Ok::<_, std::io::Error>("end")
+                    });
+                    Response::builder()
+                        .header("Content-Length", "3")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        )
         .route(
             "/peer",
             get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
@@ -112,7 +129,7 @@ async fn closing_finishes_an_answer_started_before_notice_then_retires_its_conne
 }
 
 #[tokio::test]
-async fn closing_marks_both_peer_answers_and_pre_route_admission_refusals() {
+async fn closing_marks_both_peer_answers_and_admission_refusals() {
     timeout(
         SECOND * 10,
         server(async |address, closing, control, _| {
@@ -170,6 +187,44 @@ async fn closing_lets_an_idle_keep_alive_peer_receive_its_next_answer() {
             assert!(second.starts_with("HTTP/1.1 200 ") && second.ends_with(&peer));
             assert!(
                 second
+                    .to_ascii_lowercase()
+                    .contains("\r\nconnection: close\r\n")
+            );
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closing_from_final_body_poll_blocks_a_pipelined_request() {
+    timeout(SECOND*10,server(async |address,_,_,_|{
+        let mut client=TcpStream::connect(address).await.unwrap();
+        client.write_all(b"GET /last HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n").await.unwrap();
+        let mut response=String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1,"end");
+    })).await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_overrides_http_ten_keep_alive_on_admission_refusal() {
+    timeout(
+        SECOND * 10,
+        server(async |address, closing, control, _| {
+            closing.begin();
+            control.request();
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET /peer HTTP/1.0\r\nHost: test\r\nConnection: keep-alive\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.0 503 "));
+            assert!(
+                response
                     .to_ascii_lowercase()
                     .contains("\r\nconnection: close\r\n")
             );

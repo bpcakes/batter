@@ -16,6 +16,7 @@ const LOCK_ROUNDS: usize = 32;
 pub(super) enum Phase {
     Immediate,
     Reserve,
+    Plan,
     Upgrade(std::time::Duration),
 }
 
@@ -55,6 +56,14 @@ pub(super) async fn lock_trigger_tables(
                     Identity::Routine(_) => None,
                 }),
         );
+    if matches!(phase, Phase::Plan) {
+        return Ok(LockSet(
+            lock_targets(connection, &requests)
+                .await?
+                .into_iter()
+                .collect(),
+        ));
+    }
     take_all(connection, &requests, phase).await
 }
 
@@ -224,7 +233,7 @@ async fn take_all(
         if let Phase::Upgrade(delay) = phase
             && round < LOCK_ROUNDS
         {
-            // Let the caller's contention observer see the released lock set.
+            // Release upgrades for the observer. Weak reservations persist.
             tokio::time::sleep(delay).await;
         }
         match retry {
@@ -247,7 +256,7 @@ async fn take_round(
     phase: Phase,
 ) -> Result<Option<Retry>, ManagedApplyError> {
     if let Some(target) = busy {
-        // Wait for the relation that refused, holding none of the others.
+        // Only the refused target may block. Other locks from this round were released.
         execute(connection, AssertSqlSafe(lock_sql(target, phase)))
             .await
             .map_err(statement)?;

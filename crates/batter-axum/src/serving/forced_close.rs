@@ -348,9 +348,17 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ForcedCloseIo<I> {
         }
         let flushed = Pin::new(&mut self.inner).poll_flush(cx);
         if let Poll::Ready(Ok(())) = flushed
-            && let Some(response) = &self.entry.response
+            && self
+                .entry
+                .response
+                .as_ref()
+                .is_some_and(super::closing::ResponseProgress::pause_flush)
         {
-            response.flushed();
+            // Yield once before Hyper can dispatch a pipelined request in
+            // this same poll. The driver disables keep-alive on its next poll.
+            self.entry.response = None;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
         flushed
     }

@@ -60,10 +60,14 @@ pub(super) struct ResponseProgress {
 }
 
 impl ResponseProgress {
-    pub(super) fn flushed(&self) {
-        if self.bodies.is_empty() && !self.notice.is_closing() {
+    pub(super) fn pause_flush(&self) -> bool {
+        if self.notice.is_closing() {
+            return self.sending.load(Ordering::Acquire);
+        }
+        if self.bodies.is_empty() {
             self.sending.store(false, Ordering::Release);
         }
+        false
     }
 
     async fn retire(&self) {
@@ -89,7 +93,7 @@ async fn serve<
     let stop = CancellationToken::new();
     let _stop_on_drop = stop.clone().drop_guard();
     loop {
-        let (mut io, peer) = tokio::select! {
+        let (io, peer) = tokio::select! {
             biased;
             () = &mut draining => return Ok(()),
             accepted = listener.accept() => accepted,
@@ -101,43 +105,72 @@ async fn serve<
         tokio::spawn(async move {
             // Keep the task tracked until both the service and transport are gone.
             let _completion = token;
-            let progress = ResponseProgress {
-                notice: notice.clone(),
-                sending: Arc::default(),
-                bodies: Connections::new(),
-            };
-            io.watch_response(progress.clone());
-            let service = service_fn(|request: Request<Incoming>| {
-                let mut request = request.map(Body::new);
-                request.extensions_mut().insert(ConnectInfo(peer.clone()));
-                let response = app.clone().oneshot(request);
-                let notice = notice.clone();
-                let progress = progress.clone();
-                async move {
-                    let mut answer = response.await?;
-                    progress.sending.store(true, Ordering::Release);
-                    if notice.is_closing() {
-                        answer
-                            .headers_mut()
-                            .insert(CONNECTION, HeaderValue::from_static("close"));
-                    }
-                    Ok::<_, std::convert::Infallible>(
-                        answer.map(|body| progress.bodies.track_body(body)),
-                    )
-                }
-            });
-            let connection = http1::Builder::new().serve_connection(TokioIo::new(io), service);
-            tokio::pin!(connection);
-            // Once headers have gone out, only the HTTP driver can prevent reuse
-            // without tearing down the stream or losing buffered writes.
-            tokio::select! {
-                biased;
-                () = stopping.cancelled() => {},
-                () = progress.retire() => {},
-                _ = &mut connection => return,
-            }
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            answer(io, peer, app, notice, stopping).await;
         });
     }
+}
+
+async fn answer<I, A>(
+    mut io: ForcedCloseIo<I>,
+    peer: A,
+    app: Router,
+    notice: HttpClosing,
+    stopping: CancellationToken,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    A: Clone + Send + Sync + 'static,
+{
+    let progress = ResponseProgress {
+        notice: notice.clone(),
+        sending: Arc::default(),
+        bodies: Connections::new(),
+    };
+    io.watch_response(progress.clone());
+    let service = service_fn(|request: Request<Incoming>| {
+        let version = request.version();
+        let connect = request.method() == axum::http::Method::CONNECT;
+        let mut request = request.map(Body::new);
+        request.extensions_mut().insert(ConnectInfo(peer.clone()));
+        let response = app.clone().oneshot(request);
+        let notice = notice.clone();
+        let progress = progress.clone();
+        async move {
+            let mut answer = response.await?;
+            if answer.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
+                || (connect && answer.status().is_success())
+            {
+                answer = axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::NOT_IMPLEMENTED,
+                );
+                answer
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            if notice.is_closing() {
+                // Hyper otherwise rewrites close to keep-alive when it
+                // downgrades a response for an HTTP/1.0 keep-alive peer.
+                if version == axum::http::Version::HTTP_10 {
+                    *answer.version_mut() = version;
+                }
+                answer
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            } else {
+                progress.sending.store(true, Ordering::Release);
+            }
+            Ok::<_, std::convert::Infallible>(answer.map(|body| progress.bodies.track_body(body)))
+        }
+    });
+    let connection = http1::Builder::new().serve_connection(TokioIo::new(io), service);
+    tokio::pin!(connection);
+    // Once headers have gone out, only the HTTP driver can prevent reuse
+    // without tearing down the stream or losing buffered writes.
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => {},
+        () = progress.retire() => {},
+        _ = &mut connection => return,
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = connection.await;
 }
