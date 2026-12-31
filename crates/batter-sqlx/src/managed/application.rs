@@ -77,18 +77,29 @@ pub(crate) async fn migrate_and_apply_with<E>(
         lease,
         migrator,
         manifest,
-        async |connection, manifest| protected_work(connection, manifest, work).await,
+        async |connection, manifest| {
+            protected_work(connection, manifest, work, Stage::Installed)
+                .await
+                .map(drop)
+        },
         ConnectionDisposition::Close,
         no_tx,
     )
     .await
 }
 
-async fn protected_work<E>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    Installed,
+    PendingTriggers,
+}
+
+pub(super) async fn protected_work<E>(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
     work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
-) -> Result<(), ManagedApplyWithError<E>> {
+    stage: Stage,
+) -> Result<State, ManagedApplyWithError<E>> {
     let xid: String = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
         .fetch_one(&mut *connection)
         .await
@@ -96,7 +107,7 @@ async fn protected_work<E>(
     let settings = catalog::RenderSettings::apply(connection)
         .await
         .map_err(native)?;
-    let before = State::read(connection, manifest).await?;
+    let before = State::read(connection, manifest, stage).await?;
     settings.restore(connection).await.map_err(native)?;
     let guard = ScopeSavepoint::begin(connection).await.map_err(|error| {
         ManagedApplyWithError::Unconfirmed {
@@ -130,7 +141,7 @@ async fn protected_work<E>(
         .await
         .map_err(native)?;
     settings.reapply(connection).await.map_err(native)?;
-    let after = State::read(connection, manifest).await?;
+    let after = State::read(connection, manifest, stage).await?;
     if before != after || !public_policy_holds(connection, manifest).await? {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
@@ -139,7 +150,8 @@ async fn protected_work<E>(
         .map_err(|error| ManagedApplyWithError::Unconfirmed {
             error,
             application: None,
-        })
+        })?;
+    Ok(after)
 }
 
 fn native(error: sqlx::Error) -> ManagedApplyError {
@@ -147,7 +159,7 @@ fn native(error: sqlx::Error) -> ManagedApplyError {
 }
 
 #[derive(PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     ledger: i64,
     rows: BTreeMap<String, (String, Vec<u8>, Vec<u8>, i64)>,
     times: BTreeMap<String, String>,
@@ -155,10 +167,46 @@ struct State {
     definitions: Vec<(String, i64, [u8; 32])>,
 }
 
+// A missing or opposite-kind holder is legal before wiring. Compare the
+// actual definitions for exact identities including retirement candidates.
+async fn pending_definitions(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+    resolved: std::collections::HashMap<String, catalog::LiveObject>,
+) -> Result<Vec<(String, i64, [u8; 32])>, ManagedApplyError> {
+    let ids = manifest
+        .objects()
+        .iter()
+        .map(|o| o.identity())
+        .chain(manifest.retirements().iter().map(|o| o.identity()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let hashes = catalog::render_hashes(
+        connection,
+        ids.iter()
+            .filter_map(|id| resolved.get(*id))
+            .filter_map(|entry| entry.kind.map(|kind| (entry.oid, kind))),
+    )
+    .await?;
+    let mut observed = Vec::new();
+    for id in ids {
+        if let Some(entry) = resolved.get(id).filter(|entry| entry.kind.is_some()) {
+            let hash =
+                hashes
+                    .get(&entry.oid)
+                    .ok_or_else(|| ManagedApplyError::IdentityMismatch {
+                        identity: id.to_owned(),
+                    })?;
+            observed.push((id.to_owned(), entry.oid, *hash));
+        }
+    }
+    Ok(observed)
+}
+
 impl State {
-    async fn read(
+    pub(super) async fn read(
         connection: &mut PgConnection,
         manifest: &ManagedObjectManifest,
+        stage: Stage,
     ) -> Result<Self, ManagedApplyError> {
         let (ledger, kind) = catalog::named_relation(connection, manifest.ledger())
             .await
@@ -218,11 +266,15 @@ impl State {
                     .map(|live| (identity.to_owned(), *live))
             })
             .collect();
-        let definitions = apply::installed_objects(connection, manifest)
-            .await?
-            .into_iter()
-            .map(|(object, oid, hash)| (object.identity().to_owned(), oid, hash))
-            .collect();
+        let definitions = if stage == Stage::PendingTriggers {
+            pending_definitions(connection, manifest, resolved).await?
+        } else {
+            apply::installed_objects(connection, manifest)
+                .await?
+                .into_iter()
+                .map(|(object, oid, hash)| (object.identity().to_owned(), oid, hash))
+                .collect()
+        };
         Ok(Self {
             ledger,
             rows,

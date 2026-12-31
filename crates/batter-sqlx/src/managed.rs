@@ -49,7 +49,7 @@
 //! ```
 
 pub(crate) mod application;
-mod apply;
+pub(crate) mod apply;
 mod manifest;
 mod revision;
 pub(crate) use apply::ConnectionDisposition;

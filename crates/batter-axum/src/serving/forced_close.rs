@@ -227,6 +227,7 @@ struct Entry {
     id: u64,
     pollers: Arc<Pollers>,
     completion: TransportCompletion,
+    response: Option<super::closing::ResponseProgress>,
 }
 
 impl Entry {
@@ -263,8 +264,13 @@ impl<I> ForcedCloseIo<I> {
                 id,
                 pollers,
                 completion,
+                response: None,
             },
         }
+    }
+
+    pub(super) fn watch_response(&mut self, response: super::closing::ResponseProgress) {
+        self.entry.response = Some(response);
     }
 
     pub(super) fn completion(&self) -> TransportCompletion {
@@ -340,7 +346,13 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ForcedCloseIo<I> {
         if self.entry.writing(cx) {
             return Poll::Ready(Err(closed()));
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = flushed
+            && let Some(response) = &self.entry.response
+        {
+            response.flushed();
+        }
+        flushed
     }
 
     // A closed gate also fails shutdown: a transport that must write to finish

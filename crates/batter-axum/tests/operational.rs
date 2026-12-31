@@ -10,6 +10,7 @@ mod operational {
     mod correlation;
     mod forced_close;
     mod lifecycle_readiness;
+    mod pre_drain;
     mod probe_policy;
     mod probes_only;
     mod readiness;
