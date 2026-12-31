@@ -32,6 +32,7 @@ pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
     ReadinessDecision, ReadinessPolicy, default_readiness_level, readiness_status,
 };
+pub use serving::HttpClosing;
 pub use streaming::{BodyBudget, BodyScope};
 
 use axum::{
