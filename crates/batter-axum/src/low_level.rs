@@ -115,16 +115,6 @@ pub async fn request_admission(
     with_current_dispatch(request_admission_inner(policy, request, next)).await
 }
 
-struct Parent(std::sync::Weak<crate::Completion>);
-
-impl Clone for Parent {
-    fn clone(&self) -> Self {
-        // Only forwarding the original request nests admission. A new request
-        // built with cloned extensions must not share the original observer.
-        Self(std::sync::Weak::new())
-    }
-}
-
 async fn request_admission_inner(policy: RequestPolicy, request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
     let Some(deadline) = Instant::now().checked_add(policy.budget) else {
@@ -144,15 +134,17 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
     let context = owner.into_context();
     let parent = parts
         .extensions
-        .get::<Parent>()
-        .and_then(|parent| parent.0.upgrade());
+        .get::<RequestInterruptionResponder>()
+        .filter(|parent| parent.forwarded)
+        .and_then(|parent| parent.completion.upgrade());
     let outermost = parent.is_none();
     let completion = parent.unwrap_or_default();
     let mut responder = RequestInterruptionResponder::from_policy(&policy, &parts);
-    responder.1 = std::sync::Arc::downgrade(&completion);
+    responder.completion = std::sync::Arc::downgrade(&completion);
     let mut request = Request::from_parts(parts, body);
-    request.extensions_mut().insert(Parent(responder.1.clone()));
-    request.extensions_mut().insert(responder.clone());
+    let mut forwarded = responder.clone();
+    forwarded.forwarded = true;
+    request.extensions_mut().insert(forwarded);
     let interruption = responder.clone();
     let mut response = batter_core::operation::low_level::run_resolved_value(
         &context,
@@ -183,7 +175,7 @@ fn resolve_response(
             let acknowledged = response
                 .extensions()
                 .get::<crate::Acknowledged>()
-                .is_some_and(|mark| mark.0.ptr_eq(&responder.1));
+                .is_some_and(|mark| mark.0.ptr_eq(&responder.completion));
             let rendered = response
                 .extensions_mut()
                 .remove::<crate::RenderedInterruption>();

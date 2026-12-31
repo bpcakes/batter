@@ -106,8 +106,23 @@ pub struct RequestPolicy {
 ///     admitted.interruption_responder().render(reason)
 /// }
 /// ```
-#[derive(Clone)]
-pub struct RequestInterruptionResponder(FailureRendering, std::sync::Weak<Completion>);
+pub struct RequestInterruptionResponder {
+    rendering: FailureRendering,
+    completion: std::sync::Weak<Completion>,
+    forwarded: bool,
+}
+
+impl Clone for RequestInterruptionResponder {
+    fn clone(&self) -> Self {
+        // Only forwarding the original request nests admission. A new request
+        // built with cloned extensions must not share the original observer.
+        Self {
+            rendering: self.rendering.clone(),
+            completion: self.completion.clone(),
+            forwarded: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
@@ -147,10 +162,11 @@ impl FailureRendering {
 
 impl RequestInterruptionResponder {
     fn from_policy(policy: &RequestPolicy, original_parts: &Parts) -> Self {
-        Self(
-            FailureRendering::from_policy(policy, original_parts),
-            std::sync::Weak::new(),
-        )
+        Self {
+            rendering: FailureRendering::from_policy(policy, original_parts),
+            completion: std::sync::Weak::new(),
+            forwarded: false,
+        }
     }
 
     /// Render cancellation or deadline expiry with the admission policy's envelope and entry
@@ -169,7 +185,7 @@ impl RequestInterruptionResponder {
             Interruption::Cancelled => HttpFailure::Cancelled,
             Interruption::DeadlineExceeded => HttpFailure::DeadlineExceeded,
         };
-        self.0.render(failure)
+        self.rendering.render(failure)
     }
 }
 
@@ -362,14 +378,14 @@ impl RequestInterruptionResponder {
     pub fn acknowledge_response(&self, response: &mut Response) {
         response
             .extensions_mut()
-            .insert(Acknowledged(self.1.clone()));
+            .insert(Acknowledged(self.completion.clone()));
     }
 
     /// Register one synchronous observer before returning, replacing any previous one.
     /// The outermost admission layer reports its selection, including a replacement interruption.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
     pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
-        if let Some(completion) = self.1.upgrade() {
+        if let Some(completion) = self.completion.upgrade() {
             let previous = lock(&completion.0).replace(Box::new(observe));
             drop(previous);
         }
