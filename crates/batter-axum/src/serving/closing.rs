@@ -136,17 +136,14 @@ async fn answer<I, A>(
         let progress = progress.clone();
         async move {
             let mut answer = response.await?;
-            if answer.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
-                || (connect && answer.status().is_success())
-            {
+            let unsupported = answer.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
+                || (connect && answer.status().is_success());
+            if unsupported {
                 answer = axum::response::IntoResponse::into_response(
                     axum::http::StatusCode::NOT_IMPLEMENTED,
                 );
-                answer
-                    .headers_mut()
-                    .insert(CONNECTION, HeaderValue::from_static("close"));
             }
-            if notice.is_closing() {
+            if unsupported || notice.is_closing() {
                 // Hyper otherwise rewrites close to keep-alive when it
                 // downgrades a response for an HTTP/1.0 keep-alive peer.
                 if version == axum::http::Version::HTTP_10 {

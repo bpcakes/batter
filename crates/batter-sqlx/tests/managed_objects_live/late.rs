@@ -386,3 +386,139 @@ async fn late_trigger_retirement_preserves_predicate_dependency_until_drop() -> 
         require!(result.retired()==2 && !fixture.exists(&pool,"matches").await? && !fixture.trigger_exists(&pool,"records_touch").await?, "predicate or trigger survived retirement")
     }).await
 }
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_retirement_preserves_indirect_predicate_dependency() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let s = fixture.schema();
+        let mut objects = fixture.standard_objects();
+        let helper = RoutineSignature::new(s, "z_helper", [])?;
+        let predicate = RoutineSignature::new(s, "matches", [])?;
+        objects.push(ManagedObject::function(
+            helper.clone(),
+            format!(
+                "CREATE OR REPLACE FUNCTION {s}.z_helper() RETURNS bool LANGUAGE sql RETURN true"
+            ),
+        )?);
+        // SQL bodies bind when created. Install the helper before its caller,
+        // which sorts first in the retirement list.
+        let first = fixture.objects_with(PublicExecute::Revoke, objects.clone(), [])?;
+        let _ = fixture.apply(&pool, &first.manifest).await?;
+        objects.push(ManagedObject::function(
+            predicate.clone(),
+            format!(
+                "CREATE OR REPLACE FUNCTION {s}.matches() RETURNS bool
+                 LANGUAGE sql BEGIN ATOMIC SELECT {s}.z_helper(); END"
+            ),
+        )?);
+        objects[3] = ManagedObject::trigger(
+            QualifiedName::new(s, "records")?,
+            Identifier::new("records_touch")?,
+            format!(
+                "CREATE OR REPLACE TRIGGER records_touch BEFORE UPDATE ON {s}.records
+                 FOR EACH ROW WHEN ({s}.matches()) EXECUTE FUNCTION {s}.touch_updated_at()"
+            ),
+        )?;
+        let initial = fixture.objects_with(PublicExecute::Revoke, objects, [])?;
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let next = fixture.objects_with(
+            PublicExecute::Revoke,
+            fixture.standard_objects().into_iter().take(3),
+            [
+                Retirement::trigger(
+                    QualifiedName::new(s, "records")?,
+                    Identifier::new("records_touch")?,
+                ),
+                Retirement::function(predicate),
+                Retirement::function(helper),
+            ],
+        )?;
+        let mut callable = false;
+        let result = late(fixture, &pool, &next.manifest, async |sql| {
+            callable = sqlx::query_scalar(AssertSqlSafe(format!("SELECT {s}.matches()")))
+                .fetch_one(sql.executor())
+                .await?;
+            Ok(())
+        })
+        .await?;
+        require!(
+            callable
+                && result.retired() == 3
+                && !fixture.exists(&pool, "matches").await?
+                && !fixture.exists(&pool, "z_helper").await?
+                && !fixture.trigger_exists(&pool, "records_touch").await?,
+            "predicate chain lost during grants or survived retirement"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_reserves_parent_and_partitions_then_commits_on_both_leaves() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let s = fixture.schema();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE {s}.parent(id int, note text) PARTITION BY LIST(id);
+             CREATE TABLE {s}.first_leaf PARTITION OF {s}.parent FOR VALUES IN (1);
+             CREATE TABLE {s}.second_leaf PARTITION OF {s}.parent FOR VALUES IN (2)"
+        )))
+        .execute(&pool)
+        .await?;
+        let mut objects = changed(fixture)?.objects().to_vec();
+        objects.push(ManagedObject::trigger(
+            QualifiedName::new(s, "parent")?,
+            Identifier::new("stamp_note")?,
+            format!(
+                "CREATE OR REPLACE TRIGGER stamp_note BEFORE INSERT ON {s}.parent
+                 FOR EACH ROW EXECUTE FUNCTION {s}.stamp('routed')"
+            ),
+        )?);
+        let next = fixture.objects_with(PublicExecute::Revoke, objects, [])?;
+        let mut locks = Vec::new();
+        let result = late(fixture, &pool, &next.manifest, async |sql| {
+            locks = sqlx::query_as::<_, (String, String)>(
+                "SELECT c.relname::text, l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                 WHERE l.pid=pg_backend_pid() AND l.granted AND c.relnamespace=$1::regnamespace
+                   AND c.relname IN ('first_leaf','parent','second_leaf')
+                   AND l.mode NOT IN ('AccessShareLock','RowShareLock','RowExclusiveLock')
+                 ORDER BY 1,2",
+            )
+            .bind(s)
+            .fetch_all(sql.executor())
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let observed: Vec<_> = locks
+            .iter()
+            .map(|(table, mode)| (table.as_str(), mode.as_str()))
+            .collect();
+        require!(
+            observed
+                == [
+                    ("first_leaf", "ShareUpdateExclusiveLock"),
+                    ("parent", "ShareUpdateExclusiveLock"),
+                    ("second_leaf", "ShareUpdateExclusiveLock")
+                ],
+            "missing reservation or premature lock"
+        )?;
+        let rows: Vec<(i32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH inserted AS (INSERT INTO {s}.parent(id) VALUES (1),(2) RETURNING id, note)
+             SELECT * FROM inserted ORDER BY id"
+        )))
+        .fetch_all(&pool)
+        .await?;
+        require!(
+            result.created_or_replaced() == 3
+                && rows == [(1, "routed".into()), (2, "routed".into())],
+            "parent trigger did not reach both leaves"
+        )
+    })
+    .await
+}

@@ -132,6 +132,8 @@ TARGETS = {
     "managed_objects_live": {
         "late_trigger_rejects_parent_overwriting_a_declared_child_after_grants",
         "late_trigger_retirement_preserves_predicate_dependency_until_drop",
+        "late_trigger_retirement_preserves_indirect_predicate_dependency",
+        "late_trigger_reserves_parent_and_partitions_then_commits_on_both_leaves",
         "late_trigger_callback_drift_preserves_ledger_and_rolls_back_routine_and_grant",
         "late_trigger_defers_selected_routine_even_with_unchanged_wiring",
         "late_trigger_early_revoke_cannot_certify_the_wrong_overload",

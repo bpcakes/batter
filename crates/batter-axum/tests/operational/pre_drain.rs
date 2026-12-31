@@ -4,7 +4,7 @@ use batter_axum::{
 };
 use batter_core::{
     cleanup::CleanupBudget,
-    lifecycle::{ShutdownBudget, ShutdownHandle, Supervisor},
+    lifecycle::{SharedShutdownReport, ShutdownBudget, ShutdownHandle, Supervisor},
     operation::OperationOwner,
     startup::Startup,
 };
@@ -20,6 +20,13 @@ use tokio::{
 const SECOND: Duration = Duration::from_secs(1);
 
 async fn server(test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, Arc<Notify>)) {
+    let ((), report) = drain_server(test).await;
+    assert!(!report.forced_cancellation);
+}
+
+async fn drain_server<T>(
+    test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, Arc<Notify>) -> T,
+) -> (T, SharedShutdownReport) {
     let cleanup = CleanupBudget::new(SECOND, SECOND, SECOND).unwrap();
     let mut supervisor =
         Supervisor::new(ShutdownBudget::new(SECOND, SECOND, SECOND, cleanup).unwrap());
@@ -33,6 +40,10 @@ async fn server(test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, 
     let signal = release.clone();
     let last = closing.clone();
     let routes = GuardedRouter::new()
+        .route(
+            "/upgrade",
+            get(|| async { axum::http::StatusCode::SWITCHING_PROTOCOLS }),
+        )
         .route(
             "/last",
             get(move || {
@@ -91,9 +102,14 @@ async fn server(test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, 
     .await
     .unwrap();
     running.status().wait_ready().await.unwrap();
-    test(address, closing, control, release).await;
+    let kept = test(address, closing, control, release).await;
     drain.request();
-    batter_core::lifecycle::check_shutdown(running.wait().await).unwrap();
+    let report = running.wait().await.unwrap();
+    assert!(
+        report.is_success() && report.all_direct_tasks_joined(),
+        "{report:?}"
+    );
+    (kept, report)
 }
 
 async fn send(stream: &mut TcpStream, path: &str) {
@@ -198,14 +214,21 @@ async fn closing_lets_an_idle_keep_alive_peer_receive_its_next_answer() {
 
 #[tokio::test]
 async fn closing_from_final_body_poll_blocks_a_pipelined_request() {
-    timeout(SECOND*10,server(async |address,_,_,_|{
-        let mut client=TcpStream::connect(address).await.unwrap();
-        client.write_all(b"GET /last HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n").await.unwrap();
-        let mut response=String::new();
-        client.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "));
-        assert_eq!(response.split_once("\r\n\r\n").unwrap().1,"end");
-    })).await.unwrap();
+    timeout(
+        SECOND * 10,
+        server(async |address, _, _, _| {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let requests =
+                b"GET /last HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n";
+            client.write_all(requests).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "end");
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -223,6 +246,86 @@ async fn closing_overrides_http_ten_keep_alive_on_admission_refusal() {
             let mut response = String::new();
             client.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.0 503 "));
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("\r\nconnection: close\r\n")
+            );
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn supervised_drain_closes_an_idle_peer_without_force() {
+    timeout(SECOND * 10, async {
+        let (mut client, report) = drain_server(async |address, _, _, _| {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let peer = client.local_addr().unwrap().to_string();
+            send(&mut client, "/peer").await;
+            let mut first = Vec::new();
+            while !first.ends_with(peer.as_bytes()) {
+                first.push(client.read_u8().await.unwrap());
+                assert!(first.len() < 8192);
+            }
+            assert!(
+                !String::from_utf8(first)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("connection: close")
+            );
+            client
+        })
+        .await;
+        assert!(!report.forced_cancellation);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn supervised_force_close_drops_a_pending_body_after_notice() {
+    timeout(SECOND * 10, async {
+        let ((mut client, release), report) = drain_server(async |address, closing, _, release| {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            send(&mut client, "/stream").await;
+            let mut first = Vec::new();
+            while !first.ends_with(b"\r\n\r\nabc") {
+                first.push(client.read_u8().await.unwrap());
+                assert!(first.len() < 8192);
+            }
+            assert!(first.starts_with(b"HTTP/1.1 200 "));
+            closing.begin();
+            (client, release)
+        })
+        .await;
+        assert!(report.forced_cancellation);
+        assert_eq!(
+            Arc::strong_count(&release),
+            1,
+            "pending body survived shutdown"
+        );
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_refusal_closes_http_ten_keep_alive_before_notice() {
+    timeout(
+        SECOND * 10,
+        server(async |address, _, _, _| {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET /upgrade HTTP/1.0\r\nHost: test\r\nConnection: keep-alive\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.0 501 "), "{response}");
             assert!(
                 response
                     .to_ascii_lowercase()

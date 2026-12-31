@@ -135,11 +135,16 @@ async fn retire_independent(
         })
         .map(|entry| entry.oid)
         .collect::<Vec<_>>();
+    // A WHEN expression may call a SQL predicate whose parsed body in
+    // turn depends on a retired helper. UNION terminates dependency cycles.
     let needed = sqlx::query_scalar::<_, i64>(
-        "SELECT DISTINCT refobjid::bigint FROM pg_catalog.pg_depend
-         WHERE classid='pg_catalog.pg_trigger'::regclass
-         AND refclassid='pg_catalog.pg_proc'::regclass
-         AND objid = ANY($1::bigint[]::oid[])",
+        "WITH RECURSIVE needed(classid, objid) AS (
+             SELECT 'pg_catalog.pg_trigger'::regclass::oid, unnest($1::bigint[]::oid[])
+             UNION
+             SELECT d.refclassid, d.refobjid FROM pg_catalog.pg_depend d
+             JOIN needed n ON d.classid=n.classid AND d.objid=n.objid
+         )
+         SELECT objid::bigint FROM needed WHERE classid='pg_catalog.pg_proc'::regclass",
     )
     .bind(oids)
     .fetch_all(&mut *connection)
@@ -473,11 +478,15 @@ async fn upgrade<E>(
     retry_interval: Duration,
 ) -> Result<drops::LockSet, ManagedApplyWithError<E>> {
     // A lock taken by the callback would survive the retry savepoint.
-    let strong:bool=sqlx::query_scalar(
+    let strong: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM pg_catalog.pg_locks WHERE pid=pg_backend_pid()
          AND granted AND mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')
-         AND relation IN (SELECT name::regclass FROM unnest($1::text[]) name))"
-    ).bind(reserved.0.keys().collect::<Vec<_>>()).fetch_one(&mut *connection).await.map_err(statement)?;
+         AND relation IN (SELECT name::regclass FROM unnest($1::text[]) name))",
+    )
+    .bind(reserved.0.keys().collect::<Vec<_>>())
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(statement)?;
     if strong {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
