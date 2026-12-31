@@ -52,18 +52,7 @@ impl Connections {
         served
     }
 
-    pub(super) fn track_body(&self, inner: Body) -> Body {
-        Body::new(ConnectionBody {
-            inner,
-            _token: Some(self.token()),
-        })
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(super) fn token(&self) -> TaskTrackerToken {
+    fn token(&self) -> TaskTrackerToken {
         self.0.token()
     }
 }

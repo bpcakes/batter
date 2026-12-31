@@ -8,8 +8,6 @@ use batter_core::{
 };
 use std::{fmt::Debug, future::IntoFuture, sync::Arc};
 
-pub(crate) mod closing;
-pub use closing::HttpClosing;
 mod completion;
 mod forced_close;
 

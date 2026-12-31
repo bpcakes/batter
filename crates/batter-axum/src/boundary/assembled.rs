@@ -129,19 +129,6 @@ impl AssembledHttp {
         serving::register_http_with_connect_info_in(target, name, listener, self.router)
     }
 
-    /// Serve HTTP/1 with direct peer ConnectInfo and early connection retirement.
-    /// On notice, finish active answers and retire their connections and mark subsequent answers
-    /// (including refusals) for close. No HTTP/2 or upgrades. Drain stops accepting connections.
-    pub fn register_http1_with_connect_info_in<T: RegistrationTarget + ?Sized>(
-        self,
-        target: &mut T,
-        name: &'static str,
-        listener: impl Listener<Addr: Clone + fmt::Debug + Sync + 'static>,
-        closing: serving::HttpClosing,
-    ) -> Result<(), RegistrationError> {
-        serving::closing::register(target.registration(), name, listener, self.router, closing)
-    }
-
     /// Consumes the assembly into an opaque [`InProcessClient`] that dispatches requests through
     /// the boundary without a socket; proves response construction, not serving compatibility.
     ///
