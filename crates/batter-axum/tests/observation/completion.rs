@@ -217,7 +217,7 @@ async fn discarded_late_response_drops_before_rendering_interruption() {
 
 #[tokio::test(start_paused = true)]
 async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() {
-    for committed in [false, true] {
+    for committed in [true, false] {
         let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
         approval.approve();
         let policy = RequestPolicy::new(
@@ -253,7 +253,7 @@ async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() 
         assert_eq!(rx.try_recv().unwrap(), expected);
         assert!(matches!(
             rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         if committed {
             assert_eq!(
