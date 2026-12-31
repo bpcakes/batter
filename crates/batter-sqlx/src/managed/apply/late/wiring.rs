@@ -39,13 +39,6 @@ pub(super) async fn verify_wiring<E>(
             removed.insert(old.oid);
         }
         if let Some(new) = installed.get(object.identity()) {
-            if wired
-                .triggers
-                .iter()
-                .any(|entry| entry.0 == new.oid && entry.1 != 0)
-            {
-                return Err(ManagedApplyWithError::ManagedStateChanged);
-            }
             added.insert(new.oid);
         }
     }
@@ -58,10 +51,12 @@ pub(super) async fn verify_wiring<E>(
     Ok(wired)
 }
 
-// Only what this apply wrote is certified here: every clone of a changed root,
-// at any depth and on any table, must fire like its parent, and no clone may
-// remain under a retired or replaced root that is gone. Clones of unchanged
-// roots are left to managed verification, as on the normal path.
+// Only what this apply wrote is certified here: a declared trigger must not have
+// become a clone of a parent's replacement, on any partition, foreign ones
+// included; every clone of a changed root, at any depth and on any table, must
+// fire like its parent; and no clone may remain under a retired or replaced
+// root that is gone. Clones of unchanged roots are left to managed
+// verification, as on the normal path.
 async fn written_clones_hold(
     connection: &mut PgConnection,
     added: &HashSet<i64>,
@@ -75,6 +70,9 @@ async fn written_clones_hold(
              SELECT t.oid FROM pg_catalog.pg_trigger t JOIN tree ON t.tgparentid = tree.oid
          )
          SELECT NOT EXISTS (
+             SELECT FROM pg_catalog.pg_trigger t
+             WHERE t.oid = ANY($1::bigint[]::oid[]) AND t.tgparentid <> 0
+         ) AND NOT EXISTS (
              SELECT FROM tree JOIN pg_catalog.pg_trigger t ON t.oid = tree.oid
              LEFT JOIN pg_catalog.pg_trigger p ON p.oid = t.tgparentid
              WHERE t.tgenabled <> 'O' OR (t.tgparentid <> 0 AND (p.oid IS NULL
@@ -190,7 +188,11 @@ pub(super) async fn certify<E>(
     let mut findings = Vec::new();
     compare_rows(manifest, &rows, &mut findings);
     compare_catalog(manifest, &rows, &live, &hashes, &mut findings);
-    if !findings.is_empty() || inventory(connection, manifest, targets).await? != *wired {
+    // Recording fires ledger triggers after the grant guard checked PUBLIC.
+    if !findings.is_empty()
+        || inventory(connection, manifest, targets).await? != *wired
+        || !public_policy_holds(connection, manifest).await?
+    {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
     Ok(())

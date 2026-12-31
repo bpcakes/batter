@@ -308,7 +308,7 @@ impl State {
     }
 }
 
-async fn public_policy_holds(
+pub(super) async fn public_policy_holds(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
 ) -> Result<bool, ManagedApplyError> {

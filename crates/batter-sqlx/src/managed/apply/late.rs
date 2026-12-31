@@ -3,7 +3,7 @@ use crate::{
     PgScopedSql,
     managed::{
         ManagedApplyWithError,
-        application::{Snapshot, State, observe, protected_work, snapshot},
+        application::{Snapshot, State, observe, protected_work, public_policy_holds, snapshot},
     },
 };
 use std::{collections::HashSet, time::Duration};
@@ -207,6 +207,38 @@ async fn retire_independent(
         .map(|item| item.identity().to_owned())
         .collect();
     Ok((retire(connection, manifest, &independent).await?, gone))
+}
+
+// Retired triggers and every clone below them, which their DROP removes.
+pub(super) async fn retired_trees(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+    checked: &HashMap<String, LiveObject>,
+) -> Result<HashSet<i64>, ManagedApplyError> {
+    let roots = manifest
+        .retirements()
+        .iter()
+        .filter(|item| item.kind().is_trigger())
+        .filter_map(|item| {
+            checked
+                .get(item.identity())
+                .filter(|entry| entry.kind == Some(item.kind()))
+        })
+        .map(|entry| entry.oid)
+        .collect::<Vec<_>>();
+    let tree = sqlx::query_scalar::<_, i64>(
+        "WITH RECURSIVE tree(oid) AS (
+             SELECT t.oid FROM pg_catalog.pg_trigger t WHERE t.oid = ANY($1::bigint[]::oid[])
+             UNION
+             SELECT t.oid FROM pg_catalog.pg_trigger t JOIN tree ON t.tgparentid = tree.oid
+         )
+         SELECT oid::bigint FROM tree",
+    )
+    .bind(roots)
+    .fetch_all(connection)
+    .await
+    .map_err(statement)?;
+    Ok(tree.into_iter().collect())
 }
 
 pub(super) struct Upgrade<'a> {

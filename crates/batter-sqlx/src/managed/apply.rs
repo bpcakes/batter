@@ -392,6 +392,10 @@ async fn execute_changes<'m>(
         )
         .await?
     };
+    let retiring = match late_holders {
+        Some(checked) => Some(late::retired_trees(connection, manifest, checked).await?),
+        None => None,
+    };
     let retired = retire(connection, manifest, &live).await?;
     if !manifest.retirements().is_empty() {
         // Check after retirements drop matching objects/clones and before
@@ -406,7 +410,15 @@ async fn execute_changes<'m>(
     // and so counts as changed; `require_covered` refuses work that needs a
     // lock the set does not hold.
     let (live, pending) = if retired.triggers > 0 {
-        let live = catalog::resolve_live(connection, manifest).await?;
+        let live = match &retiring {
+            // The late plan stays bound to its checked read: only the retired
+            // triggers and their clones leave it.
+            Some(dropped) => live
+                .into_iter()
+                .filter(|(id, entry)| !(dropped.contains(&entry.oid) && is_trigger(manifest, id)))
+                .collect(),
+            None => catalog::resolve_live(connection, manifest).await?,
+        };
         let mut pending = pending_entries(manifest, recorded, &live, &hashes);
         pending.retain(|entry| !early.contains(entry.identity()));
         require_covered(connection, &locks, &pending, &live).await?;
@@ -511,6 +523,20 @@ fn pending_entries<'m>(
             !installed
         })
         .collect()
+}
+
+fn is_trigger(manifest: &ManagedObjectManifest, identity: &str) -> bool {
+    manifest
+        .objects()
+        .iter()
+        .map(|object| (object.identity(), object.structural_identity()))
+        .chain(
+            manifest
+                .retirements()
+                .iter()
+                .map(|item| (item.identity(), item.structural_identity())),
+        )
+        .any(|(id, structure)| id == identity && matches!(structure, Identity::Trigger { .. }))
 }
 
 pub(super) fn live_kinds(

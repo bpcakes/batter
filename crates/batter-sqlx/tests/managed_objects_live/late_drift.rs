@@ -154,6 +154,62 @@ async fn late_trigger_rejects_routine_body_replaced_during_setup() -> Result {
     routine_drift_during_setup(PublicExecute::Revoke, REPLACE_TOTAL, Some(2)).await
 }
 
+// A writer's ROW EXCLUSIVE on records holds the upgrade back after the grants;
+// that writer then replaces unchanged record_total(bigint) and commits.
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_rejects_routine_replaced_during_the_upgrade_wait() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let blocker = fixture.pool(Role::Migrator).await?;
+        let observer = fixture.pool(Role::Reader).await?;
+        let initial = fixture.objects(PublicExecute::Unmanaged);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let s = fixture.schema();
+        let ledger = ledger_rows(&pool, s).await?;
+        let next = fixture.objects_with(
+            PublicExecute::Unmanaged,
+            changed(fixture)?.objects().to_vec(),
+            [],
+        )?;
+        let backend = super::super::pid(&pool).await?;
+        let mut writer = blocker.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {s}.records(note) VALUES ('writer')"
+        )))
+        .execute(&mut *writer)
+        .await?;
+        let mut granted = false;
+        let apply = late(fixture, &pool, &next.manifest, async |_| {
+            granted = true;
+            Ok(())
+        });
+        let change = async {
+            super::super::trigger_drops::wait_for_any_lock_wait(&observer, backend, s, "records")
+                .await?;
+            sqlx::raw_sql(AssertSqlSafe(REPLACE_TOTAL.replace("{s}", s)))
+                .execute(&mut *writer)
+                .await?;
+            writer.commit().await?;
+            Ok::<_, batter_core::BoxError>(())
+        };
+        let (res, changed) = tokio::join!(apply, change);
+        changed?;
+        let total: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT {s}.record_total(1)")))
+            .fetch_one(&pool)
+            .await?;
+        require!(
+            matches!(res, Err(ManagedApplyWithError::ManagedStateChanged))
+                && granted
+                && total == 2
+                && ledger_rows(&pool, s).await? == ledger
+                && !fixture.exists(&pool, "stamp").await?,
+            "apply planned trigger DDL from a read changed during the upgrade wait"
+        )
+    })
+    .await
+}
+
 // Root, intermediate and leaf: replacing `one` re-enables its leaf clone, while
 // the disabled clone of unchanged `two` is left to managed verification as on
 // the normal path.
@@ -214,6 +270,99 @@ async fn late_trigger_certifies_written_clones_and_leaves_unchanged_root_clones(
                 && enabled == [("one".into(), "O".into()), ("two".into(), "D".into())],
             "written clone left disabled or unchanged clone rewritten"
         )
+    })
+    .await
+}
+
+// Recording the release fires this ledger trigger after the grant guard's
+// PUBLIC check, so only certification can see the restored EXECUTE.
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_certification_refuses_public_execute_restored_by_recording() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let s = fixture.schema();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE FUNCTION {s}.publish() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN GRANT EXECUTE ON FUNCTION {s}.touch_updated_at() TO PUBLIC; RETURN NULL; END $$;
+             CREATE TRIGGER publish AFTER INSERT OR UPDATE ON {s}.managed_objects
+                FOR EACH STATEMENT EXECUTE FUNCTION {s}.publish()"
+        )))
+        .execute(&pool)
+        .await?;
+        let ledger = ledger_rows(&pool, s).await?;
+        let res = late(fixture, &pool, &changed(fixture)?, async |_| Ok(())).await;
+        let public: bool =
+            sqlx::query_scalar("SELECT has_function_privilege('public', $1, 'EXECUTE')")
+                .bind(format!("{s}.touch_updated_at()"))
+                .fetch_one(&pool)
+                .await?;
+        require!(
+            matches!(res, Err(ManagedApplyWithError::ManagedStateChanged))
+                && !public
+                && ledger_rows(&pool, s).await? == ledger,
+            "certified a release that restored PUBLIC EXECUTE"
+        )
+    })
+    .await
+}
+
+// PostgreSQL replaces a same-named trigger on a partition with the parent's
+// clone; the inventory lists no foreign tables, so the check must not rely on it.
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_rejects_parent_overwriting_a_declared_foreign_child() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let schema = fixture.schema().to_owned();
+        let s = schema.as_str();
+        let (wrapper, server) = (format!("{s}_fdw"), format!("{s}_srv"));
+        fixture
+            .admin(&format!(
+                "CREATE FOREIGN DATA WRAPPER {wrapper};
+                 CREATE SERVER {server} FOREIGN DATA WRAPPER {wrapper};
+                 GRANT USAGE ON FOREIGN SERVER {server} TO PUBLIC"
+            ))
+            .await?;
+        let outcome = async {
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "CREATE TABLE {s}.z_parent(id int) PARTITION BY LIST(id);
+                 CREATE FOREIGN TABLE {s}.a_child PARTITION OF {s}.z_parent
+                    FOR VALUES IN (1) SERVER {server}"
+            )))
+            .execute(&pool)
+            .await?;
+            let ledger = ledger_rows(&pool, s).await?;
+            let mut objects = changed(fixture)?.objects().to_vec();
+            for table in ["z_parent", "a_child"] {
+                objects.push(ManagedObject::trigger(
+                    QualifiedName::new(s, table)?,
+                    Identifier::new("log_insert")?,
+                    format!(
+                        "CREATE OR REPLACE TRIGGER log_insert AFTER INSERT ON {s}.{table}
+                        FOR EACH ROW EXECUTE FUNCTION {s}.stamp('{table}')"
+                    ),
+                )?);
+            }
+            let next = fixture.objects_with(PublicExecute::Revoke, objects, [])?;
+            let res = late(fixture, &pool, &next.manifest, async |_| Ok(())).await;
+            require!(
+                matches!(res, Err(ManagedApplyWithError::ManagedStateChanged))
+                    && ledger_rows(&pool, s).await? == ledger,
+                "certified a declared foreign child overwritten by its parent"
+            )
+        }
+        .await;
+        let cleanup = fixture
+            .admin(&format!(
+                "DROP SERVER {server} CASCADE; DROP FOREIGN DATA WRAPPER {wrapper} CASCADE"
+            ))
+            .await;
+        outcome.and(cleanup)
     })
     .await
 }
