@@ -3,10 +3,13 @@ use crate::{
     PgScopedSql,
     managed::{
         ManagedApplyWithError,
-        application::{State, protected_work},
+        application::{Snapshot, State, observe, protected_work, snapshot},
     },
 };
 use std::{collections::HashSet, time::Duration};
+use wiring::{certify, inventory, verify_wiring};
+
+mod wiring;
 
 /// Run grants after routine setup but before trigger DDL in the same managed transaction.
 /// Defer selected existing routine replacements too. Bound the entire call by one deadline.
@@ -62,33 +65,26 @@ async fn apply_late<E>(
         .map(|r| (r.identity(), r.kind().as_str()))
         .collect();
     abandoned::refuse_except(connection, manifest, &rows, &retiring).await?;
-    let (live, pending, reserved) = reserve(connection, manifest, &recorded).await?;
+    let (live, hashes, pending, reserved) = reserve(connection, manifest, &recorded).await?;
+    // One snapshot binds the plan. Until the trigger DDL, every identity must
+    // keep it, except what this apply itself created or retired early.
+    let mut expected = snapshot(manifest, &live, &hashes);
     // Check every trigger on affected trees. Unchanged declarations still
     // have identity and definition checks, without policing unrelated DDL.
     let targets = drops::trigger_requests(manifest, &live, &pending);
     let before = inventory(connection, manifest, &targets).await?;
-    let retired = retire_independent(connection, manifest, &live).await?;
-    let created = setup(
+    let (retired, gone) = retire_independent(connection, manifest, &live).await?;
+    let created = setup(connection, &settings, &live, &pending, defer_replacement).await?;
+    expect_setup(connection, manifest, &mut expected, gone, &created).await?;
+    settings.restore(connection).await.map_err(statement)?;
+    let protected = protected_work(
         connection,
-        &settings,
         manifest,
-        &live,
-        &pending,
-        defer_replacement,
+        grants,
+        Stage::PendingTriggers,
+        Some(&expected),
     )
     .await?;
-    let planned = catalog::resolve_live(connection, manifest)
-        .await
-        .map_err(ManagedApplyError::from)?;
-    // Routine setup can wait behind concurrent DDL. It must not turn
-    // an absent retirement into a blocking DROP outside the reserved set.
-    if manifest.retirements().iter().any(|entry| {
-        entry.kind().is_trigger() && live.get(entry.identity()) != planned.get(entry.identity())
-    }) {
-        return Err(ManagedApplyWithError::ManagedStateChanged);
-    }
-    settings.restore(connection).await.map_err(statement)?;
-    let protected = protected_work(connection, manifest, grants, Stage::PendingTriggers).await?;
     settings.reapply(connection).await.map_err(statement)?;
     execute(connection, "SET LOCAL check_function_bodies = on")
         .await
@@ -103,7 +99,9 @@ async fn apply_late<E>(
         retry_interval,
     )
     .await?;
-    if inventory(connection, manifest, &targets).await? != before
+    let (planned, hashes, observed) = observe(connection, manifest).await?;
+    if observed != expected
+        || inventory(connection, manifest, &targets).await? != before
         || State::read(connection, manifest, Stage::PendingTriggers).await? != protected
     {
         return Err(ManagedApplyWithError::ManagedStateChanged);
@@ -118,6 +116,7 @@ async fn apply_late<E>(
         Some(Upgrade {
             locks,
             live: &planned,
+            hashes,
             created: early,
         }),
     )
@@ -130,11 +129,39 @@ async fn apply_late<E>(
     Ok(result)
 }
 
+// Only this apply's own early creations and retirements may differ from the
+// snapshot; PUBLIC is revoked once routine setup has been checked.
+async fn expect_setup<E>(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+    expected: &mut Snapshot,
+    gone: Vec<String>,
+    created: &[&ManagedObject],
+) -> Result<(), ManagedApplyWithError<E>> {
+    let (_, _, observed) = observe(connection, manifest).await?;
+    for id in gone {
+        expected.insert(id, None);
+    }
+    for object in created {
+        let id = object.identity();
+        expected.insert(id.to_owned(), observed.get(id).cloned().flatten());
+    }
+    if observed != *expected {
+        return Err(ManagedApplyWithError::ManagedStateChanged);
+    }
+    if manifest.public_execute() == PublicExecute::Revoke {
+        let (routines, _) =
+            installed_objects_with_live(connection, manifest, Stage::PendingTriggers).await?;
+        revoke_public_execute(connection, &routines).await?;
+    }
+    Ok(())
+}
+
 async fn retire_independent(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
     live: &HashMap<String, LiveObject>,
-) -> Result<Retired, ManagedApplyError> {
+) -> Result<(Retired, Vec<String>), ManagedApplyError> {
     let oids = manifest
         .retirements()
         .iter()
@@ -168,167 +195,30 @@ async fn retire_independent(
             entry.kind.is_some_and(ManagedObjectKind::is_routine) && !needed.contains(&entry.oid)
         })
         .map(|(key, value)| (key.clone(), *value))
-        .collect();
-    retire(connection, manifest, &independent).await
-}
-
-type Trigger = (i64, i64, Vec<u8>, bool);
-
-async fn verify_wiring<E>(
-    connection: &mut PgConnection,
-    manifest: &ManagedObjectManifest,
-    targets: &drops::Requests<'_>,
-    before: &Inventory,
-    planned: &HashMap<String, LiveObject>,
-    changed: &[&ManagedObject],
-) -> Result<Inventory, ManagedApplyWithError<E>> {
-    let wired = inventory(connection, manifest, targets).await?;
-    execute(connection, "SET CONSTRAINTS ALL IMMEDIATE")
-        .await
-        .map_err(statement)?;
-    if wired.relations != before.relations
-        || wired != inventory(connection, manifest, targets).await?
-    {
-        return Err(ManagedApplyWithError::ManagedStateChanged);
-    }
-    let installed = catalog::resolve_live(connection, manifest)
-        .await
-        .map_err(ManagedApplyError::from)?;
-    let mut removed = manifest
+        .collect::<HashMap<_, _>>();
+    let gone = manifest
         .retirements()
         .iter()
-        .filter(|item| item.kind().is_trigger())
-        .filter_map(|item| {
-            planned
+        .filter(|item| {
+            independent
                 .get(item.identity())
-                .filter(|live| live.kind == Some(item.kind()))
+                .is_some_and(|entry| entry.kind == Some(item.kind()))
         })
-        .map(|live| live.oid)
-        .collect::<HashSet<_>>();
-    let mut added = HashSet::new();
-    for object in changed.iter().filter(|item| item.kind().is_trigger()) {
-        if let Some(old) = planned.get(object.identity()) {
-            removed.insert(old.oid);
-        }
-        if let Some(new) = installed.get(object.identity()) {
-            if wired
-                .triggers
-                .iter()
-                .any(|entry| entry.0 == new.oid && entry.1 != 0)
-            {
-                return Err(ManagedApplyWithError::ManagedStateChanged);
-            }
-            added.insert(new.oid);
-        }
-    }
-    // A partition may have lost the behavior of an unchanged managed root
-    // before this transaction. Snapshot equality cannot certify its clones.
-    let managed = manifest
-        .objects()
-        .iter()
-        .filter(|object| object.kind().is_trigger())
-        .filter_map(|object| installed.get(object.identity()).map(|entry| entry.oid))
+        .map(|item| item.identity().to_owned())
         .collect();
-    let unmanaged = outside_changes(&wired.triggers, managed);
-    let untouched = outside_changes(&before.triggers, removed);
-    if untouched != outside_changes(&wired.triggers, added)
-        || wired.triggers.iter().any(|entry| {
-            !entry.3 && (!untouched.contains_key(&entry.0) || !unmanaged.contains_key(&entry.0))
-        })
-    {
-        return Err(ManagedApplyWithError::ManagedStateChanged);
-    }
-    Ok(wired)
-}
-
-fn outside_changes(entries: &[Trigger], mut changed: HashSet<i64>) -> HashMap<i64, &Trigger> {
-    // A partition clone can itself be the parent of another clone.
-    loop {
-        let n = changed.len();
-        for (oid, parent, ..) in entries {
-            if changed.contains(parent) {
-                changed.insert(*oid);
-            }
-        }
-        if n == changed.len() {
-            break;
-        }
-    }
-    entries
-        .iter()
-        .filter(|entry| !changed.contains(&entry.0))
-        .map(|entry| (entry.0, entry))
-        .collect()
-}
-
-async fn triggers(
-    connection: &mut PgConnection,
-    tables: &[String],
-) -> Result<Vec<Trigger>, ManagedApplyError> {
-    if tables.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Include partition copies and triggers outside the manifest. The rendered
-    // statement alone omits enabled state and does not pin the function OID.
-    let entries = sqlx::query_as(
-        "SELECT t.oid::bigint, t.tgparentid::bigint, pg_catalog.sha256(pg_catalog.convert_to(
-            pg_catalog.jsonb_build_array(t.tgrelid, t.tgparentid, t.tgfoid, t.tgargs,
-                t.tgenabled, pg_catalog.pg_get_triggerdef(t.oid))::text,'UTF8')),
-            t.tgenabled = 'O' AND (t.tgparentid=0 OR EXISTS (
-                SELECT FROM pg_catalog.pg_trigger p WHERE p.oid=t.tgparentid
-                AND (p.tgfoid,p.tgargs,p.tgenabled,p.tgtype)=(t.tgfoid,t.tgargs,t.tgenabled,t.tgtype)))
-         FROM pg_catalog.pg_trigger t
-         WHERE t.tgrelid IN (SELECT name::regclass FROM unnest($1::text[]) name)
-         ORDER BY t.oid LIMIT $2",
-    )
-    .bind(tables)
-    .bind((crate::managed::MAX_MANAGED_OBJECTS + 1) as i64)
-    .fetch_all(connection)
-    .await
-    .map_err(statement)?;
-    if entries.len() > crate::managed::MAX_MANAGED_OBJECTS {
-        return Err(ManagedApplyError::Capacity);
-    }
-    Ok(entries)
+    Ok((retire(connection, manifest, &independent).await?, gone))
 }
 
 pub(super) struct Upgrade<'a> {
     pub(super) locks: drops::LockSet,
     pub(super) live: &'a HashMap<String, LiveObject>,
+    pub(super) hashes: HashMap<i64, [u8; 32]>,
     pub(super) created: HashSet<&'a str>,
-}
-
-impl Upgrade<'_> {
-    pub(super) fn validate(
-        &self,
-        manifest: &ManagedObjectManifest,
-        live: &HashMap<String, LiveObject>,
-    ) -> Result<(), ManagedApplyError> {
-        let identities = manifest
-            .objects()
-            .iter()
-            .map(ManagedObject::identity)
-            .chain(
-                manifest
-                    .retirements()
-                    .iter()
-                    .map(super::super::Retirement::identity),
-            );
-        for id in identities {
-            if live.get(id) != self.live.get(id) {
-                return Err(ManagedApplyError::IdentityMismatch {
-                    identity: id.to_owned(),
-                });
-            }
-        }
-        Ok(())
-    }
 }
 
 async fn setup<'m>(
     connection: &mut PgConnection,
     settings: &RenderSettings,
-    manifest: &ManagedObjectManifest,
     live: &HashMap<String, LiveObject>,
     pending: &[&'m ManagedObject],
     defer_replacement: impl Fn(&ManagedObject) -> bool,
@@ -347,11 +237,6 @@ async fn setup<'m>(
         create(connection, settings, object).await?;
         created.push(object);
     }
-    if manifest.public_execute() == PublicExecute::Revoke {
-        let (routines, _) =
-            installed_objects_with_live(connection, manifest, Stage::PendingTriggers).await?;
-        revoke_public_execute(connection, &routines).await?;
-    }
     Ok(created)
 }
 
@@ -362,6 +247,7 @@ async fn reserve<'m, E>(
 ) -> Result<
     (
         HashMap<String, LiveObject>,
+        HashMap<i64, [u8; 32]>,
         Vec<&'m ManagedObject>,
         drops::LockSet,
     ),
@@ -394,7 +280,7 @@ async fn reserve<'m, E>(
     {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
-    Ok((live, pending, planned))
+    Ok((live, hashes, pending, planned))
 }
 
 // REVOKE can update xmin in this same transaction. The exact catalog tuple
@@ -424,62 +310,6 @@ async fn routine_tuple(
         .fetch_one(connection)
         .await
         .map_err(statement)
-}
-
-#[derive(PartialEq, Eq)]
-struct Inventory {
-    relations: Vec<(String, i64)>,
-    triggers: Vec<Trigger>,
-}
-
-async fn inventory(
-    connection: &mut PgConnection,
-    manifest: &ManagedObjectManifest,
-    targets: &drops::Requests<'_>,
-) -> Result<Inventory, ManagedApplyError> {
-    let mut tables = catalog::lockable_tables_in_lock_order(connection, targets)
-        .await
-        .map_err(statement)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    tables.push(manifest.ledger().quoted().to_owned());
-    let relations = sqlx::query_as(
-        "SELECT name, name::regclass::oid::bigint FROM unnest($1::text[]) name ORDER BY 1",
-    )
-    .bind(&tables)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(statement)?;
-    Ok(Inventory {
-        relations,
-        triggers: triggers(connection, &tables).await?,
-    })
-}
-
-async fn certify<E>(
-    connection: &mut PgConnection,
-    manifest: &ManagedObjectManifest,
-    targets: &drops::Requests<'_>,
-    wired: &Inventory,
-) -> Result<(), ManagedApplyWithError<E>> {
-    use crate::verification::managed_objects::{compare_catalog, compare_rows};
-    let rows = catalog::load_ledger_rows(connection, manifest.ledger())
-        .await
-        .map_err(ManagedApplyError::from)?;
-    let live = catalog::resolve_live(connection, manifest)
-        .await
-        .map_err(ManagedApplyError::from)?;
-    let hashes = catalog::render_hashes(connection, live_kinds(&live))
-        .await
-        .map_err(ManagedApplyError::from)?;
-    let mut findings = Vec::new();
-    compare_rows(manifest, &rows, &mut findings);
-    compare_catalog(manifest, &rows, &live, &hashes, &mut findings);
-    if !findings.is_empty() || inventory(connection, manifest, targets).await? != *wired {
-        return Err(ManagedApplyWithError::ManagedStateChanged);
-    }
-    Ok(())
 }
 
 async fn upgrade<E>(

@@ -2,14 +2,18 @@ use crate::managed::ConnectionDisposition;
 use crate::migration::NoTxMigrationPolicy;
 
 use super::{
-    AppliedManagedObjects, ManagedApplyError, ManagedObjectManifest, PublicExecute, apply, catalog,
+    AppliedManagedObjects, ManagedApplyError, ManagedObjectKind, ManagedObjectManifest,
+    PublicExecute, apply, catalog,
 };
 use crate::{
     PgLease, PgScopedSql, PgTransactionError,
     atomic::scope::{ScopeSavepoint, validate_transaction},
 };
 use sqlx::PgConnection;
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 /// Failure from managed apply with application SQL; committed migrations are not rolled back.
 /// Formatting redacts causes and no variant authorizes replay; inspect fields/source.
@@ -77,7 +81,7 @@ pub(crate) async fn migrate_and_apply_with<E>(
         migrator,
         manifest,
         async |connection, manifest| {
-            protected_work(connection, manifest, work, Stage::Installed)
+            protected_work(connection, manifest, work, Stage::Installed, None)
                 .await
                 .map(drop)
         },
@@ -98,6 +102,7 @@ pub(super) async fn protected_work<E>(
     manifest: &ManagedObjectManifest,
     work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
     stage: Stage,
+    expected: Option<&Snapshot>,
 ) -> Result<State, ManagedApplyWithError<E>> {
     let xid: String = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
         .fetch_one(&mut *connection)
@@ -107,6 +112,9 @@ pub(super) async fn protected_work<E>(
         .await
         .map_err(native)?;
     let before = State::read(connection, manifest, stage).await?;
+    if expected.is_some_and(|expected| before.definitions != *expected) {
+        return Err(ManagedApplyWithError::ManagedStateChanged);
+    }
     settings.restore(connection).await.map_err(native)?;
     let guard = ScopeSavepoint::begin(connection).await.map_err(|error| {
         ManagedApplyWithError::Unconfirmed {
@@ -163,42 +171,54 @@ pub(super) struct State {
     rows: BTreeMap<String, (String, Vec<u8>, Vec<u8>, i64)>,
     times: BTreeMap<String, String>,
     live: BTreeMap<String, catalog::LiveObject>,
-    definitions: Vec<(String, i64, [u8; 32])>,
+    definitions: Snapshot,
 }
 
-// A missing or opposite-kind holder is legal before wiring. Compare the
-// actual definitions for exact identities including retirement candidates.
-async fn pending_definitions(
-    connection: &mut PgConnection,
+// Every manifest identity, retirements included, maps to its holder's oid,
+// kind and rendered hash, or to None, so a drop, a new oid, another kind or
+// another body each changes the snapshot.
+pub(super) type Snapshot =
+    BTreeMap<String, Option<(i64, Option<ManagedObjectKind>, Option<[u8; 32]>)>>;
+
+pub(super) fn snapshot(
     manifest: &ManagedObjectManifest,
-    resolved: std::collections::HashMap<String, catalog::LiveObject>,
-) -> Result<Vec<(String, i64, [u8; 32])>, ManagedApplyError> {
-    let ids = manifest
+    live: &HashMap<String, catalog::LiveObject>,
+    hashes: &HashMap<i64, [u8; 32]>,
+) -> Snapshot {
+    manifest
         .objects()
         .iter()
-        .map(|o| o.identity())
-        .chain(manifest.retirements().iter().map(|o| o.identity()))
-        .collect::<std::collections::BTreeSet<_>>();
-    let hashes = catalog::render_hashes(
-        connection,
-        ids.iter()
-            .filter_map(|id| resolved.get(*id))
-            .filter_map(|entry| entry.kind.map(|kind| (entry.oid, kind))),
-    )
-    .await?;
-    let mut observed = Vec::new();
-    for id in ids {
-        if let Some(entry) = resolved.get(id).filter(|entry| entry.kind.is_some()) {
-            let hash =
-                hashes
-                    .get(&entry.oid)
-                    .ok_or_else(|| ManagedApplyError::IdentityMismatch {
-                        identity: id.to_owned(),
-                    })?;
-            observed.push((id.to_owned(), entry.oid, *hash));
-        }
-    }
-    Ok(observed)
+        .map(super::ManagedObject::identity)
+        .chain(
+            manifest
+                .retirements()
+                .iter()
+                .map(super::Retirement::identity),
+        )
+        .map(|id| {
+            let holder = live
+                .get(id)
+                .map(|entry| (entry.oid, entry.kind, hashes.get(&entry.oid).copied()));
+            (id.to_owned(), holder)
+        })
+        .collect()
+}
+
+pub(super) async fn observe(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+) -> Result<
+    (
+        HashMap<String, catalog::LiveObject>,
+        HashMap<i64, [u8; 32]>,
+        Snapshot,
+    ),
+    ManagedApplyError,
+> {
+    let live = catalog::resolve_live(connection, manifest).await?;
+    let hashes = catalog::render_hashes(connection, apply::live_kinds(&live)).await?;
+    let snapshot = snapshot(manifest, &live, &hashes);
+    Ok((live, hashes, snapshot))
 }
 
 impl State {
@@ -247,7 +267,7 @@ impl State {
         .collect();
         let resolved = catalog::resolve_live(connection, manifest).await?;
         // The identity map excludes unrelated overloads and opposite-kind holders.
-        // Pending definitions also protect holders that trigger DDL may replace.
+        // Before wiring, definitions also cover absent and opposite-kind holders.
         let live = manifest
             .objects()
             .iter()
@@ -266,12 +286,16 @@ impl State {
             })
             .collect();
         let definitions = if stage == Stage::PendingTriggers {
-            pending_definitions(connection, manifest, resolved).await?
+            let hashes = catalog::render_hashes(connection, apply::live_kinds(&resolved)).await?;
+            snapshot(manifest, &resolved, &hashes)
         } else {
             apply::installed_objects(connection, manifest)
                 .await?
                 .into_iter()
-                .map(|(object, oid, hash)| (object.identity().to_owned(), oid, hash))
+                .map(|(object, oid, hash)| {
+                    let holder = (oid, Some(object.kind()), Some(hash));
+                    (object.identity().to_owned(), Some(holder))
+                })
                 .collect()
         };
         Ok(Self {

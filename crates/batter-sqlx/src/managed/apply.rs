@@ -365,13 +365,19 @@ async fn execute_changes<'m>(
     if manifest.retirements().is_empty() {
         abandoned::refuse(connection, manifest, rows).await?;
     }
-    let live = catalog::resolve_live(connection, manifest).await?;
-    let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
+    let late_holders = reserved.as_ref().map(|plan| plan.live);
+    // The late path plans from the read it checked against its snapshot.
+    let (live, hashes) = match &reserved {
+        Some(upgrade) => (upgrade.live.clone(), upgrade.hashes.clone()),
+        None => {
+            let live = catalog::resolve_live(connection, manifest).await?;
+            let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
+            (live, hashes)
+        }
+    };
     let mut pending = pending_entries(manifest, recorded, &live, &hashes);
     let mut early = std::collections::HashSet::new();
-    let late_holders = reserved.as_ref().map(|plan| plan.live);
     let locks = if let Some(upgrade) = reserved {
-        upgrade.validate(manifest, &live)?;
         early = upgrade.created;
         pending.retain(|entry| !early.contains(entry.identity()));
         require_covered(connection, &upgrade.locks, &pending, &live).await?;
@@ -507,7 +513,7 @@ fn pending_entries<'m>(
         .collect()
 }
 
-fn live_kinds(
+pub(super) fn live_kinds(
     live: &HashMap<String, LiveObject>,
 ) -> impl Iterator<Item = (i64, ManagedObjectKind)> + '_ {
     live.values()
