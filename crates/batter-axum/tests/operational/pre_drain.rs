@@ -1,6 +1,7 @@
 use axum::{body::Body, extract::ConnectInfo, response::Response, routing::get};
 use batter_axum::{
-    GuardedRouter, HttpBoundary, HttpClosing, RequestPolicy, ResponseConstructionBudget,
+    BrowserPolicy, GroupPolicy, GuardedRouter, HttpBoundary, HttpClosing, MutationCheckWaiver,
+    RequestPolicy, ResponseConstructionBudget, browser::PrivateResponsePolicy,
 };
 use batter_core::{
     cleanup::CleanupBudget,
@@ -82,9 +83,15 @@ async fn drain_server<T>(
                 }
             }),
         );
-    let app = HttpBoundary::new(RequestPolicy::new(
-        control.operation_admission(),
-        ResponseConstructionBudget::new(SECOND).unwrap(),
+    let app = HttpBoundary::new(GroupPolicy::browser(
+        RequestPolicy::new(
+            control.operation_admission(),
+            ResponseConstructionBudget::new(SECOND).unwrap(),
+        ),
+        BrowserPolicy::without_mutation_checks(
+            PrivateResponsePolicy::NoReferrer,
+            MutationCheckWaiver::NoAmbientCredentials,
+        ),
     ))
     .assemble(routes)
     .await
@@ -313,26 +320,53 @@ async fn supervised_force_close_drops_a_pending_body_after_notice() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn upgrade_refusal_closes_http_ten_keep_alive_before_notice() {
-    timeout(
-        SECOND * 10,
-        server(async |address, _, _, _| {
-            let mut client = TcpStream::connect(address).await.unwrap();
-            client
-                .write_all(b"GET /upgrade HTTP/1.0\r\nHost: test\r\nConnection: keep-alive\r\n\r\n")
-                .await
-                .unwrap();
-            let mut response = String::new();
-            client.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with("HTTP/1.0 501 "), "{response}");
-            assert!(
-                response
-                    .to_ascii_lowercase()
-                    .contains("\r\nconnection: close\r\n")
-            );
-        }),
-    )
-    .await
-    .unwrap();
+#[test]
+fn upgrade_refusal_closes_http_ten_keep_alive_before_notice() {
+    let capture = crate::capture::Capture::new();
+    let mut request_id = String::new();
+    capture.block_on(async {
+        timeout(
+            SECOND * 10,
+            server(async |address, _, _, _| {
+                let mut client = TcpStream::connect(address).await.unwrap();
+                client
+                    .write_all(
+                        b"GET /upgrade HTTP/1.0\r\nHost: test\r\nConnection: keep-alive\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.0 501 "), "{response}");
+                let headers = response.to_ascii_lowercase();
+                for header in [
+                    "connection: close",
+                    "cache-control: no-store",
+                    "x-content-type-options: nosniff",
+                    "referrer-policy: no-referrer",
+                ] {
+                    assert!(headers.lines().any(|line| line == header), "{headers}");
+                }
+                request_id = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-request-id: "))
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(request_id.len(), 36);
+            }),
+        )
+        .await
+        .unwrap();
+    });
+    let text = capture.text();
+    let mut events = text
+        .lines()
+        .filter_map(|line| line.split_once("HTTP response boundary finished"));
+    let (_, event) = events.next().unwrap();
+    assert!(events.next().is_none(), "duplicate completion: {text}");
+    assert!(event.contains(&format!("request_id=\"{request_id}\"")));
+    assert!(
+        event.contains("status=501") && event.contains("http_outcome=\"server_error\""),
+        "{text}"
+    );
 }

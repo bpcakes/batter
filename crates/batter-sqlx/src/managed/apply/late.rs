@@ -63,7 +63,10 @@ async fn apply_late<E>(
         .collect();
     abandoned::refuse_except(connection, manifest, &rows, &retiring).await?;
     let (live, pending, reserved) = reserve(connection, manifest, &recorded).await?;
-    let before = inventory(connection, manifest).await?;
+    // Check every trigger on affected trees. Unchanged declarations still
+    // have identity and definition checks, without policing unrelated DDL.
+    let targets = drops::trigger_requests(manifest, &live, &pending);
+    let before = inventory(connection, manifest, &targets).await?;
     let retired = retire_independent(connection, manifest, &live).await?;
     let created = setup(
         connection,
@@ -93,7 +96,7 @@ async fn apply_late<E>(
         retry_interval,
     )
     .await?;
-    if inventory(connection, manifest).await? != before
+    if inventory(connection, manifest, &targets).await? != before
         || State::read(connection, manifest, Stage::PendingTriggers).await? != protected
     {
         return Err(ManagedApplyWithError::ManagedStateChanged);
@@ -114,9 +117,9 @@ async fn apply_late<E>(
     .await?;
     changed.extend(created);
     dropped.routines += retired.routines;
-    let wired = verify_wiring(connection, manifest, &before, &planned, &changed).await?;
+    let wired = verify_wiring(connection, manifest, &targets, &before, &planned, &changed).await?;
     let result = finish(connection, authorized, &recorded, changed, dropped).await?;
-    certify(connection, manifest, &wired).await?;
+    certify(connection, manifest, &targets, &wired).await?;
     Ok(result)
 }
 
@@ -167,15 +170,18 @@ type Trigger = (i64, i64, Vec<u8>, bool);
 async fn verify_wiring<E>(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
+    targets: &drops::Requests<'_>,
     before: &Inventory,
     planned: &HashMap<String, LiveObject>,
     changed: &[&ManagedObject],
 ) -> Result<Inventory, ManagedApplyWithError<E>> {
-    let wired = inventory(connection, manifest).await?;
+    let wired = inventory(connection, manifest, targets).await?;
     execute(connection, "SET CONSTRAINTS ALL IMMEDIATE")
         .await
         .map_err(statement)?;
-    if wired.relations != before.relations || wired != inventory(connection, manifest).await? {
+    if wired.relations != before.relations
+        || wired != inventory(connection, manifest, targets).await?
+    {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
     let installed = catalog::resolve_live(connection, manifest)
@@ -334,7 +340,7 @@ async fn setup<'m>(
     Ok(created)
 }
 
-async fn reserve<'m>(
+async fn reserve<'m, E>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
     recorded: &HashMap<&str, &catalog::LedgerRow>,
@@ -344,28 +350,34 @@ async fn reserve<'m>(
         Vec<&'m ManagedObject>,
         drops::LockSet,
     ),
-    ManagedApplyError,
+    ManagedApplyWithError<E>,
 > {
-    let live = catalog::resolve_live(connection, manifest).await?;
-    let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
+    let live = catalog::resolve_live(connection, manifest)
+        .await
+        .map_err(ManagedApplyError::from)?;
+    let hashes = catalog::render_hashes(connection, live_kinds(&live))
+        .await
+        .map_err(ManagedApplyError::from)?;
     let pending = pending_entries(manifest, recorded, &live, &hashes);
     let reserved =
         lock_trigger_tables(connection, manifest, &live, &pending, drops::Phase::Reserve).await?;
     // A reservation may have waited behind DDL. Plan against what it left,
     // never against a routine or trigger that disappeared during the wait.
-    let live = catalog::resolve_live(connection, manifest).await?;
-    let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
+    let live = catalog::resolve_live(connection, manifest)
+        .await
+        .map_err(ManagedApplyError::from)?;
+    let hashes = catalog::render_hashes(connection, live_kinds(&live))
+        .await
+        .map_err(ManagedApplyError::from)?;
     let pending = pending_entries(manifest, recorded, &live, &hashes);
     let planned =
         lock_trigger_tables(connection, manifest, &live, &pending, drops::Phase::Plan).await?;
-    if let Some(name) = planned
+    if planned
         .0
         .keys()
-        .find(|table| !reserved.0.contains_key(*table))
+        .any(|table| !reserved.0.contains_key(table))
     {
-        return Err(ManagedApplyError::IdentityMismatch {
-            identity: name.clone(),
-        });
+        return Err(ManagedApplyWithError::ManagedStateChanged);
     }
     Ok((live, pending, planned))
 }
@@ -408,24 +420,9 @@ struct Inventory {
 async fn inventory(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
+    targets: &drops::Requests<'_>,
 ) -> Result<Inventory, ManagedApplyError> {
-    let objects = manifest
-        .objects()
-        .iter()
-        .map(ManagedObject::structural_identity)
-        .chain(
-            manifest
-                .retirements()
-                .iter()
-                .map(super::super::Retirement::structural_identity),
-        );
-    let targets = objects
-        .filter_map(|identity| match identity {
-            Identity::Trigger { table, .. } => Some(((table.schema(), table.name()), false)),
-            Identity::Routine(_) => None,
-        })
-        .collect();
-    let mut tables = catalog::lockable_tables_in_lock_order(connection, &targets)
+    let mut tables = catalog::lockable_tables_in_lock_order(connection, targets)
         .await
         .map_err(statement)?
         .into_iter()
@@ -448,6 +445,7 @@ async fn inventory(
 async fn certify<E>(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
+    targets: &drops::Requests<'_>,
     wired: &Inventory,
 ) -> Result<(), ManagedApplyWithError<E>> {
     use crate::verification::managed_objects::{compare_catalog, compare_rows};
@@ -463,7 +461,7 @@ async fn certify<E>(
     let mut findings = Vec::new();
     compare_rows(manifest, &rows, &mut findings);
     compare_catalog(manifest, &rows, &live, &hashes, &mut findings);
-    if !findings.is_empty() || inventory(connection, manifest).await? != *wired {
+    if !findings.is_empty() || inventory(connection, manifest, targets).await? != *wired {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
     Ok(())

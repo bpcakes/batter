@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     extract::ConnectInfo,
     http::{HeaderValue, Request, header::CONNECTION},
+    response::{IntoResponse, Response},
     serve::Listener,
 };
 use batter_core::{RegistrationError, registration::Registration};
@@ -110,6 +111,31 @@ async fn serve<
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NoUpgrade {
+    connect: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Refused;
+
+impl NoUpgrade {
+    pub(crate) fn enforce(self, response: Response) -> Response {
+        if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
+            || (self.connect && response.status().is_success())
+        {
+            // Drop the protocol-specific headers and body. A refusal must
+            // remain private even for a group that forbids referrers.
+            let mut answer = axum::http::StatusCode::NOT_IMPLEMENTED.into_response();
+            crate::browser::PrivateResponsePolicy::NoReferrer.apply(answer.headers_mut());
+            answer.extensions_mut().insert(Refused);
+            answer
+        } else {
+            response
+        }
+    }
+}
+
 async fn answer<I, A>(
     mut io: ForcedCloseIo<I>,
     peer: A,
@@ -128,22 +154,20 @@ async fn answer<I, A>(
     io.watch_response(progress.clone());
     let service = service_fn(|request: Request<Incoming>| {
         let version = request.version();
-        let connect = request.method() == axum::http::Method::CONNECT;
+        let policy = NoUpgrade {
+            connect: request.method() == axum::http::Method::CONNECT,
+        };
         let mut request = request.map(Body::new);
         request.extensions_mut().insert(ConnectInfo(peer.clone()));
+        request.extensions_mut().insert(policy);
         let response = app.clone().oneshot(request);
         let notice = notice.clone();
         let progress = progress.clone();
         async move {
-            let mut answer = response.await?;
-            let unsupported = answer.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
-                || (connect && answer.status().is_success());
-            if unsupported {
-                answer = axum::response::IntoResponse::into_response(
-                    axum::http::StatusCode::NOT_IMPLEMENTED,
-                );
-            }
-            if unsupported || notice.is_closing() {
+            // Never hand Hyper a switch, even for a response produced
+            // outside the operational middleware by the router itself.
+            let mut answer = policy.enforce(response.await?);
+            if answer.extensions().get::<Refused>().is_some() || notice.is_closing() {
                 // Hyper otherwise rewrites close to keep-alive when it
                 // downgrades a response for an HTTP/1.0 keep-alive peer.
                 if version == axum::http::Version::HTTP_10 {

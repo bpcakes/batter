@@ -522,3 +522,172 @@ async fn late_trigger_reserves_parent_and_partitions_then_commits_on_both_leaves
     })
     .await
 }
+
+fn with_other(fixture: &Fixture, mut objects: Vec<ManagedObject>) -> Result<ManagedObjectManifest> {
+    let s = fixture.schema();
+    objects.push(ManagedObject::trigger(
+        QualifiedName::new(s, "other")?,
+        Identifier::new("other_touch")?,
+        format!(
+            "CREATE OR REPLACE TRIGGER other_touch BEFORE UPDATE ON {s}.other
+             FOR EACH ROW EXECUTE FUNCTION {s}.touch_updated_at()"
+        ),
+    )?);
+    Ok(fixture
+        .objects_with(PublicExecute::Revoke, objects, [])?
+        .manifest)
+}
+
+async fn other_table(fixture: &Fixture, pool: &PgPool) -> Result<ManagedObjectManifest> {
+    let s = fixture.schema();
+    let first = fixture.objects(PublicExecute::Revoke);
+    let _ = fixture.apply(pool, &first.manifest).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE {s}.other (LIKE {s}.records)"
+    )))
+    .execute(pool)
+    .await?;
+    let initial = with_other(fixture, fixture.standard_objects())?;
+    let _ = fixture.apply(pool, &initial).await?;
+    with_other(fixture, changed(fixture)?.objects().to_vec())
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_replan_rejects_a_new_target_before_grants() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let blocker = fixture.pool(Role::Migrator).await?;
+        let observer = fixture.pool(Role::Reader).await?;
+        let next = other_table(fixture, &pool).await?;
+        let s = fixture.schema();
+        let ledger = ledger_rows(&pool, s).await?;
+        let backend = super::pid(&pool).await?;
+        let mut ddl = blocker.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {s}.records IN SHARE UPDATE EXCLUSIVE MODE"
+        )))
+        .execute(&mut *ddl)
+        .await?;
+        let mut ran = false;
+        let apply = late(fixture, &pool, &next, async |_| {
+            ran = true;
+            Ok(())
+        });
+        let remove = async {
+            super::trigger_drops::wait_for_any_lock_wait(&observer, backend, s, "records").await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP TRIGGER other_touch ON {s}.other"
+            )))
+            .execute(&mut *ddl)
+            .await?;
+            ddl.commit().await?;
+            Ok::<_, batter_core::BoxError>(())
+        };
+        let (result, removed) = tokio::join!(apply, remove);
+        removed?;
+        require!(
+            !ran && matches!(result, Err(ManagedApplyWithError::ManagedStateChanged))
+                && ledger_rows(&pool, s).await? == ledger,
+            "a newly required table must refuse before grants without inventing an object identity"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_accepts_unrelated_ddl_on_an_unchanged_table() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let other = fixture.pool(Role::Migrator).await?;
+        let next = other_table(fixture, &pool).await?;
+        let s = fixture.schema();
+        let applied = late(fixture, &pool, &next, async |_| {
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE TRIGGER unrelated BEFORE UPDATE ON {s}.other
+                 FOR EACH ROW EXECUTE FUNCTION {s}.touch_updated_at()"
+            )))
+            .execute(&other)
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT tgname::text FROM pg_trigger WHERE tgrelid=$1::regclass ORDER BY 1",
+        )
+        .bind(format!("{s}.other"))
+        .fetch_all(&pool)
+        .await?;
+        require!(
+            triggers == ["other_touch", "unrelated"]
+                && applied.created_or_replaced() == 2
+                && applied.unchanged() == 4,
+            "unrelated DDL or managed change lost"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_flush_detects_deferred_enabled_drift_before_recording() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let next = changed(fixture)?;
+        let s = fixture.schema().to_owned();
+        let migrator = fixture.migrator().to_owned();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TRIGGER unmanaged BEFORE UPDATE ON {s}.records
+                FOR EACH ROW EXECUTE FUNCTION {s}.touch_updated_at();
+             CREATE TABLE {s}.queued(id int);
+             CREATE FUNCTION {s}.disable_later() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF (SELECT release_revision FROM {s}.managed_objects WHERE identity='manifest') <> 1
+                  OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='{s}.records'::regclass
+                    AND tgname='records_touch' AND tgfoid='{s}.stamp()'::regprocedure)
+               THEN RAISE EXCEPTION 'flush outside wiring-to-record window'; END IF;
+               ALTER TABLE {s}.records DISABLE TRIGGER unmanaged;
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER queued_check AFTER INSERT ON {s}.queued
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {s}.disable_later()"
+        )))
+        .execute(&pool)
+        .await?;
+        // Callback events are flushed by protected_work. Queue a separate
+        // deferred event at trigger installation to exercise the final flush.
+        // Dropping the fixture schema cascades to its event trigger.
+        fixture
+            .admin(&format!(
+                "CREATE FUNCTION {s}.queue_check() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF current_user = '{migrator}' THEN
+                 SET CONSTRAINTS ALL DEFERRED;
+                 INSERT INTO {s}.queued VALUES (1);
+               END IF;
+             END $$;
+             CREATE EVENT TRIGGER {s}_queue ON ddl_command_end WHEN TAG IN ('CREATE TRIGGER')
+             EXECUTE FUNCTION {s}.queue_check()"
+            ))
+            .await?;
+        let ledger = ledger_rows(&pool, &s).await?;
+        let result = late(fixture, &pool, &next, async |_| Ok(())).await;
+        let restored: (String, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT tgenabled::text, (SELECT count(*) FROM {s}.queued) FROM pg_trigger
+             WHERE tgrelid='{s}.records'::regclass AND tgname='unmanaged'"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        require!(
+            matches!(result, Err(ManagedApplyWithError::ManagedStateChanged))
+                && restored == ("O".into(), 0)
+                && ledger_rows(&pool, &s).await? == ledger
+                && !fixture.exists(&pool, "stamp").await?,
+            "deferred drift must abort and roll back before recording the new revision"
+        )
+    })
+    .await
+}

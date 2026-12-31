@@ -30,6 +30,23 @@ pub(super) async fn lock_trigger_tables(
     pending: &[&ManagedObject],
     phase: Phase,
 ) -> Result<LockSet, ManagedApplyError> {
+    let requests = trigger_requests(manifest, live, pending);
+    if matches!(phase, Phase::Plan) {
+        return Ok(LockSet(
+            lock_targets(connection, &requests)
+                .await?
+                .into_iter()
+                .collect(),
+        ));
+    }
+    take_all(connection, &requests, phase).await
+}
+
+pub(super) fn trigger_requests<'m>(
+    manifest: &'m ManagedObjectManifest,
+    live: &HashMap<String, LiveObject>,
+    pending: &[&'m ManagedObject],
+) -> Requests<'m> {
     let holder = |identity: &str| live.get(identity).and_then(|live| live.kind);
     let retired = manifest
         .retirements()
@@ -47,27 +64,17 @@ pub(super) async fn lock_trigger_tables(
                 .is_some_and(|holder| drops_before_create(object.kind(), holder));
             (object.structural_identity(), drops)
         });
-    let requests =
-        coalesce(
-            retired
-                .chain(replaced)
-                .filter_map(|(identity, exclusive)| match identity {
-                    Identity::Trigger { table, .. } => Some((table, exclusive)),
-                    Identity::Routine(_) => None,
-                }),
-        );
-    if matches!(phase, Phase::Plan) {
-        return Ok(LockSet(
-            lock_targets(connection, &requests)
-                .await?
-                .into_iter()
-                .collect(),
-        ));
-    }
-    take_all(connection, &requests, phase).await
+    coalesce(
+        retired
+            .chain(replaced)
+            .filter_map(|(identity, exclusive)| match identity {
+                Identity::Trigger { table, .. } => Some((table, exclusive)),
+                Identity::Routine(_) => None,
+            }),
+    )
 }
 
-type Requests<'m> = BTreeMap<(&'m str, &'m str), bool>;
+pub(super) type Requests<'m> = BTreeMap<(&'m str, &'m str), bool>;
 
 fn coalesce<'m>(requests: impl IntoIterator<Item = (&'m QualifiedName, bool)>) -> Requests<'m> {
     let mut coalesced = Requests::new();
