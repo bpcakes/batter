@@ -135,7 +135,7 @@ async fn run_case(elapsed: Duration, action: Action, outcome: Result<u32, u32>) 
 }
 
 #[tokio::test(start_paused = true)]
-async fn admitted_work_must_finish_before_the_deadline() {
+async fn ordinary_admitted_work_must_finish_before_the_deadline() {
     for elapsed in [
         Duration::from_millis(9),
         Duration::from_millis(10),
@@ -148,7 +148,7 @@ async fn admitted_work_must_finish_before_the_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn same_poll_cancellation_overrides_ready_work_and_deadline_expiry() {
+async fn same_poll_cancellation_overrides_ordinary_ready_work_and_deadline_expiry() {
     for elapsed in [Duration::from_millis(1), Duration::from_millis(10)] {
         for outcome in [Ok(42), Err(17)] {
             run_case(elapsed, Action::CancelOwner, outcome).await;

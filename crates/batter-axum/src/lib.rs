@@ -107,7 +107,7 @@ pub struct RequestPolicy {
 /// }
 /// ```
 #[derive(Clone)]
-pub struct RequestInterruptionResponder(FailureRendering);
+pub struct RequestInterruptionResponder(FailureRendering, std::sync::Weak<Completion>);
 
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
@@ -147,7 +147,10 @@ impl FailureRendering {
 
 impl RequestInterruptionResponder {
     fn from_policy(policy: &RequestPolicy, original_parts: &Parts) -> Self {
-        Self(FailureRendering::from_policy(policy, original_parts))
+        Self(
+            FailureRendering::from_policy(policy, original_parts),
+            std::sync::Weak::new(),
+        )
     }
 
     /// Render cancellation or deadline expiry with the admission policy's envelope and entry
@@ -334,22 +337,16 @@ impl IntoResponse for HttpFailure {
 }
 
 #[derive(Clone)]
-struct Acknowledged;
-
-/// Mark this ready response as the result of an acknowledged durable effect.
-/// Admission preserves it across final-poll cancellation or deadline expiry.
-pub fn acknowledge_response(response: &mut Response) {
-    response.extensions_mut().insert(Acknowledged);
-}
+struct Acknowledged(std::sync::Weak<Completion>);
 
 type Observer = Box<dyn FnOnce(&Response) + Send>;
-#[derive(Clone)]
-struct AdmissionObserver(Arc<std::sync::Mutex<Option<Observer>>>);
+#[derive(Default)]
+struct Completion(std::sync::Mutex<Option<Observer>>);
 
-impl AdmissionObserver {
-    fn notify(self, response: &Response) {
+impl Completion {
+    fn notify(&self, response: &Response) {
         let callback = lock(&self.0).take();
-        // Observation cannot turn an acknowledged response into a failed request.
+        // An observer panic must not replace the selected response.
         if let Some(callback) = callback
             && let Err(panic) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(response)))
@@ -359,16 +356,22 @@ impl AdmissionObserver {
     }
 }
 
-/// Attach one synchronous observer to a ready handler response, replacing any previous one.
-/// Admission calls it with the selected response, including a replacement interruption.
-/// This does not confirm delivery to the peer.
-pub fn observe_admission_response(
-    response: &mut Response,
-    observe: impl FnOnce(&Response) + Send + 'static,
-) {
-    response
-        .extensions_mut()
-        .insert(AdmissionObserver(Arc::new(std::sync::Mutex::new(Some(
-            Box::new(observe),
-        )))));
+impl RequestInterruptionResponder {
+    /// Mark this request's ready response as confirming a durable effect.
+    /// Its admission layers preserve the response across final-poll interruption.
+    pub fn acknowledge_response(&self, response: &mut Response) {
+        response
+            .extensions_mut()
+            .insert(Acknowledged(self.1.clone()));
+    }
+
+    /// Register one synchronous observer before returning, replacing any previous one.
+    /// The outermost admission layer reports its selection, including a replacement interruption.
+    /// Dropping the request without a response skips notification. Delivery is not confirmed.
+    pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
+        if let Some(completion) = self.1.upgrade() {
+            let previous = lock(&completion.0).replace(Box::new(observe));
+            drop(previous);
+        }
+    }
 }

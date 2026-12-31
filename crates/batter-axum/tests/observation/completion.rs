@@ -105,7 +105,7 @@ async fn delayed_resume_at_or_past_response_budget_renders_interruption() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn handler_crossing_deadline_in_final_poll_renders_interruption_once() {
+async fn ordinary_handler_crossing_deadline_in_final_poll_renders_interruption_once() {
     for render_inside in [false, true] {
         let capture = Capture::new();
         let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
@@ -216,9 +216,14 @@ async fn discarded_late_response_drops_before_rendering_interruption() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() {
+async fn response_observer_sees_acknowledged_status_or_replacement_at_deadline() {
     for committed in [true, false] {
         let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+        let saved = Arc::new(std::sync::OnceLock::<axum::http::Extensions>::new());
+        let inner = RequestPolicy::new(
+            handle.operation_admission(),
+            ResponseConstructionBudget::new(BUDGET * 2).unwrap(),
+        );
         approval.approve();
         let policy = RequestPolicy::new(
             handle.operation_admission(),
@@ -226,20 +231,33 @@ async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() 
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = HttpBoundary::new(policy)
-            .assemble(GuardedRouter::new().route(
-                "/work",
-                get(move || async move {
-                    elapse_in_poll(BUDGET);
-                    let mut response = (StatusCode::CREATED, "receipt").into_response();
-                    if committed {
-                        batter_axum::acknowledge_response(&mut response);
-                    }
-                    batter_axum::observe_admission_response(&mut response, move |answer| {
-                        tx.send(answer.status()).unwrap();
-                    });
-                    response
-                }),
-            ))
+            .assemble(
+                GuardedRouter::new().route(
+                    "/work",
+                    get(move |request: AdmittedRequest| async move {
+                        elapse_in_poll(BUDGET);
+                        let mut response = (StatusCode::CREATED, "receipt").into_response();
+                        if let Some(previous) = saved.get() {
+                            response.extensions_mut().extend(previous.clone());
+                        } else if committed {
+                            request
+                                .interruption_responder()
+                                .acknowledge_response(&mut response);
+                            saved.set(response.extensions().clone()).unwrap();
+                        }
+                        request.interruption_responder().observe_admission_response(
+                            move |answer| {
+                                tx.send(answer.status()).unwrap();
+                            },
+                        );
+                        response
+                    })
+                    .layer(axum::middleware::from_fn_with_state(
+                        inner,
+                        batter_axum::low_level::request_admission,
+                    )),
+                ),
+            )
             .await
             .unwrap()
             .in_process();
@@ -256,6 +274,9 @@ async fn response_observer_sees_acknowledged_write_or_replacement_at_deadline() 
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         if committed {
+            let unrelated = client.request(request("GET", "/work")).await;
+            assert_eq!(unrelated.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(rx.try_recv().unwrap(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 &to_bytes(response.into_body(), 128).await.unwrap()[..],
                 b"receipt"

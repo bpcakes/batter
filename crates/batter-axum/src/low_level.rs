@@ -75,7 +75,7 @@ pub use crate::readiness::dependency_readiness;
 pub use crate::serving::{ForcedCloseIo, register_http_in, register_http_with_connect_info_in};
 pub use router_client::RouterClient;
 
-/// Apply lifecycle admission and a response-construction deadline (503 on timeout) without HTTP
+/// Apply lifecycle admission and a response-construction deadline for ordinary responses without HTTP
 /// observation. Layer inside [`operational_http`] and outside guarded routes/fallback, keeping
 /// probes outside; inserts `OperationContext` and [`RequestInterruptionResponder`].
 ///
@@ -115,6 +115,16 @@ pub async fn request_admission(
     with_current_dispatch(request_admission_inner(policy, request, next)).await
 }
 
+struct Parent(std::sync::Weak<crate::Completion>);
+
+impl Clone for Parent {
+    fn clone(&self) -> Self {
+        // Only forwarding the original request nests admission. A new request
+        // built with cloned extensions must not share the original observer.
+        Self(std::sync::Weak::new())
+    }
+}
+
 async fn request_admission_inner(policy: RequestPolicy, request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
     let Some(deadline) = Instant::now().checked_add(policy.budget) else {
@@ -132,12 +142,19 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    let responder = RequestInterruptionResponder::from_policy(&policy, &parts);
+    let parent = parts
+        .extensions
+        .get::<Parent>()
+        .and_then(|parent| parent.0.upgrade());
+    let outermost = parent.is_none();
+    let completion = parent.unwrap_or_default();
+    let mut responder = RequestInterruptionResponder::from_policy(&policy, &parts);
+    responder.1 = std::sync::Arc::downgrade(&completion);
     let mut request = Request::from_parts(parts, body);
+    request.extensions_mut().insert(Parent(responder.1.clone()));
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
-    let mut observer = None;
-    let response = batter_core::operation::low_level::run_resolved_value(
+    let mut response = batter_core::operation::low_level::run_resolved_value(
         &context,
         "http.response_construction",
         |scope| async move {
@@ -145,18 +162,12 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
             request.extensions_mut().insert(scope);
             Ok::<_, Infallible>(next.run(request).await)
         },
-        |mut result| {
-            if let Ok(response) = &mut result {
-                observer = response
-                    .extensions_mut()
-                    .remove::<crate::AdmissionObserver>();
-            }
-            resolve_response(result, &responder, &context)
-        },
+        |result| resolve_response(result, &responder, &context),
     )
     .await;
-    if let Some(observer) = observer {
-        observer.notify(&response);
+    if outermost {
+        response.extensions_mut().remove::<crate::Acknowledged>();
+        completion.notify(&response);
     }
     response
 }
@@ -170,9 +181,9 @@ fn resolve_response(
     let reason = match result {
         Ok(mut response) => {
             let acknowledged = response
-                .extensions_mut()
-                .remove::<crate::Acknowledged>()
-                .is_some();
+                .extensions()
+                .get::<crate::Acknowledged>()
+                .is_some_and(|mark| mark.0.ptr_eq(&responder.1));
             let rendered = response
                 .extensions_mut()
                 .remove::<crate::RenderedInterruption>();
