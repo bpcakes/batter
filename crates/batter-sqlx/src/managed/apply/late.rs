@@ -80,6 +80,13 @@ async fn apply_late<E>(
     let planned = catalog::resolve_live(connection, manifest)
         .await
         .map_err(ManagedApplyError::from)?;
+    // Routine setup can wait behind concurrent DDL. It must not turn
+    // an absent retirement into a blocking DROP outside the reserved set.
+    if manifest.retirements().iter().any(|entry| {
+        entry.kind().is_trigger() && live.get(entry.identity()) != planned.get(entry.identity())
+    }) {
+        return Err(ManagedApplyWithError::ManagedStateChanged);
+    }
     settings.restore(connection).await.map_err(statement)?;
     let protected = protected_work(connection, manifest, grants, Stage::PendingTriggers).await?;
     settings.reapply(connection).await.map_err(statement)?;
@@ -214,12 +221,20 @@ async fn verify_wiring<E>(
             added.insert(new.oid);
         }
     }
+    // A partition may have lost the behavior of an unchanged managed root
+    // before this transaction. Snapshot equality cannot certify its clones.
+    let managed = manifest
+        .objects()
+        .iter()
+        .filter(|object| object.kind().is_trigger())
+        .filter_map(|object| installed.get(object.identity()).map(|entry| entry.oid))
+        .collect();
+    let unmanaged = outside_changes(&wired.triggers, managed);
     let untouched = outside_changes(&before.triggers, removed);
     if untouched != outside_changes(&wired.triggers, added)
-        || wired
-            .triggers
-            .iter()
-            .any(|entry| !entry.3 && !untouched.contains_key(&entry.0))
+        || wired.triggers.iter().any(|entry| {
+            !entry.3 && (!untouched.contains_key(&entry.0) || !unmanaged.contains_key(&entry.0))
+        })
     {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }

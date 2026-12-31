@@ -354,9 +354,8 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ForcedCloseIo<I> {
                 .as_ref()
                 .is_some_and(super::closing::ResponseProgress::pause_flush)
         {
-            // Yield once before Hyper can dispatch a pipelined request in
-            // this same poll. The driver disables keep-alive on its next poll.
-            self.entry.response = None;
+            // A full buffer can make Hyper flush twice in one poll. Hold
+            // both until the driver has disabled keep-alive.
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }

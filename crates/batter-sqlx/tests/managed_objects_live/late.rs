@@ -14,6 +14,9 @@ use batter_sqlx::{
 use sqlx::{AssertSqlSafe, PgPool};
 use std::time::Duration;
 
+#[path = "late_drift.rs"]
+mod drift;
+
 async fn late(
     fixture: &Fixture,
     pool: &PgPool,

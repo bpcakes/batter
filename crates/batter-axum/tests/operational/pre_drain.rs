@@ -47,15 +47,21 @@ async fn drain_server<T>(
         )
         .route(
             "/last",
-            get(move || {
+            get(move |uri: axum::http::Uri| {
                 let last = last.clone();
+                let bytes = if uri.query() == Some("large") {
+                    vec![b'x'; 420_000]
+                } else {
+                    b"end".to_vec()
+                };
                 async move {
+                    let length = bytes.len();
                     let body = stream::once(async move {
                         last.begin();
-                        Ok::<_, std::io::Error>("end")
+                        Ok::<_, std::io::Error>(bytes)
                     });
                     Response::builder()
-                        .header("Content-Length", "3")
+                        .header("Content-Length", length)
                         .body(Body::from_stream(body))
                         .unwrap()
                 }
@@ -221,21 +227,26 @@ async fn closing_lets_an_idle_keep_alive_peer_receive_its_next_answer() {
 
 #[tokio::test]
 async fn closing_from_final_body_poll_blocks_a_pipelined_request() {
-    timeout(
-        SECOND * 10,
-        server(async |address, _, _, _| {
+    // The second frame size forces a flush within Hyper's write loop,
+    // before its usual end-of-poll flush.
+    for (path, expected) in [
+        ("/last", "end".to_owned()),
+        ("/last?large", "x".repeat(420_000)),
+    ] {
+        timeout(SECOND * 10, server(async |address, _, _, _| {
             let mut client = TcpStream::connect(address).await.unwrap();
-            let requests =
-                b"GET /last HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n";
-            client.write_all(requests).await.unwrap();
+            let requests = format!(
+                "GET {path} HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n"
+            );
+            client.write_all(requests.as_bytes()).await.unwrap();
             let mut response = String::new();
             client.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 200 "));
-            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "end");
-        }),
-    )
-    .await
-    .unwrap();
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body.len(), expected.len());
+            assert!(body == expected);
+        })).await.unwrap();
+    }
 }
 
 #[tokio::test]

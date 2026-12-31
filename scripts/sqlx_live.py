@@ -133,6 +133,8 @@ TARGETS = {
         "late_trigger_rejects_parent_overwriting_a_declared_child_after_grants",
         "late_trigger_retirement_preserves_predicate_dependency_until_drop",
         "late_trigger_retirement_preserves_indirect_predicate_dependency",
+        "late_trigger_rejects_retirement_appearing_during_routine_setup",
+        "late_trigger_rejects_disabled_clone_of_an_unchanged_root",
         "late_trigger_replan_rejects_a_new_target_before_grants",
         "late_trigger_accepts_unrelated_ddl_on_an_unchanged_table",
         "late_trigger_flush_detects_deferred_enabled_drift_before_recording",

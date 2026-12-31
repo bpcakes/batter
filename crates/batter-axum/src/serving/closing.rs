@@ -57,13 +57,14 @@ pub(crate) fn register<L: Listener<Addr: Clone + Sync + 'static>>(
 pub(super) struct ResponseProgress {
     notice: HttpClosing,
     sending: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     bodies: Connections,
 }
 
 impl ResponseProgress {
     pub(super) fn pause_flush(&self) -> bool {
         if self.notice.is_closing() {
-            return self.sending.load(Ordering::Acquire);
+            return self.sending.load(Ordering::Acquire) && !self.draining.load(Ordering::Acquire);
         }
         if self.bodies.is_empty() {
             self.sending.store(false, Ordering::Release);
@@ -149,6 +150,7 @@ async fn answer<I, A>(
     let progress = ResponseProgress {
         notice: notice.clone(),
         sending: Arc::default(),
+        draining: Arc::default(),
         bodies: Connections::new(),
     };
     io.watch_response(progress.clone());
@@ -193,5 +195,6 @@ async fn answer<I, A>(
         _ = &mut connection => return,
     }
     connection.as_mut().graceful_shutdown();
+    progress.draining.store(true, Ordering::Release);
     let _ = connection.await;
 }
