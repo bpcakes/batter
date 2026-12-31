@@ -3,11 +3,13 @@ use crate::migration::{NoTxMigrationPolicy, validate_migrator};
 
 mod abandoned;
 mod drops;
+pub(crate) mod late;
 mod release;
 
 #[cfg(test)]
 pub(super) use drops::{drop_statement, drops_before_create};
 
+use super::application::Stage;
 use super::catalog::{
     self, CatalogError, LedgerShape, LiveObject, RenderSettings, Touched, create_ledger_sql,
 };
@@ -77,8 +79,8 @@ pub enum ManagedApplyError {
     /// Ledger/catalog read exceeded capacity bounds, or trigger partition trees kept changing
     /// across bounded lock rounds; no managed objects or ledger changes were committed.
     Capacity,
-    /// Statement did not affect exactly its declared kind and identity, or a concurrent trigger
-    /// replacement bypassed apply's table lock; the managed transaction is rolled back.
+    /// An identity changed during apply or a statement missed its declared kind or identity.
+    /// The managed transaction is rolled back.
     IdentityMismatch {
         /// The canonical identity of the entry or retirement concerned.
         identity: String,
@@ -113,7 +115,7 @@ impl fmt::Display for ManagedApplyError {
             Self::Capacity => formatter.write_str("managed object catalog capacity exceeded"),
             Self::IdentityMismatch { identity } => write!(
                 formatter,
-                "managed object source did not create its declared identity: {identity}"
+                "managed object identity did not match the apply plan: {identity}"
             ),
             Self::PublicExecuteRetained { identity } => write!(
                 formatter,
@@ -202,12 +204,36 @@ impl From<CatalogError> for ManagedApplyError {
 }
 
 pub(crate) async fn migrate_and_apply<E: From<ManagedApplyError>>(
-    mut lease: PgLease,
+    lease: PgLease,
     migrator: &sqlx::migrate::Migrator,
     manifest: &ManagedObjectManifest,
     application: impl AsyncFnOnce(&mut PgConnection, &ManagedObjectManifest) -> Result<(), E>,
     return_to_pool: ConnectionDisposition,
     no_tx: NoTxMigrationPolicy,
+) -> Result<AppliedManagedObjects, E> {
+    transaction(
+        lease,
+        migrator,
+        manifest,
+        return_to_pool,
+        no_tx,
+        async |connection| {
+            let (applied, settings) = apply(connection, manifest).await?;
+            settings.restore(connection).await.map_err(statement)?;
+            application(connection, manifest).await?;
+            Ok(applied)
+        },
+    )
+    .await
+}
+
+async fn transaction<E: From<ManagedApplyError>>(
+    mut lease: PgLease,
+    migrator: &sqlx::migrate::Migrator,
+    manifest: &ManagedObjectManifest,
+    return_to_pool: ConnectionDisposition,
+    no_tx: NoTxMigrationPolicy,
+    run: impl AsyncFnOnce(&mut PgConnection) -> Result<AppliedManagedObjects, E>,
 ) -> Result<AppliedManagedObjects, E> {
     validate_migrator(migrator, no_tx).map_err(ManagedApplyError::Migration)?;
     let return_to_pool = return_to_pool == ConnectionDisposition::ReturnToPool;
@@ -227,12 +253,7 @@ pub(crate) async fn migrate_and_apply<E: From<ManagedApplyError>>(
         .await
         .map_err(|error| ManagedApplyError::Migration(sqlx::Error::from(error).into()))?;
     let mut transaction = connection.begin().await.map_err(statement)?;
-    let (applied, settings) = apply(&mut transaction, manifest).await?;
-    settings
-        .restore(&mut transaction)
-        .await
-        .map_err(statement)?;
-    application(&mut transaction, manifest).await?;
+    let applied = run(&mut transaction).await?;
     transaction
         .commit()
         .await
@@ -270,6 +291,29 @@ async fn apply(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
 ) -> Result<(AppliedManagedObjects, RenderSettings), ManagedApplyError> {
+    let (settings, rows, origin) = prepare(connection, manifest).await?;
+    let authorized = release::authorize(manifest, &rows, origin)?;
+    let recorded = rows
+        .iter()
+        .map(|row| (row.identity.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let (pending, retired) =
+        execute_changes(connection, &settings, &authorized, &rows, &recorded, None).await?;
+    let applied = finish(connection, authorized, &recorded, pending, retired).await?;
+    Ok((applied, settings))
+}
+
+async fn prepare(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+) -> Result<
+    (
+        RenderSettings,
+        Vec<catalog::LedgerRow>,
+        release::LedgerOrigin,
+    ),
+    ManagedApplyError,
+> {
     // Every statement must see what committed before it ran, whatever the
     // session default: a trigger's kind is read again after its table is
     // locked, and under REPEATABLE READ that read would return the
@@ -282,29 +326,31 @@ async fn apply(
         .map_err(statement)?;
     let settings = RenderSettings::apply(connection).await.map_err(statement)?;
     let (rows, origin) = lock_ledger(connection, manifest).await?;
-    let authorized = release::authorize(manifest, &rows, origin)?;
-    let recorded = rows
-        .iter()
-        .map(|row| (row.identity.as_str(), row))
-        .collect::<HashMap<_, _>>();
-    let (pending, retired) =
-        execute_changes(connection, &settings, &authorized, &rows, &recorded).await?;
-    let (installed, live) = installed_objects_with_live(connection, manifest).await?;
-    abandoned::refuse_reappeared_retirements(manifest, &recorded, &live)?;
+    Ok((settings, rows, origin))
+}
+
+async fn finish(
+    connection: &mut PgConnection,
+    authorized: release::AuthorizedRelease<'_>,
+    recorded: &HashMap<&str, &catalog::LedgerRow>,
+    pending: Vec<&ManagedObject>,
+    retired: Retired,
+) -> Result<AppliedManagedObjects, ManagedApplyError> {
+    let manifest = authorized.manifest();
+    let (installed, live) =
+        installed_objects_with_live(connection, manifest, Stage::Installed).await?;
+    abandoned::refuse_reappeared_retirements(manifest, recorded, &live)?;
     if manifest.public_execute() == PublicExecute::Revoke {
         revoke_public_execute(connection, &installed).await?;
     }
     record(connection, authorized, &pending, &installed).await?;
-    Ok((
-        AppliedManagedObjects {
-            digest: manifest.digest(),
-            revision: manifest.revision(),
-            created_or_replaced: pending.len(),
-            unchanged: manifest.objects().len() - pending.len(),
-            retired: retired.triggers + retired.routines,
-        },
-        settings,
-    ))
+    Ok(AppliedManagedObjects {
+        digest: manifest.digest(),
+        revision: manifest.revision(),
+        created_or_replaced: pending.len(),
+        unchanged: manifest.objects().len() - pending.len(),
+        retired: retired.triggers + retired.routines,
+    })
 }
 
 async fn execute_changes<'m>(
@@ -313,15 +359,43 @@ async fn execute_changes<'m>(
     authorized: &release::AuthorizedRelease<'m>,
     rows: &[catalog::LedgerRow],
     recorded: &HashMap<&str, &catalog::LedgerRow>,
+    reserved: Option<late::Upgrade<'_>>,
 ) -> Result<(Vec<&'m ManagedObject>, Retired), ManagedApplyError> {
     let manifest = authorized.manifest();
     if manifest.retirements().is_empty() {
         abandoned::refuse(connection, manifest, rows).await?;
     }
-    let live = catalog::resolve_live(connection, manifest).await?;
-    let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
-    let pending = pending_entries(manifest, recorded, &live, &hashes);
-    let locks = lock_trigger_tables(connection, manifest, &live, &pending).await?;
+    let late_holders = reserved.as_ref().map(|plan| plan.live);
+    // The late path plans from the read it checked against its snapshot.
+    let (live, hashes) = match &reserved {
+        Some(upgrade) => (upgrade.live.clone(), upgrade.hashes.clone()),
+        None => {
+            let live = catalog::resolve_live(connection, manifest).await?;
+            let hashes = catalog::render_hashes(connection, live_kinds(&live)).await?;
+            (live, hashes)
+        }
+    };
+    let mut pending = pending_entries(manifest, recorded, &live, &hashes);
+    let mut early = std::collections::HashSet::new();
+    let locks = if let Some(upgrade) = reserved {
+        early = upgrade.created;
+        pending.retain(|entry| !early.contains(entry.identity()));
+        require_covered(connection, &upgrade.locks, &pending, &live).await?;
+        upgrade.locks
+    } else {
+        lock_trigger_tables(
+            connection,
+            manifest,
+            &live,
+            &pending,
+            drops::Phase::Immediate,
+        )
+        .await?
+    };
+    let retiring = match late_holders {
+        Some(checked) => Some(late::retired_trees(connection, manifest, checked).await?),
+        None => None,
+    };
     let retired = retire(connection, manifest, &live).await?;
     if !manifest.retirements().is_empty() {
         // Check after retirements drop matching objects/clones and before
@@ -336,21 +410,41 @@ async fn execute_changes<'m>(
     // and so counts as changed; `require_covered` refuses work that needs a
     // lock the set does not hold.
     let (live, pending) = if retired.triggers > 0 {
-        let live = catalog::resolve_live(connection, manifest).await?;
-        let pending = pending_entries(manifest, recorded, &live, &hashes);
+        let live = match &retiring {
+            // The late plan stays bound to its checked read: only the retired
+            // triggers and their clones leave it.
+            Some(dropped) => {
+                let triggers = trigger_identities(manifest);
+                live.into_iter()
+                    .filter(|(id, entry)| {
+                        !(dropped.contains(&entry.oid) && triggers.contains(id.as_str()))
+                    })
+                    .collect()
+            }
+            None => catalog::resolve_live(connection, manifest).await?,
+        };
+        let mut pending = pending_entries(manifest, recorded, &live, &hashes);
+        pending.retain(|entry| !early.contains(entry.identity()));
         require_covered(connection, &locks, &pending, &live).await?;
         (live, pending)
     } else {
         (live, pending)
     };
 
-    // Every drop runs before the weaker table locks taken below, by a routine
-    // body's validation and by `CREATE OR REPLACE TRIGGER`; taking
-    // `ACCESS EXCLUSIVE` after them on the same table, or a partition of it,
-    // would upgrade a lock apply holds, which a concurrent reader that turns
-    // writer can deadlock with. `live` only proposes a drop; `drop_holder`
-    // decides it under the table's lock, which `lock_trigger_tables` took.
-    for object in &pending {
+    install(connection, settings, &pending, &live, late_holders).await?;
+    Ok((pending, retired))
+}
+
+async fn install(
+    connection: &mut PgConnection,
+    settings: &RenderSettings,
+    pending: &[&ManagedObject],
+    live: &HashMap<String, LiveObject>,
+    late_holders: Option<&HashMap<String, LiveObject>>,
+) -> Result<(), ManagedApplyError> {
+    // A renamed constraint can still occupy the new trigger’s constraint name.
+    // Decide drops under the table locks and finish them before creating.
+    for object in pending {
         let holder = live.get(object.identity()).and_then(|live| live.kind);
         drop_holder(connection, object, holder).await?;
     }
@@ -359,17 +453,24 @@ async fn execute_changes<'m>(
             .iter()
             .filter(|object| object.kind().is_trigger() == trigger_phase)
         {
-            create(connection, settings, object).await?;
+            if let Some(entry) = late_holders.and_then(|live| {
+                live.get(object.identity())
+                    .filter(|_| object.kind().is_routine())
+            }) {
+                late::replace(connection, settings, object, entry.oid).await?;
+            } else {
+                create(connection, settings, object).await?;
+            }
         }
     }
-    Ok((pending, retired))
+    Ok(())
 }
 
 pub(super) async fn installed_objects<'m>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
 ) -> Result<Vec<(&'m ManagedObject, i64, [u8; 32])>, ManagedApplyError> {
-    installed_objects_with_live(connection, manifest)
+    installed_objects_with_live(connection, manifest, Stage::Installed)
         .await
         .map(|(installed, _)| installed)
 }
@@ -377,6 +478,7 @@ pub(super) async fn installed_objects<'m>(
 async fn installed_objects_with_live<'m>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
+    stage: Stage,
 ) -> Result<
     (
         Vec<(&'m ManagedObject, i64, [u8; 32])>,
@@ -389,6 +491,7 @@ async fn installed_objects_with_live<'m>(
     let installed = manifest
         .objects()
         .iter()
+        .filter(|object| stage == Stage::Installed || object.kind().is_routine())
         .map(|object| {
             live.get(object.identity())
                 .filter(|live| live.kind == Some(object.kind()))
@@ -426,7 +529,23 @@ fn pending_entries<'m>(
         .collect()
 }
 
-fn live_kinds(
+fn trigger_identities(manifest: &ManagedObjectManifest) -> std::collections::HashSet<&str> {
+    manifest
+        .objects()
+        .iter()
+        .map(|object| (object.identity(), object.structural_identity()))
+        .chain(
+            manifest
+                .retirements()
+                .iter()
+                .map(|item| (item.identity(), item.structural_identity())),
+        )
+        .filter(|(_, structure)| matches!(structure, Identity::Trigger { .. }))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+pub(super) fn live_kinds(
     live: &HashMap<String, LiveObject>,
 ) -> impl Iterator<Item = (i64, ManagedObjectKind)> + '_ {
     live.values()
@@ -481,8 +600,6 @@ async fn lock_ledger(
     Ok((catalog::load_ledger_rows(connection, ledger).await?, origin))
 }
 
-// Replaced triggers were already dropped earlier in this txn under ACCESS
-// EXCLUSIVE, blocking concurrent table access until commit.
 async fn create(
     connection: &mut PgConnection,
     settings: &RenderSettings,

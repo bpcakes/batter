@@ -12,6 +12,14 @@ mod tests;
 
 const LOCK_ROUNDS: usize = 32;
 
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Immediate,
+    Reserve,
+    Plan,
+    Upgrade(std::time::Duration),
+}
+
 // Lock tables/partitions individually via `LOCK TABLE ONLY ... NOWAIT` inside
 // savepoint rounds (rollback & wait on single contender) to avoid partition-tree
 // deadlocks, then re-read to catch concurrent partition attaches/detaches.
@@ -20,7 +28,25 @@ pub(super) async fn lock_trigger_tables(
     manifest: &ManagedObjectManifest,
     live: &HashMap<String, LiveObject>,
     pending: &[&ManagedObject],
+    phase: Phase,
 ) -> Result<LockSet, ManagedApplyError> {
+    let requests = trigger_requests(manifest, live, pending);
+    if matches!(phase, Phase::Plan) {
+        return Ok(LockSet(
+            lock_targets(connection, &requests)
+                .await?
+                .into_iter()
+                .collect(),
+        ));
+    }
+    take_all(connection, &requests, phase).await
+}
+
+pub(super) fn trigger_requests<'m>(
+    manifest: &'m ManagedObjectManifest,
+    live: &HashMap<String, LiveObject>,
+    pending: &[&'m ManagedObject],
+) -> Requests<'m> {
     let holder = |identity: &str| live.get(identity).and_then(|live| live.kind);
     let retired = manifest
         .retirements()
@@ -38,19 +64,17 @@ pub(super) async fn lock_trigger_tables(
                 .is_some_and(|holder| drops_before_create(object.kind(), holder));
             (object.structural_identity(), drops)
         });
-    let requests =
-        coalesce(
-            retired
-                .chain(replaced)
-                .filter_map(|(identity, exclusive)| match identity {
-                    Identity::Trigger { table, .. } => Some((table, exclusive)),
-                    Identity::Routine(_) => None,
-                }),
-        );
-    take_all(connection, &requests).await
+    coalesce(
+        retired
+            .chain(replaced)
+            .filter_map(|(identity, exclusive)| match identity {
+                Identity::Trigger { table, .. } => Some((table, exclusive)),
+                Identity::Routine(_) => None,
+            }),
+    )
 }
 
-type Requests<'m> = BTreeMap<(&'m str, &'m str), bool>;
+pub(super) type Requests<'m> = BTreeMap<(&'m str, &'m str), bool>;
 
 fn coalesce<'m>(requests: impl IntoIterator<Item = (&'m QualifiedName, bool)>) -> Requests<'m> {
     let mut coalesced = Requests::new();
@@ -64,7 +88,8 @@ fn coalesce<'m>(requests: impl IntoIterator<Item = (&'m QualifiedName, bool)>) -
 
 type Target = (String, bool);
 
-pub(super) struct LockSet(HashMap<String, bool>);
+#[derive(PartialEq, Eq)]
+pub(super) struct LockSet(pub(super) HashMap<String, bool>);
 
 impl LockSet {
     fn holds(&self, relation: &str, exclusive: LockStrength) -> bool {
@@ -159,8 +184,10 @@ async fn lock_targets(
         .map_err(statement)
 }
 
-fn lock_sql((relation, exclusive): &Target) -> String {
-    let mode = if *exclusive {
+fn lock_sql((relation, exclusive): &Target, phase: Phase) -> String {
+    let mode = if matches!(phase, Phase::Reserve) {
+        "SHARE UPDATE EXCLUSIVE"
+    } else if *exclusive {
         "ACCESS EXCLUSIVE"
     } else {
         "SHARE ROW EXCLUSIVE"
@@ -178,6 +205,7 @@ enum Retry {
 async fn take_all(
     connection: &mut PgConnection,
     requests: &Requests<'_>,
+    phase: Phase,
 ) -> Result<LockSet, ManagedApplyError> {
     let mut targets = lock_targets(connection, requests).await?;
     let mut busy: Option<Target> = None;
@@ -188,7 +216,7 @@ async fn take_all(
         execute(connection, "SAVEPOINT batter_managed_locks")
             .await
             .map_err(statement)?;
-        let retry = match take_round(connection, &targets, busy.as_ref()).await? {
+        let retry = match take_round(connection, &targets, busy.as_ref(), phase).await? {
             Some(refused) => refused,
             None => {
                 // Holding the set, apply sees partition trees that no other
@@ -209,6 +237,12 @@ async fn take_all(
         ] {
             execute(connection, sql).await.map_err(statement)?;
         }
+        if let Phase::Upgrade(delay) = phase
+            && round < LOCK_ROUNDS
+        {
+            // Release upgrades for the observer. Weak reservations persist.
+            tokio::time::sleep(delay).await;
+        }
         match retry {
             Retry::Refused(_, error) if round == LOCK_ROUNDS => return Err(statement(error)),
             Retry::Refused(target, _) => busy = Some(target),
@@ -226,10 +260,11 @@ async fn take_round(
     connection: &mut PgConnection,
     targets: &[Target],
     busy: Option<&Target>,
+    phase: Phase,
 ) -> Result<Option<Retry>, ManagedApplyError> {
     if let Some(target) = busy {
-        // Wait for the relation that refused, holding none of the others.
-        execute(connection, AssertSqlSafe(lock_sql(target)))
+        // Only the refused target may block. Other locks from this round were released.
+        execute(connection, AssertSqlSafe(lock_sql(target, phase)))
             .await
             .map_err(statement)?;
     }
@@ -239,7 +274,7 @@ async fn take_round(
         }
         match execute(
             connection,
-            AssertSqlSafe(format!("{} NOWAIT", lock_sql(target))),
+            AssertSqlSafe(format!("{} NOWAIT", lock_sql(target, phase))),
         )
         .await
         {

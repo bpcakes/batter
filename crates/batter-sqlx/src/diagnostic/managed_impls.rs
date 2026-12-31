@@ -92,7 +92,7 @@ impl RedactedDiagnostic for ManagedApplyError {
             ),
             Self::IdentityMismatch { .. } => DiagnosticCause::new(
                 "sqlx.managed_apply_identity_mismatch",
-                "managed object statement did not affect its declared identity",
+                "managed object identity did not match the apply plan",
             ),
             Self::PublicExecuteRetained { .. } => DiagnosticCause::new(
                 "sqlx.managed_apply_public_execute_retained",
@@ -146,7 +146,7 @@ impl<E> ManagedApplyWithError<E> {
             }
             Self::ManagedStateChanged => DiagnosticCause::new(
                 "sqlx.managed_apply_state_changed",
-                "application SQL changed managed object state",
+                "managed object state changed during apply",
             ),
         }
     }

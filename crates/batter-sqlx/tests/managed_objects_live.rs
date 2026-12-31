@@ -15,6 +15,9 @@ mod abandoned;
 #[path = "managed_objects_live/application_sql.rs"]
 mod application_sql;
 
+#[path = "managed_objects_live/late.rs"]
+mod late;
+
 #[path = "managed_objects_live/verification.rs"]
 mod verification;
 

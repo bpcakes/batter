@@ -49,7 +49,7 @@
 //! ```
 
 pub(crate) mod application;
-mod apply;
+pub(crate) mod apply;
 mod manifest;
 mod revision;
 pub(crate) use apply::ConnectionDisposition;
@@ -341,9 +341,8 @@ impl fmt::Debug for ManagedObject {
 }
 
 /// Explicit instruction to drop a routine or trigger no longer declared in the manifest.
-/// Apply drops only matching kinds without `CASCADE` (triggers under `ACCESS EXCLUSIVE`
-/// before routines) and rejects retiring an identity declared in the same manifest. Dropping an
-/// entry without one refuses the apply with [`ManagedApplyError::AbandonedObjects`].
+/// Apply drops matching kinds without `CASCADE`. Live ledger entries must be declared or
+/// retired. Late apply can drop independent routines before trigger retirement.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Retirement {
     kind: ManagedObjectKind,

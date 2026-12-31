@@ -6,7 +6,7 @@ mod authority;
 mod capacity;
 mod catalog_rows;
 mod executor;
-mod managed_objects;
+pub(crate) mod managed_objects;
 mod manifest;
 mod migration;
 mod policy;

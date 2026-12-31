@@ -28,7 +28,7 @@ impl ManagedRevision {
     }
 }
 
-/// A managed release refused before any managed object changes or application callback.
+/// A managed release refused without committing the managed transaction.
 /// SQLx migrations already committed by the migrator are not rolled back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagedReleaseError {

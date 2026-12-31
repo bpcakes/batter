@@ -272,7 +272,7 @@ fn object_finding(kind: FindingKind, identity: &str) -> Finding {
     Finding::new(kind, Some(identity.to_owned()), None::<String>, None)
 }
 
-pub(super) fn compare_rows(
+pub(crate) fn compare_rows(
     manifest: &ManagedObjectManifest,
     rows: &[LedgerRow],
     findings: &mut Vec<Finding>,
@@ -350,7 +350,7 @@ pub(super) fn compare_rows(
     }
 }
 
-pub(super) fn compare_catalog(
+pub(crate) fn compare_catalog(
     manifest: &ManagedObjectManifest,
     rows: &[LedgerRow],
     live: &HashMap<String, LiveObject>,
