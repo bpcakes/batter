@@ -5,146 +5,16 @@ use axum::{
     routing::{get, post},
 };
 use batter_core::lifecycle::ShutdownHandle;
-use tokio::io::{AsyncReadExt, DuplexStream, ReadHalf, duplex, join, split};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
+#[path = "closing_harness.rs"]
+mod harness;
+use harness::*;
+
 #[path = "closing_reset_tests.rs"]
 mod reset;
-
-// The server's read half. Notice begins inside the read that hands Hyper a `z`,
-// before its dispatcher can yield. A `y` and the peer's end of file are reported.
-struct Peer {
-    read: ReadHalf<DuplexStream>,
-    closing: HttpClosing,
-    marked: Arc<Notify>,
-    ended: Arc<Notify>,
-}
-
-impl AsyncRead for Peer {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let start = buf.filled().len();
-        let result = Pin::new(&mut self.read).poll_read(cx, buf);
-        if buf.filled()[start..].starts_with(b"z") {
-            self.closing.begin();
-        }
-        if buf.filled()[start..].starts_with(b"y") {
-            self.marked.notify_one();
-        }
-        if result.is_ready() && buf.filled().len() == start {
-            self.ended.notify_one();
-        }
-        result
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Retired {
-    ByNotice,
-    ByDrain,
-}
-
-const EITHER: [Retired; 2] = [Retired::ByNotice, Retired::ByDrain];
-
-struct Served {
-    client: DuplexStream,
-    closing: HttpClosing,
-    drain: CancellationToken,
-    marked: Arc<Notify>,
-    ended: Arc<Notify>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Served {
-    // `held` is how many bytes the transport takes before its reader must read.
-    fn new(app: Router, held: usize) -> Self {
-        let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
-        Self::under(&lifecycle, app, held)
-    }
-
-    fn under(lifecycle: &ShutdownHandle, app: Router, held: usize) -> Self {
-        let (client, server) = duplex(held);
-        let (read, write) = split(server);
-        let closing = HttpClosing::default();
-        let drain = CancellationToken::new();
-        let marked = Arc::new(Notify::new());
-        let ended = Arc::new(Notify::new());
-        let peer = Peer {
-            read,
-            closing: closing.clone(),
-            marked: marked.clone(),
-            ended: ended.clone(),
-        };
-        let io = ForcedCloseIo::new(join(peer, write), Gate::new(), Default::default());
-        let app = app.layer(middleware::from_fn(crate::low_level::operational_http));
-        let exchanges = Exchanges::new(closing.clone(), drain.clone(), lifecycle.signal());
-        let task = tokio::spawn(answer(io, (), app, exchanges));
-        Self {
-            client,
-            closing,
-            drain,
-            marked,
-            ended,
-            task,
-        }
-    }
-
-    fn retire(&self, by: Retired) {
-        match by {
-            Retired::ByNotice => self.closing.begin(),
-            Retired::ByDrain => self.drain.cancel(),
-        }
-    }
-
-    async fn send(&mut self, bytes: &str) {
-        self.client.write_all(bytes.as_bytes()).await.unwrap();
-    }
-
-    async fn read_to(&mut self, end: &str) -> String {
-        let mut wire = Vec::new();
-        while !wire.ends_with(end.as_bytes()) {
-            wire.push(self.client.read_u8().await.unwrap());
-        }
-        String::from_utf8(wire).unwrap()
-    }
-
-    async fn rest(&mut self) -> String {
-        let mut wire = String::new();
-        self.client.read_to_string(&mut wire).await.unwrap();
-        wire
-    }
-}
-
-// Answers without reading the upload, which a background task goes on reading.
-fn answers_early(answer: &'static str, reps: usize, reused: &Arc<AtomicBool>) -> Router {
-    let seen = reused.clone();
-    Router::new().route(
-        "/",
-        post(move |body: Body| async move {
-            tokio::spawn(axum::body::to_bytes(body, 2));
-            answer.repeat(reps)
-        })
-        .get(move || async move {
-            seen.store(true, Ordering::Release);
-            "unexpected"
-        }),
-    )
-}
-
-const UPLOAD: &str = "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\na";
-const NEXT: &str = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
-
-async fn within<T>(test: impl Future<Output = T>) -> T {
-    timeout(Duration::from_secs(5), test).await.unwrap()
-}
-
-fn body_of(wire: &str) -> &str {
-    wire.split_once("\r\n\r\n").unwrap().1
-}
 
 #[tokio::test]
 async fn notice_in_final_upload_read_blocks_pipelined_dispatch() {
@@ -190,16 +60,81 @@ async fn pipelined_request_hyper_has_not_started_is_not_taken_after_notice() {
         wire.push_str(&served.rest().await);
         assert!(!reused.load(Ordering::Acquire), "pipelined GET ran");
         assert_eq!(body_of(&wire), "x".repeat(8192));
-        // A peer that pipelines may send more, so its bytes are still read.
+        // A peer that pipelines may send more, so its bytes are still read,
+        // for five seconds at most.
         assert!(
             timeout(Duration::from_secs(1), &mut served.task)
                 .await
                 .is_err()
         );
-        served.task.await.unwrap();
+        timeout(Duration::from_secs(5), served.task)
+            .await
+            .expect("read for longer than the bound")
+            .unwrap();
     })
     .await
     .expect("the connection was still held");
+}
+
+#[tokio::test]
+async fn pipelined_request_first_polled_after_notice_is_not_taken() {
+    within(async {
+        let reused = Arc::new(AtomicBool::new(false));
+        let mut served = Served::new(answers_early("x", 8192, &reused), 512);
+        served.flushes.hold();
+        served.send(UPLOAD).await;
+        let mut wire = served.read_to("xxx").await;
+        served.send(&format!("y{NEXT}")).await;
+        served.marked.notified().await;
+        // The whole answer leaves Hyper's queue while its flush stays pending,
+        // so the notice's wake is the first poll of the GET's answer.
+        while body_of(&wire).len() < 8192 {
+            wire.push(char::from(served.client.read_u8().await.unwrap()));
+        }
+        served.closing.begin();
+        tokio::task::yield_now().await;
+        served.flushes.release();
+        wire.push_str(&served.rest().await);
+        assert!(!reused.load(Ordering::Acquire), "pipelined GET ran");
+        assert_eq!(body_of(&wire), "x".repeat(8192));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pipelined_requests_are_all_answered_without_retirement() {
+    within(async {
+        let app = Router::new().route("/", get(|| async { "done" }));
+        let mut served = Served::new(app, 4096);
+        served.send(&format!("{NEXT}{NEXT}")).await;
+        served.read_to("done").await;
+        served.read_to("done").await;
+        served.send(NEXT).await;
+        let third = served.read_to("done").await;
+        assert!(!third.contains("connection: close"), "{third}");
+    })
+    .await;
+}
+
+#[test]
+fn drain_or_a_turned_away_request_finishes_what_notice_leaves_open() {
+    let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
+    let (quiet, stopped) = (CancellationToken::new(), CancellationToken::new());
+    stopped.cancel();
+    let noticed = HttpClosing::default();
+    noticed.begin();
+    let idle = |drain: &CancellationToken| {
+        Exchanges::new(noticed.clone(), drain.clone(), lifecycle.signal())
+    };
+    // A notice keeps an idle connection for one more request.
+    assert!(!idle(&quiet).is_finished());
+    // Once a request was turned away it closes, whatever else has since ended.
+    let turned_away = idle(&quiet);
+    turned_away.close_once_done();
+    assert!(turned_away.is_finished());
+    assert!(idle(&stopped).is_finished());
+    lifecycle.request();
+    assert!(idle(&quiet).is_finished());
 }
 
 #[tokio::test]
@@ -272,7 +207,7 @@ async fn retired_connection_lets_go_of_a_peer_that_never_closes() {
     served.read_to("\r\n\r\nok").await;
     served.closing.begin();
     // The peer keeps its half open and sends nothing more.
-    timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_secs(6), async {
         assert_eq!(served.rest().await, "");
         served.task.await.unwrap();
     })
@@ -327,28 +262,35 @@ async fn refused_offer_is_sent_whole_although_its_body_arrives_meanwhile() {
     }
 }
 
-// A route that streams `abc`, waits for `release`, then ends with `def`.
-fn streams(release: &Arc<Notify>) -> Router {
-    let release = release.clone();
-    Router::new().route(
-        "/",
-        get(move || async move {
-            let parts = futures_util::stream::unfold(0, move |part| {
-                let release = release.clone();
-                async move {
-                    match part {
-                        0 => Some((Ok::<_, io::Error>("abc"), 1)),
-                        1 => {
-                            release.notified().await;
-                            Some((Ok("def"), 2))
-                        }
-                        _ => None,
-                    }
-                }
-            });
-            ([("content-length", "6")], Body::from_stream(parts))
-        }),
-    )
+#[tokio::test(start_paused = true)]
+async fn body_still_to_come_after_a_refusal_or_a_given_up_upload_is_read_after_the_close() {
+    // A refused offer, and an upload its route gives up before answering.
+    let given_up = || async move {
+        tokio::task::yield_now().await;
+        "done"
+    };
+    for (headers, status) in [("Upgrade: raw\r\n", "HTTP/1.1 501 "), ("", "HTTP/1.1 200 ")] {
+        let app = Router::new().route("/", post(given_up));
+        let mut served = Served::new(app, 4096);
+        served.closing.begin();
+        timeout(Duration::from_secs(6), async {
+            served
+                .send(&format!(
+                    "POST / HTTP/1.1\r\nHost: test\r\n{headers}Content-Length: 9\r\n\r\n"
+                ))
+                .await;
+            assert!(served.rest().await.starts_with(status));
+            // None of the body had arrived, so the connection still reads for it.
+            assert!(
+                timeout(Duration::from_secs(1), &mut served.task)
+                    .await
+                    .is_err()
+            );
+            served.task.await.unwrap();
+        })
+        .await
+        .expect("the connection was still held");
+    }
 }
 
 #[tokio::test]

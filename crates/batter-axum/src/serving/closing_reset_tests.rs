@@ -1,5 +1,5 @@
-// A socket closed while its peer still writes is reset, which only a real
-// socket shows.
+// How the server closes its transport, over a real socket: one closed while its
+// peer still writes is reset, which an in-memory stream does not show.
 use super::*;
 use tokio::net::{TcpSocket, TcpStream};
 
@@ -103,22 +103,32 @@ async fn upload_resumed_after_the_close_does_not_cut_the_answer() {
 }
 
 #[tokio::test]
-async fn upload_given_up_by_its_route_does_not_cut_the_answer() {
+async fn request_hyper_only_buffered_does_not_reset_the_answer_before_it() {
     within(async {
-        // The upload is given up before the answer exists, so Hyper itself
-        // closes the connection.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (inside, free) = (entered.clone(), release.clone());
         let app = Router::new().route(
             "/",
-            post(|body: Body| async move {
-                drop(body);
-                tokio::task::yield_now().await;
+            get(move || async move {
+                inside.notify_one();
+                free.notified().await;
                 "x".repeat(ANSWER)
             }),
         );
         let closing = HttpClosing::default();
-        closing.begin();
         let (mut client, done) = over_tcp(app, &closing).await;
-        client.write_all(PARTIAL).await.unwrap();
+        // A whole GET and the start of the next request arrive together.
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: test\r\n\r\n\
+                  POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 64\r\n\r\na",
+            )
+            .await
+            .unwrap();
+        entered.notified().await;
+        closing.begin();
+        release.notify_one();
         done.notified().await;
         resume(client, Vec::new()).await;
     })
@@ -126,21 +136,22 @@ async fn upload_given_up_by_its_route_does_not_cut_the_answer() {
 }
 
 #[tokio::test]
-async fn upload_sent_after_a_refused_offer_does_not_reset_the_refusal() {
+async fn download_cut_over_by_notice_ends_with_the_transport_shut_down() {
     within(async {
-        let app = Router::new().route("/", post(|| async { "ran" }));
-        let (mut client, done) = over_tcp(app, &HttpClosing::default()).await;
-        client
-            .write_all(
-                b"POST / HTTP/1.1\r\nHost: test\r\nUpgrade: raw\r\nContent-Length: 64\r\n\r\na",
-            )
-            .await
-            .unwrap();
+        let release = Arc::new(Notify::new());
+        let closing = HttpClosing::default();
+        let (mut client, done) = over_tcp(streams(&release), &closing).await;
+        client.write_all(NEXT.as_bytes()).await.unwrap();
+        let mut wire = Vec::new();
+        while !wire.ends_with(b"\r\n\r\nabc") {
+            wire.push(client.read_u8().await.unwrap());
+        }
+        closing.begin();
+        release.notify_one();
+        // A TLS peer learns here, and only here, that nothing is missing.
         done.notified().await;
-        client.write_all(&[b'b'; 63]).await.unwrap();
-        let mut wire = String::new();
-        client.read_to_string(&mut wire).await.unwrap();
-        assert!(wire.starts_with("HTTP/1.1 501 "), "{wire}");
+        client.read_to_end(&mut wire).await.unwrap();
+        assert!(wire.ends_with(b"def"));
     })
     .await;
 }
