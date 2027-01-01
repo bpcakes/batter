@@ -86,3 +86,71 @@ async fn registration_closes_before_notification() {
     assert!(rejected);
     assert!(responder.observe_admission_response(|_| {}).is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn abandonment_closes_registration_while_a_replaced_observer_is_dropping() {
+    use std::{
+        sync::mpsc,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    struct PauseOnDrop {
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl Drop for PauseOnDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = self.resume.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let handler = get(move |admitted: AdmittedRequest| async move {
+        tx.send(admitted.interruption_responder().clone()).unwrap();
+        std::future::pending::<StatusCode>().await
+    });
+    let client = HttpBoundary::new(policy(BUDGET))
+        .assemble(GuardedRouter::new().route("/work", handler))
+        .await
+        .unwrap()
+        .in_process();
+    let mut pending = Box::pin(client.request(request("GET", "/work")));
+    assert!(
+        pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let responder = rx.try_recv().unwrap();
+
+    let (entered, paused) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let pause = PauseOnDrop { entered, resume };
+    assert!(
+        responder
+            .observe_admission_response(move |_| drop(pause))
+            .is_ok()
+    );
+    let other = responder.clone();
+    let (notify, observed) = mpsc::channel();
+    let replacement = std::thread::spawn(move || {
+        other
+            .observe_admission_response(move |_| notify.send(()).unwrap())
+            .is_ok()
+    });
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    drop(pending);
+    let at_abandonment = observed.try_recv();
+    let late = responder.observe_admission_response(|_| {});
+    release.send(()).unwrap();
+    assert!(replacement.join().unwrap());
+    assert!(
+        late.is_err(),
+        "the request was abandoned before registration"
+    );
+    assert_eq!(at_abandonment, Err(mpsc::TryRecvError::Disconnected));
+}

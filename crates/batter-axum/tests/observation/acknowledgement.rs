@@ -175,6 +175,30 @@ async fn explicit_nesting_survives_extension_merges_but_new_requests_are_indepen
 }
 
 #[tokio::test(start_paused = true)]
+async fn dropping_a_pending_nested_admission_keeps_outer_registration_open() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let response = admit_response(policy(BUDGET), request("POST", "/work"), |req| async move {
+        let outer = responder(&req);
+        {
+            let mut nested = pin!(admit_nested_response(&outer, policy(BUDGET), req, |_| {
+                std::future::pending()
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(nested.as_mut().poll(&mut cx).is_pending());
+        }
+        let registration = outer.observe_admission_response(move |answer| {
+            tx.send(answer.status()).unwrap();
+        });
+        assert!(registration.is_ok());
+        receipt().into()
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(rx.try_recv().unwrap(), response.status());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn nested_interruption_consumes_the_decision_and_the_outer_observer_sees_replacement() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let response = admit_response(policy(BUDGET), request("POST", "/work"), |req| async move {

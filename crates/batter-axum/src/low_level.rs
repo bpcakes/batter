@@ -59,8 +59,8 @@
 //! ```
 
 use crate::{
-    AdmissionResponse, Completion, HttpFailure, RequestInterruptionResponder, RequestPolicy,
-    admitted,
+    AdmissionResponse, Completion, CompletionGuard, HttpFailure, RequestInterruptionResponder,
+    RequestPolicy, admitted,
 };
 use axum::{
     extract::{Request, State},
@@ -74,7 +74,7 @@ use batter_core::{
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    sync::{Arc, Weak},
+    sync::Weak,
 };
 use tokio::time::Instant;
 
@@ -154,8 +154,8 @@ where
     Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
 {
     with_current_dispatch(async move {
-        let completion = Arc::default();
-        let decision = run_admission(policy, request, Arc::downgrade(&completion), handler).await;
+        let (completion, registration) = CompletionGuard::start();
+        let decision = run_admission(policy, request, registration, handler).await;
         completion.notify(&decision.response);
         decision.response
     })
