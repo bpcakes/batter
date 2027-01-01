@@ -5,7 +5,7 @@ use atomic_waker::AtomicWaker;
 use futures_util::StreamExt;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, join, split};
 
@@ -22,6 +22,7 @@ pub(super) struct Peer {
     unclean_end: Arc<AtomicBool>,
     drain: CancellationToken,
     drain_at_break: Arc<AtomicBool>,
+    taken: Arc<AtomicUsize>,
 }
 
 impl AsyncRead for Peer {
@@ -32,6 +33,8 @@ impl AsyncRead for Peer {
     ) -> Poll<io::Result<()>> {
         let start = buf.filled().len();
         let result = Pin::new(&mut self.read).poll_read(cx, buf);
+        self.taken
+            .fetch_add(buf.filled().len() - start, Ordering::AcqRel);
         let ended = matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() == start;
         if ended && self.notice_at_end.load(Ordering::Acquire) {
             self.closing.begin();
@@ -184,6 +187,8 @@ pub(super) struct Served {
     pub(super) drain: CancellationToken,
     pub(super) marked: Arc<Notify>,
     pub(super) flushes: Flushes,
+    // How many bytes the server has read.
+    pub(super) taken: Arc<AtomicUsize>,
     pub(super) notice_at_end: Arc<AtomicBool>,
     pub(super) unclean_end: Arc<AtomicBool>,
     pub(super) drain_at_break: Arc<AtomicBool>,
@@ -206,6 +211,7 @@ impl Served {
         let notice_at_end = Arc::new(AtomicBool::new(false));
         let unclean_end = Arc::new(AtomicBool::new(false));
         let drain_at_break = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(AtomicUsize::new(0));
         let peer = Peer {
             read,
             closing: closing.clone(),
@@ -214,6 +220,7 @@ impl Served {
             unclean_end: unclean_end.clone(),
             drain: drain.clone(),
             drain_at_break: drain_at_break.clone(),
+            taken: taken.clone(),
         };
         let flushes = Flushes::default();
         let outgoing = Outgoing {
@@ -230,6 +237,7 @@ impl Served {
             drain,
             marked,
             flushes,
+            taken,
             notice_at_end,
             unclean_end,
             drain_at_break,

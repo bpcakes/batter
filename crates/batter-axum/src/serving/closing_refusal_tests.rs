@@ -52,8 +52,8 @@ async fn refused_offer_is_sent_whole_although_its_body_arrives_meanwhile() {
     }
 }
 
-// Hyper leaves such a connection by its upgrade exit, with or without what it
-// still has to write.
+// Before 1.13, Hyper leaves such a connection by its upgrade exit, with or
+// without what it still has to write.
 #[tokio::test(start_paused = true)]
 async fn refusal_of_a_malformed_offer_arrives_whole() {
     for by in [None, Some(Retired::ByNotice), Some(Retired::ByDrain)] {

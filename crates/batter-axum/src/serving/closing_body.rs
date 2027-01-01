@@ -1,6 +1,10 @@
 // The two bodies that tell the connection how far an exchange has got.
 use super::state::Exchange;
-use axum::body::{Body, Bytes};
+use axum::{
+    body::{Body, Bytes},
+    http::header::CONTENT_LENGTH,
+    response::Response,
+};
 use http_body::{Body as _, Frame, SizeHint};
 use hyper::body::Incoming;
 use std::{
@@ -93,12 +97,27 @@ impl http_body::Body for Upload {
 // Tells the connection when Hyper has taken all it will of an answer.
 pub(super) struct Answer {
     inner: Body,
+    // What is still to come of a length Hyper frames the answer by.
+    left: Option<u64>,
     exchange: Exchange,
 }
 
 impl Answer {
-    pub(super) fn new(inner: Body, exchange: Exchange) -> Self {
-        Self { inner, exchange }
+    // An answer framed by its length ends with its last byte. Hyper has encoded
+    // it whole then, but keeps a body that does not say it has ended until its
+    // next write, and can parse what follows the request meanwhile.
+    pub(super) fn wrap(answer: Response, exchange: Exchange) -> Response {
+        let declared = answer.headers().get(CONTENT_LENGTH);
+        let declared = declared.and_then(|value| value.to_str().ok()?.parse().ok());
+        answer.map(|inner| {
+            // Hyper's own order: what the body knows, else what the head says.
+            let left = inner.size_hint().exact().or(declared);
+            Body::new(Self {
+                inner,
+                left,
+                exchange,
+            })
+        })
     }
 }
 
@@ -116,11 +135,18 @@ impl http_body::Body for Answer {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        if let Some(Ok(part)) = &frame
+            && let Some(data) = part.data_ref()
+        {
+            let taken = data.len() as u64;
+            self.left = self.left.map(|left| left.saturating_sub(taken));
+        }
+        Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.left == Some(0) || self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {

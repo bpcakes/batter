@@ -118,12 +118,10 @@ impl Shape {
         let read = served.client.read_to_string(&mut wire);
         let _ = timeout(Duration::from_secs(30), read).await;
         let body = body_of(&wire);
-        let end = if body.contains("2000\r\n") {
-            "0\r\n\r\n"
-        } else {
-            "x"
-        };
-        body.matches('x').count() == ANSWER && body.ends_with(end) && served.flushes.shut_down()
+        let text = "x".repeat(ANSWER);
+        // As it is, or in one chunk.
+        let whole = body == text || body == format!("{ANSWER:x}\r\n{text}\r\n0\r\n\r\n");
+        whole && served.flushes.shut_down()
     }
 }
 

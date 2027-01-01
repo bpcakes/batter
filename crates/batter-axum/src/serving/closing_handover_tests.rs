@@ -94,7 +94,10 @@ async fn client_that_sends_its_whole_upload_first_gets_its_answer() {
             }
             let upload = served.client.write_all(&[b'b'; 99_999]);
             let sent = timeout(Duration::from_secs(1), upload).await;
-            assert!(sent.is_ok(), "{by:?} {version} {asks:?} stalled");
+            assert!(
+                matches!(sent, Ok(Ok(()))),
+                "{by:?} {version} {asks:?}: {sent:?}"
+            );
             served.client.read_to_string(&mut wire).await.unwrap();
             assert_eq!(body_of(&wire).len(), 65536);
         }
@@ -261,4 +264,251 @@ async fn given_up_upload_leaves_the_answer_whole_and_is_still_read() {
             .await
             .unwrap_or_else(|error| panic!("{by:?} reset the upload: {error}"));
     }
+}
+
+// Past what Hyper's write buffer takes, so that it writes before it ends.
+const LARGE: usize = 1 << 20;
+
+// A body that knows its length, gives it all in one part and does not say that
+// this was the last.
+struct Counted(Option<axum::body::Bytes>);
+
+impl http_body::Body for Counted {
+    type Data = axum::body::Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, io::Error>>> {
+        Poll::Ready(self.0.take().map(|data| Ok(http_body::Frame::data(data))))
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.0.as_ref().map_or(0, |data| data.len() as u64))
+    }
+}
+
+fn counted() -> Response {
+    Response::new(Body::new(Counted(Some("x".repeat(LARGE).into()))))
+}
+
+// A stream that declares its length, gives it all in one part and does not say
+// that this was the last.
+fn declared() -> Response {
+    let part = Ok::<_, io::Error>("x".repeat(LARGE));
+    let parts = Body::from_stream(futures_util::stream::iter([part]));
+    ([("content-length", LARGE.to_string())], parts).into_response()
+}
+
+fn is_whole(wire: &str) -> bool {
+    let body = body_of(wire);
+    body.len() == LARGE && body.bytes().all(|byte| byte == b'x')
+}
+
+// Such an answer is complete before its stream ends. Were Hyper to keep the body
+// until its next write, it could parse what follows the upload meanwhile, and
+// answer that or fail on it.
+#[tokio::test(start_paused = true)]
+async fn queued_answer_framed_by_its_length_is_not_added_to() {
+    let garbled = "G\0\0\r\n\r\n";
+    let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    // `None`: the notice begins inside the read that brings the bytes.
+    for (by, answer) in [
+        (Some(Retired::ByNotice), declared as fn() -> Response),
+        (Some(Retired::ByDrain), declared),
+        (None, declared),
+        (Some(Retired::ByNotice), counted),
+    ] {
+        for (behind, plain) in [(garbled, false), (garbled, true), (preface, false)] {
+            let mut served = Served::new(reading_behind(answer), 512);
+            if plain {
+                served.flushes.write_plainly();
+            }
+            served.send(UPLOAD).await;
+            let mut wire = served.read_to("xxx").await;
+            let rest = match by {
+                Some(by) => {
+                    served.retire(by);
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    "b"
+                }
+                None => "z",
+            };
+            let _ = served
+                .client
+                .write_all(format!("{rest}{behind}").as_bytes())
+                .await;
+            let read = served.client.read_to_string(&mut wire);
+            let _ = timeout(Duration::from_secs(30), read).await;
+            assert!(
+                is_whole(&wire),
+                "{by:?} {behind:?} plain={plain}: {} bytes",
+                body_of(&wire).len()
+            );
+        }
+    }
+}
+
+// A request that closes its connection leaves Hyper nothing to read behind the
+// answer. Told of the retirement while it takes that answer, it would stop
+// reading the upload, which this peer sends before it reads on.
+#[tokio::test(start_paused = true)]
+async fn retirement_while_the_answer_is_taken_keeps_the_upload_read() {
+    for (version, asks) in [("1.1", ""), ("1.1", "Connection: close\r\n"), ("1.0", "")] {
+        let mut served = Served::new(reading_behind(declared), 512);
+        served
+            .send(&format!(
+                "POST / HTTP/{version}\r\nHost: test\r\n{asks}Content-Length: {LARGE}\r\n\r\na"
+            ))
+            .await;
+        let mut wire = served.read_to("xxx").await;
+        served.closing.begin();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let upload = vec![b'b'; LARGE - 1];
+        let sent = timeout(Duration::from_secs(60), served.client.write_all(&upload)).await;
+        assert!(matches!(sent, Ok(Ok(()))), "{version} {asks:?}: {sent:?}");
+        served.client.read_to_string(&mut wire).await.unwrap();
+        assert!(is_whole(&wire), "{version} {asks:?}");
+    }
+}
+
+// More than the discard's allowance, all of it sent before the answer is read.
+#[tokio::test(start_paused = true)]
+async fn upload_beyond_the_allowance_sent_first_does_not_stall() {
+    const UPLOADED: usize = 17 << 20;
+    let build = || Response::new(Body::from("x".repeat(LARGE)));
+    let mut served = Served::new(reading_behind(build), 512);
+    served
+        .send(&format!(
+            "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: {UPLOADED}\r\n\r\na"
+        ))
+        .await;
+    let mut wire = served.read_to("xxx").await;
+    served.closing.begin();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let upload = vec![b'b'; UPLOADED - 1];
+    let sent = timeout(Duration::from_secs(60), served.client.write_all(&upload)).await;
+    assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
+    served.client.read_to_string(&mut wire).await.unwrap();
+    assert!(is_whole(&wire));
+}
+
+// A body of unknown length ends in HTTP/1.0 with the connection, and its end
+// writes nothing. Hyper can meet that end on an immediate second poll, behind
+// its flush, and then asks for none.
+#[tokio::test(start_paused = true)]
+async fn answer_that_ends_without_a_write_is_still_finished() {
+    let route = || async {
+        let mut polls = 0;
+        Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            polls += 1;
+            match polls {
+                1 => Poll::Ready(Some(Ok::<_, io::Error>("abc"))),
+                // Wakes nobody, so that only the connection itself comes back.
+                2 => Poll::Pending,
+                _ => Poll::Ready(None),
+            }
+        }))
+    };
+    let mut served = Served::new(Router::new().route("/", get(route)), 4096);
+    served.closing.begin();
+    served.send("GET / HTTP/1.0\r\n\r\n").await;
+    let wire = timeout(Duration::from_secs(30), served.rest()).await;
+    assert!(wire.expect("the answer never ended").ends_with("abc"));
+}
+
+// The handler has returned and Hyper does not have the answer yet. Hyper would
+// take the end of file for a cut request and drop the answer.
+#[tokio::test(start_paused = true)]
+async fn half_close_before_hyper_has_the_answer_leaves_it_whole() {
+    let release = Arc::new(Notify::new());
+    let free = release.clone();
+    let route = move || {
+        let free = free.clone();
+        async move {
+            free.notified().await;
+            "answer"
+        }
+    };
+    let mut served = Served::new(Router::new().route("/", get(route)), 4096);
+    served.closing.begin();
+    served.send(NEXT).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    // One turn, in which the handler returns.
+    tokio::task::yield_now().await;
+    served.client.shutdown().await.unwrap();
+    assert!(served.rest().await.ends_with("answer"));
+}
+
+// Behind an upload, Hyper can take up a second request and poll its service twice
+// in one turn of the connection, before that has told it that this answer is the
+// last. It would then promise an HTTP/1.0 peer to keep the connection.
+#[tokio::test(start_paused = true)]
+async fn closing_header_holds_when_the_service_is_polled_twice_in_one_turn() {
+    let closing = Arc::new(std::sync::OnceLock::<HttpClosing>::new());
+    let begun = closing.clone();
+    let first = post(|body: Body| async move {
+        tokio::spawn(axum::body::to_bytes(body, 64));
+        "ok"
+    });
+    let route = first.get(move || {
+        let begun = begun.clone();
+        async move {
+            begun.get().unwrap().begin();
+            "next"
+        }
+    });
+    let mut served = Served::new(Router::new().route("/", route), 4096);
+    closing.set(served.closing.clone()).unwrap();
+    let keep = "Host: test\r\nConnection: keep-alive\r\n";
+    served
+        .send(&format!(
+            "POST / HTTP/1.0\r\n{keep}Content-Length: 2\r\n\r\na"
+        ))
+        .await;
+    served.read_to("ok").await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    served.send(&format!("bGET / HTTP/1.0\r\n{keep}\r\n")).await;
+    let wire = served.rest().await;
+    assert!(wire.contains("\r\nconnection: close\r\n"), "{wire}");
+    assert!(!wire.contains("keep-alive"), "{wire}");
+}
+
+// A listener's wrapper can be waiting on the peer to flush, as TLS is with
+// ciphertext backed up. The connection leaves Hyper without that flush, and so
+// reads a peer that sends its whole upload before it takes anything.
+#[tokio::test(start_paused = true)]
+async fn flush_that_waits_does_not_stall_a_peer_that_sends_first() {
+    let route = |body: Body| async move {
+        tokio::spawn(async move {
+            let _unread = body;
+            std::future::pending::<()>().await;
+        });
+        "x".repeat(100)
+    };
+    let mut served = Served::new(Router::new().route("/", post(route)), 512);
+    served.flushes.hold();
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 100000\r\n\r\na")
+        .await;
+    served.read_to("xxx").await;
+    served.closing.begin();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let upload = vec![b'b'; 99_999];
+    let sent = timeout(Duration::from_secs(60), served.client.write_all(&upload)).await;
+    assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
 }

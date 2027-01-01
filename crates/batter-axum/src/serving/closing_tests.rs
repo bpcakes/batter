@@ -255,10 +255,10 @@ async fn retiring_answer_survives_the_peer_closing_its_write_half() {
     }
 }
 
-// Hyper reads on once an answer without `Connection: close` is written. Given
-// what follows the byte taken here, it would answer it with a 400.
+// Hyper reads on behind an answer without `Connection: close`, and would answer
+// what it finds there with a 400.
 #[tokio::test(start_paused = true)]
-async fn nothing_sent_behind_a_closing_answer_reaches_hyper() {
+async fn what_is_sent_behind_a_closing_answer_draws_no_reply() {
     let release = Arc::new(Notify::new());
     let mut served = Served::new(streams(&release), 4096);
     served.send(NEXT).await;
@@ -275,8 +275,8 @@ async fn nothing_sent_behind_a_closing_answer_reaches_hyper() {
     assert_eq!(served.rest().await, "def");
 }
 
-// Past the one byte taken here, Hyper is given nothing either: it would take
-// the end of file for a cut request and fail with the answer half sent.
+// Neither the byte nor the end of file behind it is to cut the answer: Hyper
+// would take that end for a cut request and fail with the answer half sent.
 #[tokio::test(start_paused = true)]
 async fn stray_byte_and_half_close_do_not_cut_the_closing_answer() {
     let release = Arc::new(Notify::new());
@@ -315,9 +315,9 @@ async fn end_of_file_read_as_the_notice_begins_does_not_cut_the_answer() {
     }
 }
 
-// Both arrive before the notice, in the read that gave Hyper the first request:
-// what follows it is in Hyper's buffer, which holding reads does not reach. A
-// notice inside the answer's last flush is too late to turn keep-alive off.
+// Both arrive before the notice, in the read that gave Hyper the first request,
+// so what follows it is in Hyper's buffer already. A notice inside a flush comes
+// behind Hyper's last write and before what it does next.
 #[tokio::test(start_paused = true)]
 async fn bytes_hyper_already_holds_draw_nothing_after_the_closing_answer() {
     let garbled = "G\0\0\r\n\r\n";

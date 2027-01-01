@@ -10,6 +10,8 @@ pub(super) enum Phase {
     Idle,
     // Routed, without an answer yet.
     Open,
+    // Has an answer that Hyper has not been given.
+    Answered,
     // Hyper takes the answer's body.
     Answering,
     // Hyper has the whole answer and may not have written all of it.
@@ -18,11 +20,23 @@ pub(super) enum Phase {
     Out,
 }
 
+// What the connection does with Hyper next.
+#[derive(PartialEq)]
+pub(super) enum Turn {
+    Poll,
+    // Hyper is told that the exchange in flight is its last, and then polled.
+    Tell,
+    // The connection is over.
+    Over,
+}
+
 #[derive(Default)]
 struct State {
     phase: Phase,
     // No request is routed after this one. Never cleared.
     last: bool,
+    // Hyper has been told so.
+    told: bool,
     // The peer has sent what no route was given: a request Hyper parsed, or
     // bytes kept from it.
     unrouted: bool,
@@ -68,17 +82,28 @@ impl Exchange {
     }
 
     // Before each turn of Hyper: what a retirement means for where it stands.
-    // `None` once the connection is over.
-    pub(super) fn turn(&self) -> Option<Phase> {
+    pub(super) fn turn(&self) -> Turn {
         let mut state = crate::lock(&self.state);
         // An answered connection is not kept for an upload still arriving.
         let idle = state.phase == Phase::Idle;
         let over = idle && (self.draining() || self.retiring() && state.upload.is_arriving());
         if over || state.phase == Phase::Out {
-            return None;
+            return Turn::Over;
         }
-        state.last |= state.phase != Phase::Idle && self.retiring();
-        Some(if state.last { state.phase } else { Phase::Idle })
+        state.last |= !idle && self.retiring();
+        // Before Hyper is given the answer, or once it has the whole of it. Not
+        // in between: told then, it can stop reading the upload, which a peer may
+        // have to finish before it takes the answer.
+        let tells = matches!(state.phase, Phase::Answered | Phase::Encoded);
+        if !tells || !state.last || state.told {
+            return Turn::Poll;
+        }
+        state.told = true;
+        Turn::Tell
+    }
+
+    pub(super) fn is_told(&self) -> bool {
+        crate::lock(&self.state).told
     }
 
     pub(super) fn is_out(&self) -> bool {
@@ -115,6 +140,10 @@ impl Exchange {
         crate::lock(&self.state).last
     }
 
+    pub(super) fn answered(&self) {
+        crate::lock(&self.state).phase = Phase::Answered;
+    }
+
     pub(super) fn answering(&self) {
         crate::lock(&self.state).phase = Phase::Answering;
     }
@@ -146,7 +175,7 @@ impl Exchange {
     // still arriving has to hear of it.
     pub(super) fn hides_end(&self) -> bool {
         let state = crate::lock(&self.state);
-        state.phase == Phase::Answering
+        matches!(state.phase, Phase::Answered | Phase::Answering)
             && (state.last || self.retiring())
             && !state.upload.is_arriving()
     }

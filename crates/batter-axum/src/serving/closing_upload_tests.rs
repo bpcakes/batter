@@ -375,17 +375,22 @@ async fn discard_after_the_close_stops_at_its_byte_bound() {
         let app = Router::new().route("/", post(|| async { "ok" }));
         let mut served = Served::new(app, 64 * 1024);
         served.closing.begin();
-        served
-            .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1000000000\r\n\r\n")
-            .await;
+        let head = "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1000000000\r\n\r\n";
+        served.send(head).await;
         served.read_to("\r\n\r\nok").await;
-        let chunk = [b'a'; 64 * 1024];
-        let mut taken = 0;
-        while served.client.write_all(&chunk).await.is_ok() {
-            taken += chunk.len();
-            assert!(taken < 17 * 1024 * 1024, "still read past the bound");
+        // One byte first, so that the reads that follow do not end on the bound.
+        served.send("a").await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
         }
-        assert!(taken >= 16 * 1024 * 1024, "dropped after {taken} bytes");
+        let chunk = [b'a'; 64 * 1024];
+        let mut sent = 0;
+        while served.client.write_all(&chunk).await.is_ok() {
+            sent += chunk.len();
+            assert!(sent < 17 * 1024 * 1024, "still read past the bound");
+        }
+        let read = served.taken.load(Ordering::Acquire);
+        assert_eq!(read, head.len() + 16 * 1024 * 1024);
     })
     .await;
 }

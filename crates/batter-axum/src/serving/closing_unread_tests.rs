@@ -3,10 +3,10 @@ use super::*;
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Hyper parses a pipelined request while the answer before it is still queued,
-// and asks for its answer only once that is written: the connection closes first.
+// What arrives once the answer is being taken from Hyper is not given to it, and
+// counts as unread, with whatever follows it.
 #[tokio::test(start_paused = true)]
-async fn body_of_a_request_hyper_had_only_parsed_is_read_after_the_close() {
+async fn body_behind_the_read_the_notice_begins_in_is_read_after_the_close() {
     let reused = Arc::new(AtomicBool::new(false));
     let mut served = Served::new(answers_early("x", 8192, &reused), 512);
     served.send(UPLOAD).await;
@@ -28,11 +28,10 @@ async fn body_of_a_request_hyper_had_only_parsed_is_read_after_the_close() {
         .unwrap();
 }
 
-// The answer's headers left before the notice, so Hyper reads on to the request
-// that came with the one it answers. That request is turned away, its body still
-// on the way.
+// A request that came with the one being answered, and that Hyper has not taken
+// up when it is left, its body still on the way.
 #[tokio::test(start_paused = true)]
-async fn body_of_a_request_turned_away_is_read_after_the_close() {
+async fn request_behind_the_answer_left_in_hyper_is_read_after_the_close() {
     let release = Arc::new(Notify::new());
     let mut served = Served::new(streams(&release), 4096);
     served
@@ -288,8 +287,8 @@ async fn bytes_that_arrived_after_hyper_stopped_reading_are_read_after_the_close
     timeout(Duration::from_secs(6), async {
         served.send(NEXT).await;
         served.read_to("HTTP/1.1 501 ").await;
-        // The refusal holds Hyper off its reads. This one byte is all that
-        // arrives, and it is taken off the socket before the close.
+        // The server has taken the refusal from Hyper, which reads nothing
+        // more. This one byte is all that arrives, and it is read all the same.
         served.send("G").await;
         served.rest().await;
         assert!(

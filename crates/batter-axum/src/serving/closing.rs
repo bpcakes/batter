@@ -31,7 +31,7 @@ mod body;
 #[path = "closing_state.rs"]
 mod state;
 use body::{Answer, Mark, Upload};
-use state::{Exchange, Phase};
+use state::{Exchange, Turn};
 
 // What a closed connection still reads, so that closing it cannot reset it: for
 // at most this long and this much.
@@ -271,15 +271,24 @@ where
             if exchange.retiring() || answer.extensions().get::<Refused>().is_some() {
                 exchange.end_here();
             }
+            exchange.answered();
             if exchange.is_last() {
-                // The connection tells Hyper so before it is given the answer.
-                tokio::task::yield_now().await;
+                // Hyper is given the answer only once the connection has told
+                // it, on a turn of its own: Hyper can poll this again before.
+                poll_fn(|cx| {
+                    if exchange.is_told() {
+                        return Poll::Ready(());
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
                 answer
                     .headers_mut()
                     .insert(CONNECTION, HeaderValue::from_static("close"));
             }
             exchange.answering();
-            Ok::<_, Infallible>(answer.map(|inner| Body::new(Answer::new(inner, exchange))))
+            Ok::<_, Infallible>(Answer::wrap(answer, exchange))
         }
     });
     let mut connection = http1::Builder::new().serve_connection(TokioIo::new(&mut io), service);
@@ -292,18 +301,19 @@ where
             () = exchange.noticed(), if !noticed => noticed = true,
             in_order = poll_fn(|cx| {
                 match exchange.turn() {
-                    None => return Poll::Ready(true),
-                    // Hyper then takes up nothing behind this answer. Asked only
-                    // where it has no other effect, or none that matters: before
-                    // an answer's head, or on the turn Hyper is left.
-                    Some(Phase::Open | Phase::Encoded) => {
-                        Pin::new(&mut connection).graceful_shutdown();
-                    }
-                    Some(_) => {}
+                    Turn::Over => return Poll::Ready(true),
+                    // Hyper then takes up nothing behind this answer.
+                    Turn::Tell => Pin::new(&mut connection).graceful_shutdown(),
+                    Turn::Poll => {}
                 }
                 let polled = Pin::new(&mut connection).poll(cx);
                 if exchange.is_out() {
                     return Poll::Ready(true);
+                }
+                // Hyper can drop the last answer's body and ask for no flush
+                // behind it in the same turn.
+                if exchange.hands_over() {
+                    cx.waker().wake_by_ref();
                 }
                 polled.map(|ended| ended.is_ok())
             }) => break in_order,
@@ -325,9 +335,11 @@ where
 // bytes still to receive resets it, which can cut an answer still on its way, so
 // what the peer may still send is read: beside the answer, because a peer may
 // take none of it before its upload is away, and for a bounded time behind it.
+// Beside the answer it is read without a bound, as Hyper reads an upload: the
+// answer's end gives one, and the forced close ends a peer that takes none.
 async fn finish<I: AsyncRead + AsyncWrite + Unpin>(io: I, tail: &[u8], rest: Rest) {
     let (mut read, mut write) = tokio::io::split(io);
-    let mut left = DISCARD_BYTES;
+    let mut beside = u64::MAX;
     tokio::select! {
         biased;
         _ = async {
@@ -337,10 +349,11 @@ async fn finish<I: AsyncRead + AsyncWrite + Unpin>(io: I, tail: &[u8], rest: Res
             write.shutdown().await
         } => {}
         () = async {
-            discard(&mut read, &mut left).await;
+            discard(&mut read, &mut beside).await;
             std::future::pending().await
         } => {}
     }
+    let mut left = DISCARD_BYTES;
     if rest == Rest::Read {
         // One turn lets the runtime see what waits. One poll takes it; no timer,
         // which would hold a finished download for its next tick.
@@ -352,7 +365,7 @@ async fn finish<I: AsyncRead + AsyncWrite + Unpin>(io: I, tail: &[u8], rest: Res
         })
         .await;
     }
-    if rest == Rest::Unread || left < DISCARD_BYTES {
+    if rest == Rest::Unread || beside < u64::MAX || left < DISCARD_BYTES {
         let _ = tokio::time::timeout(DISCARD_TIME, discard(&mut read, &mut left)).await;
     }
 }
@@ -360,9 +373,10 @@ async fn finish<I: AsyncRead + AsyncWrite + Unpin>(io: I, tail: &[u8], rest: Res
 async fn discard(io: &mut (impl AsyncRead + Unpin), left: &mut u64) {
     let mut taken = vec![0; 8192];
     while *left > 0 {
-        match io.read(&mut taken).await {
+        let room = usize::try_from(*left).map_or(taken.len(), |left| left.min(taken.len()));
+        match io.read(&mut taken[..room]).await {
             Ok(0) | Err(_) => return,
-            Ok(read) => *left = left.saturating_sub(read as u64),
+            Ok(read) => *left -= read as u64,
         }
     }
 }

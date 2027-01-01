@@ -183,6 +183,38 @@ fn ends_short() -> Response {
     ([("content-length", "9")], Body::from_stream(parts)).into_response()
 }
 
+// Ends in trailers, behind more than Hyper buffers.
+struct Trailed(u8);
+
+impl http_body::Body for Trailed {
+    type Data = axum::body::Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, io::Error>>> {
+        self.0 += 1;
+        Poll::Ready(match self.0 {
+            1 => Some(Ok(Frame::data("x".repeat(LONG).into()))),
+            2 => {
+                let mut trailers = axum::http::HeaderMap::new();
+                trailers.insert("sum", HeaderValue::from_static("1"));
+                Some(Ok(Frame::trailers(trailers)))
+            }
+            _ => None,
+        })
+    }
+}
+
+const LONG: usize = 1 << 20;
+
+// The peer has not asked for trailers, so Hyper leaves them out and encodes the
+// last chunk behind the drop of the body.
+fn trailed() -> Response {
+    Response::new(Body::new(Trailed(0)))
+}
+
 const GET_CLOSE: &str = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
 // A body that never comes, which the service drops.
 const GIVEN_UP: &str = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n";
@@ -250,11 +282,14 @@ async fn hyper_flushes_only_behind_the_whole_answer_once_it_has_dropped_its_body
         ("until close", old, streamed, LENGTH),
         ("empty", GET_CLOSE, empty, 0),
         ("to HEAD", head, sized, 0),
+        ("trailers left out", GET_CLOSE, trailed, LONG),
     ] {
         for writes in [Writes::Vectored, Writes::Plain] {
             let ran = hyper_serves(request, (writes, Flushes::Pass), answer).await;
             let case = format!("{name} {writes:?}: {:?}", ran.events);
             assert_eq!(ran.wire.matches('x').count(), length, "{case}");
+            let chunked = ran.wire.contains("transfer-encoding: chunked");
+            assert!(!chunked || ran.wire.ends_with("\r\n0\r\n\r\n"), "{case}");
             let behind = ran.behind_the_drop();
             let whole = Event::Flush(ran.wire.len());
             assert!(behind.contains(&whole), "{case}");
@@ -266,8 +301,8 @@ async fn hyper_flushes_only_behind_the_whole_answer_once_it_has_dropped_its_body
     }
 }
 
-// A failed answer is not taken for a sent one: Hyper asks for no flush behind
-// the body it drops.
+// A body that fails, or whose stream ends before the length it declared, is not
+// taken for a sent one: Hyper asks for no flush behind the body it drops.
 #[tokio::test(start_paused = true)]
 async fn hyper_asks_for_no_flush_behind_a_failed_answer() {
     for (name, answer) in [
