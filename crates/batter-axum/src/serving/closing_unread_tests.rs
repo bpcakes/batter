@@ -1,5 +1,6 @@
 // What the peer sent that no route took is still read after the close.
 use super::*;
+use futures_util::StreamExt;
 use std::sync::atomic::AtomicBool;
 
 // Hyper parses a pipelined request while the answer before it is still queued,
@@ -87,6 +88,51 @@ async fn drain_closes_an_idle_connection_without_answering_what_arrived_with_it(
     // Hyper would answer this head with a 400, were it still polled.
     served.send("G\0\0\r\n\r\n").await;
     assert_eq!(served.rest().await, "");
+}
+
+// An answer produced before retirement has no `Connection: close`, and Hyper is
+// idle once it has read the rest of the upload, with that answer still queued.
+// Both before the notice and after it, whether the reader has taken that rest.
+#[tokio::test(start_paused = true)]
+async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
+    let garbled = "G\0\0\r\n\r\n";
+    let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for by in EITHER {
+        for (behind, plain) in [(garbled, false), (garbled, true), (preface, false)] {
+            for (first, then, takes_all) in [("", "b", true), ("b", "", false)] {
+                let route = move |body: Body| async move {
+                    tokio::spawn(async move {
+                        let mut parts = body.into_data_stream();
+                        parts.next().await;
+                        if !takes_all {
+                            std::future::pending::<()>().await;
+                        }
+                        while parts.next().await.is_some() {}
+                    });
+                    "x".repeat(8192)
+                };
+                let mut served = Served::new(Router::new().route("/", post(route)), 512);
+                if plain {
+                    served.flushes.write_plainly();
+                }
+                served.send(UPLOAD).await;
+                let mut wire = served.read_to("xxx").await;
+                served.send(first).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                served.retire(by);
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                served.send(&format!("{then}{behind}")).await;
+                wire.push_str(&served.rest().await);
+                let case = format!("{by:?} {behind:?} plain={plain} takes_all={takes_all}");
+                assert_eq!(body_of(&wire), "x".repeat(8192), "{case}");
+                assert!(served.flushes.shut_down(), "{case}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,19 +3,21 @@
 use super::*;
 use atomic_waker::AtomicWaker;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, join, split};
 
 // The server's read half. Notice begins inside the read that hands Hyper a `z`,
 // before its dispatcher can yield, or inside the read that finds the end of file
-// once `notice_at_end` is set. A `y` is reported.
+// once `notice_at_end` is set. A `y` is reported. With `unclean_end` set the end
+// of file comes as TLS reports one without `close_notify`.
 pub(super) struct Peer {
     read: ReadHalf<DuplexStream>,
     pub(super) closing: HttpClosing,
     pub(super) marked: Arc<Notify>,
     notice_at_end: Arc<AtomicBool>,
+    unclean_end: Arc<AtomicBool>,
 }
 
 impl AsyncRead for Peer {
@@ -35,6 +37,9 @@ impl AsyncRead for Peer {
         }
         if buf.filled()[start..].starts_with(b"y") {
             self.marked.notify_one();
+        }
+        if ended && self.unclean_end.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
         }
         result
     }
@@ -56,6 +61,7 @@ struct Flushing {
     slow_close: AtomicBool,
     shut: AtomicBool,
     plain: AtomicBool,
+    notice_at_flush: OnceLock<HttpClosing>,
 }
 
 impl Flushes {
@@ -76,6 +82,12 @@ impl Flushes {
     // when Hyper asks.
     pub(super) fn write_plainly(&self) {
         self.0.plain.store(true, Ordering::Release);
+    }
+
+    // Notice begins inside the next flush, so after the server's last write and
+    // before what Hyper does next.
+    pub(super) fn notice_at_flush(&self, closing: &HttpClosing) {
+        let _ = self.0.notice_at_flush.set(closing.clone());
     }
 
     // The next shutdown waits one turn, so that other tasks run meanwhile.
@@ -110,6 +122,9 @@ impl AsyncWrite for Outgoing {
         if self.flushes.0.held.load(Ordering::Acquire) {
             return Poll::Pending;
         }
+        if let Some(closing) = self.flushes.0.notice_at_flush.get() {
+            closing.begin();
+        }
         Pin::new(&mut self.write).poll_flush(cx)
     }
 
@@ -138,6 +153,7 @@ pub(super) struct Served {
     pub(super) marked: Arc<Notify>,
     pub(super) flushes: Flushes,
     pub(super) notice_at_end: Arc<AtomicBool>,
+    pub(super) unclean_end: Arc<AtomicBool>,
     pub(super) task: tokio::task::JoinHandle<()>,
 }
 
@@ -155,11 +171,13 @@ impl Served {
         let drain = CancellationToken::new();
         let marked = Arc::new(Notify::new());
         let notice_at_end = Arc::new(AtomicBool::new(false));
+        let unclean_end = Arc::new(AtomicBool::new(false));
         let peer = Peer {
             read,
             closing: closing.clone(),
             marked: marked.clone(),
             notice_at_end: notice_at_end.clone(),
+            unclean_end: unclean_end.clone(),
         };
         let flushes = Flushes::default();
         let outgoing = Outgoing {
@@ -177,6 +195,7 @@ impl Served {
             marked,
             flushes,
             notice_at_end,
+            unclean_end,
             task,
         }
     }

@@ -229,21 +229,24 @@ async fn handler_behind_an_answered_request_is_cancelled_by_a_half_close() {
 
 #[tokio::test]
 async fn retiring_answer_survives_the_peer_closing_its_write_half() {
-    within(async {
-        let release = Arc::new(Notify::new());
-        let mut served = Served::new(streams(&release), 4096);
-        served.send(NEXT).await;
-        served.read_to("\r\n\r\nabc").await;
-        served.closing.begin();
-        served.client.shutdown().await.unwrap();
-        // Turns in which Hyper would read the end of file, were it allowed to.
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        release.notify_one();
-        assert_eq!(served.rest().await, "def");
-    })
-    .await;
+    for unclean in [false, true] {
+        within(async {
+            let release = Arc::new(Notify::new());
+            let mut served = Served::new(streams(&release), 4096);
+            served.unclean_end.store(unclean, Ordering::Release);
+            served.send(NEXT).await;
+            served.read_to("\r\n\r\nabc").await;
+            served.closing.begin();
+            served.client.shutdown().await.unwrap();
+            // Turns in which Hyper would read the end of file, were it allowed to.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            release.notify_one();
+            assert_eq!(served.rest().await, "def", "unclean={unclean}");
+        })
+        .await;
+    }
 }
 
 // Hyper reads on once an answer without `Connection: close` is written. Given
@@ -289,39 +292,50 @@ async fn stray_byte_and_half_close_do_not_cut_the_closing_answer() {
 
 #[tokio::test(start_paused = true)]
 async fn end_of_file_read_as_the_notice_begins_does_not_cut_the_answer() {
-    let release = Arc::new(Notify::new());
-    let mut served = Served::new(streams(&release), 4096);
-    served.send(NEXT).await;
-    served.read_to("\r\n\r\nabc").await;
-    served.notice_at_end.store(true, Ordering::Release);
-    served.client.shutdown().await.unwrap();
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
+    for unclean in [false, true] {
+        let release = Arc::new(Notify::new());
+        let mut served = Served::new(streams(&release), 4096);
+        served.unclean_end.store(unclean, Ordering::Release);
+        served.send(NEXT).await;
+        served.read_to("\r\n\r\nabc").await;
+        served.notice_at_end.store(true, Ordering::Release);
+        served.client.shutdown().await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(served.closing.is_closing());
+        release.notify_one();
+        assert_eq!(served.rest().await, "def", "unclean={unclean}");
     }
-    assert!(served.closing.is_closing());
-    release.notify_one();
-    assert_eq!(served.rest().await, "def");
 }
 
 // Both arrive before the notice, in the read that gave Hyper the first request:
-// what follows it is in Hyper's buffer, which holding reads does not reach.
+// what follows it is in Hyper's buffer, which holding reads does not reach. A
+// notice inside the answer's last flush is too late to turn keep-alive off.
 #[tokio::test(start_paused = true)]
 async fn bytes_hyper_already_holds_draw_nothing_after_the_closing_answer() {
     let garbled = "G\0\0\r\n\r\n";
     // Hyper answers this one with nothing and fails the connection.
     let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    for (behind, vectored) in [(garbled, true), (garbled, false), (preface, true)] {
-        let release = Arc::new(Notify::new());
-        let mut served = Served::new(streams(&release), 4096);
-        if !vectored {
-            served.flushes.write_plainly();
+    for in_flush in [false, true] {
+        for (behind, vectored) in [(garbled, true), (garbled, false), (preface, true)] {
+            let release = Arc::new(Notify::new());
+            let mut served = Served::new(streams(&release), 4096);
+            if !vectored {
+                served.flushes.write_plainly();
+            }
+            served.send(&format!("{NEXT}{behind}")).await;
+            served.read_to("\r\n\r\nabc").await;
+            if in_flush {
+                served.flushes.notice_at_flush(&served.closing);
+            } else {
+                served.closing.begin();
+            }
+            release.notify_one();
+            let case = format!("{behind:?}, vectored={vectored}, in_flush={in_flush}");
+            assert_eq!(served.rest().await, "def", "{case}");
+            assert!(served.flushes.shut_down(), "not shut down: {case}");
         }
-        served.send(&format!("{NEXT}{behind}")).await;
-        served.read_to("\r\n\r\nabc").await;
-        served.closing.begin();
-        release.notify_one();
-        assert_eq!(served.rest().await, "def", "after {behind:?}");
-        assert!(served.flushes.shut_down(), "not shut down after {behind:?}");
     }
 }
 

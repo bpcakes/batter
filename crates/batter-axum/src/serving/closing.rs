@@ -160,25 +160,36 @@ impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
             let filled = buf.filled().len();
             let read = Pin::new(&mut self.io).poll_read(cx, buf);
             // A notice can begin while this read is under way, and an end of
-            // file it found is then one to keep back.
-            let ended = matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() == filled;
+            // stream it found is then one to keep back.
+            let added = buf.filled().len() - filled;
+            let ended = matches!(&read, Poll::Ready(read) if is_end(read, added));
             if ended && self.exchanges.holds_reads() {
                 return Poll::Pending;
             }
             return read;
         }
         // The socket is read up to its first byte all the same, so that a reset
-        // is noticed. The end of file is not passed on.
+        // is noticed. The end of the stream is not passed on.
         if !self.strayed {
             let mut first = [0];
             let mut stray = ReadBuf::new(&mut first);
-            ready!(Pin::new(&mut self.io).poll_read(cx, &mut stray))?;
-            if !stray.filled().is_empty() {
+            let read = ready!(Pin::new(&mut self.io).poll_read(cx, &mut stray));
+            if !is_end(&read, stray.filled().len()) {
+                read?;
                 self.strayed = true;
                 self.exchanges.unrouted();
             }
         }
         Poll::Pending
+    }
+}
+
+// Whether a read found the end of the peer's stream. TLS reports one that came
+// without `close_notify` as an error.
+fn is_end(read: &io::Result<()>, added: usize) -> bool {
+    match read {
+        Ok(()) => added == 0,
+        Err(error) => error.kind() == io::ErrorKind::UnexpectedEof,
     }
 }
 
@@ -293,6 +304,12 @@ where
     // Some for a connection to close in order, saying whether the peer may still
     // be sending. Decided before Hyper is dropped, which ends an open upload.
     let ended = loop {
+        // Hyper then closes after this exchange. Left on, it can be idle with the
+        // answer still queued, and answers what follows with a 400 behind it or
+        // fails over it with the answer half sent.
+        if exchanges.answer_lacks_close() {
+            Pin::new(&mut connection).graceful_shutdown();
+        }
         tokio::select! {
             biased;
             // Both only wake the check below.

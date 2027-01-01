@@ -181,6 +181,13 @@ impl Exchanges {
         state.phase == Phase::Answered && (state.closing || self.retiring())
     }
 
+    // An answer in flight at retirement that was produced before it carries no
+    // `Connection: close`, so Hyper still means to read on behind it.
+    pub(super) fn answer_lacks_close(&self) -> bool {
+        let state = crate::lock(&self.state);
+        state.phase == Phase::Sending && !state.closing && self.retiring()
+    }
+
     // Some once the connection is to close now, saying whether the peer may
     // still be sending. Drain closes an idle connection; a notice leaves it one
     // answer. An answered one is not kept for an upload still arriving.

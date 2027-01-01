@@ -221,6 +221,23 @@ async fn arrived_upload_not_yet_taken_is_cut_with_an_error_not_shortened() {
     }
 }
 
+// What Hyper had taken in whole is still read, as the README says.
+#[tokio::test(start_paused = true)]
+async fn upload_taken_in_whole_before_the_close_is_still_read_after_it() {
+    let release = Arc::new(Notify::new());
+    let (app, mut reports) = reads_later("ok", 1, &release);
+    let mut served = Served::new(app, 512);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\nab")
+        .await;
+    served.read_to("\r\n\r\nok").await;
+    served.closing.begin();
+    assert_eq!(served.rest().await, "");
+    served.task.await.unwrap();
+    release.notify_one();
+    assert_eq!(reports.recv().await, Some(Some(Bytes::from("ab"))));
+}
+
 // The other half of that limit: such a connection counts as busy, so a notice
 // closes it after its answer and it gets no further request.
 #[tokio::test(start_paused = true)]
