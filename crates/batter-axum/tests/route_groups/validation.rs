@@ -256,3 +256,36 @@ fn named_groups_need_routes_and_no_fallback() {
         "only the default route group can declare a fallback"
     );
 }
+
+#[tokio::test]
+async fn acknowledgement_routes_participate_in_group_and_probe_validation() {
+    let calls = Calls::new();
+    for (path, expected) in [
+        ("/live", BoundaryAssemblyError::GuardedProbePath),
+        ("/work/1", overlap("default", "writes")),
+        (
+            "/other/1",
+            BoundaryAssemblyError::OverlappingRouteInventory { group: "writes" },
+        ),
+    ] {
+        let handle = ShutdownHandle::new_unapproved();
+        let policy = request_policy(&handle, SECOND);
+        let group = RouteGroup::new(
+            "writes",
+            policy.clone(),
+            calls.routes(&[("/other/{id}", GET)]),
+        )
+        .with_response_route(path, PUT, |_| async {
+            panic!("assembly reached a handler")
+        });
+        let result = HttpBoundary::new(policy)
+            .with_liveness(ProbePath::new("/live").unwrap())
+            .unwrap()
+            .with_group(group)
+            .unwrap()
+            .assemble(calls.routes(&[("/work/{id}", GET)]))
+            .await;
+        assert_eq!(result.err(), Some(expected), "{path}");
+    }
+    calls.assert_untouched();
+}

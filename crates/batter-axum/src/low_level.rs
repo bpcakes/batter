@@ -58,14 +58,24 @@
 //! use batter_axum::ForcedCloseIo;
 //! ```
 
-use crate::{HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
+use crate::{
+    AdmissionResponse, Completion, CompletionGuard, HttpFailure, RequestInterruptionResponder,
+    RequestPolicy, admitted, completion::resolve_response,
+};
 use axum::{
     extract::{Request, State},
     middleware::Next,
     response::Response,
 };
-use batter_core::{operation::OperationError, telemetry::with_current_dispatch};
-use std::convert::Infallible;
+use batter_core::{
+    operation::{Interruption, OperationContext},
+    telemetry::with_current_dispatch,
+};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::Weak,
+};
 use tokio::time::Instant;
 
 mod router_client;
@@ -112,13 +122,104 @@ pub async fn request_admission(
     request: Request,
     next: Next,
 ) -> Response {
-    with_current_dispatch(request_admission_inner(policy, request, next)).await
+    run_root(policy, request, |request, _, owner| async move {
+        Ok(AdmissionResponse::from_middleware(
+            next.run(request).await,
+            owner,
+        ))
+    })
+    .await
 }
 
-async fn request_admission_inner(policy: RequestPolicy, request: Request, next: Next) -> Response {
+/// Run one terminal handler under admission, inside [`operational_http`]. Return an owned
+/// [`AdmissionResponse`] before ordinary response middleware runs. Each call starts a new
+/// completion, even if the request contains extensions copied from another admission.
+pub async fn admit_response<Fut>(
+    policy: RequestPolicy,
+    request: Request,
+    handler: impl FnOnce(Request) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = AdmissionResponse>,
+{
+    run_root(policy, request, |request, scope, _| {
+        run_typed_handler(request, scope, handler)
+    })
+    .await
+}
+
+async fn run_root<Fut>(
+    policy: RequestPolicy,
+    request: Request,
+    handler: impl FnOnce(Request, OperationContext, Weak<Completion>) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
+{
+    with_current_dispatch(async move {
+        let (completion, registration) = CompletionGuard::start();
+        let response = run_admission(policy, request, registration.clone(), |request, scope| {
+            handler(request, scope, registration)
+        })
+        .await
+        .into_unacknowledged();
+        completion.notify(&response);
+        response
+    })
+    .await
+}
+
+/// Apply another policy within [`admit_response`], sharing its final observer and receipt scope.
+/// Pass the enclosing responder explicitly and return the decision unchanged to forward it.
+/// Use [`admit_response`] for a separate request.
+pub async fn admit_nested_response<Fut>(
+    parent: &RequestInterruptionResponder,
+    policy: RequestPolicy,
+    request: Request,
+    handler: impl FnOnce(Request) -> Fut,
+) -> AdmissionResponse
+where
+    Fut: Future<Output = AdmissionResponse>,
+{
+    with_current_dispatch(run_admission(
+        policy,
+        request,
+        parent.completion.clone(),
+        |request, scope| run_typed_handler(request, scope, handler),
+    ))
+    .await
+}
+
+async fn run_typed_handler<Fut>(
+    request: Request,
+    scope: OperationContext,
+    handler: impl FnOnce(Request) -> Fut,
+) -> Result<AdmissionResponse, Interruption>
+where
+    Fut: Future<Output = AdmissionResponse>,
+{
+    // A handler can wake itself before Tokio drives the deadline timer. Only a
+    // poll that begins within budget can return a late acknowledgement.
+    let mut response = pin!(async move { handler(request).await });
+    poll_fn(|cx| {
+        scope.check()?;
+        response.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
+async fn run_admission<Fut>(
+    policy: RequestPolicy,
+    request: Request,
+    completion: Weak<Completion>,
+    handler: impl FnOnce(Request, OperationContext) -> Fut,
+) -> AdmissionResponse
+where
+    Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
+{
     let (parts, body) = request.into_parts();
     let Some(deadline) = Instant::now().checked_add(policy.budget) else {
-        return policy.render_failure(HttpFailure::Internal, &parts);
+        return policy.render_failure(HttpFailure::Internal, &parts).into();
     };
     let root = batter_core::operation::RootDeadline::at(deadline);
     let admitted = match admitted::recorded_under(&parts.extensions) {
@@ -129,10 +230,12 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         None => policy.admission.admit_root(root).map(|owner| (owner, None)),
     };
     let Ok((owner, recorded)) = admitted else {
-        return policy.render_failure(HttpFailure::Unavailable, &parts);
+        return policy
+            .render_failure(HttpFailure::Unavailable, &parts)
+            .into();
     };
     let context = owner.into_context();
-    let responder = RequestInterruptionResponder::from_policy(&policy, &parts);
+    let responder = RequestInterruptionResponder::from_policy(&policy, &parts, completion);
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
@@ -141,41 +244,10 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         "http.response_construction",
         |scope| async move {
             admitted::record(&mut request, scope.clone(), interruption, recorded);
-            request.extensions_mut().insert(scope);
-            Ok::<_, Infallible>(next.run(request).await)
+            request.extensions_mut().insert(scope.clone());
+            handler(request, scope).await
         },
         |result| resolve_response(result, &responder, &context),
     )
     .await
-}
-
-fn resolve_response(
-    result: Result<Response, OperationError<Infallible>>,
-    responder: &RequestInterruptionResponder,
-    context: &batter_core::operation::OperationContext,
-) -> batter_core::operation::low_level::ResolvedOutcome<Response> {
-    use batter_core::operation::low_level::ResolvedOutcome;
-    let reason = match result {
-        Ok(mut response) => {
-            let rendered = response
-                .extensions_mut()
-                .remove::<crate::RenderedInterruption>();
-            if let Some(crate::RenderedInterruption(reason)) = rendered {
-                return ResolvedOutcome::Interrupted {
-                    reason,
-                    value: response,
-                };
-            }
-            match context.check() {
-                Ok(()) => return ResolvedOutcome::Succeeded(response),
-                Err(reason) => reason,
-            }
-        }
-        Err(OperationError::Interrupted(reason)) => reason,
-        Err(OperationError::Failed(never)) => match never {},
-    };
-    ResolvedOutcome::Interrupted {
-        reason,
-        value: responder.render_response(reason),
-    }
 }

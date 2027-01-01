@@ -47,7 +47,7 @@ fn policy() -> RequestPolicy {
 
 fn responder() -> RequestInterruptionResponder {
     let (parts, ()) = Request::new(()).into_parts();
-    RequestInterruptionResponder::from_policy(&policy(), &parts)
+    RequestInterruptionResponder::from_policy(&policy(), &parts, std::sync::Weak::new())
 }
 
 fn admission_alone() -> Extensions {
@@ -59,7 +59,8 @@ fn admission_alone() -> Extensions {
     .unwrap();
     let context = owner.into_context();
     let (parts, ()) = Request::new(()).into_parts();
-    let interruption = RequestInterruptionResponder::from_policy(&policy, &parts);
+    let interruption =
+        RequestInterruptionResponder::from_policy(&policy, &parts, std::sync::Weak::new());
     let mut request = Request::new(Body::empty());
     request.extensions_mut().insert(scope());
     let correlation = admitted::recorded_under(request.extensions()).unwrap();
