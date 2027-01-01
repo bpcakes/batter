@@ -319,8 +319,10 @@ where
             }) => break in_order,
         }
     };
-    // What Hyper read past the last request it took.
-    let buffered = !connection.into_parts().read_buf.is_empty();
+    // What Hyper read past the last request it took. A peer may put a line break
+    // behind a body, which starts nothing and is not waited behind.
+    let read_past = connection.into_parts().read_buf;
+    let buffered = read_past.iter().any(|byte| !matches!(byte, b'\r' | b'\n'));
     if in_order {
         let rest = if exchange.unread() || buffered {
             Rest::Unread

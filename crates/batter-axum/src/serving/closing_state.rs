@@ -91,11 +91,7 @@ impl Exchange {
             return Turn::Over;
         }
         state.last |= !idle && self.retiring();
-        // Before Hyper is given the answer, or once it has the whole of it. Not
-        // in between: told then, it can stop reading the upload, which a peer may
-        // have to finish before it takes the answer.
-        let tells = matches!(state.phase, Phase::Answered | Phase::Encoded);
-        if !tells || !state.last || state.told {
+        if idle || !state.last || state.told {
             return Turn::Poll;
         }
         state.told = true;

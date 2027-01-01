@@ -135,6 +135,7 @@ async fn closing_answer_never_promises_keep_alive() {
     let answered = [
         (Version::HTTP_11, ""),
         (Version::HTTP_11, "close"),
+        (Version::HTTP_11, "keep-alive"),
         (Version::HTTP_10, ""),
     ];
     for (version, asks) in asked {
@@ -402,10 +403,15 @@ async fn upload_beyond_the_allowance_sent_first_does_not_stall() {
 
 // A body of unknown length ends in HTTP/1.0 with the connection, and its end
 // writes nothing. Hyper can meet that end on an immediate second poll, behind
-// its flush, and then asks for none.
+// its flush, and then asks for none in that turn. With an upload still open, the
+// connection reads on meanwhile.
 #[tokio::test(start_paused = true)]
 async fn answer_that_ends_without_a_write_is_still_finished() {
-    let route = || async {
+    let route = |body: Body| async move {
+        tokio::spawn(async move {
+            let _unread = body;
+            std::future::pending::<()>().await;
+        });
         let mut polls = 0;
         Body::from_stream(futures_util::stream::poll_fn(move |_| {
             polls += 1;
@@ -417,36 +423,37 @@ async fn answer_that_ends_without_a_write_is_still_finished() {
             }
         }))
     };
-    let mut served = Served::new(Router::new().route("/", get(route)), 4096);
-    served.closing.begin();
-    served.send("GET / HTTP/1.0\r\n\r\n").await;
-    let wire = timeout(Duration::from_secs(30), served.rest()).await;
-    assert!(wire.expect("the answer never ended").ends_with("abc"));
+    for upload in ["", "Content-Length: 9\r\n"] {
+        let mut served = Served::new(Router::new().route("/", post(route)), 4096);
+        served.closing.begin();
+        served
+            .send(&format!("POST / HTTP/1.0\r\n{upload}\r\n"))
+            .await;
+        let wire = timeout(Duration::from_secs(30), served.rest()).await;
+        let wire = wire.expect("the answer never ended");
+        assert!(wire.ends_with("abc"), "{upload:?}: {wire}");
+        assert!(served.flushes.shut_down_flushed(), "{upload:?}");
+    }
 }
 
 // The handler has returned and Hyper does not have the answer yet. Hyper would
 // take the end of file for a cut request and drop the answer.
 #[tokio::test(start_paused = true)]
 async fn half_close_before_hyper_has_the_answer_leaves_it_whole() {
-    let release = Arc::new(Notify::new());
-    let free = release.clone();
+    let half_close = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+    let closes = half_close.clone();
+    // The peer's end is there from the moment the handler returns.
     let route = move || {
-        let free = free.clone();
+        let closes = closes.clone();
         async move {
-            free.notified().await;
+            closes.get().unwrap().store(true, Ordering::Release);
             "answer"
         }
     };
     let mut served = Served::new(Router::new().route("/", get(route)), 4096);
+    half_close.set(served.ended.clone()).unwrap();
     served.closing.begin();
     served.send(NEXT).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    release.notify_one();
-    // One turn, in which the handler returns.
-    tokio::task::yield_now().await;
-    served.client.shutdown().await.unwrap();
     assert!(served.rest().await.ends_with("answer"));
 }
 

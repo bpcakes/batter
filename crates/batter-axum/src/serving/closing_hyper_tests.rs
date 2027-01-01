@@ -183,8 +183,12 @@ fn ends_short() -> Response {
     ([("content-length", "9")], Body::from_stream(parts)).into_response()
 }
 
-// Ends in trailers, behind more than Hyper buffers.
-struct Trailed(u8);
+// Ends in trailers, behind more than Hyper buffers, which has left by the time
+// they come.
+struct Trailed {
+    step: u8,
+    pause: Pin<Box<tokio::time::Sleep>>,
+}
 
 impl http_body::Body for Trailed {
     type Data = axum::body::Bytes;
@@ -192,10 +196,13 @@ impl http_body::Body for Trailed {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, io::Error>>> {
-        self.0 += 1;
-        Poll::Ready(match self.0 {
+        if self.step == 1 {
+            ready!(self.pause.as_mut().poll(cx));
+        }
+        self.step += 1;
+        Poll::Ready(match self.step {
             1 => Some(Ok(Frame::data("x".repeat(LONG).into()))),
             2 => {
                 let mut trailers = axum::http::HeaderMap::new();
@@ -212,7 +219,8 @@ const LONG: usize = 1 << 20;
 // The peer has not asked for trailers, so Hyper leaves them out and encodes the
 // last chunk behind the drop of the body.
 fn trailed() -> Response {
-    Response::new(Body::new(Trailed(0)))
+    let pause = Box::pin(tokio::time::sleep(Duration::from_secs(1)));
+    Response::new(Body::new(Trailed { step: 0, pause }))
 }
 
 const GET_CLOSE: &str = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
@@ -283,6 +291,13 @@ async fn hyper_flushes_only_behind_the_whole_answer_once_it_has_dropped_its_body
         ("empty", GET_CLOSE, empty, 0),
         ("to HEAD", head, sized, 0),
         ("trailers left out", GET_CLOSE, trailed, LONG),
+        // The connection goes back to idle on this flush.
+        (
+            "kept",
+            "GET / HTTP/1.1\r\nHost: t\r\n\r\n",
+            streamed,
+            LENGTH,
+        ),
     ] {
         for writes in [Writes::Vectored, Writes::Plain] {
             let ran = hyper_serves(request, (writes, Flushes::Pass), answer).await;
