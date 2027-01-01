@@ -122,9 +122,9 @@ pub async fn request_admission(
     request: Request,
     next: Next,
 ) -> Response {
-    let confirms = policy.confirms.clone();
+    let acknowledges = policy.acknowledges.clone();
     run_root(policy, request, |request, scope, owner| async move {
-        let Some(confirms) = confirms else {
+        let Some(acknowledges) = acknowledges else {
             let response = next.run(request).await;
             return Ok(AdmissionResponse::from_middleware(response, owner));
         };
@@ -132,8 +132,8 @@ pub async fn request_admission(
         let route = request.extensions().get::<MatchedPath>().cloned();
         let response = within_budget(&scope, next.run(request)).await?;
         Ok(AdmissionResponse::from_middleware(response, owner.clone())
-            .confirmed_by(owner, |response| {
-                confirms(&method, route.as_ref(), response)
+            .acknowledged_by(owner, |response| {
+                acknowledges(&method, route.as_ref(), response)
             }))
     })
     .await

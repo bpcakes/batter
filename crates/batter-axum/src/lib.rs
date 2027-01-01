@@ -97,10 +97,10 @@ pub struct RequestPolicy {
     admission: OperationAdmission,
     budget: Duration,
     failure_renderer: Option<Arc<FailureRenderer>>,
-    confirms: Option<Arc<ConfirmsResponse>>,
+    acknowledges: Option<Arc<AcknowledgesResponse>>,
 }
 
-type ConfirmsResponse = dyn Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync;
+type AcknowledgesResponse = dyn Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync;
 
 /// Opaque capability from [`low_level::request_admission`] to render cancellation or deadline
 /// expiry under the request's policy and entry metadata (excluding private records listed by
@@ -291,18 +291,21 @@ impl RequestPolicy {
             admission,
             budget: budget.0,
             failure_renderer: None,
-            confirms: None,
+            acknowledges: None,
         }
     }
 
-    /// Preserve a ready response of ordinary admission when `confirms(method, matched_route,
-    /// response)` says it confirms a write. The rule also sees responses no handler made, such as a
-    /// layer's refusal, so require a status that means the write happened.
-    pub fn with_confirmed_responses<F>(mut self, confirms: F) -> Self
+    /// Preserve a ready response of ordinary admission that `acknowledges(method, route, response)`
+    /// accepts as a confirmed write. It also sees refusals, so check the status. Decline routes using
+    /// `into_streaming_response`: their late body never starts, which leaves an empty reply.
+    ///
+    /// # Panics
+    /// A panic in the rule is caught, not propagated: that response counts as unacknowledged.
+    pub fn with_acknowledged_responses<F>(mut self, acknowledges: F) -> Self
     where
         F: Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync + 'static,
     {
-        self.confirms = Some(Arc::new(confirms));
+        self.acknowledges = Some(Arc::new(acknowledges));
         self
     }
 

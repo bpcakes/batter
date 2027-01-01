@@ -2,7 +2,7 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
-**Added** `batter_axum::RequestPolicy::with_confirmed_responses(rule)` preserves the ready responses of ordinary admission that a policy's rule confirms as durable writes, through a final-poll deadline or cancellation. The rule sees the method, matched route and response. Policies without one behave as before.
+**Added** `batter_axum::RequestPolicy::with_acknowledged_responses(rule)` preserves the ready responses of ordinary admission that a policy's rule acknowledges as durable writes, through a final-poll deadline or cancellation. The rule sees the method, matched route and response. Policies without one behave as before.
 
 **Added** `batter_axum::RouteGroup::with_response_route` and `batter_axum::low_level::admit_response` accept handlers returning `AdmissionResponse`. Return `responder.acknowledge_response(response)` for a confirmed write that should survive a final-poll deadline or cancellation. Use `response.into()` for ordinary results and `responder.render_admission_response(reason)` for typed interruptions. Typed admission ignores copied or moved interruption metadata. Ordinary Axum handlers continue to use `responder.render(reason)`. To share the final observer and forward a decision across policies, use `low_level::admit_nested_response` with the enclosing responder.
 

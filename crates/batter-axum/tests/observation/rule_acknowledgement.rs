@@ -45,8 +45,8 @@ fn successful_writes_outside_reads(
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_rule_preserves_only_the_ready_responses_it_confirms() {
-    for (method, path, route, answer, confirmed) in [
+async fn the_rule_preserves_only_the_ready_responses_it_acknowledges() {
+    for (method, path, route, answer, acknowledged) in [
         ("POST", "/work/7", "/work/{id}", StatusCode::CREATED, true),
         (
             "DELETE",
@@ -64,7 +64,7 @@ async fn the_rule_preserves_only_the_ready_responses_it_confirms() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let policy = policy(BUDGET).with_confirmed_responses(move |method, route, response| {
+        let policy = policy(BUDGET).with_acknowledged_responses(move |method, route, response| {
             seen.lock().unwrap().push((
                 method.clone(),
                 route.map(|route| route.as_str().to_owned()),
@@ -89,14 +89,14 @@ async fn the_rule_preserves_only_the_ready_responses_it_confirms() {
             .request(request(method, path))
             .with_subscriber(capture.dispatch.clone())
             .await;
-        let (status, outcome) = if confirmed {
+        let (status, outcome) = if acknowledged {
             (answer, "succeeded")
         } else {
             (StatusCode::SERVICE_UNAVAILABLE, "deadline_exceeded")
         };
         assert_eq!(response.status(), status, "{method} {path} {answer}");
         assert_eq!(rx.try_recv().unwrap(), status, "{method} {path} {answer}");
-        if confirmed {
+        if acknowledged {
             let body = to_bytes(response.into_body(), 128).await.unwrap();
             assert_eq!(body, "receipt", "{method} {path}");
         }
@@ -122,7 +122,7 @@ async fn the_rule_preserves_only_the_ready_responses_it_confirms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_confirmed_response_survives_forced_cancellation_in_its_final_poll() {
+async fn an_acknowledged_response_survives_forced_cancellation_in_its_final_poll() {
     for (rule, expected) in [
         (Some(true), StatusCode::CREATED),
         (Some(false), StatusCode::SERVICE_UNAVAILABLE),
@@ -149,8 +149,8 @@ async fn a_confirmed_response_survives_forced_cancellation_in_its_final_poll() {
             handle.operation_admission(),
             ResponseConstructionBudget::new(Duration::from_secs(60)).unwrap(),
         );
-        if let Some(confirmed) = rule {
-            policy = policy.with_confirmed_responses(move |_, _, _| confirmed);
+        if let Some(acknowledged) = rule {
+            policy = policy.with_acknowledged_responses(move |_, _, _| acknowledged);
         }
         let shutdown = handle.clone();
         let router = axum::Router::new()
@@ -182,7 +182,7 @@ async fn a_rendered_interruption_keeps_precedence_over_the_rule() {
         let asked = Arc::new(AtomicUsize::new(0));
         let calls = asked.clone();
         let capture = Capture::new();
-        let policy = policy(BUDGET).with_confirmed_responses(move |_, _, _| {
+        let policy = policy(BUDGET).with_acknowledged_responses(move |_, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             true
         });
@@ -236,7 +236,7 @@ async fn under_a_rule_a_pending_handler_is_not_resumed_past_its_budget() {
             }),
         )
         .layer(middleware::from_fn_with_state(
-            policy(BUDGET).with_confirmed_responses(successful_writes),
+            policy(BUDGET).with_acknowledged_responses(successful_writes),
             request_admission,
         ));
     let mut run = pin!(router.oneshot(request("POST", "/work")));
@@ -252,7 +252,7 @@ async fn under_a_rule_a_pending_handler_is_not_resumed_past_its_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn the_rule_belongs_to_its_policy_and_not_to_typed_handlers() {
-    let confirming = policy(BUDGET).with_confirmed_responses(|_, _, _| true);
+    let acknowledging = policy(BUDGET).with_acknowledged_responses(|_, _, _| true);
     let write = || async {
         elapse_in_poll(BUDGET);
         StatusCode::CREATED.into_response()
@@ -264,19 +264,19 @@ async fn the_rule_belongs_to_its_policy_and_not_to_typed_handlers() {
     );
     let named = RouteGroup::new(
         "named",
-        policy(BUDGET).with_confirmed_responses(|_, _, _| true),
+        policy(BUDGET).with_acknowledged_responses(|_, _, _| true),
         GuardedRouter::new().route("/named", post(write)),
     );
     let declining = RouteGroup::new(
         "declining",
-        policy(BUDGET).with_confirmed_responses(|_, _, _| false),
+        policy(BUDGET).with_acknowledged_responses(|_, _, _| false),
         GuardedRouter::new().route("/declining", post(write)),
     );
-    let typed = RouteGroup::new("typed", confirming.clone(), GuardedRouter::new())
+    let typed = RouteGroup::new("typed", acknowledging.clone(), GuardedRouter::new())
         .with_response_route("/typed", MethodFilter::POST, move |_| async move {
             write().await.into()
         });
-    let client = HttpBoundary::new(confirming)
+    let client = HttpBoundary::new(acknowledging)
         .with_group(other)
         .unwrap()
         .with_group(named)
@@ -300,4 +300,101 @@ async fn the_rule_belongs_to_its_policy_and_not_to_typed_handlers() {
         assert_eq!(response.status(), expected, "{path}");
         to_bytes(response.into_body(), 1024).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_rule_leaves_the_response_unacknowledged() {
+    for late in [false, true] {
+        let capture = Capture::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let policy = policy(BUDGET)
+            .with_acknowledged_responses(|_, _, _| panic!("the application's rule is wrong"));
+        let handler = move |admitted: AdmittedRequest| async move {
+            let observer = admitted
+                .interruption_responder()
+                .observe_admission_response(move |selected| tx.send(selected.status()).unwrap());
+            assert!(observer.is_ok());
+            if late {
+                elapse_in_poll(BUDGET);
+            }
+            (StatusCode::CREATED, "receipt")
+        };
+        let client = HttpBoundary::new(policy)
+            .assemble(GuardedRouter::new().route("/work", post(handler)))
+            .await
+            .unwrap()
+            .in_process();
+        let response = client
+            .request(request("POST", "/work"))
+            .with_subscriber(capture.dispatch.clone())
+            .await;
+        let (status, outcome) = if late {
+            (StatusCode::SERVICE_UNAVAILABLE, "deadline_exceeded")
+        } else {
+            (StatusCode::CREATED, "succeeded")
+        };
+        assert_eq!(response.status(), status, "late: {late}");
+        assert_eq!(rx.try_recv().unwrap(), status, "late: {late}");
+        if !late {
+            let body = to_bytes(response.into_body(), 128).await.unwrap();
+            assert_eq!(body, "receipt");
+        }
+        let text = capture.text();
+        assert!(text.contains(&format!("outcome=\"{outcome}\"")), "{text}");
+    }
+}
+
+// Typed admission and a policy with a rule check the budget before each poll. A
+// policy without one must keep resuming the handler and judge only its answer.
+#[tokio::test(start_paused = true)]
+async fn a_policy_without_a_rule_still_resumes_a_self_woken_handler() {
+    let resumed = Arc::new(AtomicBool::new(false));
+    let flag = resumed.clone();
+    let router = axum::Router::new()
+        .route(
+            "/work",
+            post(move || async move {
+                elapse_in_poll(BUDGET);
+                tokio::task::yield_now().await;
+                flag.store(true, Ordering::SeqCst);
+                StatusCode::CREATED
+            }),
+        )
+        .layer(middleware::from_fn_with_state(
+            policy(BUDGET),
+            request_admission,
+        ));
+    let mut run = pin!(router.oneshot(request("POST", "/work")));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    let Poll::Ready(response) = run.as_mut().poll(&mut cx) else {
+        panic!("expected a decision on the second poll");
+    };
+    assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resumed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rule_also_sees_responses_without_a_matched_route() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let policy = policy(BUDGET).with_acknowledged_responses(move |method, route, response| {
+        let route = route.map(|route| route.as_str().to_owned());
+        seen.lock()
+            .unwrap()
+            .push((method.clone(), route, response.status()));
+        true
+    });
+    let router = axum::Router::new()
+        .fallback(|| async {
+            elapse_in_poll(BUDGET);
+            StatusCode::CREATED
+        })
+        .layer(middleware::from_fn_with_state(policy, request_admission));
+    let response = router.oneshot(request("POST", "/unmatched")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(Method::POST, None, StatusCode::CREATED)]
+    );
 }
