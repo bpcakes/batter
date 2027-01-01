@@ -41,7 +41,10 @@ async fn releasing_the_last_observer_dispatcher_preserves_the_selected_response(
         let responder = admitted.interruption_responder();
         let subscriber = tracing_subscriber::registry().with(PanickingLayer(flag));
         tracing::subscriber::with_default(subscriber, || {
-            responder.observe_admission_response(|_| {});
+            assert!(
+                responder.observe_admission_response(|_| {}).is_ok(),
+                "registration failed"
+            );
         });
         StatusCode::CREATED
     });

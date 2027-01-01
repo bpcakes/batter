@@ -244,11 +244,14 @@ async fn observer_sees_the_selected_response_once_even_when_admission_replaces_i
     for late in [false, true] {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handler = get(move |admitted: AdmittedRequest| async move {
-            admitted
-                .interruption_responder()
-                .observe_admission_response(move |answer| {
-                    tx.send(answer.status()).unwrap();
-                });
+            assert!(
+                admitted
+                    .interruption_responder()
+                    .observe_admission_response(move |answer| {
+                        tx.send(answer.status()).unwrap();
+                    })
+                    .is_ok()
+            );
             if late {
                 elapse_in_poll(BUDGET);
             }
@@ -283,9 +286,13 @@ async fn an_outer_observer_survives_nested_admission_and_extension_merges() {
             "/work",
             get(
                 move |Extension(inner): Extension<RequestInterruptionResponder>| async move {
-                    inner.observe_admission_response(move |answer| {
-                        inner_tx.send(answer.status()).unwrap()
-                    });
+                    assert!(
+                        inner
+                            .observe_admission_response(move |answer| {
+                                inner_tx.send(answer.status()).unwrap()
+                            })
+                            .is_ok()
+                    );
                     elapse_in_poll(BUDGET);
                     StatusCode::CREATED
                 },
@@ -300,9 +307,13 @@ async fn an_outer_observer_survives_nested_admission_and_extension_merges() {
                       next: Next| {
                     let tx = tx.clone();
                     async move {
-                        outer.observe_admission_response(move |answer| {
-                            tx.send(answer.status()).unwrap()
-                        });
+                        assert!(
+                            outer
+                                .observe_admission_response(move |answer| {
+                                    tx.send(answer.status()).unwrap()
+                                })
+                                .is_ok()
+                        );
                         if fresh {
                             req = request("GET", "/work");
                         }
@@ -338,11 +349,19 @@ async fn panicking_observer_replacement_and_notification_preserve_the_response()
     let handler = get(move |admitted: AdmittedRequest| async move {
         let responder = admitted.interruption_responder();
         let capture = PanicOnDrop;
-        responder.observe_admission_response(move |_| drop(capture));
-        responder.observe_admission_response(move |answer| {
-            tx.send(answer.status()).unwrap();
-            panic!("observer callback");
-        });
+        assert!(
+            responder
+                .observe_admission_response(move |_| drop(capture))
+                .is_ok()
+        );
+        assert!(
+            responder
+                .observe_admission_response(move |answer| {
+                    tx.send(answer.status()).unwrap();
+                    panic!("observer callback");
+                })
+                .is_ok()
+        );
         StatusCode::CREATED
     });
     let client = HttpBoundary::new(policy(BUDGET))
@@ -383,14 +402,18 @@ async fn observers_run_and_release_parented_spans_under_the_registration_dispatc
                 let guard = CaptureGuard {
                     _child: tracing::info_span!(parent: &parent, "observer_child"),
                 };
-                responder.observe_admission_response(move |_| {
-                    tracing::info!("observer notified");
-                    drop(guard);
-                });
+                assert!(
+                    responder
+                        .observe_admission_response(move |_| {
+                            tracing::info!("observer notified");
+                            drop(guard);
+                        })
+                        .is_ok()
+                );
             });
             match finish {
                 Finish::Notify => {}
-                Finish::Replace => responder.observe_admission_response(|_| {}),
+                Finish::Replace => assert!(responder.observe_admission_response(|_| {}).is_ok()),
                 Finish::Abandon => std::future::pending().await,
             }
             StatusCode::CREATED
@@ -429,3 +452,6 @@ async fn observers_run_and_release_parented_spans_under_the_registration_dispatc
         assert!(!admission.text().contains("observer released"));
     }
 }
+
+#[path = "registration.rs"]
+mod registration;

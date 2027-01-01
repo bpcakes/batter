@@ -174,20 +174,39 @@ impl RequestInterruptionResponder {
         response
     }
 
-    /// Register a synchronous observer under the current tracing dispatcher, replacing any previous one.
+    /// Replace the synchronous observer under the current tracing dispatcher.
     /// This responder's admission reports its selection, including any replacement interruption.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
-    pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
+    ///
+    /// # Errors
+    /// Returns the callback unchanged if admission has closed or the dispatcher is borrowed.
+    /// Retry or drop the callback outside the dispatcher borrow.
+    pub fn observe_admission_response<F>(&self, observe: F) -> Result<(), F>
+    where
+        F: FnOnce(&Response) + Send + 'static,
+    {
+        // A nested get_default can silently substitute Dispatch::none and prevent the
+        // previous observer's captured spans from closing under their own subscriber.
+        let Some(dispatch) = tracing_core::dispatcher::get_current(Clone::clone) else {
+            return Err(observe);
+        };
         let Some(completion) = self.completion.upgrade() else {
-            return unwind::discard_after_panic(observe);
+            return Err(observe);
         };
-        let observer = Observer {
-            dispatch: tracing::dispatcher::get_default(Clone::clone),
-            callback: Some(Box::new(observe)),
+        let previous = {
+            let mut slot = lock(&completion.observer);
+            if matches!(*slot, ObserverSlot::Closed) {
+                return Err(observe);
+            }
+            let observer = Observer {
+                dispatch,
+                callback: Some(Box::new(observe)),
+            };
+            std::mem::replace(&mut *slot, ObserverSlot::Registered(observer))
         };
-        let previous = lock(&completion.observer).replace(observer);
         // Captures can re-enter registration or panic on drop. Release the lock first.
         unwind::discard_after_panic(previous);
+        Ok(())
     }
 
     fn render_response(&self, reason: Interruption) -> Response {
@@ -393,14 +412,22 @@ impl Drop for Observer {
 }
 
 #[derive(Default)]
+enum ObserverSlot {
+    #[default]
+    Vacant,
+    Registered(Observer),
+    Closed,
+}
+
+#[derive(Default)]
 struct Completion {
-    observer: Mutex<Option<Observer>>,
+    observer: Mutex<ObserverSlot>,
 }
 
 impl Completion {
     fn notify(&self, response: &Response) {
-        let observer = lock(&self.observer).take();
-        if let Some(mut observer) = observer {
+        let observer = std::mem::replace(&mut *lock(&self.observer), ObserverSlot::Closed);
+        if let ObserverSlot::Registered(mut observer) = observer {
             observer.finish(Some(response));
         }
     }
