@@ -42,7 +42,10 @@ use axum::{
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
 use rendering::{PolicyResponse, RendererParts};
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tokio::time::Instant;
 use tracing::Level;
 
@@ -107,7 +110,10 @@ pub struct RequestPolicy {
 /// }
 /// ```
 #[derive(Clone)]
-pub struct RequestInterruptionResponder(FailureRendering);
+pub struct RequestInterruptionResponder {
+    rendering: FailureRendering,
+    completion: Weak<Completion>,
+}
 
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
@@ -146,8 +152,15 @@ impl FailureRendering {
 }
 
 impl RequestInterruptionResponder {
-    fn from_policy(policy: &RequestPolicy, original_parts: &Parts) -> Self {
-        Self(FailureRendering::from_policy(policy, original_parts))
+    fn from_policy(
+        policy: &RequestPolicy,
+        original_parts: &Parts,
+        completion: Weak<Completion>,
+    ) -> Self {
+        Self {
+            rendering: FailureRendering::from_policy(policy, original_parts),
+            completion,
+        }
     }
 
     /// Render cancellation or deadline expiry with the admission policy's envelope and entry
@@ -161,12 +174,47 @@ impl RequestInterruptionResponder {
         response
     }
 
+    /// Replace the synchronous observer under the current tracing dispatcher.
+    /// This responder's admission reports its selection, including any replacement interruption.
+    /// Dropping the request without a response skips notification. Delivery is not confirmed.
+    ///
+    /// # Errors
+    /// Returns the callback unchanged if admission has closed or the dispatcher is borrowed.
+    /// Register, retry or drop outside `get_default`. If another thread exits the last tracing
+    /// scope during a borrow, registration can trigger the panic hook and needs unwinding to recover.
+    pub fn observe_admission_response<F>(&self, observe: F) -> Result<(), F>
+    where
+        F: FnOnce(&Response) + Send + 'static,
+    {
+        let Some(completion) = self.completion.upgrade() else {
+            return Err(observe);
+        };
+        // Keep the scope through replacement, including teardown outside the lock.
+        let Some((dispatch, _scope)) = unwind::registration_dispatch() else {
+            return Err(observe);
+        };
+        let previous = {
+            let mut slot = lock(&completion.observer);
+            if matches!(*slot, ObserverSlot::Closed) {
+                return Err(observe);
+            }
+            let observer = Observer {
+                dispatch,
+                callback: Some(Box::new(observe)),
+            };
+            std::mem::replace(&mut *slot, ObserverSlot::Registered(observer))
+        };
+        // Captures can re-enter registration or panic on drop. Release the lock first.
+        unwind::discard_after_panic(previous);
+        Ok(())
+    }
+
     fn render_response(&self, reason: Interruption) -> Response {
         let failure = match reason {
             Interruption::Cancelled => HttpFailure::Cancelled,
             Interruption::DeadlineExceeded => HttpFailure::DeadlineExceeded,
         };
-        self.0.render(failure)
+        self.rendering.render(failure)
     }
 }
 
@@ -330,5 +378,80 @@ impl IntoResponse for HttpFailure {
             Json(body),
         )
             .into_response()
+    }
+}
+
+type Callback = Box<dyn FnOnce(&Response) + Send>;
+
+struct Observer {
+    dispatch: tracing::Dispatch,
+    callback: Option<Callback>,
+}
+
+impl Observer {
+    fn finish(&mut self, response: Option<&Response>) {
+        let Some(callback) = self.callback.take() else {
+            return;
+        };
+        // A captured span's registry closes its parent through the current dispatcher.
+        let _guard = unwind::teardown_dispatch(&self.dispatch);
+        unwind::isolate(move || match response {
+            Some(response) => callback(response),
+            None => drop(callback),
+        });
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.finish(None);
+        // Restore the previous default before releasing the last subscriber reference.
+        let dispatch = std::mem::replace(&mut self.dispatch, tracing::Dispatch::none());
+        unwind::discard_after_panic(dispatch);
+    }
+}
+
+#[derive(Default)]
+enum ObserverSlot {
+    #[default]
+    Vacant,
+    Registered(Observer),
+    Closed,
+}
+
+#[derive(Default)]
+struct Completion {
+    observer: Mutex<ObserverSlot>,
+}
+
+// A responder can hold an upgraded Arc across observer teardown. Only the
+// admission future owns the right to close registration.
+struct CompletionGuard(Option<Arc<Completion>>);
+
+impl CompletionGuard {
+    fn start() -> (Self, Weak<Completion>) {
+        let completion = Arc::default();
+        let registration = Arc::downgrade(&completion);
+        (Self(Some(completion)), registration)
+    }
+
+    fn notify(mut self, response: &Response) {
+        self.finish(Some(response));
+    }
+
+    fn finish(&mut self, response: Option<&Response>) {
+        let Some(completion) = self.0.take() else {
+            return;
+        };
+        let observer = std::mem::replace(&mut *lock(&completion.observer), ObserverSlot::Closed);
+        if let ObserverSlot::Registered(mut observer) = observer {
+            observer.finish(response);
+        }
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        self.finish(None);
     }
 }

@@ -58,7 +58,7 @@
 //! use batter_axum::ForcedCloseIo;
 //! ```
 
-use crate::{HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
+use crate::{CompletionGuard, HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -132,11 +132,12 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    let responder = RequestInterruptionResponder::from_policy(&policy, &parts);
+    let (completion, registration) = CompletionGuard::start();
+    let responder = RequestInterruptionResponder::from_policy(&policy, &parts, registration);
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
-    batter_core::operation::low_level::run_resolved_value(
+    let response = batter_core::operation::low_level::run_resolved_value(
         &context,
         "http.response_construction",
         |scope| async move {
@@ -146,7 +147,9 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         },
         |result| resolve_response(result, &responder, &context),
     )
-    .await
+    .await;
+    completion.notify(&response);
+    response
 }
 
 fn resolve_response(
