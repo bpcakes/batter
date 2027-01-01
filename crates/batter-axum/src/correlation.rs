@@ -168,10 +168,10 @@ async fn operational_http_inner(
             .extensions_mut()
             .remove::<crate::serving::closing::NoUpgrade>();
         let run = |request| async move {
-            let response = next.run(request).await;
             match policy {
-                Some(policy) => policy.enforce(response),
-                None => response,
+                Some(policy) if policy.offered() => crate::serving::closing::NoUpgrade::refusal(),
+                Some(policy) => policy.enforce(next.run(request).await),
+                None => next.run(request).await,
             }
         };
         let mut response = if observation.is_some() {

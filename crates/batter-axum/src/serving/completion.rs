@@ -52,10 +52,11 @@ impl Connections {
         served
     }
 
-    pub(super) fn track_body(&self, inner: Body) -> Body {
+    // `token` stays taken until the body is destroyed.
+    pub(super) fn holding(token: TaskTrackerToken, inner: Body) -> Body {
         Body::new(ConnectionBody {
             inner,
-            _token: Some(self.token()),
+            _token: Some(token),
         })
     }
 
@@ -86,7 +87,7 @@ impl TransportCompletion {
 // Mirrors Hyper's HTTP/1 `wants_upgrade`: HTTP/1.1 `Upgrade` or `CONNECT`, and
 // HTTP/1.0 `CONNECT` without `Upgrade`. HTTP/2 `CONNECT` wraps a stream bridge
 // rather than detaching the underlying transport.
-fn may_hand_off_http1_transport(request: &Request) -> bool {
+pub(super) fn may_hand_off_http1_transport<B>(request: &axum::http::Request<B>) -> bool {
     match request.version() {
         Version::HTTP_11 => {
             request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE)
