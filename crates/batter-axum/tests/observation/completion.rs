@@ -307,6 +307,61 @@ fn receipt(responder: &RequestInterruptionResponder) -> Response {
 }
 
 #[tokio::test(start_paused = true)]
+async fn merging_receipt_extensions_preserves_rendered_cancellation_at_the_deadline() {
+    for cloned in [false, true] {
+        let capture = Capture::new();
+        let renders = Arc::new(AtomicUsize::new(0));
+        let calls = renders.clone();
+        let policy = policy(BUDGET).with_failure_renderer(move |failure, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let status = match failure {
+                HttpFailure::Cancelled => StatusCode::TOO_MANY_REQUESTS,
+                _ => failure.status(),
+            };
+            (status, failure.code()).into_response()
+        });
+        let handler = get(move |admitted: AdmittedRequest| async move {
+            let responder = admitted.interruption_responder();
+            let receipt = receipt(responder);
+            let metadata = if cloned {
+                receipt.extensions().clone()
+            } else {
+                receipt.into_parts().0.extensions
+            };
+            elapse_in_poll(BUDGET);
+            (metadata, responder.render(Interruption::Cancelled)).into_response()
+        });
+        let client = HttpBoundary::new(policy)
+            .assemble(GuardedRouter::new().route("/work", handler))
+            .await
+            .unwrap()
+            .in_process();
+        let response = client
+            .request(request("GET", "/work"))
+            .with_subscriber(capture.dispatch.clone())
+            .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "cloned={cloned}"
+        );
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            to_bytes(response.into_body(), 128).await.unwrap(),
+            "operation_cancelled"
+        );
+        let text = capture.text();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("operation boundary finished")
+                    && line.contains("outcome=\"cancelled\"")),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_forwarded_request_shares_completion_across_admission_layers() {
     #[derive(Clone, Copy, Debug)]
     enum Change {

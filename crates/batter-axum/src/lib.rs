@@ -128,10 +128,18 @@ impl Clone for ForwardedCompletion {
     }
 }
 
+// Axum merges extensions by type. Even a detached acknowledgement would
+// overwrite a rendered interruption if they shared a key.
+#[derive(Clone, Copy)]
+struct RenderedInterruption(Interruption);
+
 #[derive(Clone)]
-enum ResponseEvidence {
-    RenderedInterruption(Interruption),
-    Acknowledged(ForwardedCompletion),
+struct Acknowledged(ForwardedCompletion);
+
+fn clear_response_evidence(response: &mut Response) {
+    let extensions = response.extensions_mut();
+    extensions.remove::<RenderedInterruption>();
+    extensions.remove::<Acknowledged>();
 }
 
 #[derive(Clone)]
@@ -186,22 +194,15 @@ impl RequestInterruptionResponder {
         let mut response = self.render_response(reason);
         response
             .extensions_mut()
-            .insert(ResponseEvidence::RenderedInterruption(reason));
+            .insert(RenderedInterruption(reason));
         response
     }
 
     /// Preserve a ready response confirming a durable effect across final-poll interruption.
     /// Cloning the response extensions clears the acknowledgement. [`Self::render`] takes precedence.
     pub fn acknowledge_response(&self, response: &mut Response) {
-        let extensions = response.extensions_mut();
-        if matches!(
-            extensions.get(),
-            Some(ResponseEvidence::RenderedInterruption(_))
-        ) {
-            return;
-        }
         let link = ForwardedCompletion::Original(self.completion.clone());
-        extensions.insert(ResponseEvidence::Acknowledged(link));
+        response.extensions_mut().insert(Acknowledged(link));
     }
 
     /// Register one synchronous observer before returning, replacing any previous one.

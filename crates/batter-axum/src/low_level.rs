@@ -59,8 +59,8 @@
 //! ```
 
 use crate::{
-    ForwardedCompletion, HttpFailure, RequestInterruptionResponder, RequestPolicy,
-    ResponseEvidence, admitted,
+    Acknowledged, ForwardedCompletion, HttpFailure, RenderedInterruption,
+    RequestInterruptionResponder, RequestPolicy, admitted, clear_response_evidence,
 };
 use axum::{
     extract::{Request, State},
@@ -160,7 +160,7 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
     )
     .await;
     if outermost {
-        response.extensions_mut().remove::<ResponseEvidence>();
+        clear_response_evidence(&mut response);
         completion.notify(&response);
     }
     response
@@ -174,21 +174,18 @@ fn resolve_response(
     use batter_core::operation::low_level::ResolvedOutcome;
     let reason = match result {
         Ok(mut response) => {
-            match response.extensions().get::<ResponseEvidence>() {
-                Some(ResponseEvidence::RenderedInterruption(reason)) => {
-                    let reason = *reason;
-                    response.extensions_mut().remove::<ResponseEvidence>();
-                    return ResolvedOutcome::Interrupted {
-                        reason,
-                        value: response,
-                    };
-                }
-                Some(ResponseEvidence::Acknowledged(ForwardedCompletion::Original(mark)))
-                    if mark.ptr_eq(&responder.completion) =>
-                {
-                    return ResolvedOutcome::Succeeded(response);
-                }
-                _ => {}
+            if let Some(&RenderedInterruption(reason)) = response.extensions().get() {
+                clear_response_evidence(&mut response);
+                return ResolvedOutcome::Interrupted {
+                    reason,
+                    value: response,
+                };
+            }
+            if let Some(Acknowledged(ForwardedCompletion::Original(mark))) =
+                response.extensions().get()
+                && mark.ptr_eq(&responder.completion)
+            {
+                return ResolvedOutcome::Succeeded(response);
             }
             match context.check() {
                 Ok(()) => return ResolvedOutcome::Succeeded(response),

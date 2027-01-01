@@ -1,4 +1,4 @@
-use crate::{ResponseEvidence, unwind};
+use crate::{clear_response_evidence, unwind};
 use axum::{
     http::request::Parts,
     response::{IntoResponse, Response},
@@ -60,7 +60,7 @@ pub(crate) struct PolicyResponse(Response);
 
 impl PolicyResponse {
     pub(crate) fn new(mut response: Response) -> Self {
-        response.extensions_mut().remove::<ResponseEvidence>();
+        clear_response_evidence(&mut response);
         Self(response)
     }
 }
