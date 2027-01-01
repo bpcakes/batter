@@ -145,3 +145,29 @@ async fn reset_by_the_peer_of_a_retiring_connection_ends_it() {
     })
     .await;
 }
+
+// Behind a request a peer may put a line break, here split over two packets. The
+// server reads on behind the first half: closing on it would let the second
+// reset an answer the peer has yet to take.
+#[tokio::test]
+async fn line_break_split_over_two_packets_does_not_cut_the_answer() {
+    within(async {
+        let app = Router::new().route("/", get(|| async { "x".repeat(ANSWER) }));
+        let closing = HttpClosing::default();
+        closing.begin();
+        let (mut client, done, _) = over_tcp(app, &closing).await;
+        let first_half = format!("{NEXT}\r");
+        client.write_all(first_half.as_bytes()).await.unwrap();
+        done.notified().await;
+        // Turns in which a server with nothing to wait for lets the socket go.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        client.write_all(b"\n").await.unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        let head = wire.windows(4).position(|end| end == b"\r\n\r\n").unwrap();
+        assert_eq!(wire.len() - head - 4, ANSWER);
+    })
+    .await;
+}

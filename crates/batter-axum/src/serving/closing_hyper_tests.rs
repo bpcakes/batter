@@ -316,6 +316,62 @@ async fn hyper_flushes_only_behind_the_whole_answer_once_it_has_dropped_its_body
     }
 }
 
+// A retirement can find Hyper in the middle of an answer. Told then, it goes on
+// reading the upload, which the peer may have to finish before it takes the rest.
+#[tokio::test(start_paused = true)]
+async fn hyper_told_while_it_takes_an_answer_still_reads_the_upload() {
+    for (version, asks) in [("1.1", ""), ("1.1", "Connection: close\r\n"), ("1.0", "")] {
+        let (mut client, server) = duplex(4096);
+        let (taken, upload) = tokio::sync::oneshot::channel();
+        let taken = Arc::new(Mutex::new(Some(taken)));
+        let service = service_fn(move |request: Request<Incoming>| {
+            let taken = crate::lock(&taken).take().unwrap();
+            tokio::spawn(async move {
+                let body = Body::new(request.into_body());
+                let read = axum::body::to_bytes(body, 100).await;
+                taken.send(read.map(|read| read.len()).ok()).unwrap();
+            });
+            let first = stream::once(async { Ok::<_, io::Error>("first") });
+            let never = first.chain(stream::pending());
+            async move { Ok::<_, Infallible>(Response::new(Body::from_stream(never))) }
+        });
+        let mut connection = http1::Builder::new().serve_connection(TokioIo::new(server), service);
+        let tell = Arc::new(Notify::new());
+        let told = tell.clone();
+        let served = tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut connection => return,
+                () = told.notified() => {}
+            }
+            Pin::new(&mut connection).graceful_shutdown();
+            let _ = connection.await;
+        });
+        client
+            .write_all(
+                format!("POST / HTTP/{version}\r\nHost: t\r\n{asks}Content-Length: 9\r\n\r\na")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut wire = Vec::new();
+        while !wire.windows(5).any(|part| part == b"first") {
+            wire.push(client.read_u8().await.unwrap());
+        }
+        tell.notify_one();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        client.write_all(b"bbbbbbbb").await.unwrap();
+        let read = timeout(Duration::from_secs(5), upload).await;
+        assert_eq!(
+            read.expect("the upload was left").unwrap(),
+            Some(9),
+            "{version} {asks:?}"
+        );
+        served.abort();
+    }
+}
+
 // A body that fails, or whose stream ends before the length it declared, is not
 // taken for a sent one: Hyper asks for no flush behind the body it drops.
 #[tokio::test(start_paused = true)]

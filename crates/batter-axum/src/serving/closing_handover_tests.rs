@@ -214,6 +214,39 @@ fn nothing_is_admitted_behind_the_exchange_that_ends_a_connection() {
     );
 }
 
+// Hyper is told at whatever point a retirement finds the exchange in flight, and
+// told once.
+// Takes a newly admitted exchange on to one of its stages.
+type Reach = fn(&Exchange);
+
+#[test]
+fn hyper_is_told_of_a_retirement_wherever_it_finds_the_exchange() {
+    let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
+    let stages: [(&str, Reach); 4] = [
+        ("handling", |_| {}),
+        ("answered", Exchange::answered),
+        ("answering", Exchange::answering),
+        ("encoded", |exchange| {
+            exchange.answering();
+            exchange.encoded();
+        }),
+    ];
+    for (stage, reach) in stages {
+        let closing = HttpClosing::default();
+        let exchange = Exchange::new(
+            closing.clone(),
+            CancellationToken::new(),
+            lifecycle.signal(),
+        );
+        assert!(exchange.admit(Arc::default()));
+        reach(&exchange);
+        assert!(exchange.turn() == Turn::Poll, "{stage}: told unretired");
+        closing.begin();
+        assert!(exchange.turn() == Turn::Tell, "{stage}: not told");
+        assert!(exchange.turn() == Turn::Poll, "{stage}: told twice");
+    }
+}
+
 // A shutdown would pass off what was sent as all of it, to a peer that knows an
 // answer's end only by the connection's.
 #[tokio::test(start_paused = true)]
@@ -353,11 +386,12 @@ async fn queued_answer_framed_by_its_length_is_not_added_to() {
     }
 }
 
-// A request that closes its connection leaves Hyper nothing to read behind the
-// answer. Told of the retirement while it takes that answer, it would stop
-// reading the upload, which this peer sends before it reads on.
+// The answer is framed by its length, so Hyper has it whole when the retirement
+// comes. Were Hyper still taking it then, being told would stop it reading the
+// upload of a request that closes its connection, and this peer sends all of
+// that before it reads on.
 #[tokio::test(start_paused = true)]
-async fn retirement_while_the_answer_is_taken_keeps_the_upload_read() {
+async fn upload_sent_first_behind_a_large_framed_answer_is_read_for_any_request() {
     for (version, asks) in [("1.1", ""), ("1.1", "Connection: close\r\n"), ("1.0", "")] {
         let mut served = Served::new(reading_behind(declared), 512);
         served

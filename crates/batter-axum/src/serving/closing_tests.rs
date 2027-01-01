@@ -365,22 +365,6 @@ async fn connection_idle_behind_a_streamed_answer_still_gives_one_more() {
     assert!(served.rest().await.ends_with("next"));
 }
 
-// A peer may put a line break behind a body. It starts no request, so nothing is
-// waited for behind it.
-#[tokio::test(start_paused = true)]
-async fn line_break_behind_an_upload_does_not_hold_an_idle_connection() {
-    let app = Router::new().route("/", post(|body: String| async move { body }));
-    let mut served = Served::new(app, 4096);
-    served
-        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\nab\r\n")
-        .await;
-    served.read_to("\r\n\r\nab").await;
-    let started = tokio::time::Instant::now();
-    served.retire(Retired::ByDrain);
-    served.task.await.unwrap();
-    assert_eq!(started.elapsed(), Duration::ZERO);
-}
-
 // An upload its route did not read may still be arriving, so such an idle
 // connection is read for a bounded time before drain lets it go.
 #[tokio::test(start_paused = true)]

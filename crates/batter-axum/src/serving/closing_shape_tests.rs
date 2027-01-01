@@ -125,6 +125,73 @@ impl Shape {
     }
 }
 
+// Gives three bytes of data, which it says up front are all it has, and then
+// trailers or an error.
+struct Followed {
+    step: u8,
+    fails: bool,
+}
+
+impl http_body::Body for Followed {
+    type Data = axum::body::Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, io::Error>>> {
+        self.step += 1;
+        Poll::Ready(match self.step {
+            1 => Some(Ok(http_body::Frame::data("abc".into()))),
+            2 if self.fails => Some(Err(io::Error::other("broken"))),
+            2 => {
+                let mut trailers = axum::http::HeaderMap::new();
+                trailers.insert("x-sum", HeaderValue::from_static("9"));
+                Some(Ok(http_body::Frame::trailers(trailers)))
+            }
+            _ => None,
+        })
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(if self.step == 0 { 3 } else { 0 })
+    }
+}
+
+// An answer that names a transfer encoding goes out in chunks, so it ends with
+// its body and not with its last byte of data. A route that serves a service of
+// its own gets no `Content-Length` added, beside which Hyper would refuse it.
+#[tokio::test(start_paused = true)]
+async fn chunked_answer_of_a_known_size_ends_with_its_body() {
+    for by in [None, Some(Retired::ByNotice)] {
+        for fails in [false, true] {
+            let service = tower::service_fn(move |_: axum::extract::Request| async move {
+                let headers = [("transfer-encoding", "chunked"), ("trailer", "x-sum")];
+                let body = Body::new(Followed { step: 0, fails });
+                Ok::<_, Infallible>((headers, body).into_response())
+            });
+            let app = Router::new().route_service("/", service);
+            let mut served = Served::new(app, 4096);
+            if let Some(by) = by {
+                served.retire(by);
+            }
+            served
+                .send("GET / HTTP/1.1\r\nHost: test\r\nTE: trailers\r\nConnection: close\r\n\r\n")
+                .await;
+            let wire = served.rest().await;
+            if fails {
+                assert!(
+                    !wire.contains("0\r\n\r\n"),
+                    "{by:?} ended cleanly: {wire:?}"
+                );
+            } else {
+                let end = "\r\nabc\r\n0\r\nx-sum: 9\r\n\r\n";
+                assert!(wire.ends_with(end), "{by:?}: {wire:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_shape_keeps_its_queued_answer() {
     let (mut runs, mut bad) = (0, BTreeMap::<String, usize>::new());

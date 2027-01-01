@@ -2,7 +2,7 @@
 use super::state::Exchange;
 use axum::{
     body::{Body, Bytes},
-    http::header::CONTENT_LENGTH,
+    http::header::{CONTENT_LENGTH, TRANSFER_ENCODING},
     response::Response,
 };
 use http_body::{Body as _, Frame, SizeHint};
@@ -109,9 +109,11 @@ impl Answer {
     pub(super) fn wrap(answer: Response, exchange: Exchange) -> Response {
         let declared = answer.headers().get(CONTENT_LENGTH);
         let declared = declared.and_then(|value| value.to_str().ok()?.parse().ok());
+        // A named transfer encoding is framed in chunks, which end with the body.
+        let chunked = answer.headers().contains_key(TRANSFER_ENCODING);
         answer.map(|inner| {
             // Hyper's own order: what the body knows, else what the head says.
-            let left = inner.size_hint().exact().or(declared);
+            let left = inner.size_hint().exact().or(declared).filter(|_| !chunked);
             Body::new(Self {
                 inner,
                 left,
