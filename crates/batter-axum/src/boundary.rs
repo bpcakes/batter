@@ -49,8 +49,7 @@ pub enum BoundaryAssemblyError {
         /// The group containing the admitted router.
         group: &'static str,
     },
-    /// Declared routes of a router admitted with [`GuardedRouter::from_router`]
-    /// can match the same request path as other routes of the same group.
+    /// A declared router or a typed handler can match a path served by another router in its group.
     OverlappingRouteInventory {
         /// The group containing the overlapping routes.
         group: &'static str,
@@ -342,11 +341,10 @@ impl HttpBoundary {
             return Err(BoundaryAssemblyError::ConflictingFallback);
         }
         let groups = std::iter::once(Assembling::new(DEFAULT_GROUP, policy, guarded))
-            .chain(
-                groups
-                    .into_iter()
-                    .map(|group| Assembling::new(group.name, group.policy, group.routes)),
-            )
+            .chain(groups.into_iter().map(|group| {
+                Assembling::new(group.name, group.policy, group.routes)
+                    .with_response_routes(group.response_routes)
+            }))
             .collect();
         let (probes, probe_paths, probe_policy) = probes.into_parts();
         let router =

@@ -251,3 +251,53 @@ async fn unmatched_paths_keep_the_default_group_policy_without_a_custom_fallback
     }
     assert_eq!((count(&handled), count(&layered)), (0, 0));
 }
+
+#[tokio::test]
+async fn acknowledgement_routes_gate_mutations_and_protect_method_and_policy_failures() {
+    use axum::{RequestExt, response::IntoResponse, routing::MethodFilter};
+    use batter_axum::AdmittedRequest;
+    let handle = ready_handle();
+    let policy = browser_group(
+        &handle,
+        SECOND,
+        PrivateResponsePolicy::SameOriginReferrer,
+        exact_origin(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handled = calls.clone();
+    let group = RouteGroup::new("writes", policy, GuardedRouter::new())
+        .with_response_route("/work", MethodFilter::POST, move |mut req| async move {
+            handled.fetch_add(1, Ordering::SeqCst);
+            let admitted = req.extract_parts::<AdmittedRequest>().await.unwrap();
+            admitted
+                .interruption_responder()
+                .acknowledge_response(StatusCode::CREATED.into_response())
+        })
+        .with_response_route("/work", MethodFilter::PUT, |_| async {
+            StatusCode::NO_CONTENT.into_response().into()
+        });
+    let app = HttpBoundary::new(request_policy(&handle, SECOND))
+        .with_group(group)
+        .unwrap()
+        .assemble(GuardedRouter::new())
+        .await
+        .unwrap()
+        .in_process();
+    assert_rejected(&app, request(Method::POST, "/work"), "origin_missing").await;
+    let method = app.request(request(Method::GET, "/work")).await;
+    assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(method.headers()[header::ALLOW], "POST,PUT");
+    assert_private(method.headers(), "same-origin");
+    let response = app
+        .request(from_origin(Method::POST, "/work", ORIGIN))
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_private(response.headers(), "same-origin");
+    handle.request();
+    let draining = app
+        .request(from_origin(Method::POST, "/work", ORIGIN))
+        .await;
+    assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_private(draining.headers(), "same-origin");
+    assert_eq!(count(&calls), 1);
+}

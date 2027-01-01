@@ -6,6 +6,7 @@
 
 mod admitted;
 mod boundary;
+mod completion;
 mod correlation;
 mod observation;
 mod readiness;
@@ -28,6 +29,7 @@ pub use boundary::{
     ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory,
     RouteInventoryError,
 };
+pub use completion::AdmissionResponse;
 pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
     ReadinessDecision, ReadinessPolicy, default_readiness_level, readiness_status,
@@ -155,11 +157,11 @@ impl RequestInterruptionResponder {
     fn from_policy(
         policy: &RequestPolicy,
         original_parts: &Parts,
-        completion: &Arc<Completion>,
+        completion: Weak<Completion>,
     ) -> Self {
         Self {
             rendering: FailureRendering::from_policy(policy, original_parts),
-            completion: Arc::downgrade(completion),
+            completion,
         }
     }
 
@@ -175,7 +177,7 @@ impl RequestInterruptionResponder {
     }
 
     /// Register a synchronous observer under the current tracing dispatcher, replacing any previous one.
-    /// This responder's admission reports its selection, including any replacement interruption.
+    /// Explicitly nested policies share one observer of the outer decision, including replacement interruptions.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
     pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
         let Some(completion) = self.completion.upgrade() else {
