@@ -1,0 +1,124 @@
+// What the peer sent that no route took is still read after the close.
+use super::*;
+use std::sync::atomic::AtomicBool;
+
+// Hyper parses a pipelined request while the answer before it is still queued,
+// and asks for its answer only once that is written: the connection closes first.
+#[tokio::test(start_paused = true)]
+async fn body_of_a_request_hyper_had_only_parsed_is_read_after_the_close() {
+    let reused = Arc::new(AtomicBool::new(false));
+    let mut served = Served::new(answers_early("x", 8192, &reused), 512);
+    served.send(UPLOAD).await;
+    served.read_to("xxx").await;
+    served
+        .send("zPOST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\n")
+        .await;
+    served.rest().await;
+    assert!(served.closing.is_closing());
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for the body"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
+}
+
+// The answer's headers left before the notice, so Hyper reads on to the request
+// that came with the one it answers. That request is turned away, its body still
+// on the way.
+#[tokio::test(start_paused = true)]
+async fn body_of_a_request_turned_away_is_read_after_the_close() {
+    let release = Arc::new(Notify::new());
+    let mut served = Served::new(streams(&release), 4096);
+    served
+        .send(&format!(
+            "{NEXT}POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\n"
+        ))
+        .await;
+    served.read_to("\r\n\r\nabc").await;
+    served.closing.begin();
+    release.notify_one();
+    assert_eq!(served.rest().await, "def");
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for the body"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_waiting_when_drain_closes_an_idle_connection_are_read() {
+    let app = Router::new().route("/", get(|| async { "done" }));
+    let mut served = Served::new(app, 4096);
+    served.send(NEXT).await;
+    served.read_to("done").await;
+    // No turn between these: the request waits unread when drain is seen.
+    served.drain.cancel();
+    served.send(NEXT).await;
+    assert_eq!(served.rest().await, "");
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading what was waiting"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_hyper_only_buffered_is_read_after_the_close() {
+    let app = Router::new().route("/", get(|| async { "done" }));
+    let mut served = Served::new(app, 4096);
+    served.closing.begin();
+    timeout(Duration::from_secs(6), async {
+        // A whole GET and the start of the next request arrive together.
+        served
+            .send(&format!(
+                "{NEXT}POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\na"
+            ))
+            .await;
+        assert!(served.rest().await.ends_with("done"));
+        assert!(
+            timeout(Duration::from_secs(1), &mut served.task)
+                .await
+                .is_err()
+        );
+        served.task.await.unwrap();
+    })
+    .await
+    .expect("the connection was still held");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_that_arrived_after_hyper_stopped_reading_are_read_after_the_close() {
+    let app = Router::new().route("/", get(|| async { StatusCode::SWITCHING_PROTOCOLS }));
+    let mut served = Served::new(app, 64);
+    timeout(Duration::from_secs(6), async {
+        served.send(NEXT).await;
+        served.read_to("HTTP/1.1 501 ").await;
+        // The refusal holds Hyper off its reads. This one byte is all that
+        // arrives, and it is taken off the socket before the close.
+        served.send("G").await;
+        served.rest().await;
+        assert!(
+            timeout(Duration::from_secs(1), &mut served.task)
+                .await
+                .is_err()
+        );
+        served.task.await.unwrap();
+    })
+    .await
+    .expect("the connection was still held");
+}

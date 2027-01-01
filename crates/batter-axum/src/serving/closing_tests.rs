@@ -22,6 +22,8 @@ use harness::*;
 mod refusal;
 #[path = "closing_reset_tests.rs"]
 mod reset;
+#[path = "closing_unread_tests.rs"]
+mod unread;
 #[path = "closing_upload_tests.rs"]
 mod upload;
 
@@ -244,6 +246,26 @@ async fn retiring_answer_survives_the_peer_closing_its_write_half() {
     .await;
 }
 
+// Hyper reads on once an answer without `Connection: close` is written. Given
+// what follows the byte taken here, it would answer it with a 400.
+#[tokio::test(start_paused = true)]
+async fn nothing_sent_behind_a_closing_answer_reaches_hyper() {
+    let release = Arc::new(Notify::new());
+    let mut served = Served::new(streams(&release), 4096);
+    served.send(NEXT).await;
+    served.read_to("\r\n\r\nabc").await;
+    served.closing.begin();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    served.send("G\0\0\r\n\r\n").await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    assert_eq!(served.rest().await, "def");
+}
+
 // C5: no timer stands between a finished download and its close.
 #[tokio::test(start_paused = true)]
 async fn finished_download_is_closed_without_waiting() {
@@ -269,77 +291,4 @@ async fn finished_download_is_closed_without_waiting() {
             .unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "{by:?}");
     }
-}
-
-// The answer's headers left before the notice, so Hyper reads on to the request
-// that came with the one it answers. That request is turned away, its body still
-// on the way.
-#[tokio::test(start_paused = true)]
-async fn body_of_a_request_turned_away_is_read_after_the_close() {
-    let release = Arc::new(Notify::new());
-    let mut served = Served::new(streams(&release), 4096);
-    served
-        .send(&format!(
-            "{NEXT}POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\n"
-        ))
-        .await;
-    served.read_to("\r\n\r\nabc").await;
-    served.closing.begin();
-    release.notify_one();
-    assert_eq!(served.rest().await, "def");
-    assert!(
-        timeout(Duration::from_secs(4), &mut served.task)
-            .await
-            .is_err(),
-        "closed without reading for the body"
-    );
-    timeout(Duration::from_secs(2), served.task)
-        .await
-        .expect("read for longer than the bound")
-        .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn request_hyper_only_buffered_is_read_after_the_close() {
-    let app = Router::new().route("/", get(|| async { "done" }));
-    let mut served = Served::new(app, 4096);
-    served.closing.begin();
-    timeout(Duration::from_secs(6), async {
-        // A whole GET and the start of the next request arrive together.
-        served
-            .send(&format!(
-                "{NEXT}POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\na"
-            ))
-            .await;
-        assert!(served.rest().await.ends_with("done"));
-        assert!(
-            timeout(Duration::from_secs(1), &mut served.task)
-                .await
-                .is_err()
-        );
-        served.task.await.unwrap();
-    })
-    .await
-    .expect("the connection was still held");
-}
-
-#[tokio::test(start_paused = true)]
-async fn bytes_that_arrived_after_hyper_stopped_reading_are_read_after_the_close() {
-    let app = Router::new().route("/", get(|| async { StatusCode::SWITCHING_PROTOCOLS }));
-    let mut served = Served::new(app, 64);
-    timeout(Duration::from_secs(6), async {
-        served.send(NEXT).await;
-        served.read_to("HTTP/1.1 501 ").await;
-        // The refusal holds Hyper off its reads, so these stay in the socket.
-        served.send(NEXT).await;
-        served.rest().await;
-        assert!(
-            timeout(Duration::from_secs(1), &mut served.task)
-                .await
-                .is_err()
-        );
-        served.task.await.unwrap();
-    })
-    .await
-    .expect("the connection was still held");
 }

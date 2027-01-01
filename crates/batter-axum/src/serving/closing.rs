@@ -21,7 +21,7 @@ use std::{
     io::{self, IoSlice},
     pin::Pin,
     sync::OnceLock,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -146,6 +146,8 @@ impl NoUpgrade {
 struct Transport<I> {
     io: ForcedCloseIo<I>,
     exchanges: Exchanges,
+    // A byte that is not for Hyper has been taken off the socket.
+    strayed: bool,
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
@@ -154,10 +156,21 @@ impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.exchanges.holds_reads() {
-            return Poll::Pending;
+        if !self.exchanges.holds_reads() {
+            return Pin::new(&mut self.io).poll_read(cx, buf);
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        // The socket is read up to its first byte all the same, so that a reset
+        // is noticed. The end of file is not passed on.
+        if !self.strayed {
+            let mut first = [0];
+            let mut stray = ReadBuf::new(&mut first);
+            ready!(Pin::new(&mut self.io).poll_read(cx, &mut stray))?;
+            if !stray.filled().is_empty() {
+                self.strayed = true;
+                self.exchanges.unrouted();
+            }
+        }
+        Poll::Pending
     }
 }
 
@@ -203,11 +216,13 @@ where
     let mut io = Transport {
         io,
         exchanges: exchanges.clone(),
+        strayed: false,
     };
     // The body of a refused offer stays here, unread: dropping it would close
     // Hyper's read side while the refusal may still be unflushed.
     let held = OnceLock::new();
     let service = service_fn(|request: Request<Incoming>| {
+        exchanges.unrouted();
         let (app, peer, exchanges, held) = (app.clone(), peer.clone(), exchanges.clone(), &held);
         async move {
             let policy = NoUpgrade {

@@ -37,11 +37,13 @@ struct State {
     // The connection's one closing answer is chosen: no later request is routed.
     // Set only in retirement or on a refused switch, and never cleared.
     closing: bool,
+    // The peer has sent what no route was given, and may send more.
+    unrouted: bool,
 }
 
 impl State {
     fn peer_may_send(&self) -> bool {
-        self.upload != Received::Whole
+        self.unrouted || self.upload != Received::Whole
     }
 }
 
@@ -104,6 +106,12 @@ impl Exchanges {
         }
     }
 
+    // Hyper can parse a request long before it asks for the answer, and reads
+    // past one it will not be given.
+    pub(super) fn unrouted(&self) {
+        crate::lock(&self.state).unrouted = true;
+    }
+
     // Weighed at a request's first poll, when it would reach its route: Hyper
     // can call for one long before. `None` turns it away for good. An idle
     // connection still takes one request after a notice, none in drain.
@@ -115,9 +123,9 @@ impl Exchanges {
         };
         if state.closing || too_late {
             state.closing = true;
-            state.upload = Received::Abandoned;
             return None;
         }
+        state.unrouted = false;
         state.request += 1;
         state.phase = Phase::Handling;
         state.closing = matches!(asked, Asked::Switch) || self.retiring();
