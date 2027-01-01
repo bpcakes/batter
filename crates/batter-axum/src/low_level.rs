@@ -63,7 +63,7 @@ use crate::{
     RequestPolicy, admitted, completion::resolve_response,
 };
 use axum::{
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     middleware::Next,
     response::Response,
 };
@@ -122,11 +122,19 @@ pub async fn request_admission(
     request: Request,
     next: Next,
 ) -> Response {
-    run_root(policy, request, |request, _, owner| async move {
-        Ok(AdmissionResponse::from_middleware(
-            next.run(request).await,
-            owner,
-        ))
+    let confirms = policy.confirms.clone();
+    run_root(policy, request, |request, scope, owner| async move {
+        let Some(confirms) = confirms else {
+            let response = next.run(request).await;
+            return Ok(AdmissionResponse::from_middleware(response, owner));
+        };
+        let method = request.method().clone();
+        let route = request.extensions().get::<MatchedPath>().cloned();
+        let response = within_budget(&scope, next.run(request)).await?;
+        Ok(AdmissionResponse::from_middleware(response, owner.clone())
+            .confirmed_by(owner, |response| {
+                confirms(&method, route.as_ref(), response)
+            }))
     })
     .await
 }
@@ -198,12 +206,19 @@ async fn run_typed_handler<Fut>(
 where
     Fut: Future<Output = AdmissionResponse>,
 {
-    // A handler can wake itself before Tokio drives the deadline timer. Only a
-    // poll that begins within budget can return a late acknowledgement.
-    let mut response = pin!(async move { handler(request).await });
+    within_budget(&scope, async move { handler(request).await }).await
+}
+
+// A handler can wake itself before Tokio drives the deadline timer. Only a
+// poll that begins within budget can return a late acknowledgement.
+async fn within_budget<T>(
+    scope: &OperationContext,
+    handler: impl Future<Output = T>,
+) -> Result<T, Interruption> {
+    let mut handler = pin!(handler);
     poll_fn(|cx| {
         scope.check()?;
-        response.as_mut().poll(cx).map(Ok)
+        handler.as_mut().poll(cx).map(Ok)
     })
     .await
 }

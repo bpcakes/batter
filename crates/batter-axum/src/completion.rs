@@ -53,6 +53,17 @@ impl AdmissionResponse {
         Self { response, decision }
     }
 
+    pub(crate) fn confirmed_by(
+        mut self,
+        owner: Weak<Completion>,
+        confirms: impl FnOnce(&Response) -> bool,
+    ) -> Self {
+        if matches!(self.decision, Decision::Ordinary) && confirms(&self.response) {
+            self.decision = Decision::Acknowledged(owner);
+        }
+        self
+    }
+
     fn ordinary(self) -> Self {
         Self {
             decision: Decision::Ordinary,
