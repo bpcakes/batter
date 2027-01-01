@@ -59,8 +59,8 @@
 //! ```
 
 use crate::{
-    Acknowledged, ForwardedCompletion, HttpFailure, RenderedInterruption,
-    RequestInterruptionResponder, RequestPolicy, admitted, clear_response_evidence,
+    ForwardedCompletion, HttpFailure, RenderedInterruption, RequestInterruptionResponder,
+    RequestPolicy, admitted, clear_response_evidence, receipt,
 };
 use axum::{
     extract::{Request, State},
@@ -181,14 +181,11 @@ fn resolve_response(
                     value: response,
                 };
             }
-            if let Some(Acknowledged(ForwardedCompletion::Original(mark))) =
-                response.extensions().get()
-                && mark.ptr_eq(&responder.completion)
-            {
-                return ResolvedOutcome::Succeeded(response);
-            }
             match context.check() {
                 Ok(()) => return ResolvedOutcome::Succeeded(response),
+                Err(_) if receipt::matches(&response, &responder.completion) => {
+                    return ResolvedOutcome::Succeeded(response);
+                }
                 Err(reason) => reason,
             }
         }

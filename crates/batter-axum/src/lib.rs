@@ -9,6 +9,7 @@ mod boundary;
 mod correlation;
 mod observation;
 mod readiness;
+mod receipt;
 mod rendering;
 mod serving;
 mod streaming;
@@ -122,24 +123,18 @@ enum ForwardedCompletion {
 
 impl Clone for ForwardedCompletion {
     fn clone(&self) -> Self {
-        // Moving the message forwards its identity. Copying its extensions
-        // into another request or response must not transfer that identity.
+        // Only forwarding the original request shares its completion.
         Self::Detached
     }
 }
 
-// Axum merges extensions by type. Even a detached acknowledgement would
-// overwrite a rendered interruption if they shared a key.
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
-
-#[derive(Clone)]
-struct Acknowledged(ForwardedCompletion);
 
 fn clear_response_evidence(response: &mut Response) {
     let extensions = response.extensions_mut();
     extensions.remove::<RenderedInterruption>();
-    extensions.remove::<Acknowledged>();
+    extensions.remove::<receipt::CheckReceipt>();
 }
 
 #[derive(Clone)]
@@ -199,20 +194,24 @@ impl RequestInterruptionResponder {
     }
 
     /// Preserve a ready response confirming a durable effect across final-poll interruption.
-    /// Cloning the response extensions clears the acknowledgement. [`Self::render`] takes precedence.
+    /// Forward the marked body and extensions together. Later body wrappers must delegate
+    /// `is_end_stream`. Metadata alone cannot acknowledge a new body. [`Self::render`] takes precedence.
     pub fn acknowledge_response(&self, response: &mut Response) {
-        let link = ForwardedCompletion::Original(self.completion.clone());
-        response.extensions_mut().insert(Acknowledged(link));
+        receipt::mark(response, &self.completion);
     }
 
-    /// Register one synchronous observer before returning, replacing any previous one.
+    /// Register a synchronous observer under the current tracing dispatcher, replacing any previous one.
     /// The outermost admission layer reports its selection, including a replacement interruption.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
     pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
         let Some(completion) = self.completion.upgrade() else {
             return unwind::discard_after_panic(observe);
         };
-        let previous = lock(&completion.observer).replace(Box::new(observe));
+        let observer = Observer {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            callback: Some(Box::new(observe)),
+        };
+        let previous = lock(&completion.observer).replace(observer);
         // Captures can re-enter registration or panic on drop. Release the lock first.
         unwind::discard_after_panic(previous);
     }
@@ -389,7 +388,35 @@ impl IntoResponse for HttpFailure {
     }
 }
 
-type Observer = Box<dyn FnOnce(&Response) + Send>;
+type Callback = Box<dyn FnOnce(&Response) + Send>;
+
+struct Observer {
+    dispatch: tracing::Dispatch,
+    callback: Option<Callback>,
+}
+
+impl Observer {
+    fn finish(&mut self, response: Option<&Response>) {
+        let Some(callback) = self.callback.take() else {
+            return;
+        };
+        // A captured span's registry closes its parent through the current dispatcher.
+        let _guard = unwind::teardown_dispatch(&self.dispatch);
+        let finish = move || match response {
+            Some(response) => callback(response),
+            None => drop(callback),
+        };
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finish)) {
+            unwind::discard_superseded(panic);
+        }
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
 
 #[derive(Default)]
 struct Completion {
@@ -398,20 +425,9 @@ struct Completion {
 
 impl Completion {
     fn notify(&self, response: &Response) {
-        let callback = lock(&self.observer).take();
-        // An observer panic must not replace the selected response.
-        if let Some(callback) = callback
-            && let Err(panic) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(response)))
-        {
-            unwind::discard_superseded(panic);
+        let observer = lock(&self.observer).take();
+        if let Some(mut observer) = observer {
+            observer.finish(Some(response));
         }
-    }
-}
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        let pending = lock(&self.observer).take();
-        unwind::discard_after_panic(pending);
     }
 }

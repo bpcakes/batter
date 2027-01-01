@@ -307,6 +307,47 @@ fn receipt(responder: &RequestInterruptionResponder) -> Response {
 }
 
 #[tokio::test(start_paused = true)]
+async fn merging_receipt_metadata_neither_creates_nor_erases_an_acknowledgement() {
+    for (cloned, acknowledged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let handler = get(move |admitted: AdmittedRequest| async move {
+            let responder = admitted.interruption_responder();
+            let mut first = (StatusCode::CREATED, "first").into_response();
+            responder.acknowledge_response(&mut first);
+            let (parts, body) = first.into_parts();
+            let metadata = if cloned {
+                parts.extensions.clone()
+            } else {
+                parts.extensions
+            };
+            // The first body remains live through selection, even when its metadata moves.
+            responder.observe_admission_response(move |_| drop(body));
+            let mut second = (StatusCode::CREATED, "fresh").into_response();
+            if acknowledged {
+                responder.acknowledge_response(&mut second);
+            }
+            elapse_in_poll(BUDGET);
+            (metadata, second).into_response()
+        });
+        let client = HttpBoundary::new(policy(BUDGET))
+            .assemble(GuardedRouter::new().route("/work", handler))
+            .await
+            .unwrap()
+            .in_process();
+        let response = client.request(request("GET", "/work")).await;
+        if acknowledged {
+            assert_eq!(response.status(), StatusCode::CREATED, "cloned={cloned}");
+            assert_eq!(to_bytes(response.into_body(), 128).await.unwrap(), "fresh");
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cloned={cloned}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn merging_receipt_extensions_preserves_rendered_cancellation_at_the_deadline() {
     for cloned in [false, true] {
         let capture = Capture::new();
@@ -515,4 +556,79 @@ async fn replacing_an_observer_with_a_panicking_capture_preserves_the_receipt() 
     let response = client.request(request("GET", "/work")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(rx.try_recv().unwrap(), response.status());
+}
+
+#[tokio::test(start_paused = true)]
+async fn observers_run_and_release_parented_spans_under_the_registration_dispatcher() {
+    struct CaptureGuard {
+        _child: tracing::Span,
+    }
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            tracing::info!("observer released");
+        }
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Finish {
+        Notify,
+        Replace,
+        Abandon,
+    }
+
+    for finish in [Finish::Notify, Finish::Replace, Finish::Abandon] {
+        let admission = Capture::new();
+        let registration = Capture::new();
+        let dispatch = registration.dispatch.clone();
+        let handler = get(move |admitted: AdmittedRequest| async move {
+            let responder = admitted.interruption_responder();
+            tracing::dispatcher::with_default(&dispatch, || {
+                let parent = tracing::info_span!("observer_parent");
+                let guard = CaptureGuard {
+                    _child: tracing::info_span!(parent: &parent, "observer_child"),
+                };
+                responder.observe_admission_response(move |_| {
+                    tracing::info!("observer notified");
+                    drop(guard);
+                });
+            });
+            match finish {
+                Finish::Notify => {}
+                Finish::Replace => responder.observe_admission_response(|_| {}),
+                Finish::Abandon => std::future::pending().await,
+            }
+            receipt(responder)
+        });
+        let client = HttpBoundary::new(policy(BUDGET))
+            .assemble(GuardedRouter::new().route("/work", handler))
+            .await
+            .unwrap()
+            .in_process();
+        let mut future = Box::pin(
+            client
+                .request(request("GET", "/work"))
+                .with_subscriber(admission.dispatch.clone()),
+        );
+        if matches!(finish, Finish::Abandon) {
+            assert!(
+                poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            drop(future);
+        } else {
+            assert_eq!(future.await.status(), StatusCode::CREATED);
+        }
+        let text = registration.text();
+        assert_eq!(
+            text.matches("observer released").count(),
+            1,
+            "{finish:?} {text}"
+        );
+        assert_eq!(
+            text.contains("observer notified"),
+            matches!(finish, Finish::Notify),
+            "{finish:?} {text}"
+        );
+        assert!(!admission.text().contains("observer released"));
+    }
 }
