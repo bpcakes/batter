@@ -1,10 +1,10 @@
 use super::{
     Fixture, Identifier, ManagedApplyWithError, ManagedObject, ManagedObjectManifest,
-    PublicExecute, QualifiedName, Role, RoutineSignature, catalog_state, changed, late,
+    PublicExecute, QualifiedName, Retirement, Role, RoutineSignature, catalog_state, changed, late,
     ledger_rows,
 };
 use crate::{
-    managed_objects_fixture::context,
+    managed_objects_fixture::{context, sqlstate},
     support::{Result, require},
 };
 use batter_sqlx::{
@@ -66,7 +66,7 @@ async fn late_trigger_refuses_a_table_lock_taken_by_the_callback() -> Result {
 
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn late_trigger_upgrade_holds_no_strong_lock_while_it_waits_for_a_later_table() -> Result {
+async fn late_trigger_upgrade_leaves_records_writable_while_it_waits_for_another() -> Result {
     Fixture::run(async |fixture| {
         let pool = fixture.pool(Role::Migrator).await?;
         let blocker = fixture.pool(Role::Migrator).await?;
@@ -113,8 +113,11 @@ async fn late_trigger_pauses_for_the_retry_interval_after_a_refused_upgrade() ->
     Fixture::run(async |fixture| {
         let pool = fixture.pool(Role::Migrator).await?;
         let blocker = fixture.pool(Role::Migrator).await?;
+        // The same role as apply, so its current statement is visible.
+        let observer = fixture.pool(Role::Migrator).await?;
         let initial = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let backend = super::super::pid(&pool).await?;
         let next = changed(fixture)?;
         let s = fixture.schema();
         let mut writer = blocker.begin().await?;
@@ -142,8 +145,26 @@ async fn late_trigger_pauses_for_the_retry_interval_after_a_refused_upgrade() ->
         );
         let release = async {
             let started: Instant = started.await?;
-            // Held past the first attempt and released well inside the pause.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Only the pause leaves the refused round's release as the idle statement.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let paused: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity
+                     WHERE pid = $1 AND state = 'idle in transaction'
+                       AND query LIKE 'RELEASE SAVEPOINT batter_managed_locks%')",
+                )
+                .bind(backend)
+                .fetch_one(&observer)
+                .await?;
+                if paused {
+                    break;
+                }
+                require!(
+                    Instant::now() < deadline,
+                    "apply never paused after the refused upgrade"
+                )?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             writer.commit().await?;
             Ok::<_, batter_core::BoxError>(started)
         };
@@ -186,14 +207,73 @@ async fn late_trigger_checks_deferred_bodies_after_a_callback_turns_checks_off()
             Ok(())
         })
         .await;
+        let Err(ManagedApplyWithError::Apply(error)) = result else {
+            return require!(
+                false,
+                "a deferred routine with a missing table must be refused"
+            );
+        };
         require!(
-            ran && result.is_err(),
-            "a deferred routine with a missing table must be refused"
+            ran && sqlstate(&error).as_deref() == Some("42P01"),
+            "the refusal must be the missing table's"
         )?;
         require!(
             ledger_rows(&pool, s).await? == ledger && old == catalog_state(&pool, s).await?,
             "a refused apply must change nothing"
         )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn late_trigger_upgrade_takes_a_drops_exclusive_lock_before_any_trigger_ddl() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let blocker = fixture.pool(Role::Migrator).await?;
+        let observer = fixture.pool(Role::Reader).await?;
+        let s = fixture.schema();
+        let initial = fixture.objects(PublicExecute::Revoke);
+        let _ = fixture.apply(&pool, &initial.manifest).await?;
+        let before = with_second_table(fixture, &pool).await?;
+        let _ = fixture.apply(&pool, &before).await?;
+        // Replace `records_touch` again and retire `another`'s trigger.
+        let mut objects = before.objects().to_vec();
+        objects.retain(|object| !object.identity().contains("another"));
+        objects.retain(|object| !object.identity().contains("records_touch"));
+        objects.push(ManagedObject::trigger(
+            QualifiedName::new(s, "records")?,
+            Identifier::new("records_touch")?,
+            format!(
+                "CREATE OR REPLACE TRIGGER records_touch BEFORE INSERT ON {s}.records FOR EACH ROW EXECUTE FUNCTION {s}.stamp('again')"
+            ),
+        )?);
+        let retired = Retirement::trigger(
+            QualifiedName::new(s, "another")?,
+            Identifier::new("touch")?,
+        );
+        let next = fixture.objects_with(PublicExecute::Revoke, objects, [retired])?;
+        let backend = super::super::pid(&pool).await?;
+        // A reader blocks the drop's ACCESS EXCLUSIVE and no weaker trigger lock.
+        let mut reader = blocker.begin().await?;
+        sqlx::query(AssertSqlSafe(format!("SELECT count(*) FROM {s}.another")))
+            .execute(&mut *reader)
+            .await?;
+        let apply = late(fixture, &pool, &next.manifest, async |_| Ok(()));
+        let other = async {
+            super::super::trigger_drops::wait_for_any_lock_wait(&observer, backend, s, "another")
+                .await?;
+            super::super::trigger_lock_order::concurrent_write(
+                &mut reader,
+                format!("LOCK TABLE {s}.records IN ROW EXCLUSIVE MODE NOWAIT"),
+            )
+            .await?;
+            reader.commit().await?;
+            Ok::<_, batter_core::BoxError>(())
+        };
+        let (applied, read) = tokio::join!(apply, other);
+        read?;
+        require!(applied?.retired() == 1, "expected the retired trigger")
     })
     .await
 }
