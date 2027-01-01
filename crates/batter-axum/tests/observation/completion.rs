@@ -33,6 +33,9 @@ use tokio::{
 use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 
+#[path = "acknowledgement.rs"]
+mod acknowledgement;
+
 const BUDGET: Duration = Duration::from_micros(10_500);
 const WORK: Duration = Duration::from_millis(4);
 

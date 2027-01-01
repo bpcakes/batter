@@ -11,6 +11,7 @@ pub(super) struct Assembling {
     name: &'static str,
     policy: GroupPolicy,
     router: Router,
+    response_routes: Option<GuardedRouter>,
     patterns: Vec<String>,
     declared: Vec<Declared>,
 }
@@ -42,8 +43,16 @@ impl Assembling {
             policy,
             router,
             patterns: route_patterns,
+            response_routes: None,
             declared,
         }
+    }
+
+    pub(super) fn with_response_routes(mut self, routes: GuardedRouter) -> Self {
+        if !routes.route_patterns.is_empty() {
+            self.response_routes = Some(routes);
+        }
+        self
     }
 
     fn inventory(&self) -> inventory::Group<'_> {
@@ -52,7 +61,12 @@ impl Assembling {
             &self.patterns,
             self.declared
                 .iter()
-                .map(|router| router.patterns.as_slice()),
+                .map(|router| router.patterns.as_slice())
+                .chain(
+                    self.response_routes
+                        .iter()
+                        .map(|routes| routes.route_patterns.as_slice()),
+                ),
         )
     }
 
@@ -60,6 +74,7 @@ impl Assembling {
         let Self {
             policy,
             router,
+            response_routes,
             declared,
             ..
         } = self;
@@ -75,7 +90,12 @@ impl Assembling {
                 .layer(middleware::from_fn(operational_http));
             admitted.push(Admitted::new(inspection, patterns, served));
         }
-        policy.apply(router)
+        let router = policy.apply(router);
+        // Typed handlers already run admission before erasing the result into an Axum response.
+        match response_routes {
+            Some(routes) => router.merge(routes.router),
+            None => router,
+        }
     }
 }
 
@@ -142,6 +162,11 @@ async fn validate(
         }
     }
     for group in groups {
+        if let Some(routes) = &group.response_routes
+            && inventory::claims_probe(&routes.route_patterns, probes).await
+        {
+            return Err(BoundaryAssemblyError::GuardedProbePath);
+        }
         if inventory::claims_probe(&group.patterns, probes).await {
             return Err(BoundaryAssemblyError::GuardedProbePath);
         }

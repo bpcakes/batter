@@ -6,6 +6,7 @@
 
 mod admitted;
 mod boundary;
+mod completion;
 mod correlation;
 mod observation;
 mod readiness;
@@ -28,6 +29,7 @@ pub use boundary::{
     ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory,
     RouteInventoryError,
 };
+pub use completion::AdmissionResponse;
 pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
     ReadinessDecision, ReadinessPolicy, default_readiness_level, readiness_status,
@@ -163,9 +165,9 @@ impl RequestInterruptionResponder {
         }
     }
 
-    /// Render cancellation or deadline expiry with the admission policy's envelope and entry
-    /// metadata (excluding private records in [`InProcessClient::request`]). Returning the response
-    /// through admission records `reason` as the outcome.
+    /// Render an ordinary Axum response with the admission policy's envelope and entry metadata.
+    /// Returning it through [`low_level::request_admission`] records `reason` as the outcome.
+    /// For typed handlers use [`Self::render_admission_response`].
     pub fn render(&self, reason: Interruption) -> Response {
         let mut response = self.render_response(reason);
         response
@@ -175,7 +177,7 @@ impl RequestInterruptionResponder {
     }
 
     /// Replace the synchronous observer under the current tracing dispatcher.
-    /// This responder's admission reports its selection, including any replacement interruption.
+    /// Explicitly nested policies share one observer of the outer decision, including replacement interruptions.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
     ///
     /// # Errors

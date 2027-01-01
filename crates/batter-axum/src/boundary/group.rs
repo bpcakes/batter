@@ -1,22 +1,23 @@
 use super::GuardedRouter;
 use crate::{
-    RequestPolicy,
+    AdmissionResponse, RequestPolicy,
     browser::{
         CredentialAccess, MutationPolicy, MutationRejection, PrivateResponsePolicy,
         record_credential_access,
     },
     correlation,
-    low_level::request_admission,
+    low_level::{admit_response, request_admission},
     rendering::PolicyResponse,
 };
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, request::Parts},
+    http::{Method, StatusCode, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::{MethodFilter, on},
 };
-use std::{error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt, future::Future, sync::Arc};
 
 pub(super) const DEFAULT_GROUP: &str = "default";
 const NAME_MAX_LEN: usize = 96;
@@ -153,6 +154,23 @@ impl GroupPolicy {
         }
     }
 
+    async fn serve_response<Fut>(
+        self,
+        request: Request,
+        handler: impl FnOnce(Request) -> Fut,
+    ) -> Response
+    where
+        Fut: Future<Output = AdmissionResponse>,
+    {
+        admit_response(self.request, request, |request| async move {
+            match self.browser {
+                Some(browser) => gated(browser.mutation, request, handler).await,
+                None => handler(request).await,
+            }
+        })
+        .await
+    }
+
     pub(super) fn apply(self, mut router: Router) -> Router {
         let Self { request, browser } = self;
         if let Some(browser) = &browser {
@@ -175,11 +193,19 @@ impl From<RequestPolicy> for GroupPolicy {
     }
 }
 
-async fn browser_gate(
-    State(gate): State<MutationGate>,
+async fn browser_gate(State(gate): State<MutationGate>, request: Request, next: Next) -> Response {
+    gated(gate, request, |request| next.run(request)).await
+}
+
+async fn gated<Fut, T>(
+    gate: MutationGate,
     mut request: Request,
-    next: Next,
-) -> Response {
+    handler: impl FnOnce(Request) -> Fut,
+) -> T
+where
+    Fut: Future<Output = T>,
+    T: From<Response>,
+{
     let access = if is_safe(request.method()) {
         CredentialAccess::Accepted
     } else {
@@ -190,7 +216,8 @@ async fn browser_gate(
                     let (parts, body) = request.into_parts();
                     drop(body);
                     return (guard.render)(rejection, &correlation::renderer_parts(parts))
-                        .into_response();
+                        .into_response()
+                        .into();
                 }
             },
             MutationGate::Waived(MutationCheckWaiver::ApplicationChecksMutations) => {
@@ -202,7 +229,7 @@ async fn browser_gate(
         }
     };
     record_credential_access(request.extensions_mut(), access);
-    next.run(request).await
+    handler(request).await
 }
 
 fn is_safe(method: &Method) -> bool {
@@ -274,6 +301,7 @@ pub struct RouteGroup {
     pub(super) name: &'static str,
     pub(super) policy: GroupPolicy,
     pub(super) routes: GuardedRouter,
+    pub(super) response_routes: GuardedRouter,
 }
 
 impl RouteGroup {
@@ -284,7 +312,68 @@ impl RouteGroup {
             name,
             policy: policy.into(),
             routes,
+            response_routes: GuardedRouter::new(),
         }
+    }
+
+    /// Add a handler returning [`AdmissionResponse`] on a path separate from the group's ordinary routes.
+    /// The group's browser checks and response headers apply. Application layers on the original
+    /// [`GuardedRouter`] apply only to its own routes, so perform authorization in the handler.
+    ///
+    /// ```
+    /// use axum::{RequestExt, http::StatusCode, response::IntoResponse, routing::MethodFilter};
+    /// use batter_axum::{AdmittedRequest, GuardedRouter, RequestPolicy, RouteGroup};
+    /// # use batter_core::operation::Interruption;
+    /// # async fn save() -> Result<String, Interruption> { Ok(String::from("receipt")) }
+    /// # fn writes(policy: RequestPolicy) -> RouteGroup {
+    /// RouteGroup::new("writes", policy, GuardedRouter::new())
+    ///     .with_response_route("/orders", MethodFilter::POST, |mut request| async move {
+    ///         let admitted = match request.extract_parts::<AdmittedRequest>().await {
+    ///             Ok(admitted) => admitted,
+    ///             Err(error) => return error.into_response().into(),
+    ///         };
+    ///         let responder = admitted.interruption_responder();
+    ///         match save().await {
+    ///             Ok(receipt) => responder.acknowledge_response((StatusCode::CREATED, receipt).into_response()),
+    ///             Err(reason) => responder.render_admission_response(reason),
+    ///         }
+    ///     })
+    /// # }
+    /// ```
+    pub fn with_response_route<F, Fut>(
+        mut self,
+        path: &str,
+        methods: MethodFilter,
+        handler: F,
+    ) -> Self
+    where
+        F: FnOnce(Request) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = AdmissionResponse> + Send + 'static,
+    {
+        let policy = self.policy.clone();
+        let mut route = on(methods, move |request: Request| {
+            policy.serve_response(request, handler)
+        });
+        // Axum merges method routers for a path and permits only one custom fallback.
+        if !self
+            .response_routes
+            .route_patterns
+            .iter()
+            .any(|known| known == path)
+        {
+            let fallback = self.policy.clone();
+            route = route.fallback(move |request: Request| {
+                fallback.serve_response(request, |_| async {
+                    StatusCode::METHOD_NOT_ALLOWED.into_response().into()
+                })
+            });
+        }
+        let route = match &self.policy.browser {
+            Some(browser) => route.layer(browser.response),
+            None => route,
+        };
+        self.response_routes = self.response_routes.route(path, route);
+        self
     }
 
     pub(super) fn validate(&self) -> Result<(), RouteGroupError> {
@@ -297,7 +386,10 @@ impl RouteGroup {
         {
             return Err(RouteGroupError::InvalidName);
         }
-        if self.routes.route_patterns.is_empty() && self.routes.declared.is_empty() {
+        if self.routes.route_patterns.is_empty()
+            && self.routes.declared.is_empty()
+            && self.response_routes.route_patterns.is_empty()
+        {
             return Err(RouteGroupError::NoRoutes);
         }
         if self.routes.declares_fallback {
