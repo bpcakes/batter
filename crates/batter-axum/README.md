@@ -6,7 +6,9 @@ Axum integration for request admission, browser origins and supervised serving. 
 
 Use `RouteGroup::with_response_route` when a durable write must survive a deadline or cancellation during the poll that returns its receipt. Build the complete response, then return `responder.acknowledge_response(response)`. Return `response.into()` for ordinary results. An explicit `responder.render(reason)` takes precedence. Pending work still times out.
 
-Admission owns the returned `AdmissionResponse` until selection. Extracting the response with `into_unacknowledged()` relinquishes the acknowledgement. Replacing a body, moving extensions, or querying a body cannot transfer it. Register `observe_admission_response` to see the selected response, including a replacement timeout. Transport delivery remains outside this guarantee.
+Admission owns the returned `AdmissionResponse` until selection. Extracting the response with `into_unacknowledged()` relinquishes the acknowledgement. Replacing a body, moving extensions, or querying a body cannot transfer it. The observer sees the selected response, including a replacement timeout. Transport delivery remains outside this guarantee.
+
+Register with `observe_admission_response` outside tracing dispatcher callbacks. Registration returns `Err(callback)` if the dispatcher is borrowed or admission has closed. The existing observer stays in place. Retry or release the returned callback after the borrow ends.
 
 Typed routes run the group's admission and browser policy. They are separate from the group's ordinary `GuardedRouter` routes and require distinct paths. Put application checks such as authorization inside the typed handler if they normally run in layers on that router.
 

@@ -60,9 +60,13 @@ async fn typed_routes_preserve_only_confirmed_ready_writes() {
             .with_response_route("/work", MethodFilter::POST, move |mut req| async move {
                 let admitted = req.extract_parts::<AdmittedRequest>().await.unwrap();
                 let responder = admitted.interruption_responder();
-                responder.observe_admission_response(move |answer| {
-                    tx.send(answer.status()).unwrap();
-                });
+                assert!(
+                    responder
+                        .observe_admission_response(move |answer| {
+                            tx.send(answer.status()).unwrap();
+                        })
+                        .is_ok()
+                );
                 if matches!(finish, Pending) {
                     let _unused = responder.acknowledge_response(receipt());
                     std::future::pending::<()>().await;
@@ -135,9 +139,13 @@ async fn explicit_nesting_survives_extension_merges_but_new_requests_are_indepen
                 req.extensions_mut().extend(snapshot);
                 let handler = |req: Request| async move {
                     let inner = responder(&req);
-                    inner.observe_admission_response(move |answer| {
-                        tx.send(answer.status()).unwrap()
-                    });
+                    assert!(
+                        inner
+                            .observe_admission_response(move |answer| {
+                                tx.send(answer.status()).unwrap()
+                            })
+                            .is_ok()
+                    );
                     elapse_in_poll(BUDGET);
                     inner.acknowledge_response(receipt())
                 };
@@ -175,7 +183,11 @@ async fn nested_interruption_consumes_the_decision_and_the_outer_observer_sees_r
         });
         admit_nested_response(&responder(&req), inner, req, |req| async move {
             let inner = responder(&req);
-            inner.observe_admission_response(move |answer| tx.send(answer.status()).unwrap());
+            assert!(
+                inner
+                    .observe_admission_response(move |answer| tx.send(answer.status()).unwrap())
+                    .is_ok()
+            );
             elapse_in_poll(BUDGET);
             inner.acknowledge_response(inner.render(Interruption::Cancelled))
         })

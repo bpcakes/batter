@@ -21,6 +21,12 @@ enum Action {
     CancelOwner,
 }
 
+#[derive(Clone, Copy)]
+enum Success {
+    Ordinary,
+    Acknowledged,
+}
+
 fn elapse_in_poll(time: Duration) {
     // Awaiting advance would yield to the deadline timer before the work returns.
     let start = Instant::now();
@@ -34,8 +40,10 @@ fn assert_work_outcome(
     elapsed: Duration,
     action: Action,
     outcome: Result<u32, u32>,
+    success: Success,
 ) -> &'static str {
-    if matches!(action, Action::CancelOwner) {
+    let confirmed = matches!(success, Success::Acknowledged) && outcome.is_ok();
+    if !confirmed && matches!(action, Action::CancelOwner) {
         assert!(
             matches!(
                 work,
@@ -45,7 +53,7 @@ fn assert_work_outcome(
         );
         return "cancelled";
     }
-    if elapsed >= BUDGET {
+    if !confirmed && elapsed >= BUDGET {
         assert!(
             matches!(
                 work,
@@ -73,7 +81,7 @@ fn assert_work_outcome(
     }
 }
 
-async fn run_case(elapsed: Duration, action: Action, outcome: Result<u32, u32>) {
+async fn run_case(elapsed: Duration, action: Action, outcome: Result<u32, u32>, success: Success) {
     let capture = Capture::new();
     let quota = Quota::new(memory());
     let policy = policy("owner", 1);
@@ -81,8 +89,13 @@ async fn run_case(elapsed: Duration, action: Action, outcome: Result<u32, u32>) 
     let owner = OperationOwner::new(BUDGET).unwrap();
     let calls = AtomicUsize::new(0);
 
+    let batch = Checks::new(&checks).unwrap();
+    let batch = match success {
+        Success::Ordinary => batch,
+        Success::Acknowledged => batch.with_acknowledged_success(),
+    };
     let result = quota
-        .run(owner.context(), Checks::new(&checks).unwrap(), |scope| {
+        .run(owner.context(), batch, |scope| {
             calls.fetch_add(1, Ordering::SeqCst);
             let owner = &owner;
             async move {
@@ -121,7 +134,7 @@ async fn run_case(elapsed: Duration, action: Action, outcome: Result<u32, u32>) 
         panic!("expected admitted result with spent grant");
     };
 
-    let expected_outcome = assert_work_outcome(work, elapsed, action, outcome);
+    let expected_outcome = assert_work_outcome(work, elapsed, action, outcome, success);
     let text = capture.text();
     let work_events: Vec<_> = text
         .lines()
@@ -142,7 +155,7 @@ async fn ordinary_admitted_work_must_finish_before_the_deadline() {
         Duration::from_millis(11),
     ] {
         for outcome in [Ok(42), Err(17)] {
-            run_case(elapsed, Action::KeepRunning, outcome).await;
+            run_case(elapsed, Action::KeepRunning, outcome, Success::Ordinary).await;
         }
     }
 }
@@ -151,7 +164,7 @@ async fn ordinary_admitted_work_must_finish_before_the_deadline() {
 async fn same_poll_cancellation_overrides_ordinary_ready_work_and_deadline_expiry() {
     for elapsed in [Duration::from_millis(1), Duration::from_millis(10)] {
         for outcome in [Ok(42), Err(17)] {
-            run_case(elapsed, Action::CancelOwner, outcome).await;
+            run_case(elapsed, Action::CancelOwner, outcome, Success::Ordinary).await;
         }
     }
 }
@@ -228,41 +241,13 @@ async fn discarded_late_work_result_drops_before_quota_operation_finishes() {
 
 #[tokio::test(start_paused = true)]
 async fn acknowledged_success_survives_interruption_but_failed_work_does_not() {
-    for cancel in [false, true] {
-        for success in [true, false] {
-            let quota = Quota::new(memory());
-            let policy = policy("owner", 1);
-            let checks = [Check::new(subject(1).bind(&policy))];
-            let owner = OperationOwner::new(BUDGET).unwrap();
-            let result = quota
-                .run(
-                    owner.context(),
-                    Checks::new(&checks).unwrap().with_acknowledged_success(),
-                    |_| async {
-                        if cancel {
-                            owner.cancel();
-                        } else {
-                            elapse_in_poll(BUDGET);
-                        }
-                        if success { Ok(42) } else { Err(7) }
-                    },
-                )
-                .await;
-            let RunResult::Admitted { work, .. } = result else {
-                panic!("expected admission")
-            };
-            if success {
-                assert_eq!(work.unwrap(), 42);
-            } else {
-                let reason = if cancel {
-                    Interruption::Cancelled
-                } else {
-                    Interruption::DeadlineExceeded
-                };
-                assert!(
-                    matches!(work, Err(OperationError::Interrupted(actual)) if actual == reason)
-                );
-            }
+    for (elapsed, action) in [
+        (BUDGET, Action::KeepRunning),
+        (Duration::ZERO, Action::CancelOwner),
+        (BUDGET, Action::CancelOwner),
+    ] {
+        for outcome in [Ok(42), Err(7)] {
+            run_case(elapsed, action, outcome, Success::Acknowledged).await;
         }
     }
 }
