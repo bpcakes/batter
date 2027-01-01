@@ -25,22 +25,12 @@ async fn server(test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, 
     assert!(!report.forced_cancellation);
 }
 
-async fn drain_server<T>(
-    test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, Arc<Notify>) -> T,
-) -> (T, SharedShutdownReport) {
-    let cleanup = CleanupBudget::new(SECOND, SECOND, SECOND).unwrap();
-    let mut supervisor =
-        Supervisor::new(ShutdownBudget::new(SECOND, SECOND, SECOND, cleanup).unwrap());
-    let drain = supervisor.handle();
-    let (control, approval) = ShutdownHandle::new_with_readiness_approval();
-    approval.approve();
-    let closing = HttpClosing::default();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let release = Arc::new(Notify::new());
+// `/last` begins closing inside its final body poll; `/stream` ends once
+// `release` is notified, and `/peer` leaves a permit there when it runs.
+fn routes(release: Arc<Notify>, last: HttpClosing) -> GuardedRouter {
     let signal = release.clone();
-    let last = closing.clone();
-    let routes = GuardedRouter::new()
+    let peer_ran = release;
+    GuardedRouter::new()
         .route(
             "/upgrade",
             get(|| async { axum::http::StatusCode::SWITCHING_PROTOCOLS }),
@@ -69,7 +59,13 @@ async fn drain_server<T>(
         )
         .route(
             "/peer",
-            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+            get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                let ran = peer_ran.clone();
+                async move {
+                    ran.notify_one();
+                    peer.to_string()
+                }
+            }),
         )
         .route(
             "/stream",
@@ -88,7 +84,23 @@ async fn drain_server<T>(
                         .unwrap()
                 }
             }),
-        );
+        )
+}
+
+async fn drain_server<T>(
+    test: impl AsyncFnOnce(SocketAddr, HttpClosing, ShutdownHandle, Arc<Notify>) -> T,
+) -> (T, SharedShutdownReport) {
+    let cleanup = CleanupBudget::new(SECOND, SECOND, SECOND).unwrap();
+    let mut supervisor =
+        Supervisor::new(ShutdownBudget::new(SECOND, SECOND, SECOND, cleanup).unwrap());
+    let drain = supervisor.handle();
+    let (control, approval) = ShutdownHandle::new_with_readiness_approval();
+    approval.approve();
+    let closing = HttpClosing::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let release = Arc::new(Notify::new());
+    let routes = routes(release.clone(), closing.clone());
     let app = HttpBoundary::new(GroupPolicy::browser(
         RequestPolicy::new(
             control.operation_admission(),
@@ -227,13 +239,12 @@ async fn closing_lets_an_idle_keep_alive_peer_receive_its_next_answer() {
 
 #[tokio::test]
 async fn closing_from_final_body_poll_blocks_a_pipelined_request() {
-    // The second frame size forces a flush within Hyper's write loop,
-    // before its usual end-of-poll flush.
+    // The second size exceeds Hyper's write buffer.
     for (path, expected) in [
         ("/last", "end".to_owned()),
         ("/last?large", "x".repeat(420_000)),
     ] {
-        timeout(SECOND * 10, server(async |address, _, _, _| {
+        timeout(SECOND * 10, server(async |address, _, _, ran| {
             let mut client = TcpStream::connect(address).await.unwrap();
             let requests = format!(
                 "GET {path} HTTP/1.1\r\nHost: test\r\n\r\nGET /peer HTTP/1.1\r\nHost: test\r\n\r\n"
@@ -245,6 +256,7 @@ async fn closing_from_final_body_poll_blocks_a_pipelined_request() {
             let body = response.split_once("\r\n\r\n").unwrap().1;
             assert_eq!(body.len(), expected.len());
             assert!(body == expected);
+            assert!(timeout(Duration::ZERO, ran.notified()).await.is_err());
         })).await.unwrap();
     }
 }

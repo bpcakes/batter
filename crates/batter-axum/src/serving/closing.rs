@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     serve::Listener,
 };
-use batter_core::{RegistrationError, registration::Registration};
+use batter_core::{RegistrationError, lifecycle::ShutdownSignal, registration::Registration};
 use http_body::{Body as _, Frame, SizeHint};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -39,7 +39,7 @@ const LINGER: Duration = Duration::from_secs(5);
 pub struct HttpClosing(CancellationToken);
 
 impl HttpClosing {
-    /// Retire connections after their current answer, leaving the listener running.
+    /// Retire each connection after its current answer (an idle one after its next); keep listening.
     pub fn begin(&self) {
         self.0.cancel();
     }
@@ -57,15 +57,20 @@ pub(crate) fn register<L: Listener<Addr: Clone + Sync + 'static>>(
     router: Router,
     closing: HttpClosing,
 ) -> Result<(), RegistrationError> {
-    register_gated(registration, name, move |gate, connections, draining| {
-        serve(
-            gate.listener(listener, connections.clone()),
-            router.with_state(()),
-            connections.clone(),
-            draining,
-            closing,
-        )
-    })
+    register_gated(
+        registration,
+        name,
+        move |gate, connections, draining, shutdown| {
+            serve(
+                gate.listener(listener, connections.clone()),
+                router.with_state(()),
+                connections.clone(),
+                draining,
+                shutdown,
+                closing,
+            )
+        },
+    )
 }
 
 async fn serve<
@@ -76,6 +81,7 @@ async fn serve<
     router: Router,
     connections: Connections,
     mut draining: Draining,
+    shutdown: ShutdownSignal,
     closing: HttpClosing,
 ) -> std::io::Result<()> {
     let stop = CancellationToken::new();
@@ -87,20 +93,18 @@ async fn serve<
             accepted = listener.accept() => accepted,
         };
         let token = connections.token();
-        let stopping = stop.clone();
-        let notice = closing.clone();
+        let exchanges = Exchanges::new(closing.clone(), stop.clone(), shutdown.clone());
         let app = router.clone();
         tokio::spawn(async move {
             // Keep the task tracked until both the service and transport are gone.
             let _completion = token;
-            answer(io, peer, app, notice, stopping).await;
+            answer(io, peer, app, exchanges).await;
         });
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct NoUpgrade {
-    connect: bool,
     offered: bool,
 }
 
@@ -116,9 +120,7 @@ impl NoUpgrade {
     pub(crate) fn enforce(self, response: Response) -> Response {
         // A refusal made inside the operational middleware already carries its headers.
         let refused = response.extensions().get::<Refused>().is_some();
-        let switches = self.offered
-            || response.status() == StatusCode::SWITCHING_PROTOCOLS
-            || (self.connect && response.status().is_success());
+        let switches = self.offered || response.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switches && !refused {
             Self::refusal()
         } else {
@@ -139,24 +141,32 @@ impl NoUpgrade {
 #[derive(Clone)]
 struct Exchanges {
     notice: HttpClosing,
+    // Wakes the connection once the accept loop stops; `shutdown` shows drain
+    // before that.
     drain: CancellationToken,
+    shutdown: ShutdownSignal,
     refused: Arc<AtomicBool>,
-    // From the moment an answer exists until all of it is on the transport.
+    // Set when an answer exists, cleared once a poll of Hyper has left it all
+    // on the transport.
     unsent: Arc<AtomicBool>,
-    // The transport did not take everything Hyper last offered it.
+    // The last write or flush offered to the transport is pending.
     blocked: Arc<AtomicBool>,
+    // The peer may still be sending a request that nothing here will read.
+    unheard: Arc<AtomicBool>,
     answers: Connections,
     uploads: Connections,
 }
 
 impl Exchanges {
-    fn new(notice: HttpClosing, drain: CancellationToken) -> Self {
+    fn new(notice: HttpClosing, drain: CancellationToken, shutdown: ShutdownSignal) -> Self {
         Self {
             notice,
             drain,
+            shutdown,
             refused: Arc::default(),
             unsent: Arc::default(),
             blocked: Arc::default(),
+            unheard: Arc::default(),
             answers: Connections::new(),
             uploads: Connections::new(),
         }
@@ -164,6 +174,7 @@ impl Exchanges {
 
     fn retiring(&self) -> bool {
         self.notice.is_closing()
+            || self.shutdown.is_draining()
             || self.drain.is_cancelled()
             || self.refused.load(Ordering::Acquire)
     }
@@ -174,6 +185,10 @@ impl Exchanges {
 
     fn is_idle(&self) -> bool {
         !self.unsent.load(Ordering::Acquire) && self.answers.is_empty() && self.uploads.is_empty()
+    }
+
+    fn expects_more(&self) -> bool {
+        self.unheard.load(Ordering::Acquire) || !self.uploads.is_empty()
     }
 
     // Ask only between polls of Hyper: it offers everything it has encoded to
@@ -211,6 +226,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // Given the rest of a refused request's body, Hyper would finish and
+        // discard a refusal it has not flushed.
+        if self.exchanges.refused.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
         let (filled, room) = (buf.filled().len(), buf.remaining());
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
         // Hyper drops the rest of an answer when it sees the peer's write half
@@ -261,16 +281,31 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
     }
 }
 
-// A request body counts as open until it has been read to its end or dropped.
+// A request body counts as open until it is read to its end or dropped. Dropped
+// before its end, the peer may still be sending it.
 struct Upload {
     inner: Incoming,
     open: Option<TaskTrackerToken>,
+    unheard: Arc<AtomicBool>,
 }
 
 impl Upload {
-    fn new(inner: Incoming, uploads: &Connections) -> Self {
-        let open = (!inner.is_end_stream()).then(|| uploads.token());
-        Self { inner, open }
+    fn new(inner: Incoming, exchanges: &Exchanges) -> Self {
+        let open = (!inner.is_end_stream()).then(|| exchanges.uploads.token());
+        let unheard = exchanges.unheard.clone();
+        Self {
+            inner,
+            open,
+            unheard,
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if self.open.is_some() {
+            self.unheard.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -298,45 +333,46 @@ impl http_body::Body for Upload {
     }
 }
 
-async fn answer<I, A>(
-    io: ForcedCloseIo<I>,
-    peer: A,
-    app: Router,
-    notice: HttpClosing,
-    stopping: CancellationToken,
-) where
+async fn answer<I, A>(io: ForcedCloseIo<I>, peer: A, app: Router, exchanges: Exchanges)
+where
     I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     A: Clone + Send + Sync + 'static,
 {
-    let exchanges = Exchanges::new(notice, stopping);
     let mut io = Transport {
         io,
         exchanges: exchanges.clone(),
     };
-    // The body of a refused switch stays here, unread: dropping it would let
-    // Hyper finish while the refusal is still unflushed, and lose it.
+    // The body of a refused offer stays here, unread: dropping it would close
+    // Hyper's read side while the refusal may still be unflushed.
     let held = OnceLock::new();
     let service = service_fn(|request: Request<Incoming>| {
-        // Hyper can offer a pipelined request before the last answer has left.
-        // A retiring connection never takes it.
-        let answering = (!exchanges.owes_last_answer()).then(|| exchanges.answers.token());
+        // The peer pipelines, and may send more after what is read here.
+        if !exchanges.is_idle() {
+            exchanges.unheard.store(true, Ordering::Release);
+        }
         let (app, peer, exchanges, held) = (app.clone(), peer.clone(), exchanges.clone(), &held);
         async move {
-            let Some(answering) = answering else {
+            // Hyper can call for a pipelined request long before it first polls
+            // the answer, so this is weighed at that poll. A retiring
+            // connection takes a request only while idle.
+            if exchanges.retiring() && !exchanges.is_idle() {
                 let _unread = request;
                 return std::future::pending().await;
-            };
+            }
+            exchanges.unheard.store(false, Ordering::Release);
+            let answering = exchanges.answers.token();
             let version = request.version();
             let policy = NoUpgrade {
-                connect: request.method() == Method::CONNECT,
-                offered: may_hand_off_http1_transport(&request),
+                offered: request.method() == Method::CONNECT
+                    || may_hand_off_http1_transport(&request),
             };
             let (parts, body) = request.into_parts();
             let body = if policy.offered {
                 let _ = held.set(body);
+                exchanges.unheard.store(true, Ordering::Release);
                 Body::empty()
             } else {
-                Body::new(Upload::new(body, &exchanges.uploads))
+                Body::new(Upload::new(body, &exchanges))
             };
             let mut request = Request::from_parts(parts, body);
             request.extensions_mut().insert(ConnectInfo(peer));
@@ -361,7 +397,7 @@ async fn answer<I, A>(
             Ok::<_, Infallible>(answer.map(|body| Connections::holding(answering, body)))
         }
     });
-    let retired = {
+    let failed = {
         let mut connection =
             pin!(http1::Builder::new().serve_connection(TokioIo::new(&mut io), service));
         let (mut noticed, mut drained) = (false, false);
@@ -378,18 +414,20 @@ async fn answer<I, A>(
                 }
                 // Only wakes the poll below, which then weighs the notice.
                 () = exchanges.notice.0.cancelled(), if !noticed => noticed = true,
-                retired = poll_fn(|cx| match connection.as_mut().poll(cx) {
-                    Poll::Ready(_) => Poll::Ready(false),
-                    Poll::Pending if exchanges.is_finished() => Poll::Ready(true),
+                failed = poll_fn(|cx| match connection.as_mut().poll(cx) {
+                    Poll::Ready(ended) => Poll::Ready(ended.is_err()),
+                    Poll::Pending if exchanges.is_finished() => Poll::Ready(false),
                     Poll::Pending => Poll::Pending,
-                }) => break retired,
+                }) => break failed,
             }
         }
     };
-    // Hyper has let go of the transport, so closing it falls to us. Dropping a
-    // socket the peer still writes to resets it and can discard the end of an
-    // answer, so what arrives after the close is read and thrown away.
-    if retired && io.shutdown().await.is_ok() {
+    // Dropping a socket the peer still writes to resets it and can discard the
+    // end of an answer, so what arrives after the close is read and thrown away.
+    // Only where more is expected: a peer that never closes holds up drain.
+    if !failed && exchanges.retiring() && exchanges.expects_more() {
+        // Hyper leaves the write half open after an upgrade offer.
+        let _ = io.shutdown().await;
         let mut arriving = tokio::io::sink();
         let _ = tokio::time::timeout(LINGER, tokio::io::copy(&mut io.io, &mut arriving)).await;
     }
