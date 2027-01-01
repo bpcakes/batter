@@ -93,11 +93,12 @@ async fn drain_closes_an_idle_connection_without_answering_what_arrived_with_it(
 // An answer produced before retirement has no `Connection: close`, and Hyper is
 // idle once it has read the rest of the upload, with that answer still queued.
 // Both before the notice and after it, whether the reader has taken that rest.
+// `None` is drain before the accept loop stops, which wakes no connection.
 #[tokio::test(start_paused = true)]
 async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
     let garbled = "G\0\0\r\n\r\n";
     let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    for by in EITHER {
+    for by in [Some(Retired::ByNotice), Some(Retired::ByDrain), None] {
         for (behind, plain) in [(garbled, false), (garbled, true), (preface, false)] {
             for (first, then, takes_all) in [("", "b", true), ("b", "", false)] {
                 let route = move |body: Body| async move {
@@ -111,7 +112,9 @@ async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
                     });
                     "x".repeat(8192)
                 };
-                let mut served = Served::new(Router::new().route("/", post(route)), 512);
+                let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
+                let app = Router::new().route("/", post(route));
+                let mut served = Served::under(&lifecycle, app, 512);
                 if plain {
                     served.flushes.write_plainly();
                 }
@@ -121,7 +124,10 @@ async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
                 for _ in 0..4 {
                     tokio::task::yield_now().await;
                 }
-                served.retire(by);
+                match by {
+                    Some(by) => served.retire(by),
+                    None => lifecycle.request(),
+                }
                 for _ in 0..4 {
                     tokio::task::yield_now().await;
                 }

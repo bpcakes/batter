@@ -304,12 +304,6 @@ where
     // Some for a connection to close in order, saying whether the peer may still
     // be sending. Decided before Hyper is dropped, which ends an open upload.
     let ended = loop {
-        // Hyper then closes after this exchange. Left on, it can be idle with the
-        // answer still queued, and answers what follows with a 400 behind it or
-        // fails over it with the answer half sent.
-        if exchanges.answer_lacks_close() {
-            Pin::new(&mut connection).graceful_shutdown();
-        }
         tokio::select! {
             biased;
             // Both only wake the check below.
@@ -320,6 +314,13 @@ where
                 // over takes nothing more and answers nothing more.
                 if let Some(peer_may_send) = exchanges.over() {
                     return Poll::Ready(Some(peer_may_send));
+                }
+                // Hyper then closes after this exchange. Left on, it can be idle
+                // with the answer still queued, and puts a 400 for what follows
+                // into or behind it, or fails with it half sent. Asked on every
+                // poll: drain can show before anything wakes the connection for it.
+                if exchanges.answer_lacks_close() {
+                    Pin::new(&mut connection).graceful_shutdown();
                 }
                 match Pin::new(&mut connection).poll(cx) {
                     Poll::Ready(Ok(())) => Poll::Ready(Some(exchanges.peer_may_send())),
