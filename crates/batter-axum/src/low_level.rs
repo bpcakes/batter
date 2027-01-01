@@ -58,10 +58,7 @@
 //! use batter_axum::ForcedCloseIo;
 //! ```
 
-use crate::{
-    ForwardedCompletion, HttpFailure, RenderedInterruption, RequestInterruptionResponder,
-    RequestPolicy, admitted, clear_response_evidence, receipt,
-};
+use crate::{HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -78,7 +75,7 @@ pub use crate::readiness::dependency_readiness;
 pub use crate::serving::{ForcedCloseIo, register_http_in, register_http_with_connect_info_in};
 pub use router_client::RouterClient;
 
-/// Apply lifecycle admission and a response-construction deadline for ordinary responses without HTTP
+/// Apply lifecycle admission and a response-construction deadline (503 on timeout) without HTTP
 /// observation. Layer inside [`operational_http`] and outside guarded routes/fallback, keeping
 /// probes outside; inserts `OperationContext` and [`RequestInterruptionResponder`].
 ///
@@ -135,20 +132,12 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    let parent = match parts.extensions.get() {
-        Some(ForwardedCompletion::Original(parent)) => parent.upgrade(),
-        _ => None,
-    };
-    let outermost = parent.is_none();
-    let completion = parent.unwrap_or_default();
+    let completion = std::sync::Arc::default();
     let responder = RequestInterruptionResponder::from_policy(&policy, &parts, &completion);
     let mut request = Request::from_parts(parts, body);
-    request
-        .extensions_mut()
-        .insert(ForwardedCompletion::Original(responder.completion.clone()));
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
-    let mut response = batter_core::operation::low_level::run_resolved_value(
+    let response = batter_core::operation::low_level::run_resolved_value(
         &context,
         "http.response_construction",
         |scope| async move {
@@ -159,10 +148,7 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         |result| resolve_response(result, &responder, &context),
     )
     .await;
-    if outermost {
-        response.extensions_mut().remove::<receipt::CheckReceipt>();
-        completion.notify(&response);
-    }
+    completion.notify(&response);
     response
 }
 
@@ -174,8 +160,10 @@ fn resolve_response(
     use batter_core::operation::low_level::ResolvedOutcome;
     let reason = match result {
         Ok(mut response) => {
-            if let Some(&RenderedInterruption(reason)) = response.extensions().get() {
-                clear_response_evidence(&mut response);
+            let rendered = response
+                .extensions_mut()
+                .remove::<crate::RenderedInterruption>();
+            if let Some(crate::RenderedInterruption(reason)) = rendered {
                 return ResolvedOutcome::Interrupted {
                     reason,
                     value: response,
@@ -183,9 +171,6 @@ fn resolve_response(
             }
             match context.check() {
                 Ok(()) => return ResolvedOutcome::Succeeded(response),
-                Err(_) if receipt::matches(&response, &responder.completion) => {
-                    return ResolvedOutcome::Succeeded(response);
-                }
                 Err(reason) => reason,
             }
         }

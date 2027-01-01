@@ -88,7 +88,6 @@ fn each_alone() -> Vec<(&'static str, Extensions)> {
         alone(QuotaObservation::default()),
         alone(ObservationState::default()),
         alone(scope()),
-        alone(crate::ForwardedCompletion::Original(std::sync::Weak::new())),
         (std::any::type_name::<CredentialAccess>(), credential),
         (
             std::any::type_name::<admitted::Admission>(),

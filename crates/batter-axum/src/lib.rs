@@ -9,7 +9,6 @@ mod boundary;
 mod correlation;
 mod observation;
 mod readiness;
-mod receipt;
 mod rendering;
 mod serving;
 mod streaming;
@@ -116,25 +115,8 @@ pub struct RequestInterruptionResponder {
     completion: Weak<Completion>,
 }
 
-enum ForwardedCompletion {
-    Original(Weak<Completion>),
-    Detached,
-}
-
-impl Clone for ForwardedCompletion {
-    fn clone(&self) -> Self {
-        // Only forwarding the original request shares its completion.
-        Self::Detached
-    }
-}
-
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
-
-fn clear_response_evidence(response: &mut Response) {
-    response.extensions_mut().remove::<RenderedInterruption>();
-    receipt::revoke(response);
-}
 
 #[derive(Clone)]
 enum FailureRendering {
@@ -192,15 +174,8 @@ impl RequestInterruptionResponder {
         response
     }
 
-    /// Preserve a ready response confirming a durable effect across final-poll interruption.
-    /// Forward the marked body and extensions together. Later body wrappers must delegate
-    /// `is_end_stream`. Metadata alone cannot acknowledge a new body. [`Self::render`] takes precedence.
-    pub fn acknowledge_response(&self, response: &mut Response) {
-        receipt::mark(response, &self.completion);
-    }
-
     /// Register a synchronous observer under the current tracing dispatcher, replacing any previous one.
-    /// The outermost admission layer reports its selection, including a replacement interruption.
+    /// This responder's admission reports its selection, including any replacement interruption.
     /// Dropping the request without a response skips notification. Delivery is not confirmed.
     pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
         let Some(completion) = self.completion.upgrade() else {

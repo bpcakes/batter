@@ -3,7 +3,6 @@
 use axum::{
     body::Body,
     http::{Request, StatusCode},
-    response::IntoResponse,
     routing::get,
 };
 use batter_axum::{
@@ -44,9 +43,7 @@ async fn releasing_the_last_observer_dispatcher_preserves_the_selected_response(
         tracing::subscriber::with_default(subscriber, || {
             responder.observe_admission_response(|_| {});
         });
-        let mut response = StatusCode::CREATED.into_response();
-        responder.acknowledge_response(&mut response);
-        response
+        StatusCode::CREATED
     });
     let client = HttpBoundary::new(policy)
         .assemble(GuardedRouter::new().route("/", handler))
@@ -61,6 +58,6 @@ async fn releasing_the_last_observer_dispatcher_preserves_the_selected_response(
     assert_eq!(
         response.status(),
         StatusCode::CREATED,
-        "the receipt was lost"
+        "the selected response was lost"
     );
 }

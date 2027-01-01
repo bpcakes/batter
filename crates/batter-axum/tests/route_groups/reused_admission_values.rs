@@ -31,11 +31,7 @@ async fn admitted_alone() -> Extensions {
     .await;
     assert!(captured.get::<OperationContext>().unwrap().check().is_err());
     assert!(captured.get::<RequestInterruptionResponder>().is_some());
-    assert_eq!(
-        captured.len(),
-        3,
-        "context, responder and detached completion"
-    );
+    assert_eq!(captured.len(), 2);
     captured
 }
 
