@@ -155,11 +155,11 @@ impl RequestInterruptionResponder {
     fn from_policy(
         policy: &RequestPolicy,
         original_parts: &Parts,
-        completion: &Arc<Completion>,
+        completion: Weak<Completion>,
     ) -> Self {
         Self {
             rendering: FailureRendering::from_policy(policy, original_parts),
-            completion: Arc::downgrade(completion),
+            completion,
         }
     }
 
@@ -424,11 +424,34 @@ struct Completion {
     observer: Mutex<ObserverSlot>,
 }
 
-impl Completion {
-    fn notify(&self, response: &Response) {
-        let observer = std::mem::replace(&mut *lock(&self.observer), ObserverSlot::Closed);
+// A responder can hold an upgraded Arc across observer teardown. Only the
+// admission future owns the right to close registration.
+struct CompletionGuard(Option<Arc<Completion>>);
+
+impl CompletionGuard {
+    fn start() -> (Self, Weak<Completion>) {
+        let completion = Arc::default();
+        let registration = Arc::downgrade(&completion);
+        (Self(Some(completion)), registration)
+    }
+
+    fn notify(mut self, response: &Response) {
+        self.finish(Some(response));
+    }
+
+    fn finish(&mut self, response: Option<&Response>) {
+        let Some(completion) = self.0.take() else {
+            return;
+        };
+        let observer = std::mem::replace(&mut *lock(&completion.observer), ObserverSlot::Closed);
         if let ObserverSlot::Registered(mut observer) = observer {
-            observer.finish(Some(response));
+            observer.finish(response);
         }
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        self.finish(None);
     }
 }

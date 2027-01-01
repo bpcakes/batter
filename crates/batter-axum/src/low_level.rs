@@ -58,7 +58,7 @@
 //! use batter_axum::ForcedCloseIo;
 //! ```
 
-use crate::{HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
+use crate::{CompletionGuard, HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -132,8 +132,8 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    let completion = std::sync::Arc::default();
-    let responder = RequestInterruptionResponder::from_policy(&policy, &parts, &completion);
+    let (completion, registration) = CompletionGuard::start();
+    let responder = RequestInterruptionResponder::from_policy(&policy, &parts, registration);
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
