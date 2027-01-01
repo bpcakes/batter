@@ -77,7 +77,8 @@ async fn typed_routes_preserve_only_confirmed_ready_writes() {
                     Confirmed => responder.acknowledge_response(receipt()),
                     Ordinary | Pending => receipt().into(),
                     Rendered => {
-                        responder.acknowledge_response(responder.render(Interruption::Cancelled))
+                        let _discarded = responder.acknowledge_response(receipt());
+                        responder.render_admission_response(Interruption::Cancelled)
                     }
                 }
             });
@@ -214,7 +215,7 @@ async fn nested_interruption_consumes_the_decision_and_the_outer_observer_sees_r
                     .is_ok()
             );
             elapse_in_poll(BUDGET);
-            inner.acknowledge_response(inner.render(Interruption::Cancelled))
+            inner.render_admission_response(Interruption::Cancelled)
         })
         .await
     })
@@ -226,18 +227,31 @@ async fn nested_interruption_consumes_the_decision_and_the_outer_observer_sees_r
 
 #[tokio::test(start_paused = true)]
 async fn another_request_cannot_spend_an_owned_decision() {
-    let mut saved = None;
-    admit_response(policy(BUDGET), request("POST", "/work"), |req| {
-        saved = Some(responder(&req).acknowledge_response(receipt()));
-        async { StatusCode::NO_CONTENT.into_response().into() }
-    })
-    .await;
-    let response = admit_response(policy(BUDGET), request("POST", "/work"), |_| async {
-        elapse_in_poll(BUDGET);
-        saved.unwrap()
-    })
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for interrupted in [false, true] {
+        let mut saved = None;
+        admit_response(policy(BUDGET), request("POST", "/work"), |req| {
+            let r = responder(&req);
+            saved = Some(if interrupted {
+                r.render_admission_response(Interruption::Cancelled)
+            } else {
+                r.acknowledge_response(receipt())
+            });
+            async { StatusCode::NO_CONTENT.into_response().into() }
+        })
+        .await;
+        let response = admit_response(policy(BUDGET), request("POST", "/work"), |_| async {
+            elapse_in_poll(BUDGET);
+            saved.unwrap()
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("deadline_exceeded")
+        );
+    }
 }
 
 struct Replacement {
@@ -331,3 +345,6 @@ async fn pending_handler_can_resume_only_while_both_admissions_are_live() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+#[path = "typed_interruption.rs"]
+mod typed_interruption;

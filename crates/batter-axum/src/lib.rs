@@ -165,9 +165,9 @@ impl RequestInterruptionResponder {
         }
     }
 
-    /// Render cancellation or deadline expiry with the admission policy's envelope and entry
-    /// metadata (excluding private records in [`InProcessClient::request`]). Returning the response
-    /// through admission records `reason` as the outcome.
+    /// Render an ordinary Axum response with the admission policy's envelope and entry metadata.
+    /// Returning it through [`low_level::request_admission`] records `reason` as the outcome.
+    /// For typed handlers use [`Self::render_admission_response`].
     pub fn render(&self, reason: Interruption) -> Response {
         let mut response = self.render_response(reason);
         response

@@ -60,7 +60,7 @@
 
 use crate::{
     AdmissionResponse, Completion, CompletionGuard, HttpFailure, RequestInterruptionResponder,
-    RequestPolicy, admitted,
+    RequestPolicy, admitted, completion::resolve_response,
 };
 use axum::{
     extract::{Request, State},
@@ -68,7 +68,7 @@ use axum::{
     response::Response,
 };
 use batter_core::{
-    operation::{Interruption, OperationContext, OperationError},
+    operation::{Interruption, OperationContext},
     telemetry::with_current_dispatch,
 };
 use std::{
@@ -122,8 +122,11 @@ pub async fn request_admission(
     request: Request,
     next: Next,
 ) -> Response {
-    run_root(policy, request, |request, _| async move {
-        Ok(next.run(request).await.into())
+    run_root(policy, request, |request, _, owner| async move {
+        Ok(AdmissionResponse::from_middleware(
+            next.run(request).await,
+            owner,
+        ))
     })
     .await
 }
@@ -139,7 +142,7 @@ pub async fn admit_response<Fut>(
 where
     Fut: Future<Output = AdmissionResponse>,
 {
-    run_root(policy, request, |request, scope| {
+    run_root(policy, request, |request, scope, _| {
         run_typed_handler(request, scope, handler)
     })
     .await
@@ -148,16 +151,20 @@ where
 async fn run_root<Fut>(
     policy: RequestPolicy,
     request: Request,
-    handler: impl FnOnce(Request, OperationContext) -> Fut,
+    handler: impl FnOnce(Request, OperationContext, Weak<Completion>) -> Fut,
 ) -> Response
 where
     Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
 {
     with_current_dispatch(async move {
         let (completion, registration) = CompletionGuard::start();
-        let decision = run_admission(policy, request, registration, handler).await;
-        completion.notify(&decision.response);
-        decision.response
+        let response = run_admission(policy, request, registration.clone(), |request, scope| {
+            handler(request, scope, registration)
+        })
+        .await
+        .into_unacknowledged();
+        completion.notify(&response);
+        response
     })
     .await
 }
@@ -243,42 +250,4 @@ where
         |result| resolve_response(result, &responder, &context),
     )
     .await
-}
-
-fn resolve_response(
-    result: Result<AdmissionResponse, OperationError<Interruption>>,
-    responder: &RequestInterruptionResponder,
-    context: &OperationContext,
-) -> batter_core::operation::low_level::ResolvedOutcome<AdmissionResponse> {
-    use batter_core::operation::low_level::ResolvedOutcome;
-    let reason = match result {
-        Ok(mut decision) => {
-            let rendered = decision
-                .response
-                .extensions_mut()
-                .remove::<crate::RenderedInterruption>();
-            if let Some(crate::RenderedInterruption(reason)) = rendered {
-                return ResolvedOutcome::Interrupted {
-                    reason,
-                    value: decision.response.into(),
-                };
-            }
-            if decision
-                .acknowledged
-                .as_ref()
-                .is_some_and(|owner| owner.ptr_eq(&responder.completion))
-            {
-                return ResolvedOutcome::Succeeded(decision);
-            }
-            match context.check() {
-                Ok(()) => return ResolvedOutcome::Succeeded(decision.response.into()),
-                Err(reason) => reason,
-            }
-        }
-        Err(OperationError::Interrupted(reason) | OperationError::Failed(reason)) => reason,
-    };
-    ResolvedOutcome::Interrupted {
-        reason,
-        value: responder.render_response(reason).into(),
-    }
 }

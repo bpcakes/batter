@@ -1,10 +1,13 @@
-use crate::{Completion, RequestInterruptionResponder};
+use crate::{Completion, RenderedInterruption, RequestInterruptionResponder};
 use axum::response::Response;
+use batter_core::operation::{
+    Interruption, OperationContext, OperationError, low_level::ResolvedOutcome,
+};
 use std::sync::Weak;
 
-/// An owned decision for [`low_level::admit_response`](crate::low_level::admit_response).
-/// Use `response.into()` for an ordinary response or
-/// [`RequestInterruptionResponder::acknowledge_response`] for a confirmed write.
+/// An owned decision for [typed admission](crate::low_level::admit_response).
+/// Use `response.into()` for ordinary results, [`RequestInterruptionResponder::acknowledge_response`]
+/// for confirmed writes or [`RequestInterruptionResponder::render_admission_response`] for interruptions.
 ///
 /// ```compile_fail,E0277
 /// use axum::response::IntoResponse;
@@ -14,33 +17,103 @@ use std::sync::Weak;
 /// ```
 #[must_use = "return the decision to admission"]
 pub struct AdmissionResponse {
-    pub(crate) response: Response,
-    pub(crate) acknowledged: Option<Weak<Completion>>,
+    response: Response,
+    decision: Decision,
+}
+
+enum Decision {
+    Ordinary,
+    Acknowledged(Weak<Completion>),
+    Interrupted(Weak<Completion>, Interruption),
 }
 
 impl From<Response> for AdmissionResponse {
     fn from(response: Response) -> Self {
-        Self {
-            response,
-            acknowledged: None,
-        }
+        Self::typed(response, Decision::Ordinary)
     }
 }
 
 impl AdmissionResponse {
-    /// Recover the ordinary response for further changes, relinquishing any acknowledgement.
+    /// Recover the ordinary response for further changes, relinquishing any typed decision.
     pub fn into_unacknowledged(self) -> Response {
         self.response
+    }
+
+    fn typed(mut response: Response, decision: Decision) -> Self {
+        // A raw marker can travel with cloned or moved extensions, even across requests.
+        response.extensions_mut().remove::<RenderedInterruption>();
+        Self { response, decision }
+    }
+
+    pub(crate) fn from_middleware(mut response: Response, owner: Weak<Completion>) -> Self {
+        let decision = match response.extensions_mut().remove::<RenderedInterruption>() {
+            Some(RenderedInterruption(reason)) => Decision::Interrupted(owner, reason),
+            None => Decision::Ordinary,
+        };
+        Self { response, decision }
+    }
+
+    fn ordinary(self) -> Self {
+        Self {
+            decision: Decision::Ordinary,
+            ..self
+        }
+    }
+}
+
+pub(crate) fn resolve_response(
+    result: Result<AdmissionResponse, OperationError<Interruption>>,
+    responder: &RequestInterruptionResponder,
+    context: &OperationContext,
+) -> ResolvedOutcome<AdmissionResponse> {
+    let reason = match result {
+        Ok(response) => match &response.decision {
+            Decision::Acknowledged(owner) if owner.ptr_eq(&responder.completion) => {
+                return ResolvedOutcome::Succeeded(response);
+            }
+            Decision::Interrupted(owner, reason) if owner.ptr_eq(&responder.completion) => {
+                // Consume the interruption here. Only acknowledgements cross policy boundaries.
+                return ResolvedOutcome::Interrupted {
+                    reason: *reason,
+                    value: response.ordinary(),
+                };
+            }
+            _ => match context.check() {
+                Ok(()) => return ResolvedOutcome::Succeeded(response.ordinary()),
+                Err(reason) => reason,
+            },
+        },
+        Err(OperationError::Interrupted(reason) | OperationError::Failed(reason)) => reason,
+    };
+    ResolvedOutcome::Interrupted {
+        reason,
+        value: responder.render_response(reason).into(),
     }
 }
 
 impl RequestInterruptionResponder {
-    /// Hand a confirmed write's response to typed admission. It survives final-poll interruption
-    /// within this group of explicitly nested policies. [`Self::render`] takes precedence.
+    /// Return a confirmed write's receipt through the current group of explicitly nested policies.
+    /// This declares success regardless of response extensions. Use [`Self::render_admission_response`]
+    /// for an interruption.
     pub fn acknowledge_response(&self, response: Response) -> AdmissionResponse {
-        AdmissionResponse {
-            response,
-            acknowledged: Some(self.completion.clone()),
-        }
+        AdmissionResponse::typed(response, Decision::Acknowledged(self.completion.clone()))
+    }
+
+    /// Render a typed interruption under this policy. Its reason takes precedence over a
+    /// simultaneous timeout at this admission. Enclosing policies check their own budgets.
+    ///
+    /// ```compile_fail,E0308
+    /// use batter_axum::RequestInterruptionResponder;
+    /// use batter_core::operation::Interruption;
+    /// fn conflicting_decisions(responder: &RequestInterruptionResponder) {
+    ///     let interruption = responder.render_admission_response(Interruption::Cancelled);
+    ///     responder.acknowledge_response(interruption);
+    /// }
+    /// ```
+    pub fn render_admission_response(&self, reason: Interruption) -> AdmissionResponse {
+        AdmissionResponse::typed(
+            self.render_response(reason),
+            Decision::Interrupted(self.completion.clone(), reason),
+        )
     }
 }

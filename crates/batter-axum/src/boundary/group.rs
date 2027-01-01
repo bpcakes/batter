@@ -323,7 +323,8 @@ impl RouteGroup {
     /// ```
     /// use axum::{RequestExt, http::StatusCode, response::IntoResponse, routing::MethodFilter};
     /// use batter_axum::{AdmittedRequest, GuardedRouter, RequestPolicy, RouteGroup};
-    /// # async fn save() -> Result<String, StatusCode> { Ok(String::from("receipt")) }
+    /// # use batter_core::operation::Interruption;
+    /// # async fn save() -> Result<String, Interruption> { Ok(String::from("receipt")) }
     /// # fn writes(policy: RequestPolicy) -> RouteGroup {
     /// RouteGroup::new("writes", policy, GuardedRouter::new())
     ///     .with_response_route("/orders", MethodFilter::POST, |mut request| async move {
@@ -331,10 +332,10 @@ impl RouteGroup {
     ///             Ok(admitted) => admitted,
     ///             Err(error) => return error.into_response().into(),
     ///         };
+    ///         let responder = admitted.interruption_responder();
     ///         match save().await {
-    ///             Ok(receipt) => admitted.interruption_responder()
-    ///                 .acknowledge_response((StatusCode::CREATED, receipt).into_response()),
-    ///             Err(error) => error.into_response().into(),
+    ///             Ok(receipt) => responder.acknowledge_response((StatusCode::CREATED, receipt).into_response()),
+    ///             Err(reason) => responder.render_admission_response(reason),
     ///         }
     ///     })
     /// # }
