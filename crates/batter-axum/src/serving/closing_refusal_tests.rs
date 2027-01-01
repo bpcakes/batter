@@ -53,6 +53,19 @@ async fn refused_offer_is_sent_whole_although_its_body_arrives_meanwhile() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_offer_without_a_body_is_closed_without_waiting() {
+    let app = Router::new().route("/", get(|| async { "ran" }));
+    let mut served = Served::new(app, 4096);
+    let started = tokio::time::Instant::now();
+    served
+        .send("GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n")
+        .await;
+    assert!(served.rest().await.starts_with("HTTP/1.1 501 "));
+    served.task.await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
 async fn body_still_to_come_after_a_refusal_or_a_given_up_upload_is_read_after_the_close() {
     // A refused offer, and an upload its route gives up before answering.
     let given_up = || async move {

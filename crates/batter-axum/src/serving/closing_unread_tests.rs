@@ -78,6 +78,18 @@ async fn bytes_waiting_when_drain_closes_an_idle_connection_are_read() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn drain_closes_an_idle_connection_without_answering_what_arrived_with_it() {
+    let app = Router::new().route("/", get(|| async { "done" }));
+    let mut served = Served::new(app, 4096);
+    served.send(NEXT).await;
+    served.read_to("done").await;
+    served.drain.cancel();
+    // Hyper would answer this head with a 400, were it still polled.
+    served.send("G\0\0\r\n\r\n").await;
+    assert_eq!(served.rest().await, "");
+}
+
+#[tokio::test(start_paused = true)]
 async fn request_hyper_only_buffered_is_read_after_the_close() {
     let app = Router::new().route("/", get(|| async { "done" }));
     let mut served = Served::new(app, 4096);

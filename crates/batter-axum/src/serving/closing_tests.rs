@@ -266,6 +266,65 @@ async fn nothing_sent_behind_a_closing_answer_reaches_hyper() {
     assert_eq!(served.rest().await, "def");
 }
 
+// Past the one byte taken here, Hyper is given nothing either: it would take
+// the end of file for a cut request and fail with the answer half sent.
+#[tokio::test(start_paused = true)]
+async fn stray_byte_and_half_close_do_not_cut_the_closing_answer() {
+    let release = Arc::new(Notify::new());
+    let mut served = Served::new(streams(&release), 4096);
+    served.send(NEXT).await;
+    served.read_to("\r\n\r\nabc").await;
+    served.closing.begin();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    served.send("G").await;
+    served.client.shutdown().await.unwrap();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    assert_eq!(served.rest().await, "def");
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_of_file_read_as_the_notice_begins_does_not_cut_the_answer() {
+    let release = Arc::new(Notify::new());
+    let mut served = Served::new(streams(&release), 4096);
+    served.send(NEXT).await;
+    served.read_to("\r\n\r\nabc").await;
+    served.notice_at_end.store(true, Ordering::Release);
+    served.client.shutdown().await.unwrap();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(served.closing.is_closing());
+    release.notify_one();
+    assert_eq!(served.rest().await, "def");
+}
+
+// Both arrive before the notice, in the read that gave Hyper the first request:
+// what follows it is in Hyper's buffer, which holding reads does not reach.
+#[tokio::test(start_paused = true)]
+async fn bytes_hyper_already_holds_draw_nothing_after_the_closing_answer() {
+    let garbled = "G\0\0\r\n\r\n";
+    // Hyper answers this one with nothing and fails the connection.
+    let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for (behind, vectored) in [(garbled, true), (garbled, false), (preface, true)] {
+        let release = Arc::new(Notify::new());
+        let mut served = Served::new(streams(&release), 4096);
+        if !vectored {
+            served.flushes.write_plainly();
+        }
+        served.send(&format!("{NEXT}{behind}")).await;
+        served.read_to("\r\n\r\nabc").await;
+        served.closing.begin();
+        release.notify_one();
+        assert_eq!(served.rest().await, "def", "after {behind:?}");
+        assert!(served.flushes.shut_down(), "not shut down after {behind:?}");
+    }
+}
+
 // C5: no timer stands between a finished download and its close.
 #[tokio::test(start_paused = true)]
 async fn finished_download_is_closed_without_waiting() {

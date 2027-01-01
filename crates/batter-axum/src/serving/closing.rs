@@ -33,7 +33,7 @@ mod body;
 #[path = "closing_state.rs"]
 mod state;
 use body::{Answer, Upload};
-use state::{Asked, Exchanges};
+use state::{Asked, Exchanges, Received};
 
 // What a closed connection still reads, so that closing it cannot reset it: for
 // at most this long and this much.
@@ -157,7 +157,15 @@ impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.exchanges.holds_reads() {
-            return Pin::new(&mut self.io).poll_read(cx, buf);
+            let filled = buf.filled().len();
+            let read = Pin::new(&mut self.io).poll_read(cx, buf);
+            // A notice can begin while this read is under way, and an end of
+            // file it found is then one to keep back.
+            let ended = matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() == filled;
+            if ended && self.exchanges.holds_reads() {
+                return Poll::Pending;
+            }
+            return read;
         }
         // The socket is read up to its first byte all the same, so that a reset
         // is noticed. The end of file is not passed on.
@@ -180,6 +188,10 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // No waker is needed: the connection closes on this poll of Hyper.
+        if self.exchanges.holds_writes() {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.io).poll_write(cx, buf)
     }
 
@@ -188,6 +200,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if self.exchanges.holds_writes() {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
     }
 
@@ -231,12 +246,18 @@ where
             };
             let asked = if policy.offered {
                 Asked::Switch
-            } else if request.body().is_end_stream() {
-                Asked::NoBody
             } else {
-                Asked::Body
+                Asked::Serve
             };
-            let Some(id) = exchanges.admit(asked) else {
+            let expected = if request.body().is_end_stream() {
+                Received::Whole
+            } else if policy.offered {
+                // A refused switch leaves its body where it is.
+                Received::Abandoned
+            } else {
+                Received::Arriving
+            };
+            let Some(id) = exchanges.admit(asked, expected) else {
                 let _unread = request;
                 return std::future::pending().await;
             };
@@ -278,14 +299,16 @@ where
             () = exchanges.stopped(), if !stopped => stopped = true,
             () = exchanges.noticed(), if !noticed => noticed = true,
             ended = poll_fn(|cx| {
-                // Asked before Hyper is polled again: it could read the peer's end
-                // of file and fail a connection that was already over.
+                // Asked before Hyper is polled again, so that a connection already
+                // over takes nothing more and answers nothing more.
                 if let Some(peer_may_send) = exchanges.over() {
                     return Poll::Ready(Some(peer_may_send));
                 }
                 match Pin::new(&mut connection).poll(cx) {
                     Poll::Ready(Ok(())) => Poll::Ready(Some(exchanges.peer_may_send())),
-                    Poll::Ready(Err(_)) => Poll::Ready(None),
+                    // An error met with the closing answer already away leaves
+                    // that answer to be protected like any other.
+                    Poll::Ready(Err(_)) => Poll::Ready(exchanges.over()),
                     Poll::Pending => exchanges
                         .over()
                         .map_or(Poll::Pending, |peer_may_send| Poll::Ready(Some(peer_may_send))),

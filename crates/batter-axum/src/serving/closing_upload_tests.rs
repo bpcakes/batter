@@ -195,6 +195,89 @@ async fn upload_its_route_left_unread_leaves_the_connection_idle() {
     assert!(served.rest().await.ends_with("next"));
 }
 
+// The limit the README states: an answer does not wait for an upload its reader
+// has not taken, even one that has arrived, and the reader is told it was cut.
+#[tokio::test(start_paused = true)]
+async fn arrived_upload_not_yet_taken_is_cut_with_an_error_not_shortened() {
+    let chunked = "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n";
+    let counted = "Content-Length: 2\r\n\r\na";
+    for (upload, rest) in [(chunked, ""), (counted, "b")] {
+        let release = Arc::new(Notify::new());
+        let (app, mut reports) = reads_later("ok", 1, &release);
+        let mut served = Served::new(app, 512);
+        served
+            .send(&format!("POST / HTTP/1.1\r\nHost: test\r\n{upload}"))
+            .await;
+        served.read_to("\r\n\r\nok").await;
+        served.send(rest).await;
+        served.closing.begin();
+        assert_eq!(served.rest().await, "");
+        release.notify_one();
+        assert_eq!(
+            reports.recv().await,
+            Some(None),
+            "{upload:?} did not end in an error"
+        );
+    }
+}
+
+// The other half of that limit: such a connection counts as busy, so a notice
+// closes it after its answer and it gets no further request.
+#[tokio::test(start_paused = true)]
+async fn connection_whose_arrived_upload_is_not_taken_gets_no_further_answer() {
+    let release = Arc::new(Notify::new());
+    let (app, _reports) = reads_later("ok", 1, &release);
+    let app = app.route("/next", get(|| async { "next" }));
+    let mut served = Served::new(app, 512);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\nab")
+        .await;
+    served.read_to("\r\n\r\nok").await;
+    served.closing.begin();
+    let _ = served
+        .client
+        .write_all(b"GET /next HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await;
+    assert_eq!(served.rest().await, "");
+}
+
+// An end of file with the upload still arriving is a cut upload, and its reader
+// has to hear of it: in the handler, and in a body read behind the answer.
+#[tokio::test(start_paused = true)]
+async fn peer_half_close_cuts_an_arriving_upload_on_a_retiring_connection() {
+    let read = |body: Body| async move {
+        match axum::body::to_bytes(body, 64).await {
+            Ok(_) => "whole",
+            Err(_) => "cut",
+        }
+    };
+    let behind_the_answer = move |body: Body| async move {
+        let first = futures_util::stream::once(async { Ok::<_, io::Error>("first ") });
+        let then = futures_util::stream::once(async move { Ok(read(body).await) });
+        Body::from_stream(first.chain(then))
+    };
+    let app = Router::new()
+        .route("/", post(read))
+        .route("/streamed", post(behind_the_answer));
+    for path in ["/", "/streamed"] {
+        let mut served = Served::new(app.clone(), 512);
+        served
+            .send(&format!(
+                "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\na"
+            ))
+            .await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        served.closing.begin();
+        served.client.shutdown().await.unwrap();
+        let wire = timeout(Duration::from_secs(60), served.rest())
+            .await
+            .expect("the end of file was kept from the upload");
+        assert!(wire.contains("cut"), "{path}: {wire}");
+    }
+}
+
 // C1: the discard after a close ends by size as well as by time.
 #[tokio::test]
 async fn discard_after_the_close_stops_at_its_byte_bound() {

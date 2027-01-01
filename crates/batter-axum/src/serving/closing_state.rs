@@ -49,9 +49,8 @@ impl State {
 
 // What a request asks of the connection that admits it.
 pub(super) enum Asked {
+    Serve,
     Switch,
-    Body,
-    NoBody,
 }
 
 // Decides which requests a connection takes and when it closes, all under one
@@ -115,7 +114,7 @@ impl Exchanges {
     // Weighed at a request's first poll, when it would reach its route: Hyper
     // can call for one long before. `None` turns it away for good. An idle
     // connection still takes one request after a notice, none in drain.
-    pub(super) fn admit(&self, asked: Asked) -> Option<u64> {
+    pub(super) fn admit(&self, asked: Asked, body: Received) -> Option<u64> {
         let mut state = crate::lock(&self.state);
         let too_late = match state.phase {
             Phase::Idle => self.draining(),
@@ -129,11 +128,7 @@ impl Exchanges {
         state.request += 1;
         state.phase = Phase::Handling;
         state.closing = matches!(asked, Asked::Switch) || self.retiring();
-        state.upload = match asked {
-            Asked::Switch => Received::Abandoned,
-            Asked::Body => Received::Arriving,
-            Asked::NoBody => Received::Whole,
-        };
+        state.upload = body;
         Some(state.request)
     }
 
@@ -177,6 +172,13 @@ impl Exchanges {
         (state.closing || self.retiring())
             && matches!(state.phase, Phase::Sending | Phase::Answered)
             && state.upload != Received::Arriving
+    }
+
+    // Once the closing answer is away, all Hyper has left to write is its own
+    // reply to bytes it had already read.
+    pub(super) fn holds_writes(&self) -> bool {
+        let state = crate::lock(&self.state);
+        state.phase == Phase::Answered && (state.closing || self.retiring())
     }
 
     // Some once the connection is to close now, saying whether the peer may

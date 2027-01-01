@@ -9,11 +9,13 @@ use std::sync::{
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, join, split};
 
 // The server's read half. Notice begins inside the read that hands Hyper a `z`,
-// before its dispatcher can yield. A `y` is reported.
+// before its dispatcher can yield, or inside the read that finds the end of file
+// once `notice_at_end` is set. A `y` is reported.
 pub(super) struct Peer {
     read: ReadHalf<DuplexStream>,
     pub(super) closing: HttpClosing,
     pub(super) marked: Arc<Notify>,
+    notice_at_end: Arc<AtomicBool>,
 }
 
 impl AsyncRead for Peer {
@@ -24,6 +26,10 @@ impl AsyncRead for Peer {
     ) -> Poll<io::Result<()>> {
         let start = buf.filled().len();
         let result = Pin::new(&mut self.read).poll_read(cx, buf);
+        let ended = matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() == start;
+        if ended && self.notice_at_end.load(Ordering::Acquire) {
+            self.closing.begin();
+        }
         if buf.filled()[start..].starts_with(b"z") {
             self.closing.begin();
         }
@@ -49,6 +55,7 @@ struct Flushing {
     waker: AtomicWaker,
     slow_close: AtomicBool,
     shut: AtomicBool,
+    plain: AtomicBool,
 }
 
 impl Flushes {
@@ -63,6 +70,12 @@ impl Flushes {
 
     pub(super) fn shut_down(&self) -> bool {
         self.0.shut.load(Ordering::Acquire)
+    }
+
+    // Takes no vectored writes. Set before the server's first turn, which is
+    // when Hyper asks.
+    pub(super) fn write_plainly(&self) {
+        self.0.plain.store(true, Ordering::Release);
     }
 
     // The next shutdown waits one turn, so that other tasks run meanwhile.
@@ -89,7 +102,7 @@ impl AsyncWrite for Outgoing {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.write.is_write_vectored()
+        !self.flushes.0.plain.load(Ordering::Acquire) && self.write.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -124,6 +137,7 @@ pub(super) struct Served {
     pub(super) drain: CancellationToken,
     pub(super) marked: Arc<Notify>,
     pub(super) flushes: Flushes,
+    pub(super) notice_at_end: Arc<AtomicBool>,
     pub(super) task: tokio::task::JoinHandle<()>,
 }
 
@@ -140,10 +154,12 @@ impl Served {
         let closing = HttpClosing::default();
         let drain = CancellationToken::new();
         let marked = Arc::new(Notify::new());
+        let notice_at_end = Arc::new(AtomicBool::new(false));
         let peer = Peer {
             read,
             closing: closing.clone(),
             marked: marked.clone(),
+            notice_at_end: notice_at_end.clone(),
         };
         let flushes = Flushes::default();
         let outgoing = Outgoing {
@@ -160,6 +176,7 @@ impl Served {
             drain,
             marked,
             flushes,
+            notice_at_end,
             task,
         }
     }
