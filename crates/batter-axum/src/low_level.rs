@@ -160,7 +160,7 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
     )
     .await;
     if outermost {
-        clear_response_evidence(&mut response);
+        response.extensions_mut().remove::<receipt::CheckReceipt>();
         completion.notify(&response);
     }
     response

@@ -4,7 +4,7 @@ use super::{
 };
 use axum::{
     Extension, Router,
-    body::to_bytes,
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::Request,
     http::{Extensions, StatusCode},
     middleware::{self, Next},
@@ -16,9 +16,10 @@ use batter_axum::{
     RequestPolicy, ResponseConstructionBudget,
 };
 use batter_core::{lifecycle::ShutdownHandle, operation::Interruption};
+use http_body::Frame;
 use std::{
     future::{Future, poll_fn},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -527,6 +528,115 @@ async fn only_the_acknowledged_response_can_bypass_the_outer_deadline() {
             "{replacement:?}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn merging_metadata_cannot_restore_a_receipt_consumed_by_inner_admission() {
+    for (explicit, body_only) in [(true, true), (true, false), (false, true), (false, false)] {
+        let saved = Arc::new(Mutex::new(None::<Response>));
+        let recycled = saved.clone();
+        let inner = policy(BUDGET).with_failure_renderer(move |reason, _| {
+            let mut response = if explicit {
+                assert_eq!(reason, HttpFailure::Cancelled);
+                reason.into_response()
+            } else {
+                assert_eq!(reason, HttpFailure::DeadlineExceeded);
+                recycled.lock().unwrap().take().unwrap()
+            };
+            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            response
+        });
+        let handler = get(move |admitted: AdmittedRequest| async move {
+            let responder = admitted.interruption_responder();
+            elapse_in_poll(BUDGET);
+            if explicit {
+                let mut response = responder.render(Interruption::Cancelled);
+                if body_only {
+                    *response.body_mut() = receipt(responder).into_body();
+                } else {
+                    responder.acknowledge_response(&mut response);
+                }
+                response
+            } else {
+                let mut response = receipt(responder);
+                if body_only {
+                    response.extensions_mut().clear();
+                }
+                *saved.lock().unwrap() = Some(response);
+                StatusCode::OK.into_response()
+            }
+        });
+        let overlay = middleware::from_fn(|req: Request, next: Next| async move {
+            let responder = req
+                .extensions()
+                .get::<RequestInterruptionResponder>()
+                .unwrap();
+            let metadata = receipt(responder).extensions().clone();
+            let response = next.run(req).await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            (metadata, response).into_response()
+        });
+        let client = HttpBoundary::new(policy(BUDGET))
+            .assemble(
+                GuardedRouter::new().route(
+                    "/work",
+                    handler
+                        .layer(middleware::from_fn_with_state(
+                            inner,
+                            batter_axum::low_level::request_admission,
+                        ))
+                        .layer(overlay),
+                ),
+            )
+            .await
+            .unwrap()
+            .in_process();
+        let response = client.request(request("GET", "/work")).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "explicit={explicit} body_only={body_only}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_replacement_body_probe_still_reports_the_timeout() {
+    struct Replacement(Body);
+    impl HttpBody for Replacement {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            panic!("discarded body was polled")
+        }
+
+        fn is_end_stream(&self) -> bool {
+            // A delegated query may already have reported a matching receipt.
+            let _ = self.0.is_end_stream();
+            panic!("end query failed")
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handler = get(move |admitted: AdmittedRequest| async move {
+        let responder = admitted.interruption_responder();
+        responder.observe_admission_response(move |answer| tx.send(answer.status()).unwrap());
+        let response = receipt(responder).map(|body| Body::new(Replacement(body)));
+        elapse_in_poll(BUDGET);
+        response
+    });
+    let client = HttpBoundary::new(policy(BUDGET))
+        .assemble(GuardedRouter::new().route("/work", handler))
+        .await
+        .unwrap()
+        .in_process();
+    let response = client.request(request("GET", "/work")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rx.try_recv().unwrap(), response.status());
 }
 
 #[tokio::test(start_paused = true)]

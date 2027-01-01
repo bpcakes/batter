@@ -1,4 +1,4 @@
-use crate::Completion;
+use crate::{Completion, unwind};
 use axum::{
     body::{Body, Bytes, HttpBody},
     response::Response,
@@ -19,16 +19,24 @@ pub(super) struct CheckReceipt;
 
 struct Receipt {
     body: Body,
-    completion: Weak<Completion>,
+    completion: Option<Weak<Completion>>,
 }
 
 pub(super) fn mark(response: &mut Response, completion: &Weak<Completion>) {
-    let body = mem::take(response.body_mut());
-    *response.body_mut() = Body::new(Receipt {
-        body,
-        completion: completion.clone(),
-    });
+    wrap(response, Some(completion.clone()));
     response.extensions_mut().insert(CheckReceipt);
+}
+
+pub(super) fn revoke(response: &mut Response) {
+    response.extensions_mut().remove::<CheckReceipt>();
+    // The body may have moved without its hint, which a later merge can restore.
+    // Stop future probes here without querying application code during rendering.
+    wrap(response, None);
+}
+
+fn wrap(response: &mut Response, completion: Option<Weak<Completion>>) {
+    let body = mem::take(response.body_mut());
+    *response.body_mut() = Body::new(Receipt { body, completion });
 }
 
 tokio::task_local! {
@@ -39,14 +47,17 @@ pub(super) fn matches(response: &Response, completion: &Weak<Completion>) -> boo
     if response.extensions().get::<CheckReceipt>().is_none() {
         return false;
     }
-    // Axum erases the body type. A synchronous end-of-stream query reaches
-    // the wrapper without polling a frame or reading the application body.
-    RECEIPT_OWNER.sync_scope(Cell::new(None), || {
-        let _ = response.body().is_end_stream();
-        RECEIPT_OWNER
-            .with(Cell::take)
-            .is_some_and(|owner| owner.ptr_eq(completion))
+    // Axum erases the body type. Query it without polling a frame, and trust
+    // the answer only if every intervening body wrapper returns normally.
+    unwind::isolate(|| {
+        RECEIPT_OWNER.sync_scope(Cell::new(None), || {
+            let _ = response.body().is_end_stream();
+            RECEIPT_OWNER
+                .with(Cell::take)
+                .is_some_and(|owner| owner.ptr_eq(completion))
+        })
     })
+    .unwrap_or(false)
 }
 
 impl HttpBody for Receipt {
@@ -68,7 +79,7 @@ impl HttpBody for Receipt {
 
     fn is_end_stream(&self) -> bool {
         if RECEIPT_OWNER
-            .try_with(|owner| owner.set(Some(self.completion.clone())))
+            .try_with(|owner| owner.set(self.completion.clone()))
             .is_ok()
         {
             // HttpBody permits a conservative false. Leave the source untouched.
@@ -127,6 +138,9 @@ mod tests {
         mark(&mut response, &Arc::downgrade(&owner));
         assert!(!matches(&response, &Arc::downgrade(&other)));
         assert!(matches(&response, &Arc::downgrade(&owner)));
+        revoke(&mut response);
+        response.extensions_mut().insert(CheckReceipt);
+        assert!(!matches(&response, &Arc::downgrade(&owner)));
 
         let mut body = response.into_body();
         assert!(!body.is_end_stream());

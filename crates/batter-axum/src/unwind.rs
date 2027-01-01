@@ -21,10 +21,18 @@ pub(crate) fn destroy<T>(value: T, unwound: &mut Option<Unwound>) {
     }
 }
 
-pub(crate) fn discard_after_panic<T>(value: T) {
-    if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
-        discard_superseded(secondary);
+pub(crate) fn isolate<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(result) => Some(result),
+        Err(panic) => {
+            discard_superseded(panic);
+            None
+        }
     }
+}
+
+pub(crate) fn discard_after_panic<T>(value: T) {
+    isolate(|| drop(value));
 }
 
 pub(crate) fn discard_superseded(earlier: Unwound) {

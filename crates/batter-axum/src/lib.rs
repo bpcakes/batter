@@ -132,9 +132,8 @@ impl Clone for ForwardedCompletion {
 struct RenderedInterruption(Interruption);
 
 fn clear_response_evidence(response: &mut Response) {
-    let extensions = response.extensions_mut();
-    extensions.remove::<RenderedInterruption>();
-    extensions.remove::<receipt::CheckReceipt>();
+    response.extensions_mut().remove::<RenderedInterruption>();
+    receipt::revoke(response);
 }
 
 #[derive(Clone)]
@@ -402,19 +401,19 @@ impl Observer {
         };
         // A captured span's registry closes its parent through the current dispatcher.
         let _guard = unwind::teardown_dispatch(&self.dispatch);
-        let finish = move || match response {
+        unwind::isolate(move || match response {
             Some(response) => callback(response),
             None => drop(callback),
-        };
-        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finish)) {
-            unwind::discard_superseded(panic);
-        }
+        });
     }
 }
 
 impl Drop for Observer {
     fn drop(&mut self) {
         self.finish(None);
+        // Restore the previous default before releasing the last subscriber reference.
+        let dispatch = std::mem::replace(&mut self.dispatch, tracing::Dispatch::none());
+        unwind::discard_after_panic(dispatch);
     }
 }
 
