@@ -103,39 +103,6 @@ async fn upload_resumed_after_the_close_does_not_cut_the_answer() {
 }
 
 #[tokio::test]
-async fn request_hyper_only_buffered_does_not_reset_the_answer_before_it() {
-    within(async {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let (inside, free) = (entered.clone(), release.clone());
-        let app = Router::new().route(
-            "/",
-            get(move || async move {
-                inside.notify_one();
-                free.notified().await;
-                "x".repeat(ANSWER)
-            }),
-        );
-        let closing = HttpClosing::default();
-        let (mut client, done) = over_tcp(app, &closing).await;
-        // A whole GET and the start of the next request arrive together.
-        client
-            .write_all(
-                b"GET / HTTP/1.1\r\nHost: test\r\n\r\n\
-                  POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 64\r\n\r\na",
-            )
-            .await
-            .unwrap();
-        entered.notified().await;
-        closing.begin();
-        release.notify_one();
-        done.notified().await;
-        resume(client, Vec::new()).await;
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn download_cut_over_by_notice_ends_with_the_transport_shut_down() {
     within(async {
         let release = Arc::new(Notify::new());

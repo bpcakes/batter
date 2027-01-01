@@ -15,6 +15,8 @@ use harness::*;
 
 #[path = "closing_reset_tests.rs"]
 mod reset;
+#[path = "closing_upload_tests.rs"]
+mod upload;
 
 #[tokio::test]
 async fn notice_in_final_upload_read_blocks_pipelined_dispatch() {
@@ -291,6 +293,76 @@ async fn body_still_to_come_after_a_refusal_or_a_given_up_upload_is_read_after_t
         .await
         .expect("the connection was still held");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_that_arrived_after_hyper_stopped_reading_are_read_after_the_close() {
+    let app = Router::new().route("/", get(|| async { StatusCode::SWITCHING_PROTOCOLS }));
+    let mut served = Served::new(app, 64);
+    timeout(Duration::from_secs(6), async {
+        served.send(NEXT).await;
+        served.read_to("HTTP/1.1 501 ").await;
+        // The refusal holds Hyper off its reads, so these stay in the socket.
+        served.send(NEXT).await;
+        served.rest().await;
+        assert!(
+            timeout(Duration::from_secs(1), &mut served.task)
+                .await
+                .is_err()
+        );
+        served.task.await.unwrap();
+    })
+    .await
+    .expect("the connection was still held");
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_hyper_only_buffered_is_read_after_the_close() {
+    let app = Router::new().route("/", get(|| async { "done" }));
+    let mut served = Served::new(app, 4096);
+    served.closing.begin();
+    timeout(Duration::from_secs(6), async {
+        // A whole GET and the start of the next request arrive together.
+        served
+            .send(&format!(
+                "{NEXT}POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\na"
+            ))
+            .await;
+        assert!(served.rest().await.ends_with("done"));
+        assert!(
+            timeout(Duration::from_secs(1), &mut served.task)
+                .await
+                .is_err()
+        );
+        served.task.await.unwrap();
+    })
+    .await
+    .expect("the connection was still held");
+}
+
+#[tokio::test]
+async fn handler_behind_an_answered_request_is_cancelled_by_a_half_close() {
+    within(async {
+        let entered = Arc::new(Notify::new());
+        let inside = entered.clone();
+        let wait = move || async move {
+            inside.notify_one();
+            std::future::pending::<&str>().await
+        };
+        let app = Router::new()
+            .route("/", get(|| async { "done" }))
+            .route("/wait", get(wait));
+        let mut served = Served::new(app, 4096);
+        served
+            .send(&format!("{NEXT}GET /wait HTTP/1.1\r\nHost: test\r\n\r\n"))
+            .await;
+        entered.notified().await;
+        served.closing.begin();
+        served.client.shutdown().await.unwrap();
+        // The second request has no answer yet, so the end of file stands.
+        assert!(served.rest().await.ends_with("done"));
+    })
+    .await;
 }
 
 #[tokio::test]

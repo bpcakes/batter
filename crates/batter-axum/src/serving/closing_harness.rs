@@ -41,16 +41,28 @@ pub(super) struct Outgoing {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Flushes(Arc<(AtomicBool, AtomicWaker)>);
+pub(super) struct Flushes(Arc<Flushing>);
+
+#[derive(Default)]
+struct Flushing {
+    held: AtomicBool,
+    waker: AtomicWaker,
+    slow_close: AtomicBool,
+}
 
 impl Flushes {
     pub(super) fn hold(&self) {
-        self.0.0.store(true, Ordering::Release);
+        self.0.held.store(true, Ordering::Release);
     }
 
     pub(super) fn release(&self) {
-        self.0.0.store(false, Ordering::Release);
-        self.0.1.wake();
+        self.0.held.store(false, Ordering::Release);
+        self.0.waker.wake();
+    }
+
+    // The next shutdown waits one turn, so that other tasks run meanwhile.
+    pub(super) fn close_slowly(&self) {
+        self.0.slow_close.store(true, Ordering::Release);
     }
 }
 
@@ -76,14 +88,18 @@ impl AsyncWrite for Outgoing {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.flushes.0.1.register(cx.waker());
-        if self.flushes.0.0.load(Ordering::Acquire) {
+        self.flushes.0.waker.register(cx.waker());
+        if self.flushes.0.held.load(Ordering::Acquire) {
             return Poll::Pending;
         }
         Pin::new(&mut self.write).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flushes.0.slow_close.swap(false, Ordering::AcqRel) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         Pin::new(&mut self.write).poll_shutdown(cx)
     }
 }

@@ -27,12 +27,14 @@ use std::{
     task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 use tower::ServiceExt;
 
 // Long enough for a peer to read the close and stop sending.
 const LINGER: Duration = Duration::from_secs(5);
+// Long enough for the runtime to see what has already reached the socket.
+const ARRIVED: Duration = Duration::from_millis(1);
 
 /// One-way HTTP/1 connection retirement notice, independent of lifecycle drain.
 #[derive(Clone, Debug, Default)]
@@ -155,6 +157,9 @@ struct Exchanges {
     blocked: Arc<AtomicBool>,
     // The peer may still be sending a request that nothing here will read.
     unheard: Arc<AtomicBool>,
+    // Requests whose answer does not exist yet.
+    handling: Connections,
+    // Answer bodies Hyper has not let go of.
     answers: Connections,
     uploads: Connections,
 }
@@ -169,6 +174,7 @@ impl Exchanges {
             unsent: Arc::default(),
             blocked: Arc::default(),
             unheard: Arc::default(),
+            handling: Connections::new(),
             answers: Connections::new(),
             uploads: Connections::new(),
         }
@@ -191,7 +197,10 @@ impl Exchanges {
     }
 
     fn is_idle(&self) -> bool {
-        !self.unsent.load(Ordering::Acquire) && self.answers.is_empty() && self.uploads.is_empty()
+        !self.unsent.load(Ordering::Acquire)
+            && self.handling.is_empty()
+            && self.answers.is_empty()
+            && self.uploads.is_empty()
     }
 
     // The count is read first: `Upload::drop` marks before it gives its count up,
@@ -205,6 +214,11 @@ impl Exchanges {
     // a notice waits for one more request unless an exchange is still open.
     fn is_finished(&self) -> bool {
         if self.blocked.load(Ordering::Acquire) || !self.answers.is_empty() {
+            return false;
+        }
+        if !self.handling.is_empty() {
+            // Every answer produced before the one being handled has left.
+            self.unsent.store(false, Ordering::Release);
             return false;
         }
         let open = self.unsent.load(Ordering::Acquire) || !self.uploads.is_empty();
@@ -331,7 +345,9 @@ impl http_body::Body for Upload {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
-        if frame.is_none() || self.inner.is_end_stream() {
+        // Trailers end the message, though `Incoming` does not say so.
+        let trailers = matches!(&frame, Some(Ok(part)) if part.is_trailers());
+        if trailers || frame.is_none() || self.inner.is_end_stream() {
             self.open = None;
         }
         Poll::Ready(frame)
@@ -374,7 +390,7 @@ where
                 return std::future::pending().await;
             }
             exchanges.unheard.store(false, Ordering::Release);
-            let answering = exchanges.answers.token();
+            let handling = exchanges.handling.token();
             let version = request.version();
             let policy = NoUpgrade {
                 offered: request.method() == Method::CONNECT
@@ -408,6 +424,8 @@ where
                     .headers_mut()
                     .insert(CONNECTION, HeaderValue::from_static("close"));
             }
+            let answering = exchanges.answers.token();
+            drop(handling);
             Ok::<_, Infallible>(answer.map(|body| Connections::holding(answering, body)))
         }
     });
@@ -426,7 +444,9 @@ where
             }) => break failed,
         }
     };
-    // What Hyper read past the last request it answered: the peer is pipelining.
+    // Read before Hyper is dropped, which ends an open upload and wakes its reader.
+    let expected = exchanges.expects_more();
+    // What Hyper read past the last request it answered.
     let unread = !connection.into_parts().read_buf.is_empty();
     if failed {
         return;
@@ -436,11 +456,21 @@ where
     let _ = io.shutdown().await;
     // Dropping a socket the peer still writes to resets it and can discard the
     // end of an answer, so what arrives after the close is read and thrown away.
-    // Only where more is expected: a peer that never closes holds up drain.
-    if exchanges.retiring() && (unread || exchanges.expects_more()) {
+    // A peer with nothing on its way is not waited for: that would hold up drain.
+    if exchanges.retiring() && (expected || unread || has_arrived(&mut io.io).await) {
         let mut arriving = tokio::io::sink();
         let _ = tokio::time::timeout(LINGER, tokio::io::copy(&mut io.io, &mut arriving)).await;
     }
+}
+
+// Bytes Hyper never read: it stops once a read has to wait, and a refusal or a
+// turned-away request holds it off.
+async fn has_arrived(io: &mut (impl AsyncRead + Unpin)) -> bool {
+    let mut first = [0];
+    matches!(
+        tokio::time::timeout(ARRIVED, io.read(&mut first)).await,
+        Ok(Ok(1..))
+    )
 }
 
 #[cfg(test)]
