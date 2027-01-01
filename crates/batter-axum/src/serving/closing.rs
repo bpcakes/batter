@@ -33,7 +33,7 @@ mod body;
 #[path = "closing_state.rs"]
 mod state;
 use body::{Answer, Upload};
-use state::{Asked, Exchanges, Received};
+use state::{Asked, Exchanges, KeepAlive, Received};
 
 // What a closed connection still reads, so that closing it cannot reset it: for
 // at most this long and this much.
@@ -273,6 +273,7 @@ where
                 return std::future::pending().await;
             };
             let version = request.version();
+            let keep_alive = KeepAlive::asked(version, request.headers());
             let (parts, body) = request.into_parts();
             let body = if policy.offered {
                 let _ = held.set(body);
@@ -286,7 +287,7 @@ where
             // Never hand Hyper a switch, even for a response produced
             // outside the operational middleware by the router itself.
             let mut answer = policy.enforce(app.oneshot(request).await?);
-            if exchanges.answered(&answer) {
+            if exchanges.answered(&answer, keep_alive.after(&answer)) {
                 // Hyper otherwise rewrites close to keep-alive when it
                 // downgrades a response for an HTTP/1.0 keep-alive peer.
                 if version == Version::HTTP_10 {
@@ -319,7 +320,7 @@ where
                 // with the answer still queued, and puts a 400 for what follows
                 // into or behind it, or fails with it half sent. Asked on every
                 // poll: drain can show before anything wakes the connection for it.
-                if exchanges.answer_lacks_close() {
+                if exchanges.hyper_would_read_on() {
                     Pin::new(&mut connection).graceful_shutdown();
                 }
                 match Pin::new(&mut connection).poll(cx) {

@@ -1,7 +1,7 @@
 // What the peer sent that no route took is still read after the close.
 use super::*;
 use futures_util::StreamExt;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Hyper parses a pipelined request while the answer before it is still queued,
 // and asks for its answer only once that is written: the connection closes first.
@@ -56,6 +56,30 @@ async fn body_of_a_request_turned_away_is_read_after_the_close() {
         .unwrap();
 }
 
+// Drain begins in the read that completes the head, so the request is parsed and
+// turned away with the connection still idle, its body on the way.
+#[tokio::test(start_paused = true)]
+async fn body_of_a_request_drain_turned_away_is_read_after_the_close() {
+    let app = Router::new().route("/", post(|| async { "ran" }));
+    let mut served = Served::new(app, 512);
+    served.drain_at_break.store(true, Ordering::Release);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n")
+        .await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    served.send("\r\na").await;
+    assert_eq!(served.rest().await, "");
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for the body"
+    );
+    served.task.await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn bytes_waiting_when_drain_closes_an_idle_connection_are_read() {
     let app = Router::new().route("/", get(|| async { "done" }));
@@ -94,11 +118,19 @@ async fn drain_closes_an_idle_connection_without_answering_what_arrived_with_it(
 // idle once it has read the rest of the upload, with that answer still queued.
 // Both before the notice and after it, whether the reader has taken that rest.
 // `None` is drain before the accept loop stops, which wakes no connection.
+// HTTP/1.0 with keep-alive is kept too, behind an answer of known length.
 #[tokio::test(start_paused = true)]
 async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
     let garbled = "G\0\0\r\n\r\n";
     let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    for by in [Some(Retired::ByNotice), Some(Retired::ByDrain), None] {
+    let old =
+        "POST / HTTP/1.0\r\nHost: test\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\na";
+    for (by, upload) in [
+        (Some(Retired::ByNotice), UPLOAD),
+        (Some(Retired::ByNotice), old),
+        (Some(Retired::ByDrain), UPLOAD),
+        (None, UPLOAD),
+    ] {
         for (behind, plain) in [(garbled, false), (garbled, true), (preface, false)] {
             for (first, then, takes_all) in [("", "b", true), ("b", "", false)] {
                 let route = move |body: Body| async move {
@@ -118,7 +150,7 @@ async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
                 if plain {
                     served.flushes.write_plainly();
                 }
-                served.send(UPLOAD).await;
+                served.send(upload).await;
                 let mut wire = served.read_to("xxx").await;
                 served.send(first).await;
                 for _ in 0..4 {
@@ -133,7 +165,8 @@ async fn bytes_behind_an_upload_leave_the_queued_answer_alone() {
                 }
                 served.send(&format!("{then}{behind}")).await;
                 wire.push_str(&served.rest().await);
-                let case = format!("{by:?} {behind:?} plain={plain} takes_all={takes_all}");
+                let case =
+                    format!("{by:?} {behind:?} plain={plain} takes_all={takes_all} {upload:?}");
                 assert_eq!(body_of(&wire), "x".repeat(8192), "{case}");
                 assert!(served.flushes.shut_down(), "{case}");
             }

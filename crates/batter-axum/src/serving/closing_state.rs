@@ -1,6 +1,13 @@
 use super::{HttpClosing, Refused};
-use axum::response::Response;
+use axum::{
+    http::{
+        HeaderMap, Version,
+        header::{CONNECTION, CONTENT_LENGTH},
+    },
+    response::Response,
+};
 use batter_core::lifecycle::ShutdownSignal;
+use http_body::Body as _;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
@@ -39,6 +46,8 @@ struct State {
     closing: bool,
     // The peer has sent what no route was given, and may send more.
     unrouted: bool,
+    // Hyper ends the connection after this exchange without being told to.
+    last_anyway: bool,
 }
 
 impl State {
@@ -51,6 +60,48 @@ impl State {
 pub(super) enum Asked {
     Serve,
     Switch,
+}
+
+// What Hyper does with the connection after an exchange, left to itself. Telling
+// it to end one it ends anyway, with the answer encoded, stops it reading an
+// upload still arriving.
+#[derive(Clone, Copy)]
+pub(super) enum KeepAlive {
+    Kept,
+    // HTTP/1.0, which is kept only behind an answer of known length.
+    IfSized,
+    Ends,
+}
+
+impl KeepAlive {
+    pub(super) fn asked(version: Version, headers: &HeaderMap) -> Self {
+        match version {
+            _ if says(headers, "close") => Self::Ends,
+            Version::HTTP_10 if says(headers, "keep-alive") => Self::IfSized,
+            Version::HTTP_10 => Self::Ends,
+            _ => Self::Kept,
+        }
+    }
+
+    pub(super) fn after(self, answer: &Response) -> Self {
+        let headers = answer.headers();
+        let sized =
+            headers.contains_key(CONTENT_LENGTH) || answer.body().size_hint().exact().is_some();
+        match self {
+            _ if says(headers, "close") || answer.version() == Version::HTTP_10 => Self::Ends,
+            Self::IfSized if !sized => Self::Ends,
+            kept => kept,
+        }
+    }
+}
+
+fn says(headers: &HeaderMap, token: &str) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            let mut tokens = value.split(',');
+            tokens.any(|found| found.trim().eq_ignore_ascii_case(token))
+        })
+    })
 }
 
 // Decides which requests a connection takes and when it closes, all under one
@@ -133,12 +184,13 @@ impl Exchanges {
     }
 
     // Returns whether this answer is the connection's closing one.
-    pub(super) fn answered(&self, answer: &Response) -> bool {
+    pub(super) fn answered(&self, answer: &Response, keep_alive: KeepAlive) -> bool {
         let refused = answer.extensions().get::<Refused>().is_some();
         let mut state = crate::lock(&self.state);
         state.closing |= refused || self.retiring();
         state.phase = Phase::Sending;
         state.answer_held = true;
+        state.last_anyway = matches!(keep_alive, KeepAlive::Ends);
         state.closing
     }
 
@@ -181,11 +233,11 @@ impl Exchanges {
         state.phase == Phase::Answered && (state.closing || self.retiring())
     }
 
-    // An answer in flight at retirement that was produced before it carries no
-    // `Connection: close`, so Hyper still means to read on behind it.
-    pub(super) fn answer_lacks_close(&self) -> bool {
+    // An answer in flight at retirement after which Hyper means to read on: it
+    // was produced before, and neither it nor its request ends the connection.
+    pub(super) fn hyper_would_read_on(&self) -> bool {
         let state = crate::lock(&self.state);
-        state.phase == Phase::Sending && !state.closing && self.retiring()
+        state.phase == Phase::Sending && !state.closing && !state.last_anyway && self.retiring()
     }
 
     // Some once the connection is to close now, saying whether the peer may
@@ -194,7 +246,9 @@ impl Exchanges {
     pub(super) fn over(&self) -> Option<bool> {
         let state = crate::lock(&self.state);
         let over = match state.phase {
-            Phase::Idle => self.draining(),
+            // Hyper keeps a connection only with a dropped body read out, so the
+            // upload's mark says nothing about what is still to come.
+            Phase::Idle => return self.draining().then_some(state.unrouted),
             Phase::Answered => state.closing || self.retiring(),
             Phase::Handling | Phase::Sending => false,
         };

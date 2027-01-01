@@ -339,6 +339,21 @@ async fn bytes_hyper_already_holds_draw_nothing_after_the_closing_answer() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn drain_closes_an_idle_connection_at_once_after_a_body_dropped_unread() {
+    let app = Router::new().route("/", post(|| async { "ok" }));
+    let mut served = Served::new(app, 512);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\na")
+        .await;
+    served.read_to("\r\n\r\nok").await;
+    let started = tokio::time::Instant::now();
+    served.retire(Retired::ByDrain);
+    // The peer keeps its write half open.
+    served.task.await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
 // C5: no timer stands between a finished download and its close.
 #[tokio::test(start_paused = true)]
 async fn finished_download_is_closed_without_waiting() {

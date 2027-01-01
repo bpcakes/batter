@@ -11,13 +11,16 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, join, split};
 // The server's read half. Notice begins inside the read that hands Hyper a `z`,
 // before its dispatcher can yield, or inside the read that finds the end of file
 // once `notice_at_end` is set. A `y` is reported. With `unclean_end` set the end
-// of file comes as TLS reports one without `close_notify`.
+// of file comes as TLS reports one without `close_notify`. With `drain_at_break`
+// set, drain begins inside a read that starts with a line break.
 pub(super) struct Peer {
     read: ReadHalf<DuplexStream>,
     pub(super) closing: HttpClosing,
     pub(super) marked: Arc<Notify>,
     notice_at_end: Arc<AtomicBool>,
     unclean_end: Arc<AtomicBool>,
+    drain: CancellationToken,
+    drain_at_break: Arc<AtomicBool>,
 }
 
 impl AsyncRead for Peer {
@@ -34,6 +37,9 @@ impl AsyncRead for Peer {
         }
         if buf.filled()[start..].starts_with(b"z") {
             self.closing.begin();
+        }
+        if self.drain_at_break.load(Ordering::Acquire) && buf.filled()[start..].starts_with(b"\r") {
+            self.drain.cancel();
         }
         if buf.filled()[start..].starts_with(b"y") {
             self.marked.notify_one();
@@ -154,6 +160,7 @@ pub(super) struct Served {
     pub(super) flushes: Flushes,
     pub(super) notice_at_end: Arc<AtomicBool>,
     pub(super) unclean_end: Arc<AtomicBool>,
+    pub(super) drain_at_break: Arc<AtomicBool>,
     pub(super) task: tokio::task::JoinHandle<()>,
 }
 
@@ -172,12 +179,15 @@ impl Served {
         let marked = Arc::new(Notify::new());
         let notice_at_end = Arc::new(AtomicBool::new(false));
         let unclean_end = Arc::new(AtomicBool::new(false));
+        let drain_at_break = Arc::new(AtomicBool::new(false));
         let peer = Peer {
             read,
             closing: closing.clone(),
             marked: marked.clone(),
             notice_at_end: notice_at_end.clone(),
             unclean_end: unclean_end.clone(),
+            drain: drain.clone(),
+            drain_at_break: drain_at_break.clone(),
         };
         let flushes = Flushes::default();
         let outgoing = Outgoing {
@@ -196,6 +206,7 @@ impl Served {
             flushes,
             notice_at_end,
             unclean_end,
+            drain_at_break,
             task,
         }
     }

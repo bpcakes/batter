@@ -195,6 +195,66 @@ async fn upload_its_route_left_unread_leaves_the_connection_idle() {
     assert!(served.rest().await.ends_with("next"));
 }
 
+// Hyper ends these connections by itself: the request asks to close or is
+// HTTP/1.0, or the route's answer says close or is HTTP/1.0.
+#[tokio::test(start_paused = true)]
+async fn upload_behind_an_answer_that_ends_the_connection_anyway_is_still_read() {
+    for by in EITHER {
+        for (version, asks, answering) in [
+            ("1.1", "Connection: close\r\n", ""),
+            ("1.0", "", ""),
+            // An answer of unknown length in HTTP/1.0 ends by closing.
+            ("1.0", "Connection: keep-alive\r\n", "streamed"),
+            ("1.1", "", "says close"),
+            ("1.1", "", "is HTTP/1.0"),
+        ] {
+            let (report, mut reports) = mpsc::unbounded_channel();
+            let route = move |body: Body| {
+                let report = report.clone();
+                async move {
+                    tokio::spawn(async move {
+                        let read = axum::body::to_bytes(body, 100_000).await;
+                        report.send(read.map(|read| read.len()).ok()).unwrap();
+                    });
+                    let text = "x".repeat(65536);
+                    let unsized_one = matches!(answering, "streamed" | "is HTTP/1.0");
+                    let mut answer = Response::new(if unsized_one {
+                        let part = Ok::<_, std::io::Error>(text);
+                        Body::from_stream(futures_util::stream::iter([part]))
+                    } else {
+                        Body::from(text)
+                    });
+                    if answering == "says close" {
+                        let close = HeaderValue::from_static("close");
+                        answer.headers_mut().insert(CONNECTION, close);
+                    }
+                    if answering == "is HTTP/1.0" {
+                        *answer.version_mut() = Version::HTTP_10;
+                    }
+                    answer
+                }
+            };
+            let mut served = Served::new(Router::new().route("/", post(route)), 512);
+            let case = format!("{by:?} HTTP/{version} {asks:?} {answering:?}");
+            let head = format!("POST / HTTP/{version}\r\nHost: test\r\n{asks}");
+            served
+                .send(&format!("{head}Content-Length: 100000\r\n\r\na"))
+                .await;
+            let mut wire = served.read_to("xxx").await;
+            served.retire(by);
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let rest = "b".repeat(99999);
+            let sent = timeout(Duration::from_secs(1), served.send(&rest)).await;
+            assert!(sent.is_ok(), "the upload was no longer read: {case}");
+            assert_eq!(reports.recv().await, Some(Some(100_000)), "{case}");
+            wire.push_str(&served.rest().await);
+            assert_eq!(body_of(&wire).len(), 65536, "{case}");
+        }
+    }
+}
+
 // The limit the README states: an answer does not wait for an upload its reader
 // has not taken, even one that has arrived, and the reader is told it was cut.
 #[tokio::test(start_paused = true)]
