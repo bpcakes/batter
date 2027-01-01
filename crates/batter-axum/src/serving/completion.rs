@@ -52,18 +52,6 @@ impl Connections {
         served
     }
 
-    // `token` stays taken until the body is destroyed.
-    pub(super) fn holding(token: TaskTrackerToken, inner: Body) -> Body {
-        Body::new(ConnectionBody {
-            inner,
-            _token: Some(token),
-        })
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(super) fn token(&self) -> TaskTrackerToken {
         self.0.token()
     }

@@ -129,9 +129,9 @@ impl AssembledHttp {
         serving::register_http_with_connect_info_in(target, name, listener, self.router)
     }
 
-    /// Serve HTTP/1 with direct peer ConnectInfo; no HTTP/2, and upgrade offers get 501 on any path.
-    /// On notice or drain, send accepted answers whole, take a request only while idle and close,
-    /// even with an upload open. Answers produced while retiring (refusals too) are marked for close.
+    /// HTTP/1 only, with peer `ConnectInfo`; upgrade offers get 501. After a notice each connection
+    /// gives one more whole answer and closes. Lifecycle drain closes idle ones, so the notice must
+    /// outlast clients' keep-alive idle time; see the crate README, "Retiring HTTP/1 connections".
     pub fn register_http1_with_connect_info_in<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,

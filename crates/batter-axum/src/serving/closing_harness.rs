@@ -2,15 +2,18 @@
 // transport can be stopped at.
 use super::*;
 use atomic_waker::AtomicWaker;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, join, split};
 
 // The server's read half. Notice begins inside the read that hands Hyper a `z`,
-// before its dispatcher can yield. A `y` and the peer's end of file are reported.
+// before its dispatcher can yield. A `y` is reported.
 pub(super) struct Peer {
     read: ReadHalf<DuplexStream>,
     pub(super) closing: HttpClosing,
     pub(super) marked: Arc<Notify>,
-    pub(super) ended: Arc<Notify>,
 }
 
 impl AsyncRead for Peer {
@@ -26,9 +29,6 @@ impl AsyncRead for Peer {
         }
         if buf.filled()[start..].starts_with(b"y") {
             self.marked.notify_one();
-        }
-        if result.is_ready() && buf.filled().len() == start {
-            self.ended.notify_one();
         }
         result
     }
@@ -48,6 +48,7 @@ struct Flushing {
     held: AtomicBool,
     waker: AtomicWaker,
     slow_close: AtomicBool,
+    shut: AtomicBool,
 }
 
 impl Flushes {
@@ -58,6 +59,10 @@ impl Flushes {
     pub(super) fn release(&self) {
         self.0.held.store(false, Ordering::Release);
         self.0.waker.wake();
+    }
+
+    pub(super) fn shut_down(&self) -> bool {
+        self.0.shut.load(Ordering::Acquire)
     }
 
     // The next shutdown waits one turn, so that other tasks run meanwhile.
@@ -100,6 +105,7 @@ impl AsyncWrite for Outgoing {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        self.flushes.0.shut.store(true, Ordering::Release);
         Pin::new(&mut self.write).poll_shutdown(cx)
     }
 }
@@ -117,7 +123,6 @@ pub(super) struct Served {
     pub(super) closing: HttpClosing,
     pub(super) drain: CancellationToken,
     pub(super) marked: Arc<Notify>,
-    pub(super) ended: Arc<Notify>,
     pub(super) flushes: Flushes,
     pub(super) task: tokio::task::JoinHandle<()>,
 }
@@ -135,12 +140,10 @@ impl Served {
         let closing = HttpClosing::default();
         let drain = CancellationToken::new();
         let marked = Arc::new(Notify::new());
-        let ended = Arc::new(Notify::new());
         let peer = Peer {
             read,
             closing: closing.clone(),
             marked: marked.clone(),
-            ended: ended.clone(),
         };
         let flushes = Flushes::default();
         let outgoing = Outgoing {
@@ -156,7 +159,6 @@ impl Served {
             closing,
             drain,
             marked,
-            ended,
             flushes,
             task,
         }

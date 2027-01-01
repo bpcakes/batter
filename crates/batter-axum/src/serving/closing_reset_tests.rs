@@ -1,6 +1,7 @@
 // How the server closes its transport, over a real socket: one closed while its
 // peer still writes is reset, which an in-memory stream does not show.
 use super::*;
+use std::sync::Arc;
 use tokio::net::{TcpSocket, TcpStream};
 
 const ANSWER: usize = 256 * 1024;
@@ -70,34 +71,28 @@ async fn over_tcp(app: Router, closing: &HttpClosing) -> (TcpStream, Arc<Notify>
     (client.unwrap(), done)
 }
 
-const PARTIAL: &[u8] = b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 64\r\n\r\na";
+const PARTIAL: &[u8] = b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 8388608\r\n\r\na";
+
+const UPLOADED: usize = 8 * 1024 * 1024;
 
 // Sends the rest of the upload after the server closed, then reads what is left.
 async fn resume(mut client: TcpStream, mut wire: Vec<u8>) {
-    client.write_all(&[b'b'; 63]).await.unwrap();
+    client.write_all(&vec![b'b'; UPLOADED - 1]).await.unwrap();
     client.read_to_end(&mut wire).await.unwrap();
     let head = wire.windows(4).position(|end| end == b"\r\n\r\n").unwrap();
     assert_eq!(wire.len() - head - 4, ANSWER);
 }
 
 #[tokio::test]
-async fn upload_resumed_after_the_close_does_not_cut_the_answer() {
+async fn large_upload_resumed_after_the_close_is_read_and_does_not_cut_the_answer() {
     within(async {
-        let app = Router::new().route(
-            "/",
-            post(|body: Body| async {
-                tokio::spawn(axum::body::to_bytes(body, 64));
-                "x".repeat(ANSWER)
-            }),
-        );
+        let app = Router::new().route("/", post(|| async { "x".repeat(ANSWER) }));
         let closing = HttpClosing::default();
+        closing.begin();
         let (mut client, done) = over_tcp(app, &closing).await;
         client.write_all(PARTIAL).await.unwrap();
-        let mut wire = vec![0; 64];
-        client.read_exact(&mut wire).await.unwrap();
-        closing.begin();
         done.notified().await;
-        resume(client, wire).await;
+        resume(client, Vec::new()).await;
     })
     .await;
 }
