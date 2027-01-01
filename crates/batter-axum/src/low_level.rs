@@ -67,10 +67,13 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use batter_core::{operation::OperationError, telemetry::with_current_dispatch};
+use batter_core::{
+    operation::{Interruption, OperationContext, OperationError},
+    telemetry::with_current_dispatch,
+};
 use std::{
-    convert::Infallible,
-    future::Future,
+    future::{Future, poll_fn},
+    pin::pin,
     sync::{Arc, Weak},
 };
 use tokio::time::Instant;
@@ -119,8 +122,8 @@ pub async fn request_admission(
     request: Request,
     next: Next,
 ) -> Response {
-    admit_response(policy, request, |request| async move {
-        next.run(request).await.into()
+    run_root(policy, request, |request, _| async move {
+        Ok(next.run(request).await.into())
     })
     .await
 }
@@ -135,6 +138,20 @@ pub async fn admit_response<Fut>(
 ) -> Response
 where
     Fut: Future<Output = AdmissionResponse>,
+{
+    run_root(policy, request, |request, scope| {
+        run_typed_handler(request, scope, handler)
+    })
+    .await
+}
+
+async fn run_root<Fut>(
+    policy: RequestPolicy,
+    request: Request,
+    handler: impl FnOnce(Request, OperationContext) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
 {
     with_current_dispatch(async move {
         let completion = Arc::default();
@@ -161,8 +178,26 @@ where
         policy,
         request,
         parent.completion.clone(),
-        handler,
+        |request, scope| run_typed_handler(request, scope, handler),
     ))
+    .await
+}
+
+async fn run_typed_handler<Fut>(
+    request: Request,
+    scope: OperationContext,
+    handler: impl FnOnce(Request) -> Fut,
+) -> Result<AdmissionResponse, Interruption>
+where
+    Fut: Future<Output = AdmissionResponse>,
+{
+    // A handler can wake itself before Tokio drives the deadline timer. Only a
+    // poll that begins within budget can return a late acknowledgement.
+    let mut response = pin!(async move { handler(request).await });
+    poll_fn(|cx| {
+        scope.check()?;
+        response.as_mut().poll(cx).map(Ok)
+    })
     .await
 }
 
@@ -170,10 +205,10 @@ async fn run_admission<Fut>(
     policy: RequestPolicy,
     request: Request,
     completion: Weak<Completion>,
-    handler: impl FnOnce(Request) -> Fut,
+    handler: impl FnOnce(Request, OperationContext) -> Fut,
 ) -> AdmissionResponse
 where
-    Fut: Future<Output = AdmissionResponse>,
+    Fut: Future<Output = Result<AdmissionResponse, Interruption>>,
 {
     let (parts, body) = request.into_parts();
     let Some(deadline) = Instant::now().checked_add(policy.budget) else {
@@ -202,8 +237,8 @@ where
         "http.response_construction",
         |scope| async move {
             admitted::record(&mut request, scope.clone(), interruption, recorded);
-            request.extensions_mut().insert(scope);
-            Ok::<_, Infallible>(handler(request).await)
+            request.extensions_mut().insert(scope.clone());
+            handler(request, scope).await
         },
         |result| resolve_response(result, &responder, &context),
     )
@@ -211,9 +246,9 @@ where
 }
 
 fn resolve_response(
-    result: Result<AdmissionResponse, OperationError<Infallible>>,
+    result: Result<AdmissionResponse, OperationError<Interruption>>,
     responder: &RequestInterruptionResponder,
-    context: &batter_core::operation::OperationContext,
+    context: &OperationContext,
 ) -> batter_core::operation::low_level::ResolvedOutcome<AdmissionResponse> {
     use batter_core::operation::low_level::ResolvedOutcome;
     let reason = match result {
@@ -240,8 +275,7 @@ fn resolve_response(
                 Err(reason) => reason,
             }
         }
-        Err(OperationError::Interrupted(reason)) => reason,
-        Err(OperationError::Failed(never)) => match never {},
+        Err(OperationError::Interrupted(reason) | OperationError::Failed(reason)) => reason,
     };
     ResolvedOutcome::Interrupted {
         reason,

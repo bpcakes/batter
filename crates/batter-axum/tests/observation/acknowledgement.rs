@@ -15,12 +15,13 @@ use batter_axum::{
 use batter_core::operation::Interruption;
 use http_body::Frame;
 use std::{
-    pin::Pin,
+    future::Future,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use tokio::sync::mpsc;
 use tracing::instrument::WithSubscriber;
@@ -259,4 +260,50 @@ async fn replacing_a_body_loses_acknowledgement_without_probing_the_replacement(
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!queried.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_handler_can_resume_only_while_both_admissions_are_live() {
+    for (outer, inner, expected) in [
+        (BUDGET, BUDGET * 2, StatusCode::SERVICE_UNAVAILABLE),
+        (BUDGET * 2, BUDGET, StatusCode::SERVICE_UNAVAILABLE),
+        (BUDGET * 2, BUDGET * 2, StatusCode::CREATED),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resumed = AtomicBool::new(false);
+        let resumed_flag = &resumed;
+        let mut run = pin!(admit_response(
+            policy(outer),
+            request("POST", "/work"),
+            |req| async move {
+                admit_nested_response(&responder(&req), policy(inner), req, |req| async move {
+                    let responder = responder(&req);
+                    let registration = responder.observe_admission_response(move |answer| {
+                        tx.send(answer.status()).unwrap();
+                    });
+                    assert!(registration.is_ok());
+                    elapse_in_poll(BUDGET);
+                    tokio::task::yield_now().await;
+                    resumed_flag.store(true, Ordering::SeqCst);
+                    elapse_in_poll(BUDGET);
+                    responder.acknowledge_response(receipt())
+                })
+                .await
+            }
+        ));
+
+        // Poll again before the timer driver runs, as a self-woken handler can.
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(response) = run.as_mut().poll(&mut cx) else {
+            panic!("expected a decision on the second poll");
+        };
+        assert_eq!(response.status(), expected);
+        assert_eq!(
+            resumed.load(Ordering::SeqCst),
+            expected == StatusCode::CREATED
+        );
+        assert_eq!(rx.try_recv().unwrap(), response.status());
+        assert!(rx.try_recv().is_err());
+    }
 }

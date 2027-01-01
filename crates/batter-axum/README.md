@@ -4,7 +4,7 @@ Axum integration for request admission, browser origins and supervised serving. 
 
 ## Preserving a confirmed write
 
-Use `RouteGroup::with_response_route` when a durable write must survive a deadline or cancellation during the poll that returns its receipt. Build the complete response, then return `responder.acknowledge_response(response)`. Return `response.into()` for ordinary results. An explicit `responder.render(reason)` takes precedence. Pending work still times out.
+Use `RouteGroup::with_response_route` when a durable write must survive a deadline or cancellation during the poll that returns its receipt. Build the complete response, then return `responder.acknowledge_response(response)`. Return `response.into()` for ordinary results. An explicit `responder.render(reason)` takes precedence. Every typed admission checks its budget before resuming a pending handler, even if the deadline timer has yet to fire.
 
 Admission owns the returned `AdmissionResponse` until selection. Extracting the response with `into_unacknowledged()` relinquishes the acknowledgement. Replacing a body, moving extensions, or querying a body cannot transfer it. The observer sees the selected response, including a replacement timeout. Transport delivery remains outside this guarantee.
 

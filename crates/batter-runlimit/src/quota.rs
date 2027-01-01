@@ -9,7 +9,13 @@ use runlimit_core::{
     Allowance, BatchDecision, BatchDecisionView, Check, ConsumptionStatus, Delay, Denial, Limiter,
     QuotaDenial, RateLimitPolicy,
 };
-use std::{fmt, future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
+use std::{
+    fmt,
+    future::{Future, poll_fn},
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    sync::Arc,
+};
 
 type NativeCheck<'a, E> = Pin<Box<dyn Future<Output = Result<BatchDecision, E>> + Send + 'a>>;
 type AdmittedWork<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -400,23 +406,38 @@ where
                         denial,
                     },
                 };
-                RunResult::Admitted {
-                    admission,
-                    work: context
-                        .run_resolved("quota.work", work, |result| {
-                            // A ready final poll can cross the deadline or cancel its parent.
-                            // HttpQuota delegates completion checks to batter-axum admission so
-                            // handler-rendered interruption responses are preserved.
-                            if recheck_work
-                                && !(checks.acknowledged_success && result.is_ok())
-                                && !matches!(result, Err(OperationError::Interrupted(_)))
-                            {
-                                context.check()?;
+                let acknowledged = checks.acknowledged_success;
+                let execute = |scope| async move {
+                    // A self-wake can beat the deadline timer. Check before polling, including
+                    // before calling the factory, so a ready receipt survives its entire poll.
+                    let mut future = pin!(async move { work(scope).await });
+                    poll_fn(|cx| {
+                        if acknowledged {
+                            context.check()?;
+                        }
+                        future.as_mut().poll(cx).map(Ok)
+                    })
+                    .await
+                };
+                let work = context
+                    .run_resolved("quota.work", execute, |result| {
+                        let outcome = match result {
+                            Ok(outcome) => outcome,
+                            Err(
+                                OperationError::Failed(reason)
+                                | OperationError::Interrupted(reason),
+                            ) => {
+                                return Err(OperationError::Interrupted(reason));
                             }
-                            result
-                        })
-                        .await,
-                }
+                        };
+                        // HttpQuota leaves final response selection to batter-axum admission.
+                        if recheck_work && !(acknowledged && outcome.is_ok()) {
+                            context.check()?;
+                        }
+                        outcome.map_err(OperationError::Failed)
+                    })
+                    .await;
+                RunResult::Admitted { admission, work }
             }
             Err(OperationError::Failed(error)) => RunResult::Backend {
                 consumption: error.consumption(),
