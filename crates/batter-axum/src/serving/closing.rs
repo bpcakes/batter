@@ -7,20 +7,18 @@ use axum::{
     Router,
     body::Body,
     extract::ConnectInfo,
-    http::{HeaderValue, Method, Request, StatusCode, Version, header::CONNECTION},
+    http::{HeaderValue, Method, Request, StatusCode, header::CONNECTION},
     response::{IntoResponse, Response},
     serve::Listener,
 };
 use batter_core::{RegistrationError, lifecycle::ShutdownSignal, registration::Registration};
-use http_body::Body as _;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use std::{
     convert::Infallible,
     future::{Future, poll_fn},
     io::{self, IoSlice},
-    pin::Pin,
-    sync::OnceLock,
+    pin::{Pin, pin},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -32,13 +30,22 @@ use tower::ServiceExt;
 mod body;
 #[path = "closing_state.rs"]
 mod state;
-use body::{Answer, Upload};
-use state::{Asked, Exchanges, KeepAlive, Received};
+use body::{Answer, Mark, Upload};
+use state::{Exchange, Phase};
 
 // What a closed connection still reads, so that closing it cannot reset it: for
 // at most this long and this much.
 const DISCARD_TIME: Duration = Duration::from_secs(5);
 const DISCARD_BYTES: u64 = 16 * 1024 * 1024;
+
+// What the peer may still be sending as its connection ends.
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    // Nothing is known to be missing, so only what already waits is taken.
+    Read,
+    // Nobody here has read all of it, so it is waited for.
+    Unread,
+}
 
 /// One-way HTTP/1 connection retirement notice, independent of lifecycle drain.
 #[derive(Clone, Debug, Default)]
@@ -99,12 +106,12 @@ async fn serve<
             accepted = listener.accept() => accepted,
         };
         let token = connections.token();
-        let exchanges = Exchanges::new(closing.clone(), stop.clone(), shutdown.clone());
+        let exchange = Exchange::new(closing.clone(), stop.clone(), shutdown.clone());
         let app = router.clone();
         tokio::spawn(async move {
             // Keep the task tracked until both the service and transport are gone.
             let _completion = token;
-            answer(io, peer, app, exchanges).await;
+            answer(io, peer, app, exchange).await;
         });
     }
 }
@@ -145,9 +152,9 @@ impl NoUpgrade {
 
 struct Transport<I> {
     io: ForcedCloseIo<I>,
-    exchanges: Exchanges,
-    // A byte that is not for Hyper has been taken off the socket.
-    strayed: bool,
+    exchange: Exchange,
+    // What of the last answer the peer had not taken when Hyper let go of it.
+    tail: Vec<u8>,
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
@@ -156,31 +163,20 @@ impl<I: AsyncRead + Unpin> AsyncRead for Transport<I> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.exchanges.holds_reads() {
-            let filled = buf.filled().len();
-            let read = Pin::new(&mut self.io).poll_read(cx, buf);
-            // A notice can begin while this read is under way, and an end of
-            // stream it found is then one to keep back.
-            let added = buf.filled().len() - filled;
-            let ended = matches!(&read, Poll::Ready(read) if is_end(read, added));
-            if ended && self.exchanges.holds_reads() {
-                return Poll::Pending;
-            }
-            return read;
+        let filled = buf.filled().len();
+        let read = ready!(Pin::new(&mut self.io).poll_read(cx, buf));
+        // Hyper gets nothing once the answer is to be taken from it, also by a
+        // notice that began inside this read. No waker is needed: the connection
+        // leaves Hyper on this turn.
+        if self.exchange.hands_over() {
+            self.exchange.unrouted();
+            buf.set_filled(filled);
+            return Poll::Pending;
         }
-        // The socket is read up to its first byte all the same, so that a reset
-        // is noticed. The end of the stream is not passed on.
-        if !self.strayed {
-            let mut first = [0];
-            let mut stray = ReadBuf::new(&mut first);
-            let read = ready!(Pin::new(&mut self.io).poll_read(cx, &mut stray));
-            if !is_end(&read, stray.filled().len()) {
-                read?;
-                self.strayed = true;
-                self.exchanges.unrouted();
-            }
+        if is_end(&read, buf.filled().len() - filled) && self.exchange.hides_end() {
+            return Poll::Pending;
         }
-        Poll::Pending
+        Poll::Ready(read)
     }
 }
 
@@ -195,15 +191,11 @@ fn is_end(read: &io::Result<()>, added: usize) -> bool {
 
 impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // No waker is needed: the connection closes on this poll of Hyper.
-        if self.exchanges.holds_writes() {
-            return Poll::Pending;
-        }
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
     }
 
     fn poll_write_vectored(
@@ -211,10 +203,17 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.exchanges.holds_writes() {
-            return Poll::Pending;
+        let this = &mut *self;
+        if this.tail.is_empty() {
+            let wrote = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+            if wrote.is_ready() || !this.exchange.hands_over() {
+                return wrote;
+            }
         }
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        for buf in bufs {
+            this.tail.extend_from_slice(buf);
+        }
+        Poll::Ready(Ok(bufs.iter().map(|buf| buf.len()).sum()))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -222,11 +221,17 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let flushed = Pin::new(&mut self.io).poll_flush(cx);
-        if matches!(flushed, Poll::Ready(Ok(()))) {
-            self.exchanges.flushed();
+        if self.exchange.hands_over() {
+            self.exchange.flushed();
+            return Poll::Pending;
         }
-        flushed
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        self.exchange.flushed();
+        // A notice can begin while this flush is under way.
+        if self.exchange.is_out() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -234,150 +239,132 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Transport<I> {
     }
 }
 
-async fn answer<I, A>(io: ForcedCloseIo<I>, peer: A, app: Router, exchanges: Exchanges)
+async fn answer<I, A>(io: ForcedCloseIo<I>, peer: A, app: Router, exchange: Exchange)
 where
     I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     A: Clone + Send + Sync + 'static,
 {
     let mut io = Transport {
         io,
-        exchanges: exchanges.clone(),
-        strayed: false,
+        exchange: exchange.clone(),
+        tail: Vec::new(),
     };
-    // The body of a refused offer stays here, unread: dropping it would close
-    // Hyper's read side while the refusal may still be unflushed.
-    let held = OnceLock::new();
     let service = service_fn(|request: Request<Incoming>| {
-        exchanges.unrouted();
-        let (app, peer, exchanges, held) = (app.clone(), peer.clone(), exchanges.clone(), &held);
+        exchange.unrouted();
+        let (app, peer, exchange) = (app.clone(), peer.clone(), exchange.clone());
         async move {
             let policy = NoUpgrade {
                 offered: request.method() == Method::CONNECT
                     || may_hand_off_http1_transport(&request),
             };
-            let asked = if policy.offered {
-                Asked::Switch
-            } else {
-                Asked::Serve
-            };
-            let expected = if request.body().is_end_stream() {
-                Received::Whole
-            } else if policy.offered {
-                // A refused switch leaves its body where it is.
-                Received::Abandoned
-            } else {
-                Received::Arriving
-            };
-            let Some(id) = exchanges.admit(asked, expected) else {
+            let mark = Mark::of(request.body());
+            if !exchange.admit(mark.clone()) {
                 let _unread = request;
                 return std::future::pending().await;
-            };
-            let version = request.version();
-            let keep_alive = KeepAlive::asked(version, request.headers());
-            let (parts, body) = request.into_parts();
-            let body = if policy.offered {
-                let _ = held.set(body);
-                Body::empty()
-            } else {
-                Body::new(Upload::new(body, id, exchanges.clone()))
-            };
-            let mut request = Request::from_parts(parts, body);
+            }
+            let mut request = request.map(|body| Body::new(Upload::new(body, mark)));
             request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(policy);
             // Never hand Hyper a switch, even for a response produced
             // outside the operational middleware by the router itself.
             let mut answer = policy.enforce(app.oneshot(request).await?);
-            if exchanges.answered(&answer, keep_alive.after(&answer)) {
-                // Hyper otherwise rewrites close to keep-alive when it
-                // downgrades a response for an HTTP/1.0 keep-alive peer.
-                if version == Version::HTTP_10 {
-                    *answer.version_mut() = version;
-                }
+            if exchange.retiring() || answer.extensions().get::<Refused>().is_some() {
+                exchange.end_here();
+            }
+            if exchange.is_last() {
+                // The connection tells Hyper so before it is given the answer.
+                tokio::task::yield_now().await;
                 answer
                     .headers_mut()
                     .insert(CONNECTION, HeaderValue::from_static("close"));
             }
-            Ok::<_, Infallible>(answer.map(|inner| Body::new(Answer::new(inner, exchanges))))
+            exchange.answering();
+            Ok::<_, Infallible>(answer.map(|inner| Body::new(Answer::new(inner, exchange))))
         }
     });
     let mut connection = http1::Builder::new().serve_connection(TokioIo::new(&mut io), service);
     let (mut noticed, mut stopped) = (false, false);
-    // Some for a connection to close in order, saying whether the peer may still
-    // be sending. Decided before Hyper is dropped, which ends an open upload.
-    let ended = loop {
+    let in_order = loop {
         tokio::select! {
             biased;
             // Both only wake the check below.
-            () = exchanges.stopped(), if !stopped => stopped = true,
-            () = exchanges.noticed(), if !noticed => noticed = true,
-            ended = poll_fn(|cx| {
-                // Asked before Hyper is polled again, so that a connection already
-                // over takes nothing more and answers nothing more.
-                if let Some(peer_may_send) = exchanges.over() {
-                    return Poll::Ready(Some(peer_may_send));
+            () = exchange.stopped(), if !stopped => stopped = true,
+            () = exchange.noticed(), if !noticed => noticed = true,
+            in_order = poll_fn(|cx| {
+                match exchange.turn() {
+                    None => return Poll::Ready(true),
+                    // Hyper then takes up nothing behind this answer. Asked only
+                    // where it has no other effect, or none that matters: before
+                    // an answer's head, or on the turn Hyper is left.
+                    Some(Phase::Open | Phase::Encoded) => {
+                        Pin::new(&mut connection).graceful_shutdown();
+                    }
+                    Some(_) => {}
                 }
-                // Hyper then closes after this exchange. Left on, it can be idle
-                // with the answer still queued, and puts a 400 for what follows
-                // into or behind it, or fails with it half sent. Asked on every
-                // poll: drain can show before anything wakes the connection for it.
-                if exchanges.hyper_would_read_on() {
-                    Pin::new(&mut connection).graceful_shutdown();
+                let polled = Pin::new(&mut connection).poll(cx);
+                if exchange.is_out() {
+                    return Poll::Ready(true);
                 }
-                match Pin::new(&mut connection).poll(cx) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Some(exchanges.peer_may_send())),
-                    // An error met with the closing answer already away leaves
-                    // that answer to be protected like any other.
-                    Poll::Ready(Err(_)) => Poll::Ready(exchanges.over()),
-                    Poll::Pending => exchanges
-                        .over()
-                        .map_or(Poll::Pending, |peer_may_send| Poll::Ready(Some(peer_may_send))),
-                }
-            }) => break ended,
+                polled.map(|ended| ended.is_ok())
+            }) => break in_order,
         }
     };
     // What Hyper read past the last request it took.
     let buffered = !connection.into_parts().read_buf.is_empty();
-    let Some(peer_may_send) = ended else {
-        return;
-    };
-    // Hyper has not shut the transport down where this loop ended the
-    // connection, or after an upgrade offer. TLS needs it to say that the answer
-    // ended here.
-    let _ = io.shutdown().await;
-    if !exchanges.discards() {
-        return;
+    if in_order {
+        let rest = if exchange.unread() || buffered {
+            Rest::Unread
+        } else {
+            Rest::Read
+        };
+        finish(io.io, &io.tail, rest).await;
     }
-    // A finished download with nothing waiting is let go without a wait.
-    let bytes = if peer_may_send || buffered {
-        DISCARD_BYTES
-    } else if has_arrived(&mut io.io).await {
-        DISCARD_BYTES - 1
-    } else {
-        return;
-    };
-    discard(&mut io.io, bytes).await;
 }
 
-// Whether a byte already waits on the transport, which this takes. One turn lets
-// the runtime see it; nothing further is waited for.
-async fn has_arrived(io: &mut (impl AsyncRead + Unpin)) -> bool {
-    tokio::task::yield_now().await;
-    let mut first = [0];
-    poll_fn(|cx| {
-        let mut buf = ReadBuf::new(&mut first);
-        let read = Pin::new(&mut *io).poll_read(cx, &mut buf);
-        Poll::Ready(matches!(read, Poll::Ready(Ok(()))) && !buf.filled().is_empty())
-    })
-    .await
+// Sends what is left of the last answer and shuts down. Closing a socket with
+// bytes still to receive resets it, which can cut an answer still on its way, so
+// what the peer may still send is read: beside the answer, because a peer may
+// take none of it before its upload is away, and for a bounded time behind it.
+async fn finish<I: AsyncRead + AsyncWrite + Unpin>(io: I, tail: &[u8], rest: Rest) {
+    let (mut read, mut write) = tokio::io::split(io);
+    let mut left = DISCARD_BYTES;
+    tokio::select! {
+        biased;
+        _ = async {
+            write.write_all(tail).await?;
+            // A listener's own wrapper can wait for the flush of a last answer.
+            write.flush().await?;
+            write.shutdown().await
+        } => {}
+        () = async {
+            discard(&mut read, &mut left).await;
+            std::future::pending().await
+        } => {}
+    }
+    if rest == Rest::Read {
+        // One turn lets the runtime see what waits. One poll takes it; no timer,
+        // which would hold a finished download for its next tick.
+        tokio::task::yield_now().await;
+        let mut waiting = pin!(discard(&mut read, &mut left));
+        poll_fn(|cx| {
+            let _ = waiting.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+    }
+    if rest == Rest::Unread || left < DISCARD_BYTES {
+        let _ = tokio::time::timeout(DISCARD_TIME, discard(&mut read, &mut left)).await;
+    }
 }
 
-// Closing a socket with bytes still to receive resets it, which can cut an
-// answer still on its way.
-async fn discard(io: &mut (impl AsyncRead + Unpin), bytes: u64) {
-    let mut arriving = io.take(bytes);
-    let mut discarded = tokio::io::sink();
-    let copy = tokio::io::copy(&mut arriving, &mut discarded);
-    let _ = tokio::time::timeout(DISCARD_TIME, copy).await;
+async fn discard(io: &mut (impl AsyncRead + Unpin), left: &mut u64) {
+    let mut taken = vec![0; 8192];
+    while *left > 0 {
+        match io.read(&mut taken).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => *left = left.saturating_sub(read as u64),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,121 +1,43 @@
-use super::{HttpClosing, Refused};
-use axum::{
-    http::{
-        HeaderMap, Version,
-        header::{CONNECTION, CONTENT_LENGTH},
-    },
-    response::Response,
-};
+use super::{HttpClosing, body::Mark};
 use batter_core::lifecycle::ShutdownSignal;
-use http_body::Body as _;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
-// Where the connection's latest routed request stands.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Phase {
+// How far the connection's latest request has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Phase {
     #[default]
     Idle,
-    Handling,
-    // An answer exists and is not yet wholly on the transport.
-    Sending,
-    // The answer is on the transport, and the connection is not idle again.
-    Answered,
-}
-
-// How much of the latest routed request's body has reached its reader.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum Received {
-    #[default]
-    Whole,
-    Arriving,
-    // Nothing here will read the rest, which may still be on its way.
-    Abandoned,
+    // Routed, without an answer yet.
+    Open,
+    // Hyper takes the answer's body.
+    Answering,
+    // Hyper has the whole answer and may not have written all of it.
+    Encoded,
+    // All of the last answer has left Hyper.
+    Out,
 }
 
 #[derive(Default)]
 struct State {
     phase: Phase,
-    upload: Received,
-    // Tells an upload that outlived its request from the current one.
-    request: u64,
-    // Hyper has not let go of the answer body.
-    answer_held: bool,
-    // The connection's one closing answer is chosen: no later request is routed.
-    // Set only in retirement or on a refused switch, and never cleared.
-    closing: bool,
-    // The peer has sent what no route was given, and may send more.
+    // No request is routed after this one. Never cleared.
+    last: bool,
+    // The peer has sent what no route was given: a request Hyper parsed, or
+    // bytes kept from it.
     unrouted: bool,
-    // Hyper ends the connection after this exchange without being told to.
-    last_anyway: bool,
+    upload: Arc<Mark>,
 }
 
-impl State {
-    fn peer_may_send(&self) -> bool {
-        self.unrouted || self.upload != Received::Whole
-    }
-}
-
-// What a request asks of the connection that admits it.
-pub(super) enum Asked {
-    Serve,
-    Switch,
-}
-
-// What Hyper does with the connection after an exchange, left to itself. Telling
-// it to end one it ends anyway, with the answer encoded, stops it reading an
-// upload still arriving.
-#[derive(Clone, Copy)]
-pub(super) enum KeepAlive {
-    Kept,
-    // HTTP/1.0, which is kept only behind an answer of known length.
-    IfSized,
-    Ends,
-}
-
-impl KeepAlive {
-    pub(super) fn asked(version: Version, headers: &HeaderMap) -> Self {
-        match version {
-            _ if says(headers, "close") => Self::Ends,
-            Version::HTTP_10 if says(headers, "keep-alive") => Self::IfSized,
-            Version::HTTP_10 => Self::Ends,
-            _ => Self::Kept,
-        }
-    }
-
-    pub(super) fn after(self, answer: &Response) -> Self {
-        let headers = answer.headers();
-        let sized =
-            headers.contains_key(CONTENT_LENGTH) || answer.body().size_hint().exact().is_some();
-        match self {
-            _ if says(headers, "close") || answer.version() == Version::HTTP_10 => Self::Ends,
-            Self::IfSized if !sized => Self::Ends,
-            kept => kept,
-        }
-    }
-}
-
-fn says(headers: &HeaderMap, token: &str) -> bool {
-    headers.get_all(CONNECTION).iter().any(|value| {
-        value.to_str().is_ok_and(|value| {
-            let mut tokens = value.split(',');
-            tokens.any(|found| found.trim().eq_ignore_ascii_case(token))
-        })
-    })
-}
-
-// Decides which requests a connection takes and when it closes, all under one
-// lock that no call into Hyper, the router or the transport is made with.
 #[derive(Clone)]
-pub(super) struct Exchanges {
+pub(super) struct Exchange {
     notice: HttpClosing,
-    // Cancelled when the accept loop stops; `shutdown` shows drain before that.
     stop: CancellationToken,
     shutdown: ShutdownSignal,
     state: Arc<Mutex<State>>,
 }
 
-impl Exchanges {
+impl Exchange {
     pub(super) fn new(
         notice: HttpClosing,
         stop: CancellationToken,
@@ -141,126 +63,97 @@ impl Exchanges {
         self.shutdown.is_draining() || self.stop.is_cancelled()
     }
 
-    fn retiring(&self) -> bool {
+    pub(super) fn retiring(&self) -> bool {
         self.notice.is_closing() || self.draining()
     }
 
-    // Idle again once the answer is away and no upload is arriving. An exchange
-    // that retirement finds unsettled is the closing one.
-    fn settle(&self, state: &mut State) {
-        if state.phase == Phase::Answered {
-            state.closing |= self.retiring();
-            if !state.closing && state.upload != Received::Arriving {
-                state.phase = Phase::Idle;
-            }
+    // Before each turn of Hyper: what a retirement means for where it stands.
+    // `None` once the connection is over.
+    pub(super) fn turn(&self) -> Option<Phase> {
+        let mut state = crate::lock(&self.state);
+        // An answered connection is not kept for an upload still arriving.
+        let idle = state.phase == Phase::Idle;
+        let over = idle && (self.draining() || self.retiring() && state.upload.is_arriving());
+        if over || state.phase == Phase::Out {
+            return None;
         }
+        state.last |= state.phase != Phase::Idle && self.retiring();
+        Some(if state.last { state.phase } else { Phase::Idle })
     }
 
-    // Hyper can parse a request long before it asks for the answer, and reads
-    // past one it will not be given.
+    pub(super) fn is_out(&self) -> bool {
+        crate::lock(&self.state).phase == Phase::Out
+    }
+
     pub(super) fn unrouted(&self) {
         crate::lock(&self.state).unrouted = true;
     }
 
-    // Weighed at a request's first poll, when it would reach its route: Hyper
-    // can call for one long before. `None` turns it away for good. An idle
-    // connection still takes one request after a notice, none in drain.
-    pub(super) fn admit(&self, asked: Asked, body: Received) -> Option<u64> {
+    // At a request's first poll. An idle connection takes one more request after
+    // a notice and none in drain.
+    pub(super) fn admit(&self, upload: Arc<Mark>) -> bool {
         let mut state = crate::lock(&self.state);
         let too_late = match state.phase {
             Phase::Idle => self.draining(),
             _ => self.retiring(),
         };
-        if state.closing || too_late {
-            state.closing = true;
-            return None;
+        if state.last || too_late {
+            state.last = true;
+            return false;
         }
+        state.phase = Phase::Open;
         state.unrouted = false;
-        state.request += 1;
-        state.phase = Phase::Handling;
-        state.closing = matches!(asked, Asked::Switch) || self.retiring();
-        state.upload = body;
-        Some(state.request)
+        state.upload = upload;
+        true
     }
 
-    // Returns whether this answer is the connection's closing one.
-    pub(super) fn answered(&self, answer: &Response, keep_alive: KeepAlive) -> bool {
-        let refused = answer.extensions().get::<Refused>().is_some();
+    pub(super) fn end_here(&self) {
+        crate::lock(&self.state).last = true;
+    }
+
+    pub(super) fn is_last(&self) -> bool {
+        crate::lock(&self.state).last
+    }
+
+    pub(super) fn answering(&self) {
+        crate::lock(&self.state).phase = Phase::Answering;
+    }
+
+    pub(super) fn encoded(&self) {
         let mut state = crate::lock(&self.state);
-        state.closing |= refused || self.retiring();
-        state.phase = Phase::Sending;
-        state.answer_held = true;
-        state.last_anyway = matches!(keep_alive, KeepAlive::Ends);
-        state.closing
+        if state.phase == Phase::Answering {
+            state.phase = Phase::Encoded;
+        }
     }
 
-    pub(super) fn answer_dropped(&self) {
-        crate::lock(&self.state).answer_held = false;
-    }
-
-    // A flush succeeds only once Hyper has written all it encoded, so an answer
-    // it has let go of is then wholly on the transport.
+    // Hyper flushes its transport only with nothing left to write itself.
     pub(super) fn flushed(&self) {
         let mut state = crate::lock(&self.state);
-        if state.phase == Phase::Sending && !state.answer_held {
-            state.phase = Phase::Answered;
-            self.settle(&mut state);
+        if state.phase == Phase::Encoded {
+            state.last |= self.retiring();
+            state.phase = if state.last { Phase::Out } else { Phase::Idle };
         }
     }
 
-    pub(super) fn upload_ended(&self, request: u64, received: Received) {
+    // The last answer is whole inside Hyper: it is taken from it at once.
+    pub(super) fn hands_over(&self) -> bool {
         let mut state = crate::lock(&self.state);
-        if state.request == request && state.upload == Received::Arriving {
-            state.upload = received;
-            self.settle(&mut state);
-        }
+        state.last |= state.phase == Phase::Encoded && self.retiring();
+        state.last && matches!(state.phase, Phase::Encoded | Phase::Out)
     }
 
-    // Hyper drops the rest of an answer on seeing the peer's end of file, and no
-    // request follows a closing answer: neither is read once one is on its way.
-    // An arriving upload is.
-    pub(super) fn holds_reads(&self) -> bool {
+    // Hyper drops the rest of an answer at the peer's end of file. Only an upload
+    // still arriving has to hear of it.
+    pub(super) fn hides_end(&self) -> bool {
         let state = crate::lock(&self.state);
-        (state.closing || self.retiring())
-            && matches!(state.phase, Phase::Sending | Phase::Answered)
-            && state.upload != Received::Arriving
+        state.phase == Phase::Answering
+            && (state.last || self.retiring())
+            && !state.upload.is_arriving()
     }
 
-    // Once the closing answer is away, all Hyper has left to write is its own
-    // reply to bytes it had already read.
-    pub(super) fn holds_writes(&self) -> bool {
+    // The peer may still be sending what nobody here has read.
+    pub(super) fn unread(&self) -> bool {
         let state = crate::lock(&self.state);
-        state.phase == Phase::Answered && (state.closing || self.retiring())
-    }
-
-    // An answer in flight at retirement after which Hyper means to read on: it
-    // was produced before, and neither it nor its request ends the connection.
-    pub(super) fn hyper_would_read_on(&self) -> bool {
-        let state = crate::lock(&self.state);
-        state.phase == Phase::Sending && !state.closing && !state.last_anyway && self.retiring()
-    }
-
-    // Some once the connection is to close now, saying whether the peer may
-    // still be sending. Drain closes an idle connection; a notice leaves it one
-    // answer. An answered one is not kept for an upload still arriving.
-    pub(super) fn over(&self) -> Option<bool> {
-        let state = crate::lock(&self.state);
-        let over = match state.phase {
-            // Hyper keeps a connection only with a dropped body read out, so the
-            // upload's mark says nothing about what is still to come.
-            Phase::Idle => return self.draining().then_some(state.unrouted),
-            Phase::Answered => state.closing || self.retiring(),
-            Phase::Handling | Phase::Sending => false,
-        };
-        over.then(|| state.peer_may_send())
-    }
-
-    pub(super) fn peer_may_send(&self) -> bool {
-        crate::lock(&self.state).peer_may_send()
-    }
-
-    // Only a connection this server ends early is read after its close.
-    pub(super) fn discards(&self) -> bool {
-        self.retiring() || crate::lock(&self.state).closing
+        state.unrouted || !state.upload.is_whole()
     }
 }

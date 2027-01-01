@@ -65,12 +65,12 @@ async fn over_tcp(
     };
     let io = ForcedCloseIo::new(socket, Gate::new(), Default::default());
     let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
-    let exchanges = Exchanges::new(
+    let exchange = Exchange::new(
         closing.clone(),
         CancellationToken::new(),
         lifecycle.signal(),
     );
-    let served = tokio::spawn(answer(io, (), app, exchanges));
+    let served = tokio::spawn(answer(io, (), app, exchange));
     (client.unwrap(), done, served)
 }
 

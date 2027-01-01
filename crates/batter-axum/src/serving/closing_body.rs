@@ -1,18 +1,42 @@
 // The two bodies that tell the connection how far an exchange has got.
-use super::state::{Exchanges, Received};
+use super::state::Exchange;
 use axum::body::{Body, Bytes};
 use http_body::{Body as _, Frame, SizeHint};
 use hyper::body::Incoming;
 use std::{
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
-#[derive(Clone, Copy, PartialEq)]
-enum Progress {
-    Open,
-    Done,
-    Failed,
+// What became of a request's body: read to its end, still being read, given up.
+#[derive(Default)]
+pub(super) struct Mark(AtomicU8);
+
+const WHOLE: u8 = 0;
+const ARRIVING: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+impl Mark {
+    pub(super) fn of(body: &Incoming) -> Arc<Self> {
+        let whole = body.is_end_stream();
+        Arc::new(Self(AtomicU8::new(if whole { WHOLE } else { ARRIVING })))
+    }
+
+    pub(super) fn is_whole(&self) -> bool {
+        self.0.load(Ordering::Acquire) == WHOLE
+    }
+
+    pub(super) fn is_arriving(&self) -> bool {
+        self.0.load(Ordering::Acquire) == ARRIVING
+    }
+
+    fn set(&self, to: u8) {
+        self.0.store(to, Ordering::Release);
+    }
 }
 
 // Ends for its reader once the message has. `Incoming` goes on after the last
@@ -20,41 +44,19 @@ enum Progress {
 // cut body, and does not say that trailers end one.
 pub(super) struct Upload {
     inner: Incoming,
-    request: u64,
-    progress: Progress,
-    exchanges: Exchanges,
+    mark: Arc<Mark>,
 }
 
 impl Upload {
-    pub(super) fn new(inner: Incoming, request: u64, exchanges: Exchanges) -> Self {
-        let progress = if inner.is_end_stream() {
-            Progress::Done
-        } else {
-            Progress::Open
-        };
-        Self {
-            inner,
-            request,
-            progress,
-            exchanges,
-        }
-    }
-
-    fn end(&mut self, progress: Progress) {
-        self.progress = progress;
-        let received = if progress == Progress::Done {
-            Received::Whole
-        } else {
-            Received::Abandoned
-        };
-        self.exchanges.upload_ended(self.request, received);
+    pub(super) fn new(inner: Incoming, mark: Arc<Mark>) -> Self {
+        Self { inner, mark }
     }
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        if self.progress == Progress::Open {
-            self.end(Progress::Failed);
+        if self.mark.is_arriving() {
+            self.mark.set(GIVEN_UP);
         }
     }
 }
@@ -67,23 +69,20 @@ impl http_body::Body for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        if self.progress != Progress::Open {
+        if !self.mark.is_arriving() {
             return Poll::Ready(None);
         }
         let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
         match &frame {
-            Some(Err(_)) => self.end(Progress::Failed),
-            Some(Ok(part)) if part.is_trailers() || self.inner.is_end_stream() => {
-                self.end(Progress::Done);
-            }
-            Some(Ok(_)) => {}
-            None => self.end(Progress::Done),
+            Some(Err(_)) => self.mark.set(GIVEN_UP),
+            Some(Ok(part)) if !part.is_trailers() && !self.inner.is_end_stream() => {}
+            _ => self.mark.set(WHOLE),
         }
         Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.progress == Progress::Done
+        self.mark.is_whole()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -91,21 +90,21 @@ impl http_body::Body for Upload {
     }
 }
 
-// Tells the connection when Hyper has let go of an answer body.
+// Tells the connection when Hyper has taken all it will of an answer.
 pub(super) struct Answer {
     inner: Body,
-    exchanges: Exchanges,
+    exchange: Exchange,
 }
 
 impl Answer {
-    pub(super) fn new(inner: Body, exchanges: Exchanges) -> Self {
-        Self { inner, exchanges }
+    pub(super) fn new(inner: Body, exchange: Exchange) -> Self {
+        Self { inner, exchange }
     }
 }
 
 impl Drop for Answer {
     fn drop(&mut self) {
-        self.exchanges.answer_dropped();
+        self.exchange.encoded();
     }
 }
 

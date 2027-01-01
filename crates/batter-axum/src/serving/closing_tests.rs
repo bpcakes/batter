@@ -18,10 +18,16 @@ use tokio::time::timeout;
 mod harness;
 use harness::*;
 
+#[path = "closing_handover_tests.rs"]
+mod handover;
+#[path = "closing_hyper_tests.rs"]
+mod hyper_relied_on;
 #[path = "closing_refusal_tests.rs"]
 mod refusal;
 #[path = "closing_reset_tests.rs"]
 mod reset;
+#[path = "closing_shape_tests.rs"]
+mod shapes;
 #[path = "closing_unread_tests.rs"]
 mod unread;
 #[path = "closing_upload_tests.rs"]
@@ -339,25 +345,36 @@ async fn bytes_hyper_already_holds_draw_nothing_after_the_closing_answer() {
     }
 }
 
+// An upload its route did not read may still be arriving, so such an idle
+// connection is read for a bounded time before drain lets it go.
 #[tokio::test(start_paused = true)]
-async fn drain_closes_an_idle_connection_at_once_after_a_body_dropped_unread() {
+async fn drain_reads_for_five_seconds_behind_an_idle_connection_whose_upload_was_dropped() {
     let app = Router::new().route("/", post(|| async { "ok" }));
     let mut served = Served::new(app, 512);
     served
         .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\na")
         .await;
     served.read_to("\r\n\r\nok").await;
-    let started = tokio::time::Instant::now();
     served.retire(Retired::ByDrain);
     // The peer keeps its write half open.
-    served.task.await.unwrap();
-    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for the upload"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
 }
 
 // C5: no timer stands between a finished download and its close.
 #[tokio::test(start_paused = true)]
 async fn finished_download_is_closed_without_waiting() {
     for by in EITHER {
+        // Off a timer tick, so that any sleep at all would show as elapsed time.
+        tokio::time::advance(Duration::from_micros(300)).await;
         let release = Arc::new(Notify::new());
         let app = streams(&release).route("/ignored", post(|| async { "ok" }));
         let mut served = Served::new(app, 4096);

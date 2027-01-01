@@ -2,6 +2,7 @@
 // transport can be stopped at.
 use super::*;
 use atomic_waker::AtomicWaker;
+use futures_util::StreamExt;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -51,7 +52,7 @@ impl AsyncRead for Peer {
     }
 }
 
-// The server's write half. While held, what it wrote is not yet flushed.
+// The server's write half. While paused, what it wrote is not yet flushed.
 pub(super) struct Outgoing {
     write: WriteHalf<DuplexStream>,
     pub(super) flushes: Flushes,
@@ -62,7 +63,11 @@ pub(super) struct Flushes(Arc<Flushing>);
 
 #[derive(Default)]
 struct Flushing {
-    held: AtomicBool,
+    paused: AtomicBool,
+    // Written since the last flush that succeeded, and whether a shutdown found
+    // it so.
+    unflushed: AtomicBool,
+    shut_unflushed: AtomicBool,
     waker: AtomicWaker,
     slow_close: AtomicBool,
     shut: AtomicBool,
@@ -72,16 +77,26 @@ struct Flushing {
 
 impl Flushes {
     pub(super) fn hold(&self) {
-        self.0.held.store(true, Ordering::Release);
+        self.0.paused.store(true, Ordering::Release);
     }
 
     pub(super) fn release(&self) {
-        self.0.held.store(false, Ordering::Release);
+        self.0.paused.store(false, Ordering::Release);
         self.0.waker.wake();
     }
 
     pub(super) fn shut_down(&self) -> bool {
         self.0.shut.load(Ordering::Acquire)
+    }
+
+    pub(super) fn shut_down_flushed(&self) -> bool {
+        self.shut_down() && !self.0.shut_unflushed.load(Ordering::Acquire)
+    }
+
+    fn wrote(&self, written: &Poll<io::Result<usize>>) {
+        if matches!(written, Poll::Ready(Ok(1..))) {
+            self.0.unflushed.store(true, Ordering::Release);
+        }
     }
 
     // Takes no vectored writes. Set before the server's first turn, which is
@@ -108,7 +123,9 @@ impl AsyncWrite for Outgoing {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.write).poll_write(cx, buf)
+        let written = Pin::new(&mut self.write).poll_write(cx, buf);
+        self.flushes.wrote(&written);
+        written
     }
 
     fn poll_write_vectored(
@@ -116,7 +133,9 @@ impl AsyncWrite for Outgoing {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.write).poll_write_vectored(cx, bufs)
+        let written = Pin::new(&mut self.write).poll_write_vectored(cx, bufs);
+        self.flushes.wrote(&written);
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -125,19 +144,26 @@ impl AsyncWrite for Outgoing {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.flushes.0.waker.register(cx.waker());
-        if self.flushes.0.held.load(Ordering::Acquire) {
+        if self.flushes.0.paused.load(Ordering::Acquire) {
             return Poll::Pending;
         }
         if let Some(closing) = self.flushes.0.notice_at_flush.get() {
             closing.begin();
         }
-        Pin::new(&mut self.write).poll_flush(cx)
+        let flushed = Pin::new(&mut self.write).poll_flush(cx);
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            self.flushes.0.unflushed.store(false, Ordering::Release);
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.flushes.0.slow_close.swap(false, Ordering::AcqRel) {
             cx.waker().wake_by_ref();
             return Poll::Pending;
+        }
+        if self.flushes.0.unflushed.load(Ordering::Acquire) {
+            self.flushes.0.shut_unflushed.store(true, Ordering::Release);
         }
         self.flushes.0.shut.store(true, Ordering::Release);
         Pin::new(&mut self.write).poll_shutdown(cx)
@@ -165,14 +191,14 @@ pub(super) struct Served {
 }
 
 impl Served {
-    // `held` is how many bytes the transport takes before its reader must read.
-    pub(super) fn new(app: Router, held: usize) -> Self {
+    // `window` is how many bytes the transport takes before its reader must read.
+    pub(super) fn new(app: Router, window: usize) -> Self {
         let (lifecycle, _approval) = ShutdownHandle::new_with_readiness_approval();
-        Self::under(&lifecycle, app, held)
+        Self::under(&lifecycle, app, window)
     }
 
-    pub(super) fn under(lifecycle: &ShutdownHandle, app: Router, held: usize) -> Self {
-        let (client, server) = duplex(held);
+    pub(super) fn under(lifecycle: &ShutdownHandle, app: Router, window: usize) -> Self {
+        let (client, server) = duplex(window);
         let (read, write) = split(server);
         let closing = HttpClosing::default();
         let drain = CancellationToken::new();
@@ -196,8 +222,8 @@ impl Served {
         };
         let io = ForcedCloseIo::new(join(peer, outgoing), Gate::new(), Default::default());
         let app = app.layer(middleware::from_fn(crate::low_level::operational_http));
-        let exchanges = Exchanges::new(closing.clone(), drain.clone(), lifecycle.signal());
-        let task = tokio::spawn(answer(io, (), app, exchanges));
+        let exchange = Exchange::new(closing.clone(), drain.clone(), lifecycle.signal());
+        let task = tokio::spawn(answer(io, (), app, exchange));
         Self {
             client,
             closing,
@@ -251,6 +277,23 @@ pub(super) fn answers_early(answer: &'static str, reps: usize, reused: &Arc<Atom
             "unexpected"
         }),
     )
+}
+
+// Gives what `build` makes while a task takes the upload to its end.
+pub(super) fn reading_behind(
+    build: impl Fn() -> Response + Clone + Send + Sync + 'static,
+) -> Router {
+    let route = move |body: Body| {
+        let build = build.clone();
+        async move {
+            tokio::spawn(async move {
+                let mut parts = body.into_data_stream();
+                while parts.next().await.is_some() {}
+            });
+            build()
+        }
+    };
+    Router::new().route("/", post(route))
 }
 
 pub(super) const UPLOAD: &str = "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\na";

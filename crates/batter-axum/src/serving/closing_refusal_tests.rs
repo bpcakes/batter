@@ -52,6 +52,32 @@ async fn refused_offer_is_sent_whole_although_its_body_arrives_meanwhile() {
     }
 }
 
+// Hyper leaves such a connection by its upgrade exit, with or without what it
+// still has to write.
+#[tokio::test(start_paused = true)]
+async fn refusal_of_a_malformed_offer_arrives_whole() {
+    for by in [None, Some(Retired::ByNotice), Some(Retired::ByDrain)] {
+        let app = Router::new().route("/", post(|| async { "ran" }));
+        let mut served = Served::new(app, 64);
+        served
+            .send("POST / HTTP/1.1\r\nHost: t\r\nUpgrade: raw\r\n")
+            .await;
+        served
+            .send("Transfer-Encoding: chunked\r\n\r\nZZ\r\n")
+            .await;
+        let mut wire = served.read_to("HTTP/1.1 501 ").await;
+        if let Some(by) = by {
+            served.retire(by);
+        }
+        let _ = timeout(
+            Duration::from_secs(30),
+            served.client.read_to_string(&mut wire),
+        )
+        .await;
+        assert!(wire.ends_with("\r\n\r\n"), "{by:?} cut short: {wire:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn refused_offer_without_a_body_is_closed_without_waiting() {
     let app = Router::new().route("/", get(|| async { "ran" }));

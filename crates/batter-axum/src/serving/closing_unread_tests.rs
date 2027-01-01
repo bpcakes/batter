@@ -102,6 +102,89 @@ async fn bytes_waiting_when_drain_closes_an_idle_connection_are_read() {
         .unwrap();
 }
 
+// What the server takes off the socket and keeps from Hyper was read by nobody,
+// although the upload before it was read to its end.
+#[tokio::test(start_paused = true)]
+async fn bytes_kept_from_hyper_are_followed_by_the_bounded_read() {
+    let reused = Arc::new(AtomicBool::new(false));
+    let mut served = Served::new(answers_early("x", 8192, &reused), 512);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\nab")
+        .await;
+    served.read_to("xxx").await;
+    // The notice begins inside the read that takes this.
+    served.send("z").await;
+    served.rest().await;
+    assert!(served.closing.is_closing());
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for what may follow"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
+}
+
+// A body that failed was not read to its end, so what follows it is read off.
+#[tokio::test(start_paused = true)]
+async fn upload_that_failed_is_followed_by_the_bounded_read() {
+    let route = |body: Body| async {
+        match axum::body::to_bytes(body, 64).await {
+            Ok(_) => "whole",
+            Err(_) => "cut",
+        }
+    };
+    let mut served = Served::new(Router::new().route("/", post(route)), 512);
+    served.closing.begin();
+    // The first byte of the body is not a chunk's size.
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\nZ")
+        .await;
+    assert!(served.rest().await.ends_with("cut"));
+    assert!(
+        timeout(Duration::from_secs(4), &mut served.task)
+            .await
+            .is_err(),
+        "closed without reading for what follows"
+    );
+    timeout(Duration::from_secs(2), served.task)
+        .await
+        .expect("read for longer than the bound")
+        .unwrap();
+}
+
+// The refusal of an upload its route gave up, drained before Hyper's next turn.
+#[tokio::test(start_paused = true)]
+async fn drain_right_after_a_given_up_upload_still_reads_it() {
+    let (give, mut taken) = tokio::sync::mpsc::unbounded_channel::<Body>();
+    let route = move |body: Body| {
+        let give = give.clone();
+        async move {
+            give.send(body).ok();
+            "no"
+        }
+    };
+    let mut served = Served::new(Router::new().route("/", post(route)), 512);
+    served
+        .send("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 100000\r\n\r\n")
+        .await;
+    served.read_to("\r\n\r\nno").await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(taken.recv().await.unwrap());
+    served.drain.cancel();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    served
+        .client
+        .write_all(&[b'b'; 100_000])
+        .await
+        .expect("the upload was reset");
+}
+
 #[tokio::test(start_paused = true)]
 async fn drain_closes_an_idle_connection_without_answering_what_arrived_with_it() {
     let app = Router::new().route("/", get(|| async { "done" }));

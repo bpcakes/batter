@@ -1,7 +1,9 @@
 // What becomes of a request body around a close.
 use super::*;
+use axum::http::Version;
 use axum::{body::Bytes, routing::get};
 use futures_util::StreamExt;
+use http_body::Body as _;
 use std::future::poll_fn;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -24,19 +26,29 @@ fn reads_later(answer: &'static str, reps: usize, release: &Arc<Notify>) -> (Rou
     (Router::new().route("/", post(route)), reports)
 }
 
+// The server has the whole answer, so the upload is cut although the answer is
+// still on its way and the rest of the upload follows.
 #[tokio::test]
-async fn upload_received_whole_while_the_answer_is_sent_is_reported_whole() {
+async fn upload_still_arriving_behind_an_answer_taken_whole_is_cut_with_an_error() {
     within(async {
         let release = Arc::new(Notify::new());
         release.notify_one();
         let (app, mut reports) = reads_later("x", 8192, &release);
         let mut served = Served::new(app, 512);
         served.send(UPLOAD).await;
-        served.read_to("xxx").await;
+        let mut wire = served.read_to("xxx").await;
         served.closing.begin();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
         served.send("b").await;
-        served.rest().await;
-        assert_eq!(reports.recv().await, Some(Some(Bytes::from("ab"))));
+        wire.push_str(&served.rest().await);
+        assert_eq!(body_of(&wire), "x".repeat(8192));
+        assert_eq!(
+            reports.recv().await,
+            Some(None),
+            "a cut upload read as whole"
+        );
     })
     .await;
 }
@@ -196,9 +208,10 @@ async fn upload_its_route_left_unread_leaves_the_connection_idle() {
 }
 
 // Hyper ends these connections by itself: the request asks to close or is
-// HTTP/1.0, or the route's answer says close or is HTTP/1.0.
+// HTTP/1.0, or the route's answer says close or is HTTP/1.0. Retirement cuts
+// their uploads like any other, and still takes what the peer goes on sending.
 #[tokio::test(start_paused = true)]
-async fn upload_behind_an_answer_that_ends_the_connection_anyway_is_still_read() {
+async fn upload_behind_an_answer_that_ends_the_connection_anyway_is_cut_and_still_discarded() {
     for by in EITHER {
         for (version, asks, answering) in [
             ("1.1", "Connection: close\r\n", ""),
@@ -247,8 +260,8 @@ async fn upload_behind_an_answer_that_ends_the_connection_anyway_is_still_read()
             }
             let rest = "b".repeat(99999);
             let sent = timeout(Duration::from_secs(1), served.send(&rest)).await;
-            assert!(sent.is_ok(), "the upload was no longer read: {case}");
-            assert_eq!(reports.recv().await, Some(Some(100_000)), "{case}");
+            assert!(sent.is_ok(), "the upload was no longer taken: {case}");
+            assert_eq!(reports.recv().await, Some(None), "{case}");
             wire.push_str(&served.rest().await);
             assert_eq!(body_of(&wire).len(), 65536, "{case}");
         }
