@@ -42,7 +42,10 @@ use axum::{
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
 use rendering::{PolicyResponse, RendererParts};
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tokio::time::Instant;
 use tracing::Level;
 
@@ -106,26 +109,30 @@ pub struct RequestPolicy {
 ///     admitted.interruption_responder().render(reason)
 /// }
 /// ```
+#[derive(Clone)]
 pub struct RequestInterruptionResponder {
     rendering: FailureRendering,
-    completion: std::sync::Weak<Completion>,
-    forwarded: bool,
+    completion: Weak<Completion>,
 }
 
-impl Clone for RequestInterruptionResponder {
+enum ForwardedCompletion {
+    Original(Weak<Completion>),
+    Detached,
+}
+
+impl Clone for ForwardedCompletion {
     fn clone(&self) -> Self {
-        // Only forwarding the original request nests admission. A new request
-        // built with cloned extensions must not share the original observer.
-        Self {
-            rendering: self.rendering.clone(),
-            completion: self.completion.clone(),
-            forwarded: false,
-        }
+        // Moving the message forwards its identity. Copying its extensions
+        // into another request or response must not transfer that identity.
+        Self::Detached
     }
 }
 
-#[derive(Clone, Copy)]
-struct RenderedInterruption(Interruption);
+#[derive(Clone)]
+enum ResponseEvidence {
+    RenderedInterruption(Interruption),
+    Acknowledged(ForwardedCompletion),
+}
 
 #[derive(Clone)]
 enum FailureRendering {
@@ -161,11 +168,14 @@ impl FailureRendering {
 }
 
 impl RequestInterruptionResponder {
-    fn from_policy(policy: &RequestPolicy, original_parts: &Parts) -> Self {
+    fn from_policy(
+        policy: &RequestPolicy,
+        original_parts: &Parts,
+        completion: &Arc<Completion>,
+    ) -> Self {
         Self {
             rendering: FailureRendering::from_policy(policy, original_parts),
-            completion: std::sync::Weak::new(),
-            forwarded: false,
+            completion: Arc::downgrade(completion),
         }
     }
 
@@ -176,8 +186,34 @@ impl RequestInterruptionResponder {
         let mut response = self.render_response(reason);
         response
             .extensions_mut()
-            .insert(RenderedInterruption(reason));
+            .insert(ResponseEvidence::RenderedInterruption(reason));
         response
+    }
+
+    /// Preserve a ready response confirming a durable effect across final-poll interruption.
+    /// Cloning the response extensions clears the acknowledgement. [`Self::render`] takes precedence.
+    pub fn acknowledge_response(&self, response: &mut Response) {
+        let extensions = response.extensions_mut();
+        if matches!(
+            extensions.get(),
+            Some(ResponseEvidence::RenderedInterruption(_))
+        ) {
+            return;
+        }
+        let link = ForwardedCompletion::Original(self.completion.clone());
+        extensions.insert(ResponseEvidence::Acknowledged(link));
+    }
+
+    /// Register one synchronous observer before returning, replacing any previous one.
+    /// The outermost admission layer reports its selection, including a replacement interruption.
+    /// Dropping the request without a response skips notification. Delivery is not confirmed.
+    pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
+        let Some(completion) = self.completion.upgrade() else {
+            return unwind::discard_after_panic(observe);
+        };
+        let previous = lock(&completion.observer).replace(Box::new(observe));
+        // Captures can re-enter registration or panic on drop. Release the lock first.
+        unwind::discard_after_panic(previous);
     }
 
     fn render_response(&self, reason: Interruption) -> Response {
@@ -352,16 +388,16 @@ impl IntoResponse for HttpFailure {
     }
 }
 
-#[derive(Clone)]
-struct Acknowledged(std::sync::Weak<Completion>);
-
 type Observer = Box<dyn FnOnce(&Response) + Send>;
+
 #[derive(Default)]
-struct Completion(std::sync::Mutex<Option<Observer>>);
+struct Completion {
+    observer: Mutex<Option<Observer>>,
+}
 
 impl Completion {
     fn notify(&self, response: &Response) {
-        let callback = lock(&self.0).take();
+        let callback = lock(&self.observer).take();
         // An observer panic must not replace the selected response.
         if let Some(callback) = callback
             && let Err(panic) =
@@ -372,22 +408,9 @@ impl Completion {
     }
 }
 
-impl RequestInterruptionResponder {
-    /// Mark this request's ready response as confirming a durable effect.
-    /// Its admission layers preserve the response across final-poll interruption.
-    pub fn acknowledge_response(&self, response: &mut Response) {
-        response
-            .extensions_mut()
-            .insert(Acknowledged(self.completion.clone()));
-    }
-
-    /// Register one synchronous observer before returning, replacing any previous one.
-    /// The outermost admission layer reports its selection, including a replacement interruption.
-    /// Dropping the request without a response skips notification. Delivery is not confirmed.
-    pub fn observe_admission_response(&self, observe: impl FnOnce(&Response) + Send + 'static) {
-        if let Some(completion) = self.completion.upgrade() {
-            let previous = lock(&completion.0).replace(Box::new(observe));
-            drop(previous);
-        }
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let pending = lock(&self.observer).take();
+        unwind::discard_after_panic(pending);
     }
 }

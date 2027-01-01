@@ -58,7 +58,10 @@
 //! use batter_axum::ForcedCloseIo;
 //! ```
 
-use crate::{HttpFailure, RequestInterruptionResponder, RequestPolicy, admitted};
+use crate::{
+    ForwardedCompletion, HttpFailure, RequestInterruptionResponder, RequestPolicy,
+    ResponseEvidence, admitted,
+};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -132,19 +135,18 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    let parent = parts
-        .extensions
-        .get::<RequestInterruptionResponder>()
-        .filter(|parent| parent.forwarded)
-        .and_then(|parent| parent.completion.upgrade());
+    let parent = match parts.extensions.get() {
+        Some(ForwardedCompletion::Original(parent)) => parent.upgrade(),
+        _ => None,
+    };
     let outermost = parent.is_none();
     let completion = parent.unwrap_or_default();
-    let mut responder = RequestInterruptionResponder::from_policy(&policy, &parts);
-    responder.completion = std::sync::Arc::downgrade(&completion);
+    let responder = RequestInterruptionResponder::from_policy(&policy, &parts, &completion);
     let mut request = Request::from_parts(parts, body);
-    let mut forwarded = responder.clone();
-    forwarded.forwarded = true;
-    request.extensions_mut().insert(forwarded);
+    request
+        .extensions_mut()
+        .insert(ForwardedCompletion::Original(responder.completion.clone()));
+    request.extensions_mut().insert(responder.clone());
     let interruption = responder.clone();
     let mut response = batter_core::operation::low_level::run_resolved_value(
         &context,
@@ -158,7 +160,7 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
     )
     .await;
     if outermost {
-        response.extensions_mut().remove::<crate::Acknowledged>();
+        response.extensions_mut().remove::<ResponseEvidence>();
         completion.notify(&response);
     }
     response
@@ -172,21 +174,21 @@ fn resolve_response(
     use batter_core::operation::low_level::ResolvedOutcome;
     let reason = match result {
         Ok(mut response) => {
-            let acknowledged = response
-                .extensions()
-                .get::<crate::Acknowledged>()
-                .is_some_and(|mark| mark.0.ptr_eq(&responder.completion));
-            let rendered = response
-                .extensions_mut()
-                .remove::<crate::RenderedInterruption>();
-            if let Some(crate::RenderedInterruption(reason)) = rendered {
-                return ResolvedOutcome::Interrupted {
-                    reason,
-                    value: response,
-                };
-            }
-            if acknowledged {
-                return ResolvedOutcome::Succeeded(response);
+            match response.extensions().get::<ResponseEvidence>() {
+                Some(ResponseEvidence::RenderedInterruption(reason)) => {
+                    let reason = *reason;
+                    response.extensions_mut().remove::<ResponseEvidence>();
+                    return ResolvedOutcome::Interrupted {
+                        reason,
+                        value: response,
+                    };
+                }
+                Some(ResponseEvidence::Acknowledged(ForwardedCompletion::Original(mark)))
+                    if mark.ptr_eq(&responder.completion) =>
+                {
+                    return ResolvedOutcome::Succeeded(response);
+                }
+                _ => {}
             }
             match context.check() {
                 Ok(()) => return ResolvedOutcome::Succeeded(response),

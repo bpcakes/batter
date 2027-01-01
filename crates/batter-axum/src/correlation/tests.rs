@@ -47,7 +47,7 @@ fn policy() -> RequestPolicy {
 
 fn responder() -> RequestInterruptionResponder {
     let (parts, ()) = Request::new(()).into_parts();
-    RequestInterruptionResponder::from_policy(&policy(), &parts)
+    RequestInterruptionResponder::from_policy(&policy(), &parts, &Arc::default())
 }
 
 fn admission_alone() -> Extensions {
@@ -59,7 +59,7 @@ fn admission_alone() -> Extensions {
     .unwrap();
     let context = owner.into_context();
     let (parts, ()) = Request::new(()).into_parts();
-    let interruption = RequestInterruptionResponder::from_policy(&policy, &parts);
+    let interruption = RequestInterruptionResponder::from_policy(&policy, &parts, &Arc::default());
     let mut request = Request::new(Body::empty());
     request.extensions_mut().insert(scope());
     let correlation = admitted::recorded_under(request.extensions()).unwrap();
@@ -88,6 +88,7 @@ fn each_alone() -> Vec<(&'static str, Extensions)> {
         alone(QuotaObservation::default()),
         alone(ObservationState::default()),
         alone(scope()),
+        alone(crate::ForwardedCompletion::Original(std::sync::Weak::new())),
         (std::any::type_name::<CredentialAccess>(), credential),
         (
             std::any::type_name::<admitted::Admission>(),

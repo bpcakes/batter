@@ -1,5 +1,6 @@
 use crate::{
-    HttpFailure, InProcessRefusal, RequestInterruptionResponder, render_infrastructure_failure,
+    ForwardedCompletion, HttpFailure, InProcessRefusal, RequestInterruptionResponder,
+    render_infrastructure_failure,
 };
 use axum::{
     Router,
@@ -126,6 +127,11 @@ impl RouterClient {
     /// Build a new request and copy application extensions individually.
     pub async fn request(&self, request: Request<Body>) -> Response {
         let (mut parts, body) = request.into_parts();
+        // A cloned extension map carries an empty slot. With the responder
+        // removed, a caller-supplied OperationContext alone remains valid.
+        if let Some(ForwardedCompletion::Detached) = parts.extensions.get() {
+            parts.extensions.remove::<ForwardedCompletion>();
+        }
         if carries_routing_record(&mut parts).await
             || crate::correlation::carries_private_record(&parts.extensions)
             || carries_admission_responder(&parts.extensions)

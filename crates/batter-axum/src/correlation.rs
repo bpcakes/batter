@@ -54,6 +54,7 @@ private_records!(
     ObservationState,
     OperationalScope,
     crate::admitted::Admission,
+    crate::ForwardedCompletion,
     crate::browser::CredentialAccess,
 );
 
