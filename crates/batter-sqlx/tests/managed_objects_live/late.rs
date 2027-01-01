@@ -14,6 +14,8 @@ use batter_sqlx::{
 use sqlx::{AssertSqlSafe, PgPool};
 use std::time::Duration;
 
+#[path = "late_callback.rs"]
+mod callback;
 #[path = "late_drift.rs"]
 mod drift;
 #[path = "late_session.rs"]
