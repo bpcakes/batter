@@ -180,17 +180,17 @@ impl RequestInterruptionResponder {
     ///
     /// # Errors
     /// Returns the callback unchanged if admission has closed or the dispatcher is borrowed.
-    /// Retry or drop the callback outside the dispatcher borrow.
+    /// Register, retry or drop outside `get_default`. If another thread exits the last tracing
+    /// scope during a borrow, registration can trigger the panic hook and needs unwinding to recover.
     pub fn observe_admission_response<F>(&self, observe: F) -> Result<(), F>
     where
         F: FnOnce(&Response) + Send + 'static,
     {
-        // A nested get_default can silently substitute Dispatch::none and prevent the
-        // previous observer's captured spans from closing under their own subscriber.
-        let Some(dispatch) = tracing_core::dispatcher::get_current(Clone::clone) else {
+        let Some(completion) = self.completion.upgrade() else {
             return Err(observe);
         };
-        let Some(completion) = self.completion.upgrade() else {
+        // Keep the scope through replacement, including teardown outside the lock.
+        let Some((dispatch, _scope)) = unwind::registration_dispatch() else {
             return Err(observe);
         };
         let previous = {
