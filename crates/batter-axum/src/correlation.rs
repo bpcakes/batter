@@ -162,12 +162,22 @@ async fn operational_http_inner(
         }
         let span =
             tracing::info_span!(target: "batter::request", "batter.request", request_id = %id);
+        // A transport refusal must be observed and correlated as the
+        // response actually sent, before the completion event is emitted.
+        let policy = request
+            .extensions_mut()
+            .remove::<crate::serving::closing::NoUpgrade>();
+        let run = |request| async move {
+            match policy {
+                Some(policy) if policy.offered() => crate::serving::closing::NoUpgrade::refusal(),
+                Some(policy) => policy.enforce(next.run(request).await),
+                None => next.run(request).await,
+            }
+        };
         let mut response = if observation.is_some() {
-            next.run(request).instrument(span).await
+            run(request).instrument(span).await
         } else {
-            observe_response(request, |request| next.run(request))
-                .instrument(span)
-                .await
+            observe_response(request, run).instrument(span).await
         };
         response
             .headers_mut()

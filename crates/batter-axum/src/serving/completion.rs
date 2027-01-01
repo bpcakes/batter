@@ -52,7 +52,7 @@ impl Connections {
         served
     }
 
-    fn token(&self) -> TaskTrackerToken {
+    pub(super) fn token(&self) -> TaskTrackerToken {
         self.0.token()
     }
 }
@@ -75,7 +75,7 @@ impl TransportCompletion {
 // Mirrors Hyper's HTTP/1 `wants_upgrade`: HTTP/1.1 `Upgrade` or `CONNECT`, and
 // HTTP/1.0 `CONNECT` without `Upgrade`. HTTP/2 `CONNECT` wraps a stream bridge
 // rather than detaching the underlying transport.
-fn may_hand_off_http1_transport(request: &Request) -> bool {
+pub(super) fn may_hand_off_http1_transport<B>(request: &axum::http::Request<B>) -> bool {
     match request.version() {
         Version::HTTP_11 => {
             request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE)

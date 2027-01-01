@@ -4,10 +4,13 @@ use axum::{
 };
 use batter_core::{
     RegistrationError,
+    lifecycle::ShutdownSignal,
     registration::{Registration, RegistrationTarget},
 };
 use std::{fmt::Debug, future::IntoFuture, sync::Arc};
 
+pub(crate) mod closing;
+pub use closing::HttpClosing;
 mod completion;
 mod forced_close;
 
@@ -125,7 +128,7 @@ where
     L: Listener,
     L::Addr: Debug,
 {
-    register_gated(registration, name, move |gate, connections, draining| {
+    register_gated(registration, name, move |gate, connections, draining, _| {
         // Serving a bare `Router` makes pinned Axum 0.8.9 clone and re-prepare
         // it, reapplying every lazily mapped layer, for each accepted
         // connection. The make-service prepares it once, as the peer path does.
@@ -147,7 +150,7 @@ where
     L: Listener,
     L::Addr: Clone + Debug + Sync + 'static,
 {
-    register_gated(registration, name, move |gate, connections, draining| {
+    register_gated(registration, name, move |gate, connections, draining, _| {
         axum::serve(
             gate.listener(listener, connections.clone())
                 .tap_io(|_: &mut ForcedCloseIo<L::Io>| {}),
@@ -163,7 +166,9 @@ fn register_gated<S, F>(
     serve: S,
 ) -> Result<(), RegistrationError>
 where
-    S: FnOnce(&Arc<forced_close::Gate>, &completion::Connections, Draining) -> F + Send + 'static,
+    S: FnOnce(&Arc<forced_close::Gate>, &completion::Connections, Draining, ShutdownSignal) -> F
+        + Send
+        + 'static,
     F: IntoFuture<Output = std::io::Result<()>> + Send,
     F::IntoFuture: Send,
 {
@@ -176,7 +181,7 @@ where
             let signal = signal.clone();
             async move { signal.draining().await }
         });
-        let serving = serve(&gate, &connections, draining);
+        let serving = serve(&gate, &connections, draining, signal.clone());
         forced_close::serve(connections.after(serving), signal, gate).await?;
         Ok(running.stopped())
     })

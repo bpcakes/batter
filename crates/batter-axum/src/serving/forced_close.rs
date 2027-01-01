@@ -247,7 +247,7 @@ impl Drop for Entry {
 }
 
 impl<I> ForcedCloseIo<I> {
-    fn new(inner: I, gate: Arc<Gate>, completion: TransportCompletion) -> Self {
+    pub(super) fn new(inner: I, gate: Arc<Gate>, completion: TransportCompletion) -> Self {
         let pollers = Arc::new(Pollers::default());
         let id = {
             let mut connections = lock(&gate.connections);
