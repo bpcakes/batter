@@ -381,3 +381,27 @@ fn upgrade_refusal_closes_http_ten_keep_alive_before_notice() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn retiring_stream_survives_client_write_half_close() {
+    timeout(
+        SECOND * 10,
+        server(async |address, closing, _, release| {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            send(&mut client, "/stream").await;
+            let mut first = Vec::new();
+            while !first.ends_with(b"\r\n\r\nabc") {
+                first.push(client.read_u8().await.unwrap());
+                assert!(first.len() < 8192);
+            }
+            closing.begin();
+            client.shutdown().await.unwrap();
+            release.notify_one();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"def");
+        }),
+    )
+    .await
+    .unwrap();
+}

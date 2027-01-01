@@ -198,3 +198,7 @@ async fn answer<I, A>(
     progress.draining.store(true, Ordering::Release);
     let _ = connection.await;
 }
+
+#[cfg(test)]
+#[path = "closing_tests.rs"]
+mod tests;
