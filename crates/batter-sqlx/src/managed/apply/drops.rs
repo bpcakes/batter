@@ -264,9 +264,15 @@ async fn take_round(
 ) -> Result<Option<Retry>, ManagedApplyError> {
     if let Some(target) = busy {
         // Only the refused target may block. Other locks from this round were released.
-        execute(connection, AssertSqlSafe(lock_sql(target, phase)))
-            .await
-            .map_err(statement)?;
+        match execute(connection, AssertSqlSafe(lock_sql(target, phase))).await {
+            Ok(()) => {}
+            // An upgrade outlasting `lock_timeout` yields to writers and retries;
+            // failing here would discard the grants that already ran.
+            Err(error) if matches!(phase, Phase::Upgrade(_)) && lock_not_available(&error) => {
+                return Ok(Some(Retry::Refused(target.clone(), error)));
+            }
+            Err(error) => return Err(statement(error)),
+        }
     }
     for target in targets {
         if busy == Some(target) {

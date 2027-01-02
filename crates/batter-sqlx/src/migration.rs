@@ -326,5 +326,25 @@ mod tests {
                 if !is_non_transactional_failure(cause)
         ));
         assert!(frames >= 1);
+
+        let (error, frames) = run_against_peer(async |lease| {
+            low_level::migrate_and_apply_with_late_triggers_allowing_no_tx_replay(
+                lease,
+                &no_tx,
+                &manifest,
+                std::time::Duration::from_millis(1),
+                |_| true,
+                async |_| Ok::<(), std::io::Error>(()),
+            )
+            .await
+            .expect_err("mock peer closes after first frame")
+        })
+        .await;
+        assert!(matches!(
+            error,
+            ManagedApplyWithError::Apply(ManagedApplyError::Migration(ref cause))
+                if !is_non_transactional_failure(cause)
+        ));
+        assert!(frames >= 1);
     }
 }

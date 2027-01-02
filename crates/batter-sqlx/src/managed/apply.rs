@@ -443,7 +443,10 @@ async fn install(
     late_holders: Option<&HashMap<String, LiveObject>>,
 ) -> Result<(), ManagedApplyError> {
     // A renamed constraint can still occupy the new trigger’s constraint name.
-    // Decide drops under the table locks and finish them before creating.
+    // Decide drops under the table locks and finish them before creating:
+    // routine validation and `CREATE OR REPLACE TRIGGER` take weaker table
+    // locks, and an `ACCESS EXCLUSIVE` drop after them would upgrade a held
+    // lock, which a concurrent reader turning writer can deadlock with.
     for object in pending {
         let holder = live.get(object.identity()).and_then(|live| live.kind);
         drop_holder(connection, object, holder).await?;

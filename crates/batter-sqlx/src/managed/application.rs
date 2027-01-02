@@ -108,6 +108,7 @@ pub(super) async fn protected_work<E>(
         .fetch_one(&mut *connection)
         .await
         .map_err(native)?;
+    let role = late_session_role(connection, stage).await?;
     let settings = catalog::RenderSettings::apply(connection)
         .await
         .map_err(native)?;
@@ -148,6 +149,7 @@ pub(super) async fn protected_work<E>(
         .await
         .map_err(native)?;
     settings.reapply(connection).await.map_err(native)?;
+    restore_role(connection, role).await?;
     let after = State::read(connection, manifest, stage).await?;
     if before != after || !public_policy_holds(connection, manifest).await? {
         return Err(ManagedApplyWithError::ManagedStateChanged);
@@ -163,6 +165,37 @@ pub(super) async fn protected_work<E>(
 
 fn native(error: sqlx::Error) -> ManagedApplyError {
     ManagedApplyError::Statement(error.into())
+}
+
+// Managed DDL and recording follow late grants; a `SET LOCAL ROLE` there
+// would survive the savepoint release and run them as another role.
+async fn late_session_role(
+    connection: &mut PgConnection,
+    stage: Stage,
+) -> Result<Option<String>, ManagedApplyError> {
+    if stage == Stage::Installed {
+        return Ok(None);
+    }
+    sqlx::query_scalar("SELECT pg_catalog.current_setting('role')")
+        .fetch_one(connection)
+        .await
+        .map(Some)
+        .map_err(native)
+}
+
+async fn restore_role(
+    connection: &mut PgConnection,
+    role: Option<String>,
+) -> Result<(), ManagedApplyError> {
+    let Some(role) = role else {
+        return Ok(());
+    };
+    sqlx::query("SELECT pg_catalog.set_config('role', $1, true)")
+        .bind(role)
+        .execute(connection)
+        .await
+        .map(drop)
+        .map_err(native)
 }
 
 #[derive(PartialEq, Eq)]
@@ -394,6 +427,26 @@ mod tests {
             Ok::<_, std::io::Error>(())
         });
         fn is_send<T: Send>(_: &T) {}
+        is_send(&future);
+        assert!(std::mem::size_of_val(&future) <= 128);
+        drop(future);
+        assert!(!called.load(Ordering::SeqCst));
+
+        let lease = PgLease { connection: None };
+        let future = crate::low_level::migrate_and_apply_with_late_triggers_allowing_no_tx_replay(
+            lease,
+            &migrator,
+            &manifest,
+            std::time::Duration::from_millis(1),
+            |_| true,
+            async |_| {
+                let bytes = [7_u8; 16 * 1024];
+                tokio::task::yield_now().await;
+                std::hint::black_box(bytes);
+                called.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(())
+            },
+        );
         is_send(&future);
         assert!(std::mem::size_of_val(&future) <= 128);
         drop(future);

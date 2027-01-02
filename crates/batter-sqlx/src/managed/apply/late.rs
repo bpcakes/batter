@@ -11,8 +11,8 @@ use wiring::{certify, inventory, verify_wiring};
 
 mod wiring;
 
-/// Run grants after routine setup but before trigger DDL in the same managed transaction.
-/// Defer selected existing routine replacements too. Bound the entire call by one deadline.
+/// Run grants after routine setup but before trigger DDL; defer selected existing replacements.
+/// `retry_interval` idles between bounded lock-upgrade rounds. Bound the call by one deadline.
 /// Only use with replayable no-tx migrations. Reconcile interrupted or unconfirmed commits.
 ///
 /// # Errors

@@ -211,8 +211,7 @@ async fn late_trigger_rejects_routine_replaced_during_the_upgrade_wait() -> Resu
 }
 
 // Root, intermediate and leaf: replacing `one` re-enables its leaf clone, while
-// the disabled clone of unchanged `two` is left to managed verification as on
-// the normal path.
+// the disabled clone of unchanged `two` stays unchecked, as on the normal path.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn late_trigger_certifies_written_clones_and_leaves_unchanged_root_clones() -> Result {

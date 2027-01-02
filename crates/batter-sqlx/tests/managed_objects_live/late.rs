@@ -16,6 +16,8 @@ use std::time::Duration;
 
 #[path = "late_drift.rs"]
 mod drift;
+#[path = "late_session.rs"]
+mod session;
 #[path = "late_wiring.rs"]
 mod wiring;
 
