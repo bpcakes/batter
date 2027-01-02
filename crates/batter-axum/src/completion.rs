@@ -53,6 +53,22 @@ impl AdmissionResponse {
         Self { response, decision }
     }
 
+    pub(crate) fn acknowledged_by(
+        mut self,
+        owner: Weak<Completion>,
+        acknowledges: impl FnOnce(&Response) -> bool,
+    ) -> Self {
+        let mut acknowledged = false;
+        if matches!(self.decision, Decision::Ordinary) {
+            // A panic in the rule counts as a refusal, so the answer is judged like any other.
+            crate::unwind::isolate(|| acknowledged = acknowledges(&self.response));
+        }
+        if acknowledged {
+            self.decision = Decision::Acknowledged(owner);
+        }
+        self
+    }
+
     fn ordinary(self) -> Self {
         Self {
             decision: Decision::Ordinary,

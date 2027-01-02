@@ -20,4 +20,16 @@ Register with `observe_admission_response` outside tracing dispatcher callbacks.
 
 Typed routes run the group's admission and browser policy. They are separate from the group's ordinary `GuardedRouter` routes and require distinct paths. Put application checks such as authorization inside the typed handler if they normally run in layers on that router.
 
+Ordinary handlers, on a group's ordinary routes or behind `low_level::request_admission`, take one rule from their policy instead. `RequestPolicy::with_acknowledged_responses` installs it. Admission calls the rule with the method, the matched route and the ready response, and `true` has the effect of `acknowledge_response`.
+
+- The rule sees every response that reaches its admission layer, including ones no handler made: a layer's refusal, a method fallback, or an inner layer's interruption, which is an ordinary response by then. Require a status that means the write happened.
+- An interruption rendered for this layer keeps precedence, and the rule is not called for it.
+- A policy with a rule checks its budget before resuming a pending handler.
+- A layer inside admission must not await after the handler has answered. The answer is pending again while it does, and past the budget it is lost.
+- Do not acknowledge a route that answers with `into_streaming_response`. No body starts after the budget, so the caller gets an empty HTTP/1.1 reply instead of the 503.
+- A panic in the rule is caught, and that response counts as unacknowledged. The rule runs inside the budget on every ordinary response, so keep it cheap and non-blocking.
+- Typed handlers decide for themselves. A group whose policy has no rule is unchanged.
+
+Batter reads no response extension to confirm a write. What the rule looks at is its author's choice.
+
 For custom composition, `low_level::admit_response` starts a fresh decision. Use `low_level::admit_nested_response` with the enclosing responder to share one observer across policies and forward the owned result unchanged. Each ordinary `request_admission` layer makes its own decision once a result has become an Axum response.

@@ -38,7 +38,8 @@ pub use streaming::{BodyBudget, BodyScope};
 
 use axum::{
     Json,
-    http::{StatusCode, header, request::Parts},
+    extract::MatchedPath,
+    http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
@@ -96,7 +97,10 @@ pub struct RequestPolicy {
     admission: OperationAdmission,
     budget: Duration,
     failure_renderer: Option<Arc<FailureRenderer>>,
+    acknowledges: Option<Arc<AcknowledgesResponse>>,
 }
+
+type AcknowledgesResponse = dyn Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync;
 
 /// Opaque capability from [`low_level::request_admission`] to render cancellation or deadline
 /// expiry under the request's policy and entry metadata (excluding private records listed by
@@ -287,7 +291,19 @@ impl RequestPolicy {
             admission,
             budget: budget.0,
             failure_renderer: None,
+            acknowledges: None,
         }
+    }
+
+    /// Preserve a ready ordinary response that non-blocking `acknowledges(method, route, response)`
+    /// accepts as a confirmed write; a panic there declines it. It also sees refusals, so check the
+    /// status, and decline `into_streaming_response` routes: their late body never starts.
+    pub fn with_acknowledged_responses<F>(mut self, acknowledges: F) -> Self
+    where
+        F: Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync + 'static,
+    {
+        self.acknowledges = Some(Arc::new(acknowledges));
+        self
     }
 
     /// Render infrastructure failures with a non-blocking callback instead of built-in Problem JSON.
