@@ -16,11 +16,12 @@ mod wiring;
 /// beside it can miss both its backfill and the new triggers, and its row locks can deadlock.
 ///
 /// # Errors
-/// Callback table locks, transaction control, managed DDL or drift abort the apply, as do early
-/// routines that fail against the old deferred bodies. Bound the call by one deadline and set
-/// `lock_timeout`, since a dropped call can leave a lock queued: refused upgrade rounds pause for
-/// `retry_interval` and retry, earlier lock waits fail. Only use replayable no-tx migrations, and
-/// reconcile interrupted or unconfirmed commits.
+/// Strong callback locks on trigger tables, managed DDL or objects changing mid-apply abort it, as
+/// do early routines failing against old deferred bodies; a callback `COMMIT` leaves it
+/// unconfirmed. Bound the call by one deadline and set a session `lock_timeout` (a dropped call
+/// can leave a lock queued): only bounded upgrade rounds retry refusals, after `retry_interval`;
+/// other timed-out waits fail. Only use replayable no-tx migrations, and reconcile interrupted or
+/// unconfirmed commits.
 pub async fn migrate_and_apply_with_late_triggers_allowing_no_tx_replay<E>(
     lease: PgLease,
     migrator: &sqlx::migrate::Migrator,
