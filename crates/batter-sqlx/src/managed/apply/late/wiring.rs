@@ -55,8 +55,8 @@ pub(super) async fn verify_wiring<E>(
 // become a clone of a parent's replacement, on any partition, foreign ones
 // included; every clone of a changed root, at any depth and on any table, must
 // fire like its parent; and no clone may remain under a retired or replaced
-// root that is gone. Clones of unchanged roots are not checked, as on the
-// normal path.
+// root that is gone. Clones of unchanged roots are not checked, here or on
+// the normal path.
 async fn written_clones_hold(
     connection: &mut PgConnection,
     added: &HashSet<i64>,

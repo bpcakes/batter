@@ -118,6 +118,8 @@ async fn late_trigger_pauses_for_the_retry_interval_after_a_refused_upgrade() ->
         let initial = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&pool, &initial.manifest).await?;
         let backend = super::super::pid(&pool).await?;
+        // A cold connect could outlast the single pause the observer must see.
+        let _ = super::super::pid(&observer).await?;
         let next = changed(fixture)?;
         let s = fixture.schema();
         let mut writer = blocker.begin().await?;
@@ -237,7 +239,6 @@ async fn late_trigger_upgrade_takes_a_drops_exclusive_lock_before_any_trigger_dd
         let _ = fixture.apply(&pool, &initial.manifest).await?;
         let before = with_second_table(fixture, &pool).await?;
         let _ = fixture.apply(&pool, &before).await?;
-        // Replace `records_touch` again and retire `another`'s trigger.
         let mut objects = before.objects().to_vec();
         objects.retain(|object| !object.identity().contains("another"));
         objects.retain(|object| !object.identity().contains("records_touch"));
