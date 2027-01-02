@@ -11,13 +11,17 @@ use wiring::{certify, inventory, verify_wiring};
 
 mod wiring;
 
-/// Run grants after routine setup but before trigger DDL; defer selected existing replacements.
-/// `retry_interval` idles between bounded lock-upgrade rounds. Bound the call by one deadline.
-/// Only use with replayable no-tx migrations. Reconcile interrupted or unconfirmed commits.
+/// Run grants after routine setup but before trigger DDL in the same managed transaction, and
+/// defer selected existing routine replacements too. The callback must only grant: rows written
+/// beside it can miss both its backfill and the new triggers, and its row locks can deadlock.
 ///
 /// # Errors
-/// Use trusted grants without strong table locks, transaction control or managed DDL.
-/// Early routines must compile against the old deferred bodies. Conflicts can abort apply.
+/// Strong callback locks on trigger tables, managed DDL or objects changing mid-apply abort it, as
+/// do early routines failing against old deferred bodies; a callback `COMMIT` leaves it
+/// unconfirmed. Bound the call by one deadline and set a session `lock_timeout` (a dropped call
+/// can leave a lock queued): only bounded upgrade rounds retry refusals, after `retry_interval`;
+/// other timed-out waits fail. Only use replayable no-tx migrations, and reconcile interrupted or
+/// unconfirmed commits.
 pub async fn migrate_and_apply_with_late_triggers_allowing_no_tx_replay<E>(
     lease: PgLease,
     migrator: &sqlx::migrate::Migrator,

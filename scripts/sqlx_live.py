@@ -130,6 +130,11 @@ TARGETS = {
     },
     # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
     "managed_objects_live": {
+        "late_trigger_refuses_a_table_lock_taken_by_the_callback",
+        "late_trigger_upgrade_leaves_records_writable_while_it_waits_for_another",
+        "late_trigger_upgrade_takes_a_drops_exclusive_lock_before_any_trigger_ddl",
+        "late_trigger_pauses_for_the_retry_interval_after_a_refused_upgrade",
+        "late_trigger_checks_deferred_bodies_after_a_callback_turns_checks_off",
         "late_trigger_rejects_parent_overwriting_a_declared_child_after_grants",
         "late_trigger_retirement_preserves_predicate_dependency_until_drop",
         "late_trigger_retirement_preserves_indirect_predicate_dependency",
