@@ -5,12 +5,21 @@ use crate::verification::{Identifier, QualifiedName, RoutineSignature, RoutineTy
 use sqlx::PgConnection;
 use std::collections::{HashMap, HashSet};
 
-// Runs after any retirements and before new object DDL / ledger pruning:
-// a row is the only record of an object no manifest names, so it must be gone.
+// A ledger row can be the only record of an omitted live object. Late
+// apply must also check before the callback could rename it out of sight.
 pub(super) async fn refuse(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
     rows: &[LedgerRow],
+) -> Result<(), ManagedApplyError> {
+    refuse_except(connection, manifest, rows, &HashSet::new()).await
+}
+
+pub(super) async fn refuse_except(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+    rows: &[LedgerRow],
+    retiring: &HashSet<(&str, &str)>,
 ) -> Result<(), ManagedApplyError> {
     let declared = manifest
         .objects()
@@ -20,7 +29,10 @@ pub(super) async fn refuse(
         .collect::<HashSet<_>>();
     let undeclared = rows
         .iter()
-        .filter(|row| !declared.contains(row.identity.as_str()))
+        .filter(|row| {
+            !declared.contains(row.identity.as_str())
+                && !retiring.contains(&(row.identity.as_str(), row.kind.as_str()))
+        })
         .collect::<Vec<_>>();
     let mut routines = Vec::new();
     let mut triggers = Vec::new();

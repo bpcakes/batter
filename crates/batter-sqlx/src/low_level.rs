@@ -18,6 +18,7 @@ pub use crate::atomic::PgAtomicTransaction;
 /// Unstable macro support. Direct callers must verify the SQL, bind types, and result shape themselves.
 #[doc(hidden)]
 pub use crate::decision_read::macro_support as __decision_query;
+pub use crate::managed::apply::late::migrate_and_apply_with_late_triggers_allowing_no_tx_replay;
 
 /// Connect a caller-owned profiled pool without registering cleanup; prefer [`crate::pool_in`].
 /// The caller must close the pool after dependents stop, including on initialization failure.
