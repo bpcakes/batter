@@ -48,13 +48,7 @@ fn successful_writes_outside_reads(
 async fn the_rule_preserves_only_the_ready_responses_it_acknowledges() {
     for (method, path, route, answer, acknowledged) in [
         ("POST", "/work/7", "/work/{id}", StatusCode::CREATED, true),
-        (
-            "DELETE",
-            "/work/7",
-            "/work/{id}",
-            StatusCode::NO_CONTENT,
-            true,
-        ),
+        ("DELETE", "/work/7", "/work/{id}", StatusCode::OK, true),
         ("GET", "/work/7", "/work/{id}", StatusCode::OK, false),
         ("POST", "/work/7", "/work/{id}", StatusCode::CONFLICT, false),
         // Declined by route alone: the answer is the rule's, not one Batter assumes.
@@ -397,4 +391,81 @@ async fn the_rule_also_sees_responses_without_a_matched_route() {
         *asked.lock().unwrap(),
         [(Method::POST, None, StatusCode::CREATED)]
     );
+}
+
+fn recording_policy(rule: Option<bool>) -> (RequestPolicy, Arc<Mutex<Vec<StatusCode>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let Some(answer) = rule else {
+        return (policy(BUDGET), seen);
+    };
+    let log = seen.clone();
+    let policy = policy(BUDGET).with_acknowledged_responses(move |_, _, response| {
+        log.lock().unwrap().push(response.status());
+        answer && response.status().is_success()
+    });
+    (policy, seen)
+}
+
+type StackedCase = (
+    Option<bool>,
+    Option<bool>,
+    bool,
+    StatusCode,
+    &'static [StatusCode],
+    &'static [StatusCode],
+);
+
+// An inner layer's decision ends at its own boundary: the outer layer sees an
+// ordinary response, including an inner interruption, and asks only its rule.
+#[tokio::test(start_paused = true)]
+async fn each_stacked_admission_layer_asks_only_its_own_rule() {
+    const CREATED: StatusCode = StatusCode::CREATED;
+    const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    let cases: [StackedCase; 4] = [
+        (
+            Some(true),
+            Some(true),
+            false,
+            CREATED,
+            &[CREATED],
+            &[CREATED],
+        ),
+        (Some(true), None, true, UNAVAILABLE, &[CREATED], &[]),
+        (
+            Some(true),
+            Some(true),
+            true,
+            CREATED,
+            &[CREATED],
+            &[CREATED],
+        ),
+        (None, Some(true), true, UNAVAILABLE, &[], &[UNAVAILABLE]),
+    ];
+    for (inner, outer, late, expected, inner_saw, outer_saw) in cases {
+        let (inner_policy, inner_seen) = recording_policy(inner);
+        let (outer_policy, outer_seen) = recording_policy(outer);
+        let router = axum::Router::new()
+            .route(
+                "/work",
+                post(move || async move {
+                    if late {
+                        elapse_in_poll(BUDGET);
+                    }
+                    StatusCode::CREATED
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                inner_policy,
+                request_admission,
+            ))
+            .layer(middleware::from_fn_with_state(
+                outer_policy,
+                request_admission,
+            ));
+        let response = router.oneshot(request("POST", "/work")).await.unwrap();
+        let case = format!("inner {inner:?}, outer {outer:?}, late {late}");
+        assert_eq!(response.status(), expected, "{case}");
+        assert_eq!(*inner_seen.lock().unwrap(), inner_saw, "{case}");
+        assert_eq!(*outer_seen.lock().unwrap(), outer_saw, "{case}");
+    }
 }

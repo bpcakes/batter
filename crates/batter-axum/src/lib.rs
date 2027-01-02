@@ -295,12 +295,9 @@ impl RequestPolicy {
         }
     }
 
-    /// Preserve a ready response of ordinary admission that `acknowledges(method, route, response)`
-    /// accepts as a confirmed write. It also sees refusals, so check the status. Decline routes using
-    /// `into_streaming_response`: their late body never starts, which leaves an empty reply.
-    ///
-    /// # Panics
-    /// A panic in the rule is caught, not propagated: that response counts as unacknowledged.
+    /// Preserve a ready ordinary response that non-blocking `acknowledges(method, route, response)`
+    /// accepts as a confirmed write; a panic there declines it. It also sees refusals, so check the
+    /// status, and decline `into_streaming_response` routes: their late body never starts.
     pub fn with_acknowledged_responses<F>(mut self, acknowledges: F) -> Self
     where
         F: Fn(&Method, Option<&MatchedPath>, &Response) -> bool + Send + Sync + 'static,

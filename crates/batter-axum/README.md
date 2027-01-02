@@ -27,7 +27,7 @@ Ordinary handlers, on a group's ordinary routes or behind `low_level::request_ad
 - A policy with a rule checks its budget before resuming a pending handler.
 - A layer inside admission must not await after the handler has answered. The answer is pending again while it does, and past the budget it is lost.
 - Do not acknowledge a route that answers with `into_streaming_response`. No body starts after the budget, so the caller gets an empty HTTP/1.1 reply instead of the 503.
-- A panic in the rule is caught, and that response counts as unacknowledged.
+- A panic in the rule is caught, and that response counts as unacknowledged. The rule runs inside the budget on every ordinary response, so keep it cheap and non-blocking.
 - Typed handlers decide for themselves. A group whose policy has no rule is unchanged.
 
 Batter reads no response extension to confirm a write. What the rule looks at is its author's choice.
